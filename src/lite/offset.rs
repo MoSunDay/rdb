@@ -79,13 +79,19 @@ pub fn load(
 ) -> Result<Option<GroupState>, String> {
     let key = (stream.to_vec(), group.to_vec());
     {
-        let read = cache.inner.read().unwrap();
+        let read = cache
+            .inner
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(st) = read.map.get(&key) {
             return Ok(Some(st.clone()));
         }
     }
     let loaded = model::read_group(store, prefix, stream, group)?;
-    let mut write = cache.inner.write().unwrap();
+    let mut write = cache
+        .inner
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     // Double-check: a concurrent loader may have won the race.
     if let Some(st) = write.map.get(&key) {
         return Ok(Some(st.clone()));
@@ -119,7 +125,7 @@ pub fn insert_new(cache: &OffsetCache, stream: &[u8], group: &[u8], st: GroupSta
     cache
         .inner
         .write()
-        .unwrap()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .map
         .insert((stream.to_vec(), group.to_vec()), st);
 }
@@ -133,7 +139,7 @@ pub fn peek_cached(cache: &OffsetCache, stream: &[u8], group: &[u8]) -> Option<G
     cache
         .inner
         .read()
-        .unwrap()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .map
         .get(&(stream.to_vec(), group.to_vec()))
         .cloned()
@@ -141,7 +147,10 @@ pub fn peek_cached(cache: &OffsetCache, stream: &[u8], group: &[u8]) -> Option<G
 
 /// XREADGROUP `>`: advance the memory-only delivery watermark.
 pub fn advance_delivered(cache: &OffsetCache, stream: &[u8], group: &[u8], id: EntryId) {
-    let mut write = cache.inner.write().unwrap();
+    let mut write = cache
+        .inner
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let key = (stream.to_vec(), group.to_vec());
     if let Some(st) = write.map.get_mut(&key) {
         if id > st.delivered {
@@ -168,7 +177,10 @@ pub fn ack(
     ids: &[EntryId],
     head_after: Option<EntryId>,
 ) -> Option<usize> {
-    let mut write = cache.inner.write().unwrap();
+    let mut write = cache
+        .inner
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let key = (stream.to_vec(), group.to_vec());
     let st = write.map.get_mut(&key)?;
     let old = st.committed;
@@ -222,7 +234,10 @@ pub fn resolve(
     head_after: Option<EntryId>,
     bound: EntryId,
 ) -> usize {
-    let mut write = cache.inner.write().unwrap();
+    let mut write = cache
+        .inner
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let key = (stream.to_vec(), group.to_vec());
     let Some(st) = write.map.get_mut(&key) else {
         return 0;
@@ -268,7 +283,10 @@ pub(crate) struct RollbackMark {
 /// Capture a group's [`RollbackMark`] (`None` = not cached; a transfer
 /// against a missing entry mutates nothing, see [`resolve`]).
 pub(crate) fn mark(cache: &OffsetCache, stream: &[u8], group: &[u8]) -> Option<RollbackMark> {
-    let read = cache.inner.read().unwrap();
+    let read = cache
+        .inner
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let key = (stream.to_vec(), group.to_vec());
     Some(RollbackMark {
         st: read.map.get(&key)?.clone(),
@@ -287,7 +305,10 @@ pub(crate) fn restore(
     mark: Option<RollbackMark>,
 ) {
     let Some(mark) = mark else { return };
-    let mut write = cache.inner.write().unwrap();
+    let mut write = cache
+        .inner
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let key = (stream.to_vec(), group.to_vec());
     write.map.insert(key.clone(), mark.st);
     if mark.dirty {
@@ -301,7 +322,10 @@ pub(crate) fn restore(
 /// / DELCONSUMER purges -n). Signed so one call site covers both; the
 /// value is a counter, never a watermark -- it must NOT clamp delivery.
 pub fn bump_pending(cache: &OffsetCache, stream: &[u8], group: &[u8], delta: i64) {
-    let mut write = cache.inner.write().unwrap();
+    let mut write = cache
+        .inner
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let key = (stream.to_vec(), group.to_vec());
     if let Some(st) = write.map.get_mut(&key) {
         st.pending = if delta >= 0 {
@@ -317,7 +341,7 @@ pub fn total_pending(cache: &OffsetCache) -> u64 {
     cache
         .inner
         .read()
-        .unwrap()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .map
         .values()
         .map(|st| st.pending)
@@ -330,7 +354,10 @@ pub fn total_pending(cache: &OffsetCache) -> u64 {
 /// lazy loads -- groups never touched this process are simply absent
 /// (they cannot have pending rows to transfer either).
 pub fn dlq_streams(cache: &OffsetCache) -> Vec<Vec<u8>> {
-    let read = cache.inner.read().unwrap();
+    let read = cache
+        .inner
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut names: Vec<Vec<u8>> = read
         .map
         .values()
@@ -346,7 +373,10 @@ pub fn dlq_streams(cache: &OffsetCache) -> Vec<Vec<u8>> {
 /// XGROUP SETID: reset the whole resume position (operator action),
 /// persisted with the next flush round.
 pub fn set_position(cache: &OffsetCache, stream: &[u8], group: &[u8], id: EntryId) {
-    let mut write = cache.inner.write().unwrap();
+    let mut write = cache
+        .inner
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let key = (stream.to_vec(), group.to_vec());
     if let Some(st) = write.map.get_mut(&key) {
         st.delivered = id;
@@ -356,7 +386,10 @@ pub fn set_position(cache: &OffsetCache, stream: &[u8], group: &[u8], id: EntryI
 }
 
 pub fn remove_group(cache: &OffsetCache, stream: &[u8], group: &[u8]) {
-    let mut write = cache.inner.write().unwrap();
+    let mut write = cache
+        .inner
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let key = (stream.to_vec(), group.to_vec());
     write.map.remove(&key);
     write.dirty.remove(&key);
@@ -364,7 +397,10 @@ pub fn remove_group(cache: &OffsetCache, stream: &[u8], group: &[u8]) {
 
 /// Drop every cached group of `stream` (XGROUP-less re-create of a stream).
 pub fn remove_stream(cache: &OffsetCache, stream: &[u8]) {
-    let mut write = cache.inner.write().unwrap();
+    let mut write = cache
+        .inner
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     write.map.retain(|(s, _), _| s != stream);
     write.dirty.retain(|(s, _)| s != stream);
 }
@@ -376,7 +412,10 @@ pub fn remove_stream(cache: &OffsetCache, stream: &[u8]) {
 /// period of watermarks. Groups cached for `new` are overwritten like
 /// the records they mirrored (RENAME replaces the destination).
 pub fn rename_stream(cache: &OffsetCache, old: &[u8], new: &[u8]) {
-    let mut write = cache.inner.write().unwrap();
+    let mut write = cache
+        .inner
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let moved: DirtySnapshot = write
         .map
         .iter()
@@ -397,11 +436,50 @@ pub fn rename_stream(cache: &OffsetCache, old: &[u8], new: &[u8]) {
 pub type DirtySnapshot = Vec<((Vec<u8>, Vec<u8>), GroupState)>;
 
 pub fn flush_dirty(cache: &OffsetCache) -> DirtySnapshot {
-    let mut write = cache.inner.write().unwrap();
+    let mut write = cache
+        .inner
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let keys: Vec<(Vec<u8>, Vec<u8>)> = write.dirty.drain().collect();
     keys.into_iter()
         .filter_map(|k| write.map.get(&k).map(|st| (k, st.clone())))
         .collect()
+}
+
+/// Drain dirty entries ONLY for streams whose latches the caller actually holds;
+/// any newly dirtied unlatched stream stays dirty for the next flush tick.
+pub fn flush_dirty_for(cache: &OffsetCache, allowed_streams: &HashSet<Vec<u8>>) -> DirtySnapshot {
+    let mut write = cache
+        .inner
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let keys: Vec<(Vec<u8>, Vec<u8>)> = write
+        .dirty
+        .iter()
+        .filter(|(s, _)| allowed_streams.contains(s))
+        .cloned()
+        .collect();
+    let mut out = Vec::with_capacity(keys.len());
+    for k in keys {
+        write.dirty.remove(&k);
+        if let Some(st) = write.map.get(&k) {
+            out.push((k, st.clone()));
+        }
+    }
+    out
+}
+
+/// Restore dirty flags after a failed flush write so the next round retries.
+pub fn requeue_dirty(cache: &OffsetCache, failed: &DirtySnapshot) {
+    let mut write = cache
+        .inner
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    for (k, _) in failed {
+        if write.map.contains_key(k) {
+            write.dirty.insert(k.clone());
+        }
+    }
 }
 
 /// Drop the whole cache, dirty set included (FLUSHDB: every stream is
@@ -410,13 +488,21 @@ pub fn flush_dirty(cache: &OffsetCache) -> DirtySnapshot {
 /// onto a wiped keyspace). Safe at any time: loads are read-through, so
 /// the cache repopulates from disk on demand.
 pub fn clear_all(cache: &OffsetCache) {
-    let mut write = cache.inner.write().unwrap();
+    let mut write = cache
+        .inner
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     write.map.clear();
     write.dirty.clear();
 }
 
 pub fn dirty_len(cache: &OffsetCache) -> usize {
-    cache.inner.read().unwrap().dirty.len()
+    cache
+        .inner
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .dirty
+        .len()
 }
 
 /// Peek the dirty `(stream, group)` keys WITHOUT draining (read lock):
@@ -424,7 +510,14 @@ pub fn dirty_len(cache: &OffsetCache) -> usize {
 /// dirty set is swapped out, so the snapshot and the write are
 /// serialized against XGROUP DESTROY and other flush rounds.
 pub fn dirty_keys(cache: &OffsetCache) -> Vec<(Vec<u8>, Vec<u8>)> {
-    cache.inner.read().unwrap().dirty.iter().cloned().collect()
+    cache
+        .inner
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .dirty
+        .iter()
+        .cloned()
+        .collect()
 }
 
 /// Re-validate a flush snapshot under the cache lock before it is
@@ -435,7 +528,10 @@ pub fn dirty_keys(cache: &OffsetCache) -> Vec<(Vec<u8>, Vec<u8>)> {
 /// newer write and drag the committed watermark backwards (which would
 /// redeliver already-acked messages after a crash).
 pub fn drop_superseded(cache: &OffsetCache, dirty: DirtySnapshot) -> DirtySnapshot {
-    let inner = cache.inner.read().unwrap();
+    let inner = cache
+        .inner
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     dirty
         .into_iter()
         .filter(|(key, _)| !inner.dirty.contains(key) && inner.map.contains_key(key))

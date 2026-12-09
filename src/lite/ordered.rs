@@ -64,6 +64,38 @@ pub fn lease_live(owner_active_ms: u64, now_ms: u64, lease_ms: u64) -> bool {
 /// Try to (re)acquire the queue for `consumer`. Free queues and expired
 /// leases are taken immediately (idle migration); a fresh foreign lease
 /// is respected (`Busy`).
+/// Ensure the in-memory fencing epoch for `(stream, group)` starts at or above
+/// the highest epoch persisted in RocksDB PEL rows (survives process restart).
+pub fn ensure_epoch_seeded(
+    owners: &std::sync::Mutex<HashMap<OwnerKey, Owner>>,
+    store: &crate::store::Store,
+    prefix: &[u8],
+    stream: &[u8],
+    group: &[u8],
+) {
+    let key: OwnerKey = (stream.to_vec(), group.to_vec());
+    {
+        let map = owners
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if map.contains_key(&key) {
+            return;
+        }
+    }
+    let persisted = super::pel::max_epoch(store, prefix, stream, group);
+    if persisted == 0 {
+        return;
+    }
+    let mut map = owners
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    map.entry(key).or_insert(Owner {
+        consumer: Vec::new(),
+        epoch: persisted,
+        active_ms: 0,
+    });
+}
+
 pub fn acquire(
     owners: &std::sync::Mutex<HashMap<OwnerKey, Owner>>,
     stream: &[u8],
@@ -91,7 +123,7 @@ pub fn acquire(
                 took_over: true,
             }
         }
-        Some(o) if o.consumer == consumer => {
+        Some(o) if !o.consumer.is_empty() && o.consumer == consumer => {
             let epoch = o.epoch;
             map.get_mut(&key).unwrap().active_ms = now_ms;
             Access::Own {
@@ -99,7 +131,7 @@ pub fn acquire(
                 took_over: false,
             }
         }
-        Some(o) if !lease_live(o.active_ms, now_ms, lease_ms) => {
+        Some(o) if o.consumer.is_empty() || !lease_live(o.active_ms, now_ms, lease_ms) => {
             let epoch = o.epoch + 1;
             map.insert(
                 key,
@@ -134,7 +166,7 @@ pub fn force_takeover(
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let key: OwnerKey = (stream.to_vec(), group.to_vec());
     match map.get(&key) {
-        Some(o) if o.consumer == consumer => {
+        Some(o) if !o.consumer.is_empty() && o.consumer == consumer => {
             let epoch = o.epoch;
             map.get_mut(&key).unwrap().active_ms = now_ms;
             epoch
@@ -299,6 +331,7 @@ pub fn peek(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .get(&(stream.to_vec(), group.to_vec()))
+        .filter(|o| !o.consumer.is_empty())
         .cloned()
 }
 

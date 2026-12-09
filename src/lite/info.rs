@@ -255,7 +255,7 @@ pub async fn xinfo(ctx: &mut Ctx<'_>) {
         }
         b"lite" if ctx.args.len() == 1 => lite_info(ctx),
         b"consumers" if ctx.args.len() == 3 => consumers_info(ctx),
-        b"stream" => match super::xinfo_full::stream_args(&ctx.args[2..]) {
+        b"stream" if ctx.args.len() >= 2 => match super::xinfo_full::stream_args(&ctx.args[2..]) {
             // FULL (with its optional COUNT) builds the deep view in
             // `super::xinfo_full`; None keeps the plain summary.
             Ok(None) => {

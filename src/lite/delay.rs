@@ -86,9 +86,15 @@ struct DueRow {
 /// from the head; crash recovery is the row's two stable states (row
 /// present = not delivered, entry written = done).
 pub fn sweep_due(shared: &state::Shared, now: u64) -> (usize, usize) {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static NEXT_SLOT: AtomicU32 = AtomicU32::new(0);
+    let start_slot = NEXT_SLOT.load(Ordering::Relaxed) % 16384;
     let mut due: Vec<DueRow> = Vec::new();
     let mut corrupt = 0usize;
-    for slot in 0u32..=16383 {
+    let mut last_slot = start_slot;
+    for step in 0u32..16384 {
+        let slot = (start_slot + step) % 16384;
+        last_slot = slot;
         let prefix = crate::store::rocksdb::slot_prefix(slot as u16);
         let (lower, upper) = codec::delay_window(&prefix);
         // Early-stopping prefix scan of THIS slot's 0x1D window only:
@@ -120,9 +126,10 @@ pub fn sweep_due(shared: &state::Shared, now: u64) -> (usize, usize) {
             }
         });
         if res.is_err() || due.len() >= ROUND_BUDGET {
-            break; // store error: retry the whole round next tick
+            break; // store error or full round: resume next slot on next tick
         }
     }
+    NEXT_SLOT.store((last_slot + 1) % 16384, Ordering::Relaxed);
     if due.is_empty() {
         return (0, corrupt);
     }
@@ -165,9 +172,10 @@ fn exchange_stream(
     let Some(_guard) = latch::try_lock(&shared.latch, &mkey) else {
         return (0, 0); // busy: retry next round
     };
-    let meta = model::read_meta(&shared.store, &prefix, stream, Some(shared.lite.as_ref()));
-    let Ok(MetaRead::Live(meta)) = meta else {
-        return drop_rows(shared, rows); // Purged already folded the rows
+    let meta = match model::read_meta(&shared.store, &prefix, stream, Some(shared.lite.as_ref())) {
+        Ok(MetaRead::Live(meta)) => meta,
+        Ok(MetaRead::Missing | MetaRead::Purged) => return drop_rows(shared, rows),
+        Err(_) => return (0, 0), // transient I/O error: keep delayed rows for retry
     };
     let old_expire = model::current_expire(&shared.store, &prefix, stream);
     // Fresh ids in due order (see the module doc's ID POLICY).

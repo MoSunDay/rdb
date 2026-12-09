@@ -20,7 +20,6 @@ use std::time::{Duration, Instant};
 
 use crate::command::Ctx;
 use crate::ds::wait::{self, WaitOutcome, Waiter};
-use crate::park;
 
 use super::entries;
 use super::model::{self, EntryId};
@@ -169,10 +168,11 @@ pub(crate) async fn wait_targets(
             }
             Some(t) => (t - now).min(Duration::from_millis(slice_cap_ms)),
         };
-        let w = Arc::clone(&waiter);
-        let woke = park::park(move || wait::wait(&w, slice)).await;
-        unregister_all(ctx, &keys, &waiter);
-        match woke.unwrap_or(WaitOutcome::Timeout) {
+        let _unreg =
+            wait::UnregisterGuard::new(&ctx.shared.wait_hub, keys.clone(), Arc::clone(&waiter));
+        let woke = wait::wait_async(&waiter, slice).await;
+        drop(_unreg);
+        match woke {
             // Budget spent: nil (the caller maps None to the nil reply).
             WaitOutcome::Timeout if end.is_some_and(|t| Instant::now() >= t) => return None,
             // Signalled, budget left, no entries: hand the wake back

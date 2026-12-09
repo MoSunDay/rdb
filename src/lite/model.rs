@@ -19,7 +19,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::ds::codec::{
-    self, KIND_STREAM_ENTRY, KIND_STREAM_GROUP, KIND_STREAM_META, KIND_STREAM_PEND, STREAM_FAMILY,
+    self, KIND_STREAM_ENTRY, KIND_STREAM_GROUP, KIND_STREAM_META, STREAM_FAMILY,
 };
 use crate::ds::expire;
 use crate::hash;
@@ -162,10 +162,9 @@ pub fn group_key(prefix: &[u8], stream: &[u8], group: &[u8]) -> Vec<u8> {
 /// depending on the group-name alphabet. Used by the deferred orphan
 /// sweep after a non-command path deleted the stream family.
 pub fn group_window(prefix: &[u8], stream: &[u8]) -> (Vec<u8>, Vec<u8>) {
-    (
-        codec::data_key(prefix, KIND_STREAM_GROUP, stream),
-        codec::data_key(prefix, KIND_STREAM_PEND, stream),
-    )
+    let lower = codec::data_key(prefix, KIND_STREAM_GROUP, stream);
+    let upper = crate::store::key_upper_bound(&lower).unwrap_or_default();
+    (lower, upper)
 }
 
 // ---- payloads -------------------------------------------------------------

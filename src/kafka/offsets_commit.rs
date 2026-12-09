@@ -65,20 +65,52 @@ pub async fn handle_offset_commit(
         None
     };
     let n_topics = body.array_len().ok_or_else(bad)?.unwrap_or(0);
-    let mut topics_out: Vec<(String, Vec<(i32, i16)>)> = Vec::with_capacity(n_topics.min(1024));
-    let mut rows: Vec<LedgerRow> = Vec::new();
-    // Distinct latch keys this request takes (ledger rows + stream meta
-    // keys): guards are acquired in one global order so two
-    // multi-partition commits never deadlock against each other.
+    if n_topics > 4096 {
+        return Err(bad());
+    }
+    let mut req_topics: Vec<(String, Vec<CommitTarget>)> = Vec::with_capacity(n_topics.min(1024));
     let mut latch_keys: Vec<Vec<u8>> = Vec::new();
     for _ in 0..n_topics {
         let name = body.string().ok_or_else(bad)?;
         let n_parts = body.array_len().ok_or_else(bad)?.unwrap_or(0);
-        let mut parts_out = Vec::with_capacity(n_parts.min(1024));
+        if n_parts > 4096 {
+            return Err(bad());
+        }
+        let mut parts = Vec::with_capacity(n_parts.min(1024));
         for _ in 0..n_parts {
             let partition = body.i32().ok_or_else(bad)?;
             let offset = body.i64().ok_or_else(bad)?;
-            let _metadata = body.nullable_string().ok_or_else(bad)?; // not stored
+            let _metadata = body.nullable_string().ok_or_else(bad)?;
+            if fence.is_none() && mapping::validate_topic(name.as_bytes()).is_ok() {
+                let parent = name.as_bytes();
+                let prefix = hash::slot_with_prefix(parent).1;
+                if let Ok(Some(child)) =
+                    mapping::partition_queue(&shared.store, &prefix, parent, partition)
+                {
+                    let mut stream = parent.to_vec();
+                    stream.push(b'/');
+                    stream.extend_from_slice(&child);
+                    latch_keys.push(ledger::ledger_key(&prefix, &stream, group.as_bytes()));
+                    latch_keys.push(crate::lite::model::meta_key(&prefix, &stream));
+                }
+            }
+            parts.push(CommitTarget { partition, offset });
+        }
+        req_topics.push((name, parts));
+    }
+    // Acquire all sorted latches BEFORE validating generation fencing and stream existence.
+    latch_keys.sort();
+    latch_keys.dedup();
+    let mut guards = Vec::with_capacity(latch_keys.len());
+    for k in &latch_keys {
+        guards.push(crate::ds::latch::lock(&shared.latch, k).await);
+    }
+    let mut topics_out: Vec<(String, Vec<(i32, i16)>)> = Vec::with_capacity(req_topics.len());
+    let mut rows: Vec<LedgerRow> = Vec::new();
+    let mut unused_keys: Vec<Vec<u8>> = Vec::new();
+    for (name, parts) in req_topics {
+        let mut parts_out = Vec::with_capacity(parts.len());
+        for t in parts {
             let err = match fence {
                 Some(code) => code,
                 None => commit_one(
@@ -88,31 +120,26 @@ pub async fn handle_offset_commit(
                     generation,
                     &member_id,
                     &name,
-                    CommitTarget { partition, offset },
-                    &mut latch_keys,
+                    CommitTarget {
+                        partition: t.partition,
+                        offset: t.offset,
+                    },
+                    &mut unused_keys,
                     &mut rows,
                 ),
             };
-            parts_out.push((partition, err));
+            parts_out.push((t.partition, err));
         }
         topics_out.push((name, parts_out));
     }
     if !rows.is_empty() {
-        // Byte-sorted (the repo's multi-latch deadlock convention): the
-        // set spans BOTH the ledger rows this request rewrites AND the
-        // streams' meta keys (see `commit_one`).
-        latch_keys.sort();
-        latch_keys.dedup();
-        let mut guards = Vec::new();
-        for k in &latch_keys {
-            guards.push(crate::ds::latch::lock(&shared.latch, k).await);
-        }
         let mut batch = rocksdb::WriteBatch::default();
         ledger::put_rows(&mut batch, &rows);
         ops::batch_write_async(Arc::clone(&shared.store), batch)
             .await
             .map_err(|_| "offset commit write failed".to_string())?;
     }
+    drop(guards);
     Ok(commit_body(&topics_out))
 }
 

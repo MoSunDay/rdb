@@ -298,6 +298,13 @@ pub async fn xclaim(ctx: &mut Ctx<'_>) {
             // The claiming consumer is the new owner from here on: bump
             // the generation so the deposed owner's later `>` reads
             // deliver nothing (zombie fencing, Kafka-generation style).
+            super::ordered::ensure_epoch_seeded(
+                &ctx.shared.lite.owners,
+                &ctx.shared.store,
+                &prefix,
+                &stream,
+                &group,
+            );
             epoch = super::ordered::force_takeover(
                 &ctx.shared.lite.owners,
                 &stream,
@@ -316,10 +323,8 @@ pub async fn xclaim(ctx: &mut Ctx<'_>) {
     // FORCE can MINT a PEL row for an id that was never delivered: the
     // backlog counter only grows for those (rewrites are count-neutral).
     let mut force_created: u64 = 0;
-    // PEL rows resolved by dead-letter transfers (not in the reply) and
-    // the batch's post-commit accounting (dlq::account_tally).
-    let mut dlq_count: u64 = 0;
-    let mut tally_sum = dlq::TransferTally::default();
+    let mut orphan_purged: u64 = 0;
+    let mut dead_rows: Vec<dlq::DeadRow> = Vec::new();
     for id in ids {
         let old = match pel::get_pend(&ctx.shared.store, &prefix, &stream, &group, id) {
             // Not idle enough yet: stays with its current owner.
@@ -352,39 +357,18 @@ pub async fn xclaim(ctx: &mut Ctx<'_>) {
             continue; // FORCE on a trimmed id: no entry to claim
         }
         if !justid && fields.is_none() {
-            // Delivered entry trimmed from the log: drop the orphan PEL
-            // row instead of redelivering a missing payload.
             batch.delete(pel::pend_key(&prefix, &stream, &group, id));
+            orphan_purged += 1;
             continue;
         }
-        // The delivery that would pass MAXDELIVERY never happens: the
-        // row dead-letters instead (the ONLY claim result that omits an
-        // otherwise-legal id). JUSTID never triggers -- an ownership
-        // move is not a delivery. Ordered groups only ever claim the
-        // head, and a head transfer frees the queue, so no special case.
         let old_times = old.as_ref().map_or(0, |st| st.times_delivered);
         if let Some(g) = gst.as_ref() {
             if !justid && dlq::should_dead_letter(old_times, g.maxdelivery) {
-                let row = dlq::DeadRow {
+                dead_rows.push(dlq::DeadRow {
                     id,
                     times: old_times,
                     consumer: consumer.to_vec(),
-                };
-                match dlq::transfer_entries(
-                    dlq::transfer_ctx(ctx.shared, &mut batch, &prefix, &stream, &group, g),
-                    std::slice::from_ref(&row),
-                    now,
-                ) {
-                    Ok(t) => {
-                        dlq_count += t.resolved as u64;
-                        tally_sum.dlq_created += t.dlq_created;
-                        tally_sum.moved += t.moved;
-                    }
-                    Err(e) => {
-                        offset::restore(&ctx.shared.lite.offsets, &stream, &group, mark.clone());
-                        return resp::append_error(ctx.out, &format!("ERR: xclaim failed: {e}"));
-                    }
-                }
+                });
                 continue;
             }
         }
@@ -408,13 +392,34 @@ pub async fn xclaim(ctx: &mut Ctx<'_>) {
             _ => claimed_ids.push(id),
         }
     }
+    let (dlq_count, tally_sum) = if let Some(g) = gst.as_ref().filter(|_| !dead_rows.is_empty()) {
+        match dlq::transfer_entries(
+            dlq::transfer_ctx(ctx.shared, &mut batch, &prefix, &stream, &group, g),
+            &dead_rows,
+            now,
+        ) {
+            Ok(t) => (t.resolved as u64, t),
+            Err(e) => {
+                offset::restore(&ctx.shared.lite.offsets, &stream, &group, mark);
+                return resp::append_error(ctx.out, &format!("ERR: xclaim failed: {e}"));
+            }
+        }
+    } else {
+        (0, dlq::TransferTally::default())
+    };
     if let Err(e) = ctx.commit(batch).await {
-        // Void batch: rewind the watermark moves the transfers made, so
-        // the dead-lettered rows stay pending and claimable.
         offset::restore(&ctx.shared.lite.offsets, &stream, &group, mark);
         return resp::append_error(ctx.out, &format!("ERR: xclaim failed: {e}"));
     }
     dlq::account_tally(ctx.shared, tally_sum);
+    if orphan_purged > 0 {
+        offset::bump_pending(
+            &ctx.shared.lite.offsets,
+            &stream,
+            &group,
+            -(orphan_purged as i64),
+        );
+    }
     if ordered && !(frames.is_empty() && claimed_ids.is_empty()) {
         // Takeover happened: wake blocked readers so a fenced-out former
         // owner (and any contender) re-checks immediately.

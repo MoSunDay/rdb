@@ -17,6 +17,7 @@ use std::time::Duration;
 pub struct Waiter {
     signaled: Mutex<bool>,
     cv: Condvar,
+    notify: tokio::sync::Notify,
 }
 
 /// Root-key -> FIFO waiter queue.
@@ -50,6 +51,7 @@ pub fn new_waiter() -> Waiter {
     Waiter {
         signaled: Mutex::new(false),
         cv: Condvar::new(),
+        notify: tokio::sync::Notify::new(),
     }
 }
 
@@ -143,6 +145,7 @@ pub fn signal(waiter: &Waiter) {
     *signaled = true;
     drop(signaled);
     waiter.cv.notify_all();
+    waiter.notify.notify_waiters();
 }
 
 /// [`signal`] guarded against double-waking: flips `signaled` and wakes
@@ -158,7 +161,86 @@ fn signal_if_armed(waiter: &Waiter) -> bool {
     *signaled = true;
     drop(signaled);
     waiter.cv.notify_all();
+    waiter.notify.notify_waiters();
     true
+}
+
+/// Async wait on `waiter` without occupying any OS park thread.
+/// Registers the `Notify` future BEFORE inspecting `signaled` so a wake
+/// racing between the check and the await can never be lost.
+pub async fn wait_async(waiter: &Arc<Waiter>, timeout: Duration) -> WaitOutcome {
+    if *waiter
+        .signaled
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+    {
+        return WaitOutcome::Signaled;
+    }
+    if timeout.is_zero() {
+        return WaitOutcome::Timeout;
+    }
+    let deadline = tokio::time::Instant::now() + timeout;
+    // Probe whether the current runtime has the time driver enabled; bare unit
+    // test runtimes built without `.enable_time()` fall back to sync park.
+    let probe = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        tokio::time::sleep_until(deadline)
+    }));
+    let Ok(sleep) = probe else {
+        let w = Arc::clone(waiter);
+        return crate::park::park(move || wait(&w, timeout))
+            .await
+            .unwrap_or(WaitOutcome::Timeout);
+    };
+    tokio::pin!(sleep);
+    loop {
+        let notified = waiter.notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if *waiter
+            .signaled
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        {
+            return WaitOutcome::Signaled;
+        }
+        tokio::select! {
+            biased;
+            _ = notified => {}
+            _ = &mut sleep => {
+                return if *waiter
+                    .signaled
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                {
+                    WaitOutcome::Signaled
+                } else {
+                    WaitOutcome::Timeout
+                };
+            }
+        }
+    }
+}
+
+/// RAII cleanup guard: unregisters `waiter` from every registered key on drop
+/// (including async task cancellation when a client disconnects mid-wait).
+pub struct UnregisterGuard<'a> {
+    hub: &'a WaitHub,
+    keys: Vec<Vec<u8>>,
+    waiter: Arc<Waiter>,
+}
+
+impl<'a> UnregisterGuard<'a> {
+    pub fn new(hub: &'a WaitHub, keys: Vec<Vec<u8>>, waiter: Arc<Waiter>) -> Self {
+        Self { hub, keys, waiter }
+    }
+}
+
+impl Drop for UnregisterGuard<'_> {
+    fn drop(&mut self) {
+        for k in &self.keys {
+            unregister(self.hub, k, &self.waiter);
+        }
+    }
 }
 
 /// Park until signaled or `timeout` elapses.
@@ -348,5 +430,34 @@ mod tests {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         assert!(!map.contains_key(&key), "drained queue drops the entry");
+    }
+
+    #[tokio::test]
+    async fn wait_async_wakes_and_unregister_guard_cleans_up_on_drop() {
+        let hub = Arc::new(WaitHub::new());
+        let w = Arc::new(new_waiter());
+        register_shared(&hub, b"70/k", &w);
+        let guard = UnregisterGuard::new(&hub, vec![b"70/k".to_vec()], Arc::clone(&w));
+        let hub2 = Arc::clone(&hub);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            notify(&hub2, b"70/k");
+        });
+        assert_eq!(
+            wait_async(&w, Duration::from_secs(2)).await,
+            WaitOutcome::Signaled
+        );
+        drop(guard);
+
+        // Dropping an un-signaled guard removes the waiter from the hub.
+        let w2 = Arc::new(new_waiter());
+        register_shared(&hub, b"70/k2", &w2);
+        {
+            let _g = UnregisterGuard::new(&hub, vec![b"70/k2".to_vec()], Arc::clone(&w2));
+        }
+        assert!(
+            !notify(&hub, b"70/k2"),
+            "dropped guard must unregister waiter"
+        );
     }
 }

@@ -70,6 +70,7 @@ fn call(shared: &state::Shared, name: &str, args: &[&str]) -> Vec<u8> {
         wrote: false,
     };
     tokio::runtime::Builder::new_current_thread()
+        .enable_time()
         .build()
         .expect("runtime")
         .block_on(handler(&mut ctx));

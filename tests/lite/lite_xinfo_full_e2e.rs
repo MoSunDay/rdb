@@ -76,7 +76,7 @@ fn full_shape_and_non_full_unchanged() {
     assert!(tail.contains("*4\r\n$3\r\n1-1\r\n$2\r\nc1\r\n:"), "{tail}");
     // Consumer level: name / seen-time / pending count / pel rows
     // [id, time-since-delivered, deliveries].
-    assert!(tail.contains("$9\r\nconsumers\r\n*1\r\n*6\r\n"), "{tail}");
+    assert!(tail.contains("$9\r\nconsumers\r\n*1\r\n*8\r\n"), "{tail}");
     assert!(
         tail.contains("$4\r\nname\r\n$2\r\nc1\r\n$9\r\nseen-time\r\n:"),
         "{tail}"

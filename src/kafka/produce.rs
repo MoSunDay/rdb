@@ -197,13 +197,17 @@ async fn produce_one(
         );
     }
     expire::set_ttl_entries(&mut wb, &prefix, mkey.clone(), old_expire, new_expire);
-    if fire_and_forget {
-        ops::spawn_batch_write(Arc::clone(&shared.store), wb);
-    } else if ops::batch_write_async(Arc::clone(&shared.store), wb)
+    // Await commit while holding the stream latch even for acks=0 so a
+    // subsequent produce cannot race and reuse entry IDs; wire reply is
+    // still suppressed by the caller.
+    if ops::batch_write_async(Arc::clone(&shared.store), wb)
         .await
         .is_err()
     {
-        return Err(errors::UNKNOWN_SERVER_ERROR);
+        if !fire_and_forget {
+            return Err(errors::UNKNOWN_SERVER_ERROR);
+        }
+        return Ok(base);
     }
 
     if fresh {

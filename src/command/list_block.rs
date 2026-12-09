@@ -25,7 +25,6 @@ use crate::command::list_cmd::{
 use crate::command::list_move::parse_dirs;
 use crate::command::{keys_core, Ctx};
 use crate::ds::{expire, latch, list_ds, setops, wait};
-use crate::park;
 use crate::resp::codec::{append_bulk, append_error, append_null, append_raw};
 
 /// BLOCK 0 means "forever": park in 24h slices so Condvar math stays sane.
@@ -167,12 +166,11 @@ async fn block_pop(
                 d.saturating_duration_since(now).as_millis() as u64
             })
             .min(MAX_SLICE_MS);
-        let parked = Arc::clone(&waiter);
-        let woke = park::park(move || wait::wait(&parked, Duration::from_millis(left_ms))).await;
-        for root in &roots {
-            wait::unregister(&ctx.shared.wait_hub, root, &waiter);
-        }
-        match woke.unwrap_or(wait::WaitOutcome::Timeout) {
+        let _unreg =
+            wait::UnregisterGuard::new(&ctx.shared.wait_hub, roots.clone(), Arc::clone(&waiter));
+        let woke = wait::wait_async(&waiter, Duration::from_millis(left_ms)).await;
+        drop(_unreg);
+        match woke {
             wait::WaitOutcome::Timeout if deadline.is_some_and(|d| Instant::now() >= d) => {
                 return BlockResult::Timeout
             }

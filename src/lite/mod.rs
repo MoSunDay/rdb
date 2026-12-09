@@ -411,16 +411,26 @@ pub async fn drain_reaps(shared: &state::Shared) {
 }
 
 pub async fn flush_offsets_once(shared: &Arc<state::Shared>) -> Result<(), String> {
-    let latch_keys = dirty_latch_keys(shared);
+    let dirty_list = offset::dirty_keys(&shared.lite.offsets);
+    let allowed_streams: HashSet<Vec<u8>> = dirty_list.iter().map(|(s, _)| s.clone()).collect();
+    let mut latch_keys: Vec<Vec<u8>> = allowed_streams
+        .iter()
+        .map(|s| stream_latch_key(s))
+        .collect();
+    latch_keys.sort();
+    latch_keys.dedup();
     let mut guards = Vec::with_capacity(latch_keys.len());
     for key in &latch_keys {
         guards.push(crate::ds::latch::lock(&shared.latch, key).await);
     }
-    let dirty = offset::flush_dirty(&shared.lite.offsets);
+    let dirty = offset::flush_dirty_for(&shared.lite.offsets, &allowed_streams);
     let dirty = offset::drop_superseded(&shared.lite.offsets, dirty);
     monitor::set_lite_offset_dirty(&shared.monitor, dirty.len() as f64);
     if let Some(batch) = offset::build_flush_batch(&dirty) {
-        ops::batch_write_async(Arc::clone(&shared.store), batch).await?;
+        if let Err(e) = ops::batch_write_async(Arc::clone(&shared.store), batch).await {
+            offset::requeue_dirty(&shared.lite.offsets, &dirty);
+            return Err(e);
+        }
     }
     drop(guards);
     Ok(())

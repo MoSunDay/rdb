@@ -127,8 +127,8 @@ pub async fn xautoclaim(ctx: &mut Ctx<'_>) {
     let budget = count.saturating_mul(SCAN_BUDGET_FACTOR);
     let (mut scanned, mut claimed) = (0u64, 0u64);
     let (mut last_scanned, mut stopped_early) = (None::<EntryId>, false);
-    let mut dlq_count: u64 = 0;
-    let mut tally_sum = dlq::TransferTally::default();
+    let mut orphan_purged: u64 = 0;
+    let mut dead_rows: Vec<dlq::DeadRow> = Vec::new();
     let mut frames: Vec<entries::Entry> = Vec::new();
     let mut claimed_ids: Vec<EntryId> = Vec::new();
     let mut deleted: Vec<EntryId> = Vec::new();
@@ -159,51 +159,30 @@ pub async fn xautoclaim(ctx: &mut Ctx<'_>) {
             // do not count toward the claim target).
             Ok(None) => {
                 batch.delete(pel::pend_key(&prefix, &stream, &group, row.id));
+                orphan_purged += 1;
                 deleted.push(row.id);
             }
             Ok(Some(fields)) => {
-                // MAXDELIVERY gate (delivery claims only; JUSTID is an
-                // ownership move, not a delivery): the row dead-letters
-                // instead of being handed out and reports in the reply's
-                // deleted-ids segment -- the three-segment shape stays.
                 if let Some(g) = gst.as_ref() {
                     if !justid && dlq::should_dead_letter(row.state.times_delivered, g.maxdelivery)
                     {
-                        let dead = dlq::DeadRow {
+                        dead_rows.push(dlq::DeadRow {
                             id: row.id,
                             times: row.state.times_delivered,
                             consumer: consumer.to_vec(),
-                        };
-                        match dlq::transfer_entries(
-                            dlq::transfer_ctx(ctx.shared, &mut batch, &prefix, &stream, &group, g),
-                            std::slice::from_ref(&dead),
-                            now,
-                        ) {
-                            Ok(t) => {
-                                dlq_count += t.resolved as u64;
-                                tally_sum.dlq_created += t.dlq_created;
-                                tally_sum.moved += t.moved;
-                            }
-                            Err(e) => {
-                                super::offset::restore(
-                                    &ctx.shared.lite.offsets,
-                                    &stream,
-                                    &group,
-                                    mark.clone(),
-                                );
-                                return resp::append_error(
-                                    ctx.out,
-                                    &format!("ERR: xautoclaim failed: {e}"),
-                                );
-                            }
-                        }
+                        });
                         deleted.push(row.id);
                         continue;
                     }
                 }
                 if ordered && epoch == 0 {
-                    // A successful head claim takes the queue: bump the
-                    // fencing epoch over the deposed owner.
+                    super::ordered::ensure_epoch_seeded(
+                        &ctx.shared.lite.owners,
+                        &ctx.shared.store,
+                        &prefix,
+                        &stream,
+                        &group,
+                    );
                     epoch = super::ordered::force_takeover(
                         &ctx.shared.lite.owners,
                         &stream,
@@ -233,13 +212,34 @@ pub async fn xautoclaim(ctx: &mut Ctx<'_>) {
             }
         }
     }
+    let (dlq_count, tally_sum) = if let Some(g) = gst.as_ref().filter(|_| !dead_rows.is_empty()) {
+        match dlq::transfer_entries(
+            dlq::transfer_ctx(ctx.shared, &mut batch, &prefix, &stream, &group, g),
+            &dead_rows,
+            now,
+        ) {
+            Ok(t) => (t.resolved as u64, t),
+            Err(e) => {
+                super::offset::restore(&ctx.shared.lite.offsets, &stream, &group, mark);
+                return resp::append_error(ctx.out, &format!("ERR: xautoclaim failed: {e}"));
+            }
+        }
+    } else {
+        (0, dlq::TransferTally::default())
+    };
     if let Err(e) = ctx.commit(batch).await {
-        // Void batch: rewind the watermark moves the transfers made, so
-        // the dead-lettered rows stay pending and claimable.
         super::offset::restore(&ctx.shared.lite.offsets, &stream, &group, mark);
         return resp::append_error(ctx.out, &format!("ERR: xautoclaim failed: {e}"));
     }
     dlq::account_tally(ctx.shared, tally_sum);
+    if orphan_purged > 0 {
+        super::offset::bump_pending(
+            &ctx.shared.lite.offsets,
+            &stream,
+            &group,
+            -(orphan_purged as i64),
+        );
+    }
     if ordered && epoch > 0 {
         // Takeover happened: wake blocked readers (the fenced former
         // owner and any contender) to re-check immediately.

@@ -381,6 +381,13 @@ async fn deliver_new(
             if window == 0 {
                 continue; // in-flight window full: acks free slots
             }
+            super::ordered::ensure_epoch_seeded(
+                &ctx.shared.lite.owners,
+                &ctx.shared.store,
+                &s.prefix,
+                &s.stream,
+                group,
+            );
             match super::ordered::acquire(
                 &ctx.shared.lite.owners,
                 &s.stream,
@@ -457,9 +464,11 @@ async fn deliver_new(
         }
         tally_sum.dlq_created += moved.dlq_created;
         tally_sum.moved += moved.moved;
-        // Always snapshotted: even a keep-only round bumped the cached
-        // pending backlog, which a failed commit must rewind too.
-        marks.push((s.stream.clone(), mark));
+        // Preserve only the FIRST (pre-batch) snapshot per stream so duplicate
+        // streams in one XREADGROUP roll back to the true initial state.
+        if !marks.iter().any(|(st_name, _)| st_name == &s.stream) {
+            marks.push((s.stream.clone(), mark));
+        }
         for e in &v {
             let times = already_pending
                 .get(&e.id)
@@ -694,13 +703,31 @@ pub async fn xreadgroup(ctx: &mut Ctx<'_>) {
         // member of every `>` target and is never collected. Refcounted
         // acquire/release around the await, so every wake path (timeout,
         // error, data, gate) drops the count exactly once.
-        for s in &fresh {
-            ctx.shared.lite.park_acquire(&s.stream, &group, &consumer);
+        struct ParkGuard<'a> {
+            lite: &'a super::Runtime,
+            streams: Vec<Vec<u8>>,
+            group: Vec<u8>,
+            consumer: Vec<u8>,
         }
+        impl Drop for ParkGuard<'_> {
+            fn drop(&mut self) {
+                for s in &self.streams {
+                    self.lite.park_release(s, &self.group, &self.consumer);
+                }
+            }
+        }
+        let park_streams: Vec<Vec<u8>> = fresh.iter().map(|s| s.stream.clone()).collect();
+        for s in &park_streams {
+            ctx.shared.lite.park_acquire(s, &group, &consumer);
+        }
+        let _park_guard = ParkGuard {
+            lite: &ctx.shared.lite,
+            streams: park_streams,
+            group: group.clone(),
+            consumer: consumer.clone(),
+        };
         let woke = wait_targets(ctx, &targets, left, &gate_open).await;
-        for s in &fresh {
-            ctx.shared.lite.park_release(&s.stream, &group, &consumer);
-        }
+        drop(_park_guard);
         match woke {
             None => return nil_array(ctx.out),
             Some(Err(e)) => {

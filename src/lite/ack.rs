@@ -72,6 +72,7 @@ pub async fn xack(ctx: &mut Ctx<'_>) {
         .flatten() else {
             return resp::append_int(ctx.out, 0);
         };
+        let mark = offset::mark(&ctx.shared.lite.offsets, &stream, &group);
         let old_committed = st0.committed;
         // PEL rows go away with their ack: point-check every id first.
         // Ids at/below the watermark (SETID rewinds, reclaimed
@@ -160,6 +161,7 @@ pub async fn xack(ctx: &mut Ctx<'_>) {
                     );
                 }
                 if let Err(e) = ctx.commit(batch).await {
+                    offset::restore(&ctx.shared.lite.offsets, &stream, &group, mark);
                     return resp::append_error(ctx.out, &format!("ERR: xack failed: {e}"));
                 }
                 offset::bump_pending(

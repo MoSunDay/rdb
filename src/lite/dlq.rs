@@ -341,15 +341,17 @@ pub(crate) fn transfer_entries(
         meta.last_seq = last_id.seq;
         // Same idle-deadline retouch as XADD (idle = no writes), with
         // the id-ms floor; saturate instead of failing the transfer.
+        let old_expire = model::current_expire(&shared.store, &dlq_prefix, &dlq_stream);
         let expire = if meta.idle_ms > 0 {
             now_ms.max(last_id.ms).saturating_add(meta.idle_ms)
         } else {
             0
         };
-        batch.put(
-            model::meta_key(&dlq_prefix, &dlq_stream),
-            model::encode_meta_at(&meta, expire),
-        );
+        let dlq_mkey = model::meta_key(&dlq_prefix, &dlq_stream);
+        batch.put(&dlq_mkey, model::encode_meta_at(&meta, expire));
+        if old_expire != expire {
+            crate::ds::expire::set_ttl_entries(batch, &dlq_prefix, dlq_mkey, old_expire, expire);
+        }
     }
     // Resolved ids count as acked, and the watermark may continue over
     // ids resolved by EARLIER batches (rows already gone): the walk

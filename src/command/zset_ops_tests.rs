@@ -25,6 +25,7 @@ fn call(shared: &Shared, name: &str, args: &[&[u8]]) -> Vec<u8> {
     let argv: Vec<Vec<u8>> = args.iter().map(|a| a.to_vec()).collect();
     let mut ctx = test_ctx(shared, PREFIX.to_vec(), argv, &mut out);
     tokio::runtime::Builder::new_current_thread()
+        .enable_time()
         .build()
         .expect("test runtime")
         .block_on(handler(&mut ctx));

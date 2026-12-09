@@ -32,6 +32,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::ds::wait;
 use crate::hash;
 use crate::kafka::errors;
 use crate::kafka::fetch_records::collect_records;
@@ -41,7 +42,6 @@ use crate::kafka::frame::{
 use crate::kafka::mapping;
 use crate::lite::model;
 use crate::state::Shared;
-use crate::{ds::wait, park};
 
 /// One park slice cap (24h): renewable, mirrors `lite::park_wait`.
 const MAX_SLICE_MS: u64 = 86_400_000;
@@ -177,13 +177,12 @@ pub async fn handle_fetch(
         let slice = deadline
             .map(|d| (d - now).min(Duration::from_millis(MAX_SLICE_MS)))
             .unwrap_or(Duration::from_millis(MAX_SLICE_MS));
-        let w = Arc::clone(&waiter);
+        let _unreg =
+            wait::UnregisterGuard::new(&shared.wait_hub, keys.clone(), Arc::clone(&waiter));
         let parked = Instant::now();
-        let _ = park::park(move || wait::wait(&w, slice)).await;
+        let _ = wait::wait_async(&waiter, slice).await;
         parked_ms += parked.elapsed().as_millis() as u64;
-        for k in &keys {
-            wait::unregister(&shared.wait_hub, k, &waiter);
-        }
+        drop(_unreg);
     }
 }
 

@@ -21,7 +21,6 @@ use crate::command::list_block::{parse_timeout, MAX_SLICE_MS};
 use crate::command::zset_util::{append_score, commit_zset, zset_state, ZSetState};
 use crate::command::{keys_core, Ctx};
 use crate::ds::{expire, latch, setops, wait, zset_ds};
-use crate::park;
 use crate::resp::codec::{append_bulk, append_error, append_raw};
 
 /// Outcome of a blocking zset pop attempt.
@@ -154,12 +153,11 @@ async fn block_pop(
                 d.saturating_duration_since(now).as_millis() as u64
             })
             .min(MAX_SLICE_MS);
-        let parked = Arc::clone(&waiter);
-        let woke = park::park(move || wait::wait(&parked, Duration::from_millis(left_ms))).await;
-        for root in &roots {
-            wait::unregister(&ctx.shared.wait_hub, root, &waiter);
-        }
-        match woke.unwrap_or(wait::WaitOutcome::Timeout) {
+        let _unreg =
+            wait::UnregisterGuard::new(&ctx.shared.wait_hub, roots.clone(), Arc::clone(&waiter));
+        let woke = wait::wait_async(&waiter, Duration::from_millis(left_ms)).await;
+        drop(_unreg);
+        match woke {
             wait::WaitOutcome::Timeout if deadline.is_some_and(|d| Instant::now() >= d) => {
                 return ZBlockResult::Timeout
             }

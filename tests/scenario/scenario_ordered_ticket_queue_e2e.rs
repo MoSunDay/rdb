@@ -104,19 +104,8 @@ fn resp_value(toks: &[&str], i: usize) -> (J, usize) {
     }
 }
 
-/// Trailing consumer PEL (deviation, src/lite/xinfo_full.rs:153-161):
-/// the roster entry declares `*6` (name / seen-time / pending) but a
-/// fourth `pel` pair -- `pel`, `*n`, n `[id, idle, deliveries]` rows --
-/// is emitted AFTER it, outside the declared array.
-fn pel_tail(rest: &[String]) -> (usize, Vec<Vec<String>>) {
-    assert_eq!(rest[0], "$3", "{rest:?}");
-    assert_eq!(rest[1], "pel", "{rest:?}");
-    let rows: Vec<Vec<String>> = rest[3..].chunks(5).map(<[String]>::to_vec).collect();
-    (rest[2][1..].parse().unwrap(), rows)
-}
-
-fn pel_ids(rows: &[Vec<String>]) -> Vec<String> {
-    rows.iter().map(|r| r[2].clone()).collect()
+fn consumer_pel(consumer: &J) -> &[J] {
+    list(field(consumer, "pel"))
 }
 
 /// Value that follows the `name` label in a flat field/value array.
@@ -290,18 +279,22 @@ async fn ordered_groups_inspect_destroy_and_audit() {
         (seen - now_ms()).abs() < 120_000,
         "seen-time is an epoch ms: {seen}"
     );
-    // Deviation (src/lite/xinfo_full.rs:153-161): the roster entry is
-    // declared `*6` (name / seen-time / pending) but a fourth `pel`
-    // pair is emitted after it, OUTSIDE the declared array -- it reads
-    // as trailing data after the top-level reply. Asserted as-is.
-    let (n, tail) = pel_tail(&rest);
-    assert_eq!((n, tail.len()), (2, 2), "two consumer PEL rows: {rest:?}");
-    assert_eq!(pel_ids(&tail), ids_of(pending), "consumer PEL == group PEL");
     assert!(
-        tail.iter().all(|r| r[4] == ":1"),
-        "first delivery: {tail:?}"
+        rest.is_empty(),
+        "well-formed RESP reply has no trailing bytes: {rest:?}"
+    );
+    let cpel = consumer_pel(&consumers[0]);
+    assert_eq!(cpel.len(), 2, "two consumer PEL rows: {cpel:?}");
+    assert_eq!(ids_of(cpel), ids_of(pending), "consumer PEL == group PEL");
+    assert!(
+        cpel.iter().all(|r| num(&list(r)[2]) == 1),
+        "first delivery: {cpel:?}"
     );
     let (trunc, rest) = parse(&full(&a, &[b"XINFO", b"STREAM", S, b"FULL", b"COUNT", b"1"]).await);
+    assert!(
+        rest.is_empty(),
+        "well-formed RESP reply has no trailing bytes: {rest:?}"
+    );
     assert_eq!(
         num(field(&trunc, "length")),
         6,
@@ -320,9 +313,13 @@ async fn ordered_groups_inspect_destroy_and_audit() {
     );
     let tc = &list(field(tg, "consumers"))[0];
     assert_eq!(num(field(tc, "pending")), 2, "roster count stays exact");
-    let (n, tail) = pel_tail(&rest);
-    assert_eq!((n, tail.len()), (1, 1), "consumer PEL capped: {rest:?}");
-    assert_eq!(tail[0][2], ids[0], "oldest consumer PEL row kept");
+    let tcpel = consumer_pel(tc);
+    assert_eq!(tcpel.len(), 1, "consumer PEL capped: {tcpel:?}");
+    assert_eq!(
+        txt(&list(&tcpel[0])[0]),
+        ids[0],
+        "oldest consumer PEL row kept"
+    );
     audit(&mut c, &[ids[0].clone(), ids[1].clone()], "c1", false).await;
 
     // e) One slot open: a second consumer is fenced out (the owner's
@@ -392,8 +389,12 @@ async fn ordered_groups_inspect_destroy_and_audit() {
     let roster: i64 = consumers.iter().map(|c| num(field(c, "pending"))).sum();
     assert_eq!(roster, pending.len() as i64, "roster sums to the PEL");
     assert_eq!(txt(field(&consumers[0], "name")), "c1");
-    let (_, tail) = pel_tail(&rest);
-    assert_eq!(pel_ids(&tail), pending, "trailing consumer PEL");
+    assert!(
+        rest.is_empty(),
+        "well-formed RESP reply has no trailing bytes: {rest:?}"
+    );
+    let cpel = consumer_pel(&consumers[0]);
+    assert_eq!(ids_of(cpel), pending, "consumer PEL");
     let delivered = ids.iter().position(|id| *id == pending[0]).unwrap() as i64 + 1;
     let open = pending.len() as i64;
     let states = pairs(

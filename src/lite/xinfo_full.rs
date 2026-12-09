@@ -150,7 +150,7 @@ fn append_group(
                     .map(|c| c.created_ms)
             })
             .unwrap_or(0);
-        resp::append_array(ctx.out, 6);
+        resp::append_array(ctx.out, 8);
         resp::append_bulk_string(ctx.out, "name");
         resp::append_bulk(ctx.out, cname);
         resp::append_bulk_string(ctx.out, "seen-time");

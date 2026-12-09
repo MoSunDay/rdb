@@ -81,8 +81,13 @@ pub struct ConsumerRow {
 // ---- key constructors ----------------------------------------------------
 
 /// Common prefix of ALL kind-0x0F keys of one group (both tags).
+/// Length-prefixed so group names like `g` and `g1` never share a key prefix
+/// during `delete_group_pend` range deletes.
 pub fn pend_base(prefix: &[u8], stream: &[u8], group: &[u8]) -> Vec<u8> {
-    codec::elem_key(prefix, KIND_STREAM_PEND, stream, group)
+    let mut suffix = Vec::with_capacity(4 + group.len());
+    suffix.extend_from_slice(&(group.len() as u32).to_be_bytes());
+    suffix.extend_from_slice(group);
+    codec::elem_key(prefix, KIND_STREAM_PEND, stream, &suffix)
 }
 
 /// Iteration anchor of the group's PEL rows (id-ordered sub-space).
@@ -354,4 +359,62 @@ pub fn count_pend(
         true
     })?;
     Ok(n)
+}
+
+/// Highest fencing epoch recorded in the group's persisted PEL (0 if empty).
+pub fn max_epoch(store: &Store, prefix: &[u8], stream: &[u8], group: &[u8]) -> u64 {
+    let base = pend_entry_base(prefix, stream, group);
+    let mut best: u64 = 0;
+    let _ = ops::for_each_from(store, &base, false, &mut |k, v| {
+        if !k.starts_with(&base) {
+            return false;
+        }
+        if k.len() == base.len() + 16 {
+            if let Some(st) = decode_pend(v) {
+                best = best.max(st.epoch);
+            }
+        }
+        true
+    });
+    best
+}
+
+#[cfg(test)]
+mod pel_prefix_tests {
+    use super::*;
+
+    #[test]
+    fn group_prefix_g_never_swallows_g1_or_g2() {
+        let pfx = b"70/";
+        let stream = b"orders/q0";
+        let lo = pend_base(pfx, stream, b"g");
+        let hi = pend_range_end(pfx, stream, b"g");
+        let g_row = pend_key(pfx, stream, b"g", EntryId { ms: 1, seq: 0 });
+        let g1_row = pend_key(pfx, stream, b"g1", EntryId { ms: 1, seq: 0 });
+        let g1_cons = consumer_key(pfx, stream, b"g1", b"c1");
+        assert!(
+            g_row >= lo && g_row < hi,
+            "g's own row must be inside [lo, hi)"
+        );
+        assert!(
+            !(g1_row >= lo && g1_row < hi),
+            "g1's PEL row must NOT fall inside g's delete range"
+        );
+        assert!(
+            !(g1_cons >= lo && g1_cons < hi),
+            "g1's consumer row must NOT fall inside g's delete range"
+        );
+    }
+
+    #[test]
+    fn group_window_stays_strictly_within_one_stream_kind() {
+        let pfx = b"70/";
+        let (lo, hi) = model::group_window(pfx, b"a/q0");
+        let own = model::group_key(pfx, b"a/q0", b"g1");
+        let other_stream = model::group_key(pfx, b"a/q1", b"g1");
+        let pend_row = pend_key(pfx, b"a/q0", b"g1", EntryId { ms: 1, seq: 0 });
+        assert!(own >= lo && own < hi);
+        assert!(!(other_stream >= lo && other_stream < hi));
+        assert!(!(pend_row >= lo && pend_row < hi));
+    }
 }

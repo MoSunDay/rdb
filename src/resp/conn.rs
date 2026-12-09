@@ -181,25 +181,44 @@ async fn handle_conn_inner(sock: TcpStream, shared: Arc<state::Shared>) {
                     // must reach the socket first or they are held
                     // hostage until the pop returns (flush-per-batch is
                     // too coarse once the batch itself blocks).
-                    if args
-                        .first()
-                        .is_some_and(|a| may_block(&String::from_utf8_lossy(a).to_lowercase()))
-                        && !out.is_empty()
-                    {
+                    let blocking = !conn_state.in_multi()
+                        && authed
+                        && args
+                            .first()
+                            .is_some_and(|a| may_block(&String::from_utf8_lossy(a).to_lowercase()));
+                    if blocking && !out.is_empty() {
                         if write_all_timed(&mut wr, &out).await.is_err() {
                             return;
                         }
                         out.clear();
                     }
-                    process_command(
-                        &shared,
-                        args,
-                        &mut authed,
-                        &mut conn_state,
-                        &mut out,
-                        &mut close,
-                    )
-                    .await;
+                    if blocking {
+                        let cancelled = tokio::select! {
+                            biased;
+                            _ = process_command(
+                                &shared,
+                                args,
+                                &mut authed,
+                                &mut conn_state,
+                                &mut out,
+                                &mut close,
+                            ) => false,
+                            _ = wait_peer_eof(&rd) => true,
+                        };
+                        if cancelled {
+                            return;
+                        }
+                    } else {
+                        process_command(
+                            &shared,
+                            args,
+                            &mut authed,
+                            &mut conn_state,
+                            &mut out,
+                            &mut close,
+                        )
+                        .await;
+                    }
                     if close {
                         break;
                     }
@@ -240,6 +259,17 @@ async fn handle_conn_inner(sock: TcpStream, shared: Arc<state::Shared>) {
 /// stream reads): any replies already buffered for earlier pipelined
 /// commands must be flushed to the socket BEFORE dispatch, mirroring
 /// Redis's behavior of answering everything ahead of a blocking call.
+/// Resolves when the peer closes/resets the TCP connection while a blocking
+/// command is parked, without consuming any pipelined bytes (`peek`).
+async fn wait_peer_eof(rd: &tokio::net::tcp::OwnedReadHalf) {
+    let mut one = [0u8; 1];
+    match rd.as_ref().peek(&mut one).await {
+        Ok(0) | Err(_) => {}
+        // Peer sent pipelined bytes while blocked: keep running the blocked command.
+        Ok(_) => std::future::pending::<()>().await,
+    }
+}
+
 fn may_block(first: &str) -> bool {
     keyspec::may_block(first)
 }
