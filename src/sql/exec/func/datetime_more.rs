@@ -100,7 +100,16 @@ fn add_interval(unit: &str, n: i64, days: i64, us: i64) -> SqlResult<(i64, i64)>
             let Some((y, m, d)) = temporal::civil_from_days(days) else {
                 return Err(overflow());
             };
-            let total = y * 12 + i64::from(m) - 1 + if unit == "YEAR" { n * 12 } else { n };
+            let delta = if unit == "YEAR" {
+                n.checked_mul(12).ok_or_else(overflow)?
+            } else {
+                n
+            };
+            let total = y
+                .checked_mul(12)
+                .and_then(|ym| ym.checked_add(i64::from(m) - 1))
+                .and_then(|cur| cur.checked_add(delta))
+                .ok_or_else(overflow)?;
             let (ny, nm) = (total.div_euclid(12), total.rem_euclid(12) + 1);
             // Clamp to the target month's last day (MySQL semantics).
             let last = temporal::days_in_month(ny, nm as u32);
@@ -220,11 +229,14 @@ fn format_specifiers(fmt: &str, days: i64, y: i64, m: u32, d: u32, secs: i64) ->
                 secs % 60
             )),
             Some('p') => out.push_str(if secs / 3600 < 12 { "AM" } else { "PM" }),
-            Some('W') => out.push_str(DAYS[(days + 4).rem_euclid(7) as usize]),
+            Some('W') => out.push_str(DAYS[(days.rem_euclid(7) + 4) as usize % 7]),
             Some('M') => out.push_str(MONTHS[(m - 1) as usize]),
             Some('j') => {
                 let jan1 = temporal::days_from_civil(y, 1, 1).unwrap_or(days);
-                out.push_str(&format!("{:03}", days - jan1 + 1));
+                out.push_str(&format!(
+                    "{:03}",
+                    days.saturating_sub(jan1).saturating_add(1)
+                ));
             }
             // Unknown specifier: emit the '%' and the char literally.
             Some(other) => {

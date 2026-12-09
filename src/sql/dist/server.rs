@@ -46,7 +46,6 @@ pub async fn serve(addr: &str, shared: Arc<Shared>) -> io::Result<()> {
 
 /// Serve on an already-bound listener.
 pub async fn serve_on(listener: TcpListener, shared: Arc<Shared>) -> io::Result<()> {
-    let mux = Arc::new(tokio::sync::Mutex::new(()));
     let sem = Arc::new(Semaphore::new(MAX_CONNS));
     loop {
         let (stream, peer) = match listener.accept().await {
@@ -65,10 +64,9 @@ pub async fn serve_on(listener: TcpListener, shared: Arc<Shared>) -> io::Result<
             continue;
         };
         let shared = Arc::clone(&shared);
-        let mux = Arc::clone(&mux);
         tokio::spawn(async move {
             let _permit = permit;
-            if let Err(e) = handle(stream, shared, mux).await {
+            if let Err(e) = handle(stream, shared).await {
                 eprintln!("sql rpc: connection ended: {e}");
             }
         });
@@ -76,11 +74,7 @@ pub async fn serve_on(listener: TcpListener, shared: Arc<Shared>) -> io::Result<
 }
 
 /// One connection: optional auth handshake, then request -> reply until EOF.
-async fn handle(
-    stream: TcpStream,
-    shared: Arc<Shared>,
-    mux: Arc<tokio::sync::Mutex<()>>,
-) -> io::Result<()> {
+async fn handle(stream: TcpStream, shared: Arc<Shared>) -> io::Result<()> {
     stream.set_nodelay(true).ok();
     let (mut r, mut w) = stream.into_split();
     let mut authed = shared.conf.raft_token.is_empty();
@@ -104,7 +98,7 @@ async fn handle(
                 _ => return Ok(()), // unauthenticated request: close immediately
             }
         }
-        let resp = dispatch(&req, &shared, &mux).await;
+        let resp = dispatch(&req, &shared).await;
         tokio::time::timeout(WRITE_TIMEOUT, proto::send(&mut w, &resp))
             .await
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "write timeout"))??;
@@ -113,7 +107,7 @@ async fn handle(
 
 /// Map one request to its reply. All store mutations sit behind the
 /// node-wide 2PC mutex (see module doc).
-async fn dispatch(req: &Req, shared: &Shared, mux: &tokio::sync::Mutex<()>) -> Resp {
+async fn dispatch(req: &Req, shared: &Shared) -> Resp {
     match req {
         Req::Auth { .. } => Resp::Ack,
         Req::Ping => Resp::Pong,
@@ -124,7 +118,7 @@ async fn dispatch(req: &Req, shared: &Shared, mux: &tokio::sync::Mutex<()>) -> R
             read_ts,
             entries,
         } => {
-            let _guard = mux.lock().await;
+            let _guard = shared.sql_ts.write_mu().lock().await;
             match participant::vote(
                 &shared.store,
                 &shared.raft,
@@ -153,7 +147,7 @@ async fn dispatch(req: &Req, shared: &Shared, mux: &tokio::sync::Mutex<()>) -> R
             watermark,
             index_ops,
         } => {
-            let _guard = mux.lock().await;
+            let _guard = shared.sql_ts.write_mu().lock().await;
             match participant::decide(
                 &shared.store,
                 &crate::sql::columnar::writer::columnar_dir(&shared.conf),

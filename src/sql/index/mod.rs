@@ -280,6 +280,20 @@ pub fn drop_entries_page(
     col_pos: u32,
     cursor: &[u8],
 ) -> Result<(usize, Vec<u8>), String> {
+    drop_entries_page_of_kind(store, table_id, col_pos, None, cursor)
+}
+
+/// Like [`drop_entries_page`] but optionally restricted to one index kind
+/// (`KIND_SQL_INDEX` vs `KIND_SQL_UNIQUE_INDEX`), so dropping a secondary
+/// index on a column never deletes a coexisting UNIQUE index on the same
+/// column (and vice versa).
+pub fn drop_entries_page_of_kind(
+    store: &Store,
+    table_id: u32,
+    col_pos: u32,
+    kind: Option<u8>,
+    cursor: &[u8],
+) -> Result<(usize, Vec<u8>), String> {
     let end = key_upper_bound(&keys::sweep_start(table_id, col_pos)).unwrap_or_default();
     let bounded = !end.is_empty();
     let mut dead: Vec<Vec<u8>> = Vec::new();
@@ -289,8 +303,12 @@ pub fn drop_entries_page(
         if bounded && key >= end.as_slice() {
             return false;
         }
-        if let Some((_, t, c, _)) = keys::parse_index_key(key) {
-            if t == table_id && c == col_pos && dead.len() < DROP_PAGE {
+        if let Some((k, t, c, _)) = keys::parse_index_key(key) {
+            if kind.is_none_or(|want| k == want)
+                && t == table_id
+                && c == col_pos
+                && dead.len() < DROP_PAGE
+            {
                 dead.push(key.to_vec());
             }
         }
@@ -315,15 +333,41 @@ pub async fn drop_entries(
     table_id: u32,
     col_pos: u32,
 ) -> Result<usize, String> {
+    drop_entries_filtered(store, table_id, col_pos, None).await
+}
+
+/// Full DROP INDEX entry sweep restricted to one index kind (`unique`).
+pub async fn drop_entries_of_kind(
+    store: std::sync::Arc<Store>,
+    table_id: u32,
+    col_pos: u32,
+    unique: bool,
+) -> Result<usize, String> {
+    let kind = if unique {
+        crate::sql::storage::codec::KIND_SQL_UNIQUE_INDEX
+    } else {
+        crate::sql::storage::codec::KIND_SQL_INDEX
+    };
+    drop_entries_filtered(store, table_id, col_pos, Some(kind)).await
+}
+
+async fn drop_entries_filtered(
+    store: std::sync::Arc<Store>,
+    table_id: u32,
+    col_pos: u32,
+    kind: Option<u8>,
+) -> Result<usize, String> {
     let mut cursor = keys::sweep_start(table_id, col_pos);
     let mut total = 0usize;
     loop {
         let (deleted, next) = {
             let from = cursor.clone();
             let store = std::sync::Arc::clone(&store);
-            tokio::task::spawn_blocking(move || drop_entries_page(&store, table_id, col_pos, &from))
-                .await
-                .map_err(|e| e.to_string())??
+            tokio::task::spawn_blocking(move || {
+                drop_entries_page_of_kind(&store, table_id, col_pos, kind, &from)
+            })
+            .await
+            .map_err(|e| e.to_string())??
         };
         tokio::task::yield_now().await;
         if deleted == 0 {

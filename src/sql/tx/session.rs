@@ -55,6 +55,9 @@ pub enum TxnWrite {
 pub struct Savepoint {
     pub name: String,
     pub writes: BTreeMap<TxnKey, TxnWrite>,
+    /// Pre-txn snapshot rows captured for staged keys (needed for cross-node
+    /// index deletions on COMMIT when the row lives on a remote shard).
+    pub olds: BTreeMap<TxnKey, Option<Vec<Value>>>,
     /// table name -> staged append count at marker time.
     pub appends: BTreeMap<String, usize>,
     /// Latch keys this txn held when the marker was set.
@@ -71,6 +74,9 @@ pub struct Txn {
     pub id: u64,
     /// Staged writes; at most one entry per (table, pk).
     pub writes: BTreeMap<TxnKey, TxnWrite>,
+    /// Pre-txn snapshot rows recorded on first touch of each key (enables
+    /// cross-node UPDATE/DELETE index cleanup at COMMIT time).
+    pub olds: BTreeMap<TxnKey, Option<Vec<Value>>>,
     /// Columnar appends per table name, staged at INSERT, flushed at COMMIT.
     pub appends: BTreeMap<String, Vec<Vec<Value>>>,
     /// Engine of the first staged write; later stages of the other
@@ -90,6 +96,7 @@ pub fn begin(oracle: &Oracle) -> Txn {
         read_ts,
         id: crate::sql::tx::latch::next_owner_id(),
         writes: BTreeMap::new(),
+        olds: BTreeMap::new(),
         appends: BTreeMap::new(),
         mode: None,
         savepoints: Vec::new(),
@@ -121,12 +128,43 @@ pub fn stage_upsert(txn: &mut Txn, schema: &TableSchema, values: Vec<Value>) -> 
     Ok(())
 }
 
+/// Same as [`stage_upsert`], also recording the pre-txn snapshot row on first
+/// touch so cross-node UPDATEs retain their old indexed values for COMMIT.
+pub fn stage_upsert_with_old(
+    txn: &mut Txn,
+    schema: &TableSchema,
+    values: Vec<Value>,
+    old: Option<Vec<Value>>,
+) -> SqlResult<()> {
+    check_engine(txn, Engine::Row)?;
+    txn.mode = Some(Engine::Row);
+    let pk = row::pk_encode_row(schema, &values).map_err(SqlError::from)?;
+    txn.olds.entry((schema.id, pk.clone())).or_insert(old);
+    txn.writes.insert((schema.id, pk), TxnWrite::Row(values));
+    Ok(())
+}
+
 /// Stage a delete marker for one pk (DELETE, or the old-pk half of a
 /// pk-moving UPDATE). Rejects a transaction that already staged
 /// columnar appends.
 pub fn stage_delete(txn: &mut Txn, schema: &TableSchema, pk_key: Vec<u8>) -> SqlResult<()> {
     check_engine(txn, Engine::Row)?;
     txn.mode = Some(Engine::Row);
+    txn.writes.insert((schema.id, pk_key), TxnWrite::Tombstone);
+    Ok(())
+}
+
+/// Same as [`stage_delete`], also recording the pre-txn snapshot row on first
+/// touch so cross-node DELETEs/PK-moves clean up old secondary/unique indexes.
+pub fn stage_delete_with_old(
+    txn: &mut Txn,
+    schema: &TableSchema,
+    pk_key: Vec<u8>,
+    old: Option<Vec<Value>>,
+) -> SqlResult<()> {
+    check_engine(txn, Engine::Row)?;
+    txn.mode = Some(Engine::Row);
+    txn.olds.entry((schema.id, pk_key.clone())).or_insert(old);
     txn.writes.insert((schema.id, pk_key), TxnWrite::Tombstone);
     Ok(())
 }
@@ -149,6 +187,7 @@ pub fn savepoint(txn: &mut Txn, name: &str) {
     txn.savepoints.push(Savepoint {
         name: name.to_string(),
         writes: txn.writes.clone(),
+        olds: txn.olds.clone(),
         appends: txn
             .appends
             .iter()
@@ -176,6 +215,7 @@ pub fn rollback_to(txn: &mut Txn, name: &str) -> SqlResult<()> {
     let pos = marker_of(txn, name).ok_or_else(|| unknown_savepoint(name))?;
     let marker = txn.savepoints[pos].clone();
     txn.writes = marker.writes.clone();
+    txn.olds = marker.olds.clone();
     // appends are append-only: truncating each table's buffer to its
     // marker-time length restores the exact staged prefix; tables the
     // marker never saw disappear entirely.
@@ -384,13 +424,11 @@ async fn commit_inner(shared: &Shared, txn: &Txn) -> SqlResult<()> {
         vec_guards
             .extend(crate::sql::index::vector::lock_schema_indexes(&shared.latch, schema).await);
     }
+    // Enforce row-latch conflicts held by other transactions before committing.
+    let latch_keys: Vec<crate::sql::tx::latch::LatchKey> = txn.writes.keys().cloned().collect();
+    crate::sql::tx::latch::check_write_conflict(txn.id, &latch_keys)?;
+
     let idx = commit_index_ops(shared, txn, &schemas)?;
-    // Strict when any row OR index write's slot owner is remote (the
-    // commit will run as 2PC): an unreachable ts authority then vetoes
-    // the commit with a retryable error instead of stamping GAP-fallback
-    // versions. Appends always ride the coordinator's own slice, so
-    // rows and index entries decide (`try_plan_txn` re-derives `idx`
-    // -- pure reads, tolerating the duplication).
     let mut probes: Vec<Vec<u8>> = txn
         .writes
         .keys()
@@ -405,7 +443,12 @@ async fn commit_inner(shared: &Shared, txn: &Txn) -> SqlResult<()> {
     if let Some(plan) = crate::sql::dist::plan::try_plan_txn(shared, txn)? {
         return crate::sql::dist::twopc::run(shared, &plan).await;
     }
+    // H2-1: serialize local FCW conflict check + unique index validation +
+    // RocksDB batch write under `write_mu` so concurrent commits cannot race.
+    let _write_guard = shared.sql_ts.write_mu().lock().await;
+    crate::sql::tx::latch::check_write_conflict(txn.id, &latch_keys)?;
     conflict_check(&shared.store, txn)?;
+    let idx = commit_index_ops(shared, txn, &schemas)?;
     // Rows and columnar appends share ONE ts range and publish in one
     // atomic batch: rows take the head, one ts per columnar table's
     // segment takes the tail (BTreeMap order = deterministic).
@@ -460,8 +503,13 @@ pub fn commit_index_ops(
             if tid != table_id {
                 continue;
             }
-            let old = crate::sql::index::visible_row_at_pk(&shared.store, schema, pk, txn.read_ts)
-                .map_err(SqlError::from)?;
+            let old = match txn.olds.get(&(*table_id, pk.clone())) {
+                Some(captured) => captured.clone(),
+                None => {
+                    crate::sql::index::visible_row_at_pk(&shared.store, schema, pk, txn.read_ts)
+                        .map_err(SqlError::from)?
+                }
+            };
             olds.push((pk.clone(), old));
             news.push((
                 pk,

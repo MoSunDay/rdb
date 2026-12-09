@@ -254,6 +254,27 @@ pub fn held_by(owner: u64) -> Vec<LatchKey> {
     held_by_in(&registry().lock().expect("latch registry poisoned"), owner)
 }
 
+/// Pure check: fail fast with MySQL 1205 if any key in `keys` is held (shared
+/// or exclusive) by an owner other than `owner` (0 = autocommit writer).
+pub fn check_write_conflict_in(m: &LatchMap, owner: u64, keys: &[LatchKey]) -> SqlResult<()> {
+    for k in keys {
+        if let Some(e) = m.get(k) {
+            if e.holders.iter().any(|&h| h != owner) {
+                return Err(lock_wait(k));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// [`check_write_conflict_in`] on the process-wide registry.
+pub fn check_write_conflict(owner: u64, keys: &[LatchKey]) -> SqlResult<()> {
+    let m = registry()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    check_write_conflict_in(&m, owner, keys)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -369,5 +390,29 @@ mod tests {
         release_owner_in(&mut m, 2);
         // ...and the last release frees it for an exclusive taker.
         acquire_in(&mut m, 3, &[key(5, b"s")], true).unwrap();
+    }
+
+    #[test]
+    fn check_write_conflict_blocks_non_owner_and_allows_owner() {
+        let mut m = LatchMap::default();
+        let k = key(9, b"row1");
+        acquire_in(&mut m, 10, std::slice::from_ref(&k), false).unwrap();
+        check_write_conflict_in(&m, 10, std::slice::from_ref(&k)).unwrap();
+        let err1 = check_write_conflict_in(&m, 0, std::slice::from_ref(&k)).unwrap_err();
+        assert_eq!(
+            err1.code,
+            crate::sql::parse::error::ErrorCode::LockWaitTimeout
+        );
+        let err2 = check_write_conflict_in(&m, 20, std::slice::from_ref(&k)).unwrap_err();
+        assert_eq!(
+            err2.code,
+            crate::sql::parse::error::ErrorCode::LockWaitTimeout
+        );
+        acquire_in(&mut m, 11, std::slice::from_ref(&k), false).unwrap();
+        let err3 = check_write_conflict_in(&m, 10, std::slice::from_ref(&k)).unwrap_err();
+        assert_eq!(
+            err3.code,
+            crate::sql::parse::error::ErrorCode::LockWaitTimeout
+        );
     }
 }

@@ -35,6 +35,10 @@ pub struct Oracle {
     /// exist (composition, no Arc cycles: `ClusterTs` holds narrow deps,
     /// never the `Shared`).
     cluster: OnceLock<Arc<ClusterTs>>,
+    /// Per-store SQL write serializer (H2-1): serializes local check-then-write
+    /// commit/2PC batches so concurrent writers cannot both pass unique/FCW
+    /// validation before either writes. Never held across remote network RPCs.
+    write_mu: tokio::sync::Mutex<()>,
 }
 
 impl Default for Oracle {
@@ -49,7 +53,13 @@ impl Oracle {
             next: AtomicU64::new(1),
             snaps: Mutex::new(BTreeMap::new()),
             cluster: OnceLock::new(),
+            write_mu: tokio::sync::Mutex::new(()),
         }
+    }
+
+    /// Per-store SQL write serializer (never hold across remote RPCs).
+    pub fn write_mu(&self) -> &tokio::sync::Mutex<()> {
+        &self.write_mu
     }
 
     /// Install the M3 cluster core (first install wins; later calls are

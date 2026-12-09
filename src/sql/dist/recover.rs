@@ -148,6 +148,7 @@ async fn decide_blocking(
     commit: bool,
     ops: &[(Vec<u8>, Option<Vec<u8>>)],
 ) -> Result<(), String> {
+    let _write_guard = shared.sql_ts.write_mu().lock().await;
     let store = Arc::clone(&shared.store);
     let dir = crate::sql::columnar::writer::columnar_dir(&shared.conf);
     let registry = crate::sql::columnar::registry_of(shared);
@@ -193,7 +194,10 @@ pub fn route_status(
     params: &[(String, String)],
 ) -> (&'static str, String) {
     use crate::rcache::http::first_param;
-    if first_param(params, "raft-token") != token {
+    if !crate::utils::ct_eq(
+        first_param(params, "raft-token").as_bytes(),
+        token.as_bytes(),
+    ) {
         return ("401 Unauthorized", "unauthorized\n".to_string());
     }
     match store {

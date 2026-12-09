@@ -162,7 +162,9 @@ pub fn parse_datetime(s: &str) -> Option<i64> {
             _ => (dashed_date_days(int_part)?, 0),
         },
     };
-    Some(days * MICROS_PER_DAY + secs * 1_000_000 + frac_micros)
+    days.checked_mul(MICROS_PER_DAY)?
+        .checked_add(secs.checked_mul(1_000_000)?)?
+        .checked_add(frac_micros)
 }
 
 /// Seconds-of-day of an `H:M:S` string, 1..=2 digits per field.

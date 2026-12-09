@@ -235,3 +235,34 @@ mod tests {
         assert_eq!(div_decimal(5, 20000, 0, 0), Ok(Value::Decimal(3, 4)));
     }
 }
+
+/// Maximum recursive expression evaluation depth before failing safely
+/// instead of overflowing the worker thread stack.
+const MAX_EXPR_EVAL_DEPTH: usize = 256;
+
+thread_local! {
+    static EVAL_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+pub(super) struct EvalDepthGuard;
+impl Drop for EvalDepthGuard {
+    fn drop(&mut self) {
+        EVAL_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+    }
+}
+
+pub(super) fn enter_eval_depth() -> crate::sql::parse::error::SqlResult<EvalDepthGuard> {
+    let depth = EVAL_DEPTH.with(|d| {
+        let next = d.get() + 1;
+        d.set(next);
+        next
+    });
+    let guard = EvalDepthGuard;
+    if depth > MAX_EXPR_EVAL_DEPTH {
+        return Err(crate::sql::parse::error::SqlError::new(
+            crate::sql::parse::error::ErrorCode::NotSupported,
+            format!("expression nesting depth exceeds limit ({MAX_EXPR_EVAL_DEPTH})"),
+        ));
+    }
+    Ok(guard)
+}

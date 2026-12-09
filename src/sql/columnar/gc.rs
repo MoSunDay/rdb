@@ -51,6 +51,14 @@ pub const SWEEP_PERIOD: Duration = Duration::from_secs(30);
 /// orphans.
 pub const ORPHAN_MIN_AGE: Duration = Duration::from_secs(3600);
 
+/// Serializes columnar registry refreshes in `sweep_core` against eager
+/// `drop_table_segments` so a concurrent GC pass cannot re-insert metas of
+/// a just-dropped table.
+pub(crate) fn registry_sync_mu() -> &'static std::sync::Mutex<()> {
+    static MU: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+    MU.get_or_init(|| std::sync::Mutex::new(()))
+}
+
 /// Outcome of one sweep round.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SweepStats {
@@ -162,15 +170,29 @@ fn sweep_core(
         }
         ops::batch_write(store, batch)?;
     }
-    // Registry hygiene (store already matches): forget garbage,
-    // idempotently re-insert every kept Live meta (self-heal).
-    for (table_id, segment_id) in garbage_ids {
-        registry.remove(table_id, &[segment_id]);
+    // Registry hygiene (store already matches): serialize with eager
+    // `drop_table_segments` and re-check the latest dropped set so a table
+    // dropped mid-sweep never has its segments re-inserted into memory.
+    {
+        let _sync = registry_sync_mu()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let dropped_now: HashSet<u32> = catalog::dropped_ids_raft(raft).into_iter().collect();
+        let live_now: HashSet<u32> = catalog::list_tables_raft(raft)
+            .into_iter()
+            .map(|s| s.id)
+            .collect();
+        for (table_id, segment_id) in garbage_ids {
+            registry.remove(table_id, &[segment_id]);
+        }
+        for meta in &kept_live {
+            if !live_now.contains(&meta.table_id) && dropped_now.contains(&meta.table_id) {
+                continue;
+            }
+            registry.insert(meta);
+        }
     }
-    for meta in &kept_live {
-        registry.insert(meta);
-    }
-    let files_deleted = sweep_files(&dir, &referenced, orphan_age);
+    let files_deleted = sweep_files(&dir, &referenced, &live, &dropped, orphan_age);
     Ok(SweepStats {
         metas_deleted: garbage.len() as u64,
         files_deleted,
@@ -190,9 +212,23 @@ fn file_stale(dir: &Path, file: &str, orphan_age: Duration) -> bool {
         .is_some_and(|age| age >= orphan_age)
 }
 
-/// Unlink unreferenced `.col`/`.tmp` files older than `orphan_age`;
-/// unreadable mtimes are kept. Returns the number of files removed.
-fn sweep_files(dir: &Path, referenced: &BTreeSet<String>, orphan_age: Duration) -> u64 {
+/// Parse `table_id` from a segment filename (`t<tid>-s<sid>.col[.tmp]`).
+fn parse_segment_file_table_id(name: &str) -> Option<u32> {
+    let rest = name.strip_prefix('t')?;
+    let (tid_s, _) = rest.split_once("-s")?;
+    tid_s.parse::<u32>().ok()
+}
+
+/// Unlink unreferenced `.col`/`.tmp` files older than `orphan_age`, plus any
+/// unreferenced file belonging to a catalog-dropped table immediately (skipping
+/// the 1h orphan_age floor because dropped tables have no in-flight commits).
+fn sweep_files(
+    dir: &Path,
+    referenced: &BTreeSet<String>,
+    live: &HashSet<u32>,
+    dropped: &HashSet<u32>,
+    orphan_age: Duration,
+) -> u64 {
     let entries = match std::fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(e) => {
@@ -209,12 +245,15 @@ fn sweep_files(dir: &Path, referenced: &BTreeSet<String>, orphan_age: Duration) 
         if !(name.ends_with(".col") || name.ends_with(".tmp")) || referenced.contains(name) {
             continue;
         }
-        let aged = entry
-            .metadata()
-            .ok()
-            .and_then(|m| m.modified().ok())
-            .and_then(|t| t.elapsed().ok())
-            .is_some_and(|age| age >= orphan_age);
+        let is_dropped_table = parse_segment_file_table_id(name)
+            .is_some_and(|tid| !live.contains(&tid) && dropped.contains(&tid));
+        let aged = is_dropped_table
+            || entry
+                .metadata()
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.elapsed().ok())
+                .is_some_and(|age| age >= orphan_age);
         if aged {
             match std::fs::remove_file(entry.path()) {
                 Ok(()) => deleted += 1,

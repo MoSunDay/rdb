@@ -42,7 +42,7 @@ use rocksdb::WriteBatch;
 
 use crate::sql::index::keys;
 use crate::sql::storage::catalog;
-use crate::sql::storage::row::{parse_version_key, HEADER_TOMBSTONE};
+use crate::sql::storage::row::{parse_version_key, HEADER_PREPARED, HEADER_TOMBSTONE};
 use crate::state::Shared;
 use crate::store::ops;
 use crate::store::Store;
@@ -118,13 +118,19 @@ fn fold_version(
     if ts > wm {
         return None;
     }
+    if val.first() == Some(&HEADER_PREPARED) {
+        // An uncommitted 2PC prepared version is invisible to readers and MUST
+        // NOT become the anchor; otherwise GC would delete the committed live
+        // row underneath an in-flight (or later-aborted) 2PC transaction.
+        return None;
+    }
     if cur.anchor_seen {
         return Some(key.to_vec()); // older sibling below the anchor
     }
     cur.anchor_seen = true;
     match val.first() {
         Some(&HEADER_TOMBSTONE) => Some(key.to_vec()),
-        // Live anchor stays; unknown headers (M3 prepared 0x02) stay too.
+        // Live anchor stays; any unknown header stays conservatively.
         _ => None,
     }
 }
@@ -153,10 +159,45 @@ pub fn sweep(store: &Store, watermark: u64, dropped: &HashSet<u32>) -> usize {
 
 /// Testable core of [`sweep`] with an explicit delete cap.
 pub fn sweep_capped(store: &Store, watermark: u64, dropped: &HashSet<u32>, cap: usize) -> usize {
+    sweep_with_live_indexes(store, watermark, dropped, None, cap)
+}
+
+/// Parse `(kind, table_id, col_pos)` from a 0x24..=0x26 SQL vector index key.
+fn parse_vector_index_key(key: &[u8]) -> Option<(u8, u32, u32)> {
+    let plen = crate::ds::expire::slot_prefix_len(key)?;
+    if key.len() < plen + 9 {
+        return None;
+    }
+    let kind = key[plen];
+    if !crate::sql::index::vector::is_vector_kind(kind) {
+        return None;
+    }
+    let tid = u32::from_be_bytes(key[plen + 1..plen + 5].try_into().ok()?);
+    let col = u32::from_be_bytes(key[plen + 5..plen + 9].try_into().ok()?);
+    Some((kind, tid, col))
+}
+
+/// Optional live-table index truth: `(live_table_ids, live_0x21_0x22_triples, live_vec_pairs)`.
+type LiveIndexTruth<'a> = (
+    &'a HashSet<u32>,
+    &'a HashSet<(u32, u32, u8)>,
+    &'a HashSet<(u32, u32)>,
+);
+
+/// Full GC pass: reclaims shadowed row versions, dropped-table rows/indexes/
+/// vector-indexes, and (when `live_indexes` is supplied) dropped-index entries
+/// of live tables on followers across the cluster.
+fn sweep_with_live_indexes(
+    store: &Store,
+    watermark: u64,
+    dropped: &HashSet<u32>,
+    live_indexes: Option<LiveIndexTruth<'_>>,
+    cap: usize,
+) -> usize {
     // Same walk as exec::scan::visible_rows: forward from "0/" over the
     // whole slot space, filtering through parse_version_key. SQL row
     // versions INTERLEAVE with the RESP families inside every slot
-    // region (RESP kinds end at 0x12 < 0x20 < 0x21 index kinds), so the
+    // region (RESP kinds end at 0x1E < 0x20 < 0x21..=0x26), so the
     // kind byte alone cannot bound the walk; non-SQL keys are skipped.
     let end = slot_space_end();
     let bounded = !end.is_empty();
@@ -167,19 +208,32 @@ pub fn sweep_capped(store: &Store, watermark: u64, dropped: &HashSet<u32>, cap: 
             return false; // past the last slot: no SQL rows beyond
         }
         let Some(parsed) = parse_version_key(key) else {
-            // 0x21/0x22 index entries of dropped tables are unreachable
-            // garbage; delete them without touching the version cursor
-            // (index keys can never split a pk version group: within a
-            // slot+table every row key sorts before all index keys).
-            if let Some((_, tid, _, _)) = keys::parse_index_key(key) {
-                if dropped.contains(&tid) {
+            // 0x21/0x22 index entries of dropped tables (or dropped indexes of
+            // live tables) are unreachable garbage.
+            if let Some((kind, tid, col, _)) = keys::parse_index_key(key) {
+                let orphan_live = live_indexes.is_some_and(|(lt, li, _)| {
+                    lt.contains(&tid) && !li.contains(&(tid, col, kind))
+                });
+                if dropped.contains(&tid) || orphan_live {
+                    dead.push(key.to_vec());
+                    if dead.len() >= cap {
+                        return false;
+                    }
+                }
+                return true;
+            }
+            // 0x24..=0x26 vector index keys of dropped tables or dropped vector indexes.
+            if let Some((_, tid, col)) = parse_vector_index_key(key) {
+                let orphan_live = live_indexes
+                    .is_some_and(|(lt, _, lv)| lt.contains(&tid) && !lv.contains(&(tid, col)));
+                if dropped.contains(&tid) || orphan_live {
                     dead.push(key.to_vec());
                     if dead.len() >= cap {
                         return false;
                     }
                 }
             }
-            return true; // RESP / index key riding the same slots
+            return true; // RESP / other key riding the same slots
         };
         if let Some(k) = fold_version(&mut cur, watermark, dropped, key, parsed, val) {
             dead.push(k);
@@ -222,7 +276,28 @@ pub async fn run_gc_loop(shared: Arc<Shared>) {
         let gc_shared = Arc::clone(&shared);
         if let Err(e) = tokio::task::spawn_blocking(move || {
             let dropped: HashSet<u32> = catalog::dropped_ids(&gc_shared).into_iter().collect();
-            sweep(&gc_shared.store, wm, &dropped)
+            let live_tables = catalog::list_tables(&gc_shared);
+            let live_ids: HashSet<u32> = live_tables.iter().map(|s| s.id).collect();
+            let mut live_idx: HashSet<(u32, u32, u8)> = HashSet::new();
+            let mut live_vec: HashSet<(u32, u32)> = HashSet::new();
+            for s in &live_tables {
+                for idx in &s.indexes {
+                    if let Some(cpos) = s.column_index(&idx.column) {
+                        if idx.vector.is_some() {
+                            live_vec.insert((s.id, cpos as u32));
+                        } else {
+                            let kind = if idx.unique {
+                                crate::sql::storage::codec::KIND_SQL_UNIQUE_INDEX
+                            } else {
+                                crate::sql::storage::codec::KIND_SQL_INDEX
+                            };
+                            live_idx.insert((s.id, cpos as u32, kind));
+                        }
+                    }
+                }
+            }
+            let truth = (!live_ids.is_empty()).then_some((&live_ids, &live_idx, &live_vec));
+            sweep_with_live_indexes(&gc_shared.store, wm, &dropped, truth, MAX_DELETES_PER_SWEEP)
         })
         .await
         {
@@ -582,5 +657,82 @@ mod tests {
         // deleted all three).
         assert_eq!(sweep(&shared.store, 2, &dropped), 1);
         assert_eq!(ts_of(&versions_of(&shared, &s, 1)), vec![3, 2]);
+    }
+
+    #[test]
+    fn prepared_version_does_not_become_anchor_or_delete_live_row() {
+        let shared = shared();
+        let s = schema(9);
+        // Live committed row at ts=10, uncommitted 2PC PREPARED version at ts=20.
+        put(&shared, &s, 1, 10, Some("live"));
+        let pk_key = pk_encode(&Value::Int(1)).unwrap();
+        let prep_key = version_key(&s, row_slot(&s, &pk_key), &pk_key, 20);
+        let mut batch = WriteBatch::default();
+        let mut prep_val = vec![crate::sql::storage::row::HEADER_PREPARED];
+        prep_val.extend_from_slice(
+            &encode_row(&s, &[Value::Int(1), Value::Str("prep".into())]).unwrap(),
+        );
+        batch.put(prep_key, prep_val);
+        ops::batch_write(&shared.store, batch).unwrap();
+
+        let deleted = sweep(&shared.store, 30, &HashSet::new());
+        assert_eq!(
+            deleted, 0,
+            "PREPARED must never shadow a live committed row"
+        );
+        assert_eq!(ts_of(&versions_of(&shared, &s, 1)), vec![20, 10]);
+        let vs = versions_of(&shared, &s, 1);
+        assert!(visible_value(vs.iter().map(|(t, b)| (*t, b.as_slice())), 30).is_some());
+    }
+
+    #[test]
+    fn dropped_table_sweeps_vector_keys_and_live_table_sweeps_orphan_indexes() {
+        let shared = shared();
+        let dropped_tid = 77u32;
+        let live_tid = 88u32;
+        let v_meta = crate::sql::index::vector::meta_key(dropped_tid, 1);
+        let v_cent = crate::sql::index::vector::centroid_key(dropped_tid, 1);
+        let v_post = crate::sql::index::vector::posting_key(dropped_tid, 1, 0);
+        let ck = crate::sql::storage::codec::encode_key(&Value::Int(42)).unwrap();
+        let orphan_sec = crate::sql::index::keys::secondary_key(live_tid, 1, &ck, b"pk1");
+        let live_uniq = crate::sql::index::keys::unique_key(live_tid, 1, &ck);
+
+        let mut batch = WriteBatch::default();
+        batch.put(&v_meta, b"m");
+        batch.put(&v_cent, b"c");
+        batch.put(&v_post, b"p");
+        batch.put(&orphan_sec, b"");
+        batch.put(&live_uniq, b"pk1");
+        ops::batch_write(&shared.store, batch).unwrap();
+
+        let mut dropped = HashSet::new();
+        dropped.insert(dropped_tid);
+        let mut live_indexes = HashSet::new();
+        live_indexes.insert((
+            live_tid,
+            1u32,
+            crate::sql::storage::codec::KIND_SQL_UNIQUE_INDEX,
+        ));
+
+        let mut live_tables = HashSet::new();
+        live_tables.insert(live_tid);
+        let live_vec: HashSet<(u32, u32)> = HashSet::new();
+        let deleted = sweep_with_live_indexes(
+            &shared.store,
+            100,
+            &dropped,
+            Some((&live_tables, &live_indexes, &live_vec)),
+            1000,
+        );
+        assert_eq!(deleted, 4, "3 dropped vector keys + 1 orphan secondary key");
+        assert!(ops::get_physical(&shared.store, &v_meta).unwrap().is_none());
+        assert!(ops::get_physical(&shared.store, &v_cent).unwrap().is_none());
+        assert!(ops::get_physical(&shared.store, &v_post).unwrap().is_none());
+        assert!(ops::get_physical(&shared.store, &orphan_sec)
+            .unwrap()
+            .is_none());
+        assert!(ops::get_physical(&shared.store, &live_uniq)
+            .unwrap()
+            .is_some());
     }
 }

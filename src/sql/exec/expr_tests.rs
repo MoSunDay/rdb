@@ -740,3 +740,43 @@ fn vector_comparisons_equal_only() {
     let e = cmp_values(&Value::Vector(vec![1.0]), &Value::Int(1)).unwrap_err();
     assert!(e.msg.contains("cannot compare"), "{e}");
 }
+
+#[test]
+fn cmp_datetime_and_date_preserves_operand_order() {
+    use std::cmp::Ordering;
+    let d = Value::Date(1); // 1970-01-02 00:00:00
+    let dt_later = Value::DateTime(crate::sql::temporal::MICROS_PER_DAY + 1_000_000);
+    let dt_same = Value::DateTime(crate::sql::temporal::MICROS_PER_DAY);
+    assert_eq!(cmp_values(&d, &dt_later).unwrap(), Ordering::Less);
+    assert_eq!(cmp_values(&dt_later, &d).unwrap(), Ordering::Greater);
+    assert_eq!(cmp_values(&dt_same, &d).unwrap(), Ordering::Equal);
+    assert_eq!(cmp_values(&d, &dt_same).unwrap(), Ordering::Equal);
+}
+
+#[test]
+fn like_propagates_null_operands() {
+    let scope = SingleTableScope { columns: &[] };
+    for (lhs, rhs, neg) in [
+        (Value::Null, Value::Str("%a%".into()), false),
+        (Value::Str("abc".into()), Value::Null, false),
+        (Value::Null, Value::Str("%a%".into()), true),
+    ] {
+        let e = Expr::Like {
+            expr: Box::new(Expr::Lit(lhs)),
+            pattern: Box::new(Expr::Lit(rhs)),
+            negated: neg,
+        };
+        assert_eq!(eval(&e, &scope, &[]).unwrap(), Value::Null);
+    }
+}
+
+#[test]
+fn deeply_nested_expr_returns_error_instead_of_stack_overflow() {
+    let scope = SingleTableScope { columns: &[] };
+    let mut e = Expr::Lit(Value::Int(1));
+    for _ in 0..300 {
+        e = Expr::Neg(Box::new(e));
+    }
+    let err = eval(&e, &scope, &[]).unwrap_err();
+    assert!(err.msg.contains("nesting depth"), "{err}");
+}

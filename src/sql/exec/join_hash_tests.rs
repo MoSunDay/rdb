@@ -169,3 +169,42 @@ fn hash_collision_cannot_false_match() {
     let rows = try_join(&lr, &rr, Some(&on), &[]).unwrap().unwrap().rows;
     assert_eq!(rows.len(), 1);
 }
+
+#[test]
+fn three_way_join_resolves_side_offset_and_typed_keys() {
+    let a = bigint_side("a").sides.pop().unwrap();
+    let mut b = bigint_side("b").sides.pop().unwrap();
+    b.offset = 2;
+    let ab = Source {
+        scope: FromScope { sides: vec![a, b] },
+        rows: vec![vec![
+            Value::Int(999),
+            Value::Int(0),
+            Value::Int(42),
+            Value::Int(1),
+        ]],
+    };
+    let c = src(bigint_side("c"), vec![vec![Value::Int(42), Value::Int(7)]]);
+    let on = eq(expr_col(Some("b"), "id"), expr_col(Some("c"), "id"));
+    let joined = try_join(&ab, &c, Some(&on), &[]).unwrap().unwrap();
+    assert_eq!(joined.rows.len(), 1);
+    assert_eq!(joined.rows[0][2], Value::Int(42));
+    assert_eq!(joined.rows[0][4], Value::Int(42));
+
+    for (ty, lv, rv) in [
+        (SqlType::Bool, Value::Bool(true), Value::Bool(true)),
+        (SqlType::Date, Value::Date(100), Value::Date(100)),
+        (
+            SqlType::DateTime,
+            Value::DateTime(123456),
+            Value::DateTime(123456),
+        ),
+        (SqlType::Double, Value::Double(-0.0), Value::Double(0.0)),
+    ] {
+        let ls = src(side("l", &[("k", ty)]), vec![vec![lv]]);
+        let rs = src(side("r", &[("k", ty)]), vec![vec![rv]]);
+        let cond = eq(expr_col(Some("l"), "k"), expr_col(Some("r"), "k"));
+        let out = try_join(&ls, &rs, Some(&cond), &[]).unwrap().unwrap();
+        assert_eq!(out.rows.len(), 1, "typed hash join must match");
+    }
+}

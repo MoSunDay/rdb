@@ -6,8 +6,33 @@ use crate::sql::parse::ast::{AggFunc, BinOp, CastSpec, Expr};
 use crate::sql::parse::error::{SqlError, SqlResult};
 use crate::sql::storage::schema::{Value, MAX_DECIMAL_SCALE};
 
+/// Maximum expression AST nesting depth accepted during translation.
+const MAX_TRANSLATE_EXPR_DEPTH: usize = 256;
+
+thread_local! {
+    static TRANSLATE_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+struct TranslateDepthGuard;
+impl Drop for TranslateDepthGuard {
+    fn drop(&mut self) {
+        TRANSLATE_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+    }
+}
+
 pub(crate) fn translate_expr(e: &SqlExpr) -> SqlResult<Expr> {
     use SqlExpr as S;
+    let depth = TRANSLATE_DEPTH.with(|d| {
+        let next = d.get() + 1;
+        d.set(next);
+        next
+    });
+    let _depth_guard = TranslateDepthGuard;
+    if depth > MAX_TRANSLATE_EXPR_DEPTH {
+        return Err(SqlError::parse(format!(
+            "expression nesting depth exceeds limit ({MAX_TRANSLATE_EXPR_DEPTH})"
+        )));
+    }
     Ok(match e {
         S::Identifier(id) => Expr::Col {
             table: None,

@@ -73,7 +73,15 @@ fn concat(name: &str, args: &[Value]) -> SqlResult<Value> {
         if matches!(v, Value::Null) {
             return Ok(Value::Null);
         }
-        out.push_str(&value_text(v)?);
+        let piece = value_text(v)?;
+        if out
+            .len()
+            .checked_add(piece.len())
+            .is_none_or(|n| n > MAX_FUNC_RESULT_BYTES)
+        {
+            return Ok(Value::Null);
+        }
+        out.push_str(&piece);
     }
     Ok(Value::Str(out))
 }
@@ -97,10 +105,18 @@ fn concat_ws(name: &str, args: &[Value]) -> SqlResult<Value> {
         if matches!(v, Value::Null) {
             continue;
         }
+        let piece = value_text(v)?;
+        let add = piece.len().checked_add(if emitted { sep.len() } else { 0 });
+        if add
+            .and_then(|a| out.len().checked_add(a))
+            .is_none_or(|n| n > MAX_FUNC_RESULT_BYTES)
+        {
+            return Ok(Value::Null);
+        }
         if emitted {
             out.push_str(&sep);
         }
-        out.push_str(&value_text(v)?);
+        out.push_str(&piece);
         emitted = true;
     }
     Ok(Value::Str(out))

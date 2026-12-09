@@ -36,8 +36,17 @@ pub struct Marker {
     pub commit_ts: u64,
     /// Wall-clock seconds at prepare time (lease base).
     pub started_at: u64,
-    /// Every key the prepare batch staged (rows + unique entries).
+    /// Every key the prepare batch staged (rows + newly-claimed unique entries
+    /// + segment metas): deleted on Abort.
     pub keys: Vec<Vec<u8>>,
+    /// Live `0x22` unique keys whose deletion is deferred until Decide(commit)
+    /// so an Abort never drops a surviving row's unique constraint.
+    #[serde(default)]
+    pub delete_on_commit: Vec<Vec<u8>>,
+    /// Live `0x22` unique keys overwritten during Prepare by a same-batch
+    /// `UniqueDel` + `UniquePut` swap: restored to their prior owner on Abort.
+    #[serde(default)]
+    pub restore_on_abort: Vec<(Vec<u8>, Vec<u8>)>,
 }
 
 /// Outcome payload. Both roles map index ops per node: the
@@ -237,12 +246,37 @@ pub fn vote(
     }
     let mut batch = WriteBatch::default();
     let mut keys = Vec::with_capacity(entries.len() + segments.len());
+    let mut delete_on_commit: Vec<Vec<u8>> = Vec::new();
+    let mut restore_on_abort: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    let put_keys: BTreeSet<&[u8]> = entries
+        .iter()
+        .filter(|e| e.kind == EntryKind::UniquePut)
+        .map(|e| e.key.as_slice())
+        .collect();
     for e in entries {
         match e.kind {
-            EntryKind::UniqueDel => batch.delete(&e.key),
-            _ => batch.put(&e.key, &e.value),
+            EntryKind::UniqueDel => {
+                // Defer live unique-key deletion to Decide(commit) so an Abort
+                // leaves the surviving row's unique index entry intact.
+                if !put_keys.contains(e.key.as_slice()) {
+                    delete_on_commit.push(e.key.clone());
+                }
+            }
+            EntryKind::UniquePut if vacated.contains(e.key.as_slice()) => {
+                // Same-batch value swap: save prior disk owner so Abort restores
+                // it instead of deleting the live unique key.
+                if let Some(old_owner) = ops::get_physical(store, &e.key)? {
+                    restore_on_abort.push((e.key.clone(), old_owner));
+                } else {
+                    keys.push(e.key.clone());
+                }
+                batch.put(&e.key, &e.value);
+            }
+            _ => {
+                batch.put(&e.key, &e.value);
+                keys.push(e.key.clone());
+            }
         }
-        keys.push(e.key.clone());
     }
     // Segment files are created BEFORE the marker write: a crash in
     // between leaves an orphan file (swept in M5), never a dangling
@@ -276,6 +310,8 @@ pub fn vote(
         commit_ts,
         started_at: now_secs(),
         keys,
+        delete_on_commit,
+        restore_on_abort,
     })
     .map_err(|e| e.to_string())?;
     batch.put(marker_key(txn_id), marker);
@@ -332,17 +368,12 @@ pub fn decide(
     // Highest version ts this decision makes visible (0 when this node
     // staged no rows): the caller raises its read point to it.
     let mut hi = marker.as_ref().map(|m| m.commit_ts).unwrap_or(0);
+    let mut live_metas: Vec<crate::sql::columnar::meta::SegmentMeta> = Vec::new();
+    let mut abort_segments: Vec<(u32, u64, String)> = Vec::new();
     if commit {
         if let Some(m) = &marker {
             for key in &m.keys {
                 if crate::sql::columnar::meta::parse_meta_key(key).is_some() {
-                    // Segment meta: flip Prepared -> Live in the same
-                    // batch. `hi` must cover EVERY ts this decision
-                    // makes visible -- row versions AND columnar
-                    // segment tails: a mixed slice (remote rows plus a
-                    // locally staged segment) can stage a segment whose
-                    // commit_ts sits ABOVE the marker's commit_ts, so
-                    // the marker alone is no upper bound for `hi`.
                     if let Some(v) = ops::get_physical(store, key)? {
                         if let Ok(mut meta) = crate::sql::columnar::meta::decode_meta(&v) {
                             hi = hi.max(meta.commit_ts);
@@ -352,7 +383,7 @@ pub fn decide(
                                     batch.put(key, enc);
                                 }
                             }
-                            registry.insert(&meta);
+                            live_metas.push(meta);
                         }
                     }
                     continue;
@@ -367,6 +398,9 @@ pub fn decide(
                         }
                     }
                 }
+            }
+            for key in &m.delete_on_commit {
+                batch.delete(key);
             }
         }
         for (key, val) in index_ops {
@@ -386,40 +420,37 @@ pub fn decide(
         }
     } else if let Some(m) = &marker {
         for key in &m.keys {
-            // Segment metas also vanish from the registry and disk:
-            // best-effort (the batch delete below is the source of
-            // truth; file cleanup only avoids orphans eagerly).
             if let Some((table_id, segment_id)) = crate::sql::columnar::meta::parse_meta_key(key) {
                 if let Ok(Some(v)) = ops::get_physical(store, key) {
                     if let Ok(meta) = crate::sql::columnar::meta::decode_meta(&v) {
-                        registry.remove(table_id, &[segment_id]);
-                        if crate::utils::safe_single_filename(&meta.file)
-                            && meta.file.ends_with(".col")
-                        {
-                            let _ = std::fs::remove_file(dir.join(&meta.file));
-                        }
+                        abort_segments.push((table_id, segment_id, meta.file));
                     }
                 }
             }
             batch.delete(key);
         }
+        for (key, old_val) in &m.restore_on_abort {
+            batch.put(key, old_val);
+        }
     }
     batch.delete(marker_key(txn_id));
+    // Preserve any existing coordinator-written per-participant `index_ops` map
+    // so applying the coordinator's own slice never wipes sibling participants'
+    // index ops needed for `/sql2pc/status` crash recovery!
+    let mut merged_index_ops = read_outcome(store, txn_id)
+        .filter(|prev| prev.commit == commit)
+        .map(|prev| prev.index_ops)
+        .unwrap_or_default();
+    if commit {
+        merged_index_ops.insert(bind.to_string(), index_ops.to_vec());
+    } else {
+        merged_index_ops.clear();
+    }
     let rec = OutcomeRecord {
         commit,
         commit_ts: marker.as_ref().map(|m| m.commit_ts).unwrap_or(0),
         written_at: now_secs(),
-        // The slice is mapped under THIS node's bind so every status
-        // answer serves ops per requesting node; `own_ops` stays
-        // local-replay-only and never crosses the wire. (Binaries
-        // before this format wrote an empty map here; those records
-        // answer "no mapped ops" to everyone -- degraded replay, but
-        // no foreign slice can ever be applied.)
-        index_ops: if commit {
-            BTreeMap::from([(bind.to_string(), index_ops.to_vec())])
-        } else {
-            BTreeMap::new()
-        },
+        index_ops: merged_index_ops,
         own_ops: index_ops.to_vec(),
     };
     batch.put(
@@ -433,7 +464,19 @@ pub fn decide(
     if commit && hi > 0 {
         crate::sql::tx::floor::stamp(&mut batch, hi);
     }
-    ops::batch_write(store, batch).map(|_| hi)
+    ops::batch_write(store, batch)?;
+    // Apply columnar registry & file mutations ONLY AFTER the durable RocksDB
+    // batch succeeds, so a write failure never leaves memory/files diverged.
+    for meta in &live_metas {
+        registry.insert(meta);
+    }
+    for (table_id, segment_id, file) in abort_segments {
+        registry.remove(table_id, &[segment_id]);
+        if crate::utils::safe_single_filename(&file) && file.ends_with(".col") {
+            let _ = std::fs::remove_file(dir.join(&file));
+        }
+    }
+    Ok(hi)
 }
 
 /// TxnStatus answer from THIS node's records: a local outcome wins,
@@ -507,179 +550,5 @@ pub fn outcomes(store: &Store) -> Vec<(String, OutcomeRecord)> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::{conflict_ts, decide, marker_key, Marker};
-    use crate::sql::columnar::meta::{self, SegmentMeta, SegmentState};
-    use crate::sql::columnar::Registry;
-    use crate::sql::tx::floor;
-    use crate::store::ops;
-
-    use rocksdb::WriteBatch;
-
-    /// Lightest faithful scaffolding (same shape as the `floor` tests):
-    /// a real RocksDB `Store` on a tempdir, no raft/catalog around it.
-    fn open_store() -> (tempfile::TempDir, crate::store::Store) {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let store = crate::store::open(
-            crate::store::data_path(dir.path().to_str().unwrap(), "t")
-                .to_str()
-                .expect("utf8 path"),
-        )
-        .expect("open store");
-        (dir, store)
-    }
-
-    fn staged_segment(table_id: u32, segment_id: u64, commit_ts: u64) -> SegmentMeta {
-        SegmentMeta {
-            table_id,
-            table_name: format!("t{table_id}"),
-            segment_id,
-            commit_ts,
-            state: SegmentState::Prepared,
-            num_rows: 1,
-            file: format!("{table_id}_{segment_id}.bin"),
-            columns: vec![],
-        }
-    }
-
-    /// Stage one segment meta (Prepared) plus its in-doubt marker in a
-    /// single atomic batch -- the same `(meta_key, encode_meta)` /
-    /// `marker_key` + serde_json write paths `vote` uses.
-    fn stage_marker_with_segment(
-        store: &crate::store::Store,
-        txn_id: &str,
-        seg: &SegmentMeta,
-        commit_ts: u64,
-    ) -> Vec<u8> {
-        let key = meta::meta_key(seg.table_id, seg.segment_id);
-        let mut batch = WriteBatch::default();
-        batch.put(&key, meta::encode_meta(seg).expect("encode meta"));
-        batch.put(
-            marker_key(txn_id),
-            serde_json::to_vec(&Marker {
-                coordinator: "http://127.0.0.1:9".into(),
-                read_ts: commit_ts.saturating_sub(1),
-                commit_ts,
-                started_at: 0,
-                keys: vec![key.clone()],
-            })
-            .expect("marker json"),
-        );
-        ops::batch_write(store, batch).expect("stage prepare batch");
-        key
-    }
-
-    #[test]
-    fn conflict_ts_extracts_committed_ts_from_veto_reason() {
-        let reason = "conflict: write-write conflict on row committed at ts 4202538 \
-                      after read ts 4202537";
-        assert_eq!(conflict_ts(reason), Some(4202538));
-        // Trailing digits (no "after read ts" tail) still parse.
-        assert_eq!(
-            conflict_ts("conflict: write-write conflict on row committed at ts 7"),
-            Some(7)
-        );
-    }
-
-    #[test]
-    fn conflict_ts_rejects_non_conflict_reasons() {
-        assert_eq!(conflict_ts("dup: duplicate entry for key"), None);
-        assert_eq!(conflict_ts("conflict: unparsable row key"), None);
-        assert_eq!(
-            conflict_ts("conflict: write-write conflict on row committed at ts "),
-            None
-        );
-        assert_eq!(conflict_ts(""), None);
-    }
-
-    /// Mixed-slice regression: a locally staged columnar segment can
-    /// carry commit_ts ABOVE the coordinator's commit point (90 here,
-    /// segment 100). decide(commit) makes that segment Live, so both
-    /// the returned `hi` and the persisted floor must cover 100 --
-    /// otherwise a kill -9 reboot starts the oracle under the segment
-    /// and it is briefly invisible (floor must be >= any Live ts).
-    #[test]
-    fn decide_commit_hi_covers_segment_ts_above_marker_commit_ts() {
-        let (dir, store) = open_store();
-        let seg = staged_segment(7, 11, 100);
-        let key = stage_marker_with_segment(&store, "t-mixed", &seg, 90);
-
-        let registry = Registry::default();
-        let hi = decide(
-            &store,
-            dir.path(),
-            &registry,
-            "t-mixed",
-            "127.0.0.1:1",
-            /* commit */ true,
-            &[],
-        )
-        .expect("decide");
-
-        assert_eq!(
-            hi, 100,
-            "hi must reach the segment's commit_ts, not stop at the marker's 90"
-        );
-        // Persisted floor: decoded from FLOOR_KEY via the boot path.
-        assert!(
-            floor::recover(&store) >= 100,
-            "floor {} must not sit below a segment this decision made Live",
-            floor::recover(&store)
-        );
-        // The flip itself is unchanged: Prepared -> Live on disk and in
-        // the registry.
-        let raw = ops::get_physical(&store, &key)
-            .expect("get meta")
-            .expect("meta present");
-        assert_eq!(
-            meta::decode_meta(&raw).expect("decode meta").state,
-            SegmentState::Live
-        );
-        assert_eq!(
-            registry.segments(7).as_slice(),
-            &[{
-                let mut m = seg.clone();
-                m.state = SegmentState::Live;
-                m
-            }]
-        );
-        drop(store);
-        drop(dir);
-    }
-
-    /// The raise is a max, never a regression: a segment staged BELOW
-    /// the marker's commit_ts leaves `hi` at the marker's ts.
-    #[test]
-    fn decide_commit_hi_stays_at_marker_ts_when_segment_is_lower() {
-        let (dir, store) = open_store();
-        let seg = staged_segment(8, 21, 50);
-        let key = stage_marker_with_segment(&store, "t-low", &seg, 90);
-
-        let registry = Registry::default();
-        let hi = decide(
-            &store,
-            dir.path(),
-            &registry,
-            "t-low",
-            "127.0.0.1:1",
-            /* commit */ true,
-            &[],
-        )
-        .expect("decide");
-
-        assert_eq!(hi, 90);
-        assert_eq!(floor::recover(&store), 90);
-        assert_eq!(
-            meta::decode_meta(
-                &ops::get_physical(&store, &key)
-                    .expect("get meta")
-                    .expect("meta present")
-            )
-            .expect("decode meta")
-            .state,
-            SegmentState::Live
-        );
-        drop(store);
-        drop(dir);
-    }
-}
+#[path = "participant_tests.rs"]
+mod tests;

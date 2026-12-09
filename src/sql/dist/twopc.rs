@@ -94,6 +94,7 @@ async fn prepare_one(
     pp: &super::plan::ParticipantPlan,
 ) -> Result<(), SqlError> {
     if addr == shared.conf.bind {
+        let _write_guard = shared.sql_ts.write_mu().lock().await;
         let store = Arc::clone(&shared.store);
         let raft = Arc::clone(&shared.raft);
         let dir = crate::sql::columnar::writer::columnar_dir(&shared.conf);
@@ -176,7 +177,7 @@ async fn decide_all(
                 "sql2pc: outcome write failed for {}: {e}; aborting, no Decide sent",
                 plan.txn_id
             );
-            broadcast_decides(shared, plan, false, voted).await;
+            let _ = broadcast_decides(shared, plan, false, voted).await;
             return Err(SqlError::new(
                 ErrorCode::WriteConflict,
                 format!("sql2pc: outcome persist failed: {e}"),
@@ -189,8 +190,7 @@ async fn decide_all(
             plan.txn_id
         );
     }
-    broadcast_decides(shared, plan, commit, voted).await;
-    Ok(())
+    broadcast_decides(shared, plan, commit, voted).await
 }
 
 /// Decide fan-out only (no outcome persistence): the local slice
@@ -198,7 +198,13 @@ async fn decide_all(
 /// bounded background retry. Split from [`decide_all`] so the
 /// persist-failure fallback can broadcast an abort without re-entering
 /// the persist gate.
-async fn broadcast_decides(shared: &Shared, plan: &CommitPlan, commit: bool, voted: &[String]) {
+async fn broadcast_decides(
+    shared: &Shared,
+    plan: &CommitPlan,
+    commit: bool,
+    voted: &[String],
+) -> SqlResult<()> {
+    let mut local_err: Option<SqlError> = None;
     for addr in voted {
         let ops_for_addr = plan
             .participants
@@ -206,12 +212,13 @@ async fn broadcast_decides(shared: &Shared, plan: &CommitPlan, commit: bool, vot
             .map(|pp| pp.index_ops.clone())
             .unwrap_or_default();
         if addr == &shared.conf.bind {
+            let _write_guard = shared.sql_ts.write_mu().lock().await;
             let store = Arc::clone(&shared.store);
             let dir = crate::sql::columnar::writer::columnar_dir(&shared.conf);
             let registry = crate::sql::columnar::registry_of(shared);
             let txn_id = plan.txn_id.clone();
             let bind = shared.conf.bind.clone();
-            let _ = tokio::task::spawn_blocking(move || {
+            let res = tokio::task::spawn_blocking(move || {
                 participant::decide(
                     &store,
                     &dir,
@@ -223,6 +230,27 @@ async fn broadcast_decides(shared: &Shared, plan: &CommitPlan, commit: bool, vot
                 )
             })
             .await;
+            match res {
+                Ok(Ok(_)) => {}
+                Ok(Err(e)) => {
+                    eprintln!("sql2pc: local decide failed for {}: {e}", plan.txn_id);
+                    if commit {
+                        local_err = Some(SqlError::new(
+                            ErrorCode::Unknown,
+                            format!("sql2pc local decide failed: {e}"),
+                        ));
+                    }
+                }
+                Err(e) => {
+                    eprintln!("sql2pc: local decide join failed for {}: {e}", plan.txn_id);
+                    if commit {
+                        local_err = Some(SqlError::new(
+                            ErrorCode::Unknown,
+                            format!("sql2pc local decide join failed: {e}"),
+                        ));
+                    }
+                }
+            }
             // Self slice: the coordinator allocated the ts range, so its
             // read point already sits at/above the commit ts.
             continue;
@@ -244,6 +272,10 @@ async fn broadcast_decides(shared: &Shared, plan: &CommitPlan, commit: bool, vot
             Err(e) => retry_decide(sql_rpc, token, req, e),
         }
     }
+    if let Some(e) = local_err {
+        return Err(e);
+    }
+    Ok(())
 }
 
 /// Background retry of an unacked Decide (idempotent): once per second

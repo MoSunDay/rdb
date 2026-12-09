@@ -114,11 +114,16 @@ pub fn drop_ops(store: &Store, table_id: u32, col_pos: u32) -> Result<Vec<IndexO
         if !end.is_empty() && key >= end.as_slice() {
             return false;
         }
-        // after "<slot/>" comes the kind byte
-        if key.len() > start.len() && is_vector_kind(key[start.len()]) {
-            dead.push((key.to_vec(), None));
+        // Layout: "<slot/>" <kind:1> <table_id:4BE> <col_pos:4BE> [centroid:4BE]
+        if key.len() >= start.len() + 9 && is_vector_kind(key[start.len()]) {
+            let body = &key[start.len() + 1..];
+            let tid = u32::from_be_bytes([body[0], body[1], body[2], body[3]]);
+            let cpos = u32::from_be_bytes([body[4], body[5], body[6], body[7]]);
+            if tid == table_id && cpos == col_pos {
+                dead.push((key.to_vec(), None));
+            }
         }
-        dead.len() < 4096
+        true
     })?;
     Ok(dead)
 }

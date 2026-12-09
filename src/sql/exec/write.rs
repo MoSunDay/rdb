@@ -170,6 +170,11 @@ async fn plain_insert(
     n: u64,
 ) -> SqlResult<ExecOutcome> {
     if let Some(txn) = sess.txn.as_mut() {
+        let mut keys = Vec::with_capacity(full_rows.len());
+        for values in &full_rows {
+            keys.push((schema.id, pk_key_of(schema, values)?));
+        }
+        tx::latch::check_write_conflict(txn.id, &keys)?;
         for values in full_rows {
             tx::stage_upsert(txn, schema, values)?;
         }
@@ -624,13 +629,35 @@ pub(crate) async fn apply_writes(
     read_ts: u64,
     affected: u64,
 ) -> SqlResult<ExecOutcome> {
-    if let Some(txn) = sess.txn.as_mut() {
+    {
+        let owner = sess.txn.as_ref().map(|t| t.id).unwrap_or(0);
+        let mut latch_keys: Vec<tx::latch::LatchKey> = Vec::with_capacity(writes.len() * 2);
         for w in &writes {
             for (pk, _) in &w.deletes {
-                tx::stage_delete(txn, schema, pk.clone())?;
+                latch_keys.push((schema.id, pk.clone()));
+            }
+            if let Some(vals) = &w.put {
+                latch_keys.push((schema.id, pk_key_of(schema, vals)?));
+            }
+        }
+        tx::latch::check_write_conflict(owner, &latch_keys)?;
+    }
+    if let Some(txn) = sess.txn.as_mut() {
+        for w in &writes {
+            let put_pk = match &w.put {
+                Some(vals) => Some(pk_key_of(schema, vals)?),
+                None => None,
+            };
+            let mut put_old: Option<Vec<Value>> = None;
+            for (pk, old_vals) in &w.deletes {
+                if put_pk.as_ref() == Some(pk) {
+                    put_old = Some(old_vals.clone());
+                } else {
+                    tx::stage_delete_with_old(txn, schema, pk.clone(), Some(old_vals.clone()))?;
+                }
             }
             if let Some(values) = &w.put {
-                tx::stage_upsert(txn, schema, values.clone())?;
+                tx::stage_upsert_with_old(txn, schema, values.clone(), put_old)?;
             }
         }
         return Ok(ExecOutcome::Affected(affected));
@@ -688,6 +715,12 @@ pub(crate) async fn apply_writes(
     // appended entries.
     let _vec_guards = crate::sql::index::vector::lock_schema_indexes(&shared.latch, schema).await;
     let idx = index_ops(shared, schema, &trans)?;
+    // No-op ODKU (e.g. `ON DUPLICATE KEY UPDATE v = v` leaving row unchanged)
+    // produces 0 versions and 0 index ops: return immediately instead of
+    // calling `alloc_n_above(0, read_ts)` and underflowing `ts.end - 1`.
+    if versions == 0 && idx.is_empty() {
+        return Ok(ExecOutcome::Affected(affected));
+    }
     // M3 2PC hook: the write list widens pk moves into tombstone + row,
     // exactly the versions the local batch below stamps.
     let mut dist_writes: dist::plan::SimpleWrites = Vec::with_capacity(sides.len());
@@ -706,7 +739,7 @@ pub(crate) async fn apply_writes(
         shared,
         schema.id,
         read_ts,
-        versions,
+        versions.max(1),
         dist_writes.iter().map(|(pk, _)| pk.as_slice()),
         &idx,
     )
@@ -716,28 +749,34 @@ pub(crate) async fn apply_writes(
             .await
             .map(|_| ExecOutcome::Affected(affected));
     }
-    let ts = shared.sql_ts.alloc_n_above(versions, read_ts);
+    // H2-1: serialize local unique-index validation + batch write under
+    // `write_mu` so concurrent autocommit writers cannot race `check_unique`.
+    let _write_guard = shared.sql_ts.write_mu().lock().await;
+    let idx = index_ops(shared, schema, &trans)?;
     let mut batch = WriteBatch::default();
-    let mut next = ts.start;
-    for s in &sides {
-        for (pk, _, tombstone) in &s.dels {
-            if *tombstone {
-                let slot = row::row_slot(schema, pk);
-                batch.put(
-                    row::version_key(schema, slot, pk, next),
-                    row::encode_tombstone(),
-                );
+    if versions > 0 {
+        let ts = shared.sql_ts.alloc_n_above(versions, read_ts);
+        let mut next = ts.start;
+        for s in &sides {
+            for (pk, _, tombstone) in &s.dels {
+                if *tombstone {
+                    let slot = row::row_slot(schema, pk);
+                    batch.put(
+                        row::version_key(schema, slot, pk, next),
+                        row::encode_tombstone(),
+                    );
+                    next += 1;
+                }
+            }
+            if let Some((_, vals)) = &s.put {
+                put_version(&mut batch, schema, vals, next)?;
                 next += 1;
             }
         }
-        if let Some((_, vals)) = &s.put {
-            put_version(&mut batch, schema, vals, next)?;
-            next += 1;
-        }
+        // Same-batch ts floor (restart clock fencing, see tx::floor).
+        tx::floor::stamp(&mut batch, ts.end - 1);
     }
     maintain::apply_ops(&mut batch, idx);
-    // Same-batch ts floor (restart clock fencing, see tx::floor).
-    tx::floor::stamp(&mut batch, ts.end - 1);
     ops::batch_write_async(Arc::clone(&shared.store), batch)
         .await
         .map_err(SqlError::from)?;

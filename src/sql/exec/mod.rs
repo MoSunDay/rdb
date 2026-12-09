@@ -175,7 +175,10 @@ pub async fn execute(
             info: sess.info.clone(),
         },
     );
-    let out = dispatch(shared, sess, stmt).await;
+    let (out, updated_last_id) =
+        sequence::with_session_last_insert_id(sess.last_insert_id, dispatch(shared, sess, stmt))
+            .await;
+    sess.last_insert_id = updated_last_id;
     crate::monitor::observe_sql_latency(
         &shared.monitor,
         kind,

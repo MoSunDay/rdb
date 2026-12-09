@@ -85,7 +85,7 @@ pub async fn run_at(
     // from index candidates instead of scanning the table (approximate
     // recall, 02 doc §4.3); everything the probe declines falls
     // through to the exact paths below unchanged.
-    let src = match vector_ann::ann_source(shared, &rewritten, read_ts) {
+    let src = match vector_ann::ann_source(shared, &rewritten, read_ts, txn.is_some()) {
         Some(src) => src,
         None => {
             gather::materialize(

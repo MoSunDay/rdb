@@ -108,7 +108,12 @@ pub async fn drop_table_segments(shared: &Shared, table_id: u32) -> SqlResult<()
             .await
             .map_err(SqlError::from)?;
     }
-    registry_of(shared).drop_table(table_id);
+    {
+        let _sync = crate::sql::columnar::gc::registry_sync_mu()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        registry_of(shared).drop_table(table_id);
+    }
     for file in &files {
         writer::delete_file(&shared.conf, file);
     }

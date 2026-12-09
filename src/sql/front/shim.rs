@@ -227,6 +227,15 @@ where
         query: &'a str,
         info: StatementMetaWriter<'a, W>,
     ) -> Result<(), Self::Error> {
+        const MAX_PREPARED_STMTS: usize = 1024;
+        if self.prepared.len() >= MAX_PREPARED_STMTS {
+            info.error(
+                ErrorKind::ER_MAX_PREPARED_STMT_COUNT_REACHED,
+                b"Can't create more than max_prepared_stmt_count statements",
+            )
+            .await?;
+            return Ok(());
+        }
         let stmt = match parse_statement(query.trim()) {
             Ok(s) => s,
             Err(e) => {

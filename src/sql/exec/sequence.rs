@@ -66,9 +66,9 @@ pub fn assign(rows: &mut [Vec<Value>], ai: usize, floor: i64) -> Walk {
                 if first_auto.is_none() {
                     first_auto = Some(next);
                 }
-                next += 1;
+                next = next.saturating_add(1);
             }
-            Value::Int(n) if n >= next => next = n + 1,
+            Value::Int(n) if n >= next => next = n.saturating_add(1),
             _ => {
                 // Explicit value below the floor, or a non-integer that
                 // coercion will have rejected earlier: no bump.
@@ -83,7 +83,7 @@ pub fn assign(rows: &mut [Vec<Value>], ai: usize, floor: i64) -> Walk {
 /// statements persist exactly `value + 1` like MySQL.
 pub fn persist_target(floor: i64, walk: &Walk) -> i64 {
     match walk.first_auto {
-        Some(_) => walk.next.max(floor.max(1) + RESERVE_BATCH),
+        Some(_) => walk.next.max(floor.max(1).saturating_add(RESERVE_BATCH)),
         None => walk.next,
     }
 }
@@ -141,24 +141,53 @@ pub async fn allocate(
     Ok((rows, first_auto))
 }
 
-/// Process-wide mirror of the session's `last_insert_id`, read by
-/// [`last_insert_id_value`] until expression evaluation can see the
-/// session (see the module doc; COMPAT.md carries the deviation).
-static LAST_INSERT_ID: AtomicI64 = AtomicI64::new(0);
+tokio::task_local! {
+    /// Per-statement task-local mirror of `SqlSession::last_insert_id`,
+    /// scoped around `exec::execute` so concurrent connections never share
+    /// or overwrite each other's `LAST_INSERT_ID()`.
+    static TASK_LAST_INSERT_ID: Arc<AtomicI64>;
+}
 
-/// Record `id` as the connection's `LAST_INSERT_ID()` (called by the
+thread_local! {
+    /// Fallback slot for synchronous unit tests calling
+    /// `last_insert_id_value` outside an async `exec::execute` scope.
+    static FALLBACK_LAST_INSERT_ID: std::cell::Cell<i64> = const { std::cell::Cell::new(0) };
+}
+
+/// Run `fut` with a session-isolated `LAST_INSERT_ID()` cell initialized
+/// to `initial`, returning `(output, updated_last_insert_id)`.
+pub async fn with_session_last_insert_id<F, T>(initial: i64, fut: F) -> (T, i64)
+where
+    F: std::future::Future<Output = T>,
+{
+    let cell = Arc::new(AtomicI64::new(initial));
+    let out = TASK_LAST_INSERT_ID.scope(Arc::clone(&cell), fut).await;
+    (out, cell.load(Ordering::Relaxed))
+}
+
+/// Record `id` as the current session's `LAST_INSERT_ID()` (called by the
 /// write path right after it sets `SqlSession::last_insert_id`).
 pub fn note_last_insert_id(id: i64) {
-    LAST_INSERT_ID.store(id, Ordering::Relaxed);
+    if TASK_LAST_INSERT_ID
+        .try_with(|c| c.store(id, Ordering::Relaxed))
+        .is_err()
+    {
+        FALLBACK_LAST_INSERT_ID.with(|c| c.set(id));
+    }
 }
 
 /// `LAST_INSERT_ID()`: the value of the last auto-allocated id (0 when
 /// none); `LAST_INSERT_ID(n)` SETS it to `n` and returns `n` (MySQL).
 pub fn last_insert_id_value(args: &[Value]) -> SqlResult<Value> {
     match args {
-        [] => Ok(Value::Int(LAST_INSERT_ID.load(Ordering::Relaxed))),
+        [] => {
+            let v = TASK_LAST_INSERT_ID
+                .try_with(|c| c.load(Ordering::Relaxed))
+                .unwrap_or_else(|_| FALLBACK_LAST_INSERT_ID.with(|c| c.get()));
+            Ok(Value::Int(v))
+        }
         [Value::Int(n)] => {
-            LAST_INSERT_ID.store(*n, Ordering::Relaxed);
+            note_last_insert_id(*n);
             Ok(Value::Int(*n))
         }
         _ => Err(SqlError::new(
@@ -463,6 +492,35 @@ mod tests {
                 28,
                 "duplicate ids mean the PK upsert silently overwrote a row: {got:?}"
             );
+        }
+
+        #[tokio::test]
+        async fn with_session_last_insert_id_isolates_concurrent_tasks() {
+            let t1 = tokio::spawn(async {
+                let (v, updated) = with_session_last_insert_id(10, async {
+                    tokio::task::yield_now().await;
+                    let a = last_insert_id_value(&[]).unwrap();
+                    let _ = last_insert_id_value(&[Value::Int(111)]).unwrap();
+                    tokio::task::yield_now().await;
+                    let b = last_insert_id_value(&[]).unwrap();
+                    (a, b)
+                })
+                .await;
+                (v, updated)
+            });
+            let t2 = tokio::spawn(async {
+                let (v, updated) = with_session_last_insert_id(20, async {
+                    let a = last_insert_id_value(&[]).unwrap();
+                    let _ = last_insert_id_value(&[Value::Int(222)]).unwrap();
+                    tokio::task::yield_now().await;
+                    let b = last_insert_id_value(&[]).unwrap();
+                    (a, b)
+                })
+                .await;
+                (v, updated)
+            });
+            assert_eq!(t1.await.unwrap(), ((Value::Int(10), Value::Int(111)), 111));
+            assert_eq!(t2.await.unwrap(), ((Value::Int(20), Value::Int(222)), 222));
         }
     }
 }

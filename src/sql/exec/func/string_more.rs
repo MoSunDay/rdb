@@ -189,6 +189,19 @@ fn replace(name: &str, args: &[Value]) -> SqlResult<Value> {
     if from.is_empty() {
         return Ok(Value::Str(s));
     }
+    let count = s.matches(&from).count();
+    let final_len = if to.len() >= from.len() {
+        let growth = to.len() - from.len();
+        count
+            .checked_mul(growth)
+            .and_then(|g| s.len().checked_add(g))
+    } else {
+        let shrink = from.len() - to.len();
+        Some(s.len().saturating_sub(count.saturating_mul(shrink)))
+    };
+    if final_len.is_none_or(|n| n > MAX_FUNC_RESULT_BYTES) {
+        return Ok(Value::Null);
+    }
     Ok(Value::Str(s.replace(&from, &to)))
 }
 

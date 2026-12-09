@@ -112,6 +112,21 @@ pub(crate) async fn create_index(
                 format!("unknown column '{column}' in '{table}'"),
             ));
         }
+        // Secondary (0x21) and UNIQUE (0x22) keys are keyed by
+        // (table_id, col_pos) without index_id: allowing two indexes of the
+        // same kind on one column would make DROP INDEX wipe both.
+        if let Some(existing) = schema.indexes.iter().find(|d| {
+            d.vector.is_none() && d.unique == unique && d.column.eq_ignore_ascii_case(&column)
+        }) {
+            return Err(SqlError::new(
+                ErrorCode::NotSupported,
+                format!(
+                    "column '{column}' already has a {} index '{}'",
+                    if unique { "UNIQUE" } else { "secondary" },
+                    existing.name
+                ),
+            ));
+        }
         // Vectors are an equality-only domain with no index key
         // encoding (the same 1235 family as the vector pk guard in
         // `ddl::build_schema`).
@@ -160,7 +175,30 @@ pub(crate) async fn create_index(
     // missing entries only cost the planner an index that finds fewer
     // pks than exist, which the fallback heuristic bounds).
     let schema = lookup_table(shared, &target)?;
-    backfill_index(shared, &schema, &index).await?;
+    if let Err(err) = backfill_index(shared, &schema, &index).await {
+        // Roll back the newly added catalog entry so a failed backfill
+        // (e.g. duplicate values found across cluster shards or transient
+        // 2PC failure) never leaves a declared index with missing entries.
+        let t_rb = target.clone();
+        let idx_rb = index.name.clone();
+        let _ = catalog_txn(shared, move |raft| {
+            let Some(mut s) = catalog::lookup_state(raft, &t_rb)? else {
+                return Ok(DdlPlan::noop());
+            };
+            let before = s.indexes.len();
+            s.indexes.retain(|i| !i.name.eq_ignore_ascii_case(&idx_rb));
+            if s.indexes.len() == before {
+                return Ok(DdlPlan::noop());
+            }
+            Ok(DdlPlan {
+                mutations: vec![CatalogMutation::Put(s)],
+                schema: None,
+                changed: true,
+            })
+        })
+        .await;
+        return Err(err);
+    }
     Ok(ExecOutcome::Ok)
 }
 
@@ -334,10 +372,16 @@ pub(crate) async fn drop_index(
         ops::batch_write_async(Arc::clone(&shared.store), batch)
             .await
             .map_err(SqlError::from)?;
-    }
-    index::drop_entries(Arc::clone(&shared.store), snapshot.id, col_pos as u32)
+    } else {
+        index::drop_entries_of_kind(
+            Arc::clone(&shared.store),
+            snapshot.id,
+            col_pos as u32,
+            snapshot.indexes[pos].unique,
+        )
         .await
         .map_err(SqlError::from)?;
+    }
     Ok(ExecOutcome::Ok)
 }
 

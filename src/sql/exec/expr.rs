@@ -37,6 +37,7 @@ impl ColumnScope for SingleTableScope<'_> {
 
 /// Evaluate `e` against `row` (schema-ordered values).
 pub fn eval<S: ColumnScope>(e: &Expr, scope: &S, row: &[Value]) -> SqlResult<Value> {
+    let _depth_guard = super::expr_decimal::enter_eval_depth()?;
     match e {
         Expr::Lit(v) => Ok(v.clone()),
         Expr::Placeholder => Err(SqlError::new(
@@ -160,6 +161,9 @@ pub fn eval<S: ColumnScope>(e: &Expr, scope: &S, row: &[Value]) -> SqlResult<Val
         } => {
             let v = eval(expr, scope, row)?;
             let p = eval(pattern, scope, row)?;
+            if matches!(v, Value::Null) || matches!(p, Value::Null) {
+                return Ok(Value::Null);
+            }
             let (Value::Str(s), Value::Str(pat)) = (&v, &p) else {
                 return Err(SqlError::new(
                     ErrorCode::NotSupported,
@@ -536,21 +540,25 @@ pub fn cmp_values(l: &Value, r: &Value) -> SqlResult<std::cmp::Ordering> {
         // Same-domain temporals compare as their underlying integers.
         (Date(a), Date(b)) => a.cmp(b),
         (DateTime(a), DateTime(b)) => a.cmp(b),
-        // Cross-scale: lift days to microseconds once, compare either way.
-        (Date(_), DateTime(_)) | (DateTime(_), Date(_)) => {
-            let (days, us) = match (l, r) {
-                (Date(d), DateTime(t)) | (DateTime(t), Date(d)) => (*d, *t),
-                _ => unreachable!("guard pins the pair shape"),
-            };
-            days.checked_mul(MICROS_PER_DAY)
-                .map(|dm| dm.cmp(&us))
-                .ok_or_else(|| {
-                    SqlError::new(
-                        ErrorCode::NotSupported,
-                        format!("cannot compare {l:?} with {r:?}"),
-                    )
-                })?
-        }
+        // Cross-scale: lift days to microseconds once, preserving operand order.
+        (Date(d), DateTime(t)) => d
+            .checked_mul(MICROS_PER_DAY)
+            .map(|dm| dm.cmp(t))
+            .ok_or_else(|| {
+                SqlError::new(
+                    ErrorCode::NotSupported,
+                    format!("cannot compare {l:?} with {r:?}"),
+                )
+            })?,
+        (DateTime(t), Date(d)) => d
+            .checked_mul(MICROS_PER_DAY)
+            .map(|dm| t.cmp(&dm))
+            .ok_or_else(|| {
+                SqlError::new(
+                    ErrorCode::NotSupported,
+                    format!("cannot compare {l:?} with {r:?}"),
+                )
+            })?,
         // A string compares against a temporal in the temporal's domain:
         // parse it canonically; anything else is an incorrect value.
         (Str(s), Date(d)) => match temporal::parse_date(s) {

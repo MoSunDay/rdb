@@ -62,17 +62,21 @@ fn round(name: &str, args: &[Value]) -> SqlResult<Value> {
         [x, d] => (x, int_arg(d)?),
         _ => return Err(wrong_param_count(name)),
     };
-    let d = i32::try_from(d).unwrap_or(i32::MAX);
+    let d = i32::try_from(d).unwrap_or(if d < 0 { i32::MIN } else { i32::MAX });
     match x {
         Value::Null => Ok(Value::Null),
         Value::Int(i) => {
             if d >= 0 {
                 return Ok(Value::Int(*i));
             }
-            let f = i128::checked_pow(10, u32::try_from(-(d as i64)).unwrap_or(38)).unwrap_or(0);
+            let f = u32::try_from(-(d as i64))
+                .ok()
+                .and_then(|e| 10i128.checked_pow(e))
+                .unwrap_or(0);
             let q = round_half_away(i128::from(*i), f);
+            let scaled = q.checked_mul(f).ok_or_else(|| out_of_range(x))?;
             Ok(Value::Int(
-                i64::try_from(q * f).map_err(|_| out_of_range(x))?,
+                i64::try_from(scaled).map_err(|_| out_of_range(x))?,
             ))
         }
         Value::Decimal(m, s) => {
@@ -82,10 +86,15 @@ fn round(name: &str, args: &[Value]) -> SqlResult<Value> {
             }
             // Scale the integer part down: drop s+|d| digits (rounded),
             // re-append |d| zeros, land at scale 0.
-            let drop = i32::from(*s) - d;
-            let f = i128::checked_pow(10, u32::try_from(drop as i64).unwrap_or(38)).unwrap_or(0);
-            let zeros =
-                i128::checked_pow(10, u32::try_from(-(d as i64)).unwrap_or(38)).unwrap_or(0);
+            let drop = i64::from(*s) - i64::from(d);
+            let f = u32::try_from(drop)
+                .ok()
+                .and_then(|e| 10i128.checked_pow(e))
+                .unwrap_or(0);
+            let zeros = u32::try_from(-(d as i64))
+                .ok()
+                .and_then(|e| 10i128.checked_pow(e))
+                .unwrap_or(0);
             let q = round_half_away(*m, f);
             Ok(Value::Decimal(
                 q.checked_mul(zeros).ok_or_else(|| out_of_range(x))?,
@@ -114,11 +123,12 @@ fn round_half_away(m: i128, f: i128) -> i128 {
     }
     let q = m / f;
     let r = m % f;
-    if r != 0 && r.unsigned_abs() * 2 >= f.unsigned_abs() {
+    // `2 * |r| >= |f|` rewritten as `|r| >= |f| - |r|` so `u128` never overflows.
+    if r != 0 && r.unsigned_abs() >= f.unsigned_abs() - r.unsigned_abs() {
         if m < 0 {
-            q - 1
+            q.saturating_sub(1)
         } else {
-            q + 1
+            q.saturating_add(1)
         }
     } else {
         q
@@ -173,13 +183,16 @@ fn truncate(name: &str, args: &[Value]) -> SqlResult<Value> {
         return Ok(Value::Null);
     }
     let d = int_arg(dv)?;
-    let d = i32::try_from(d).unwrap_or(i32::MAX);
+    let d = i32::try_from(d).unwrap_or(if d < 0 { i32::MIN } else { i32::MAX });
     match x {
         Value::Int(i) => {
             if d >= 0 {
                 return Ok(Value::Int(*i));
             }
-            let f = i128::checked_pow(10, u32::try_from(-(d as i64)).unwrap_or(38)).unwrap_or(0);
+            let f = u32::try_from(-(d as i64))
+                .ok()
+                .and_then(|e| 10i128.checked_pow(e))
+                .unwrap_or(0);
             let q = if f == 0 { 0 } else { i128::from(*i) / f };
             Ok(Value::Int(
                 i64::try_from(q * f).map_err(|_| out_of_range(x))?,
@@ -192,10 +205,15 @@ fn truncate(name: &str, args: &[Value]) -> SqlResult<Value> {
                 let f = pow10(drop);
                 return Ok(Value::Decimal(m / f, to));
             }
-            let drop = i32::from(*s) - d;
-            let f = i128::checked_pow(10, u32::try_from(drop as i64).unwrap_or(38)).unwrap_or(0);
-            let zeros =
-                i128::checked_pow(10, u32::try_from(-(d as i64)).unwrap_or(38)).unwrap_or(0);
+            let drop = i64::from(*s) - i64::from(d);
+            let f = u32::try_from(drop)
+                .ok()
+                .and_then(|e| 10i128.checked_pow(e))
+                .unwrap_or(0);
+            let zeros = u32::try_from(-(d as i64))
+                .ok()
+                .and_then(|e| 10i128.checked_pow(e))
+                .unwrap_or(0);
             let q = if f == 0 { 0 } else { m / f };
             Ok(Value::Decimal(
                 q.checked_mul(zeros).ok_or_else(|| out_of_range(x))?,
@@ -258,3 +276,42 @@ pub fn eval_bitop(op: &BinOp, l: &Value, r: &Value) -> SqlResult<Value> {
 #[cfg(test)]
 #[path = "numeric_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod wp5_numeric_tests {
+    use super::*;
+    #[test]
+    fn wp5_checked_arithmetic_and_string_caps_never_panic() {
+        let err = Value::parse_decimal("9999999999999999999999999999999999999999").unwrap_err();
+        assert!(err.contains("out of range"), "{err}");
+
+        let big_neg =
+            crate::sql::exec::func::eval_func("round", &[Value::Int(123), Value::Int(i64::MIN)])
+                .unwrap();
+        assert_eq!(big_neg, Value::Int(0));
+
+        let yr_ovf = crate::sql::exec::func::eval_func(
+            "date_add",
+            &[
+                Value::Str("2024-01-01".into()),
+                Value::Int(i64::MAX),
+                Value::Str("YEAR".into()),
+            ],
+        );
+        assert!(
+            yr_ovf.is_err(),
+            "YEAR overflow must return error, not panic"
+        );
+
+        let big_rep = crate::sql::exec::func::eval_func(
+            "replace",
+            &[
+                Value::Str("a".repeat(10_000)),
+                Value::Str("a".into()),
+                Value::Str("b".repeat(10_000)),
+            ],
+        )
+        .unwrap();
+        assert_eq!(big_rep, Value::Null);
+    }
+}

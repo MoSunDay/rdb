@@ -159,7 +159,25 @@ pub fn choose_segment_id(
 /// just below an already-used id would pick that id again and its
 /// meta/file/registry upsert would silently replace the old segment
 /// (the store stays the source of truth, also across restarts).
+fn segment_id_hwm() -> &'static std::sync::Mutex<std::collections::HashMap<(String, u32), u64>> {
+    static HWM: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<(String, u32), u64>>,
+    > = std::sync::OnceLock::new();
+    HWM.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
 pub fn local_segment_id(shared: &Shared, table_id: u32, base: u64) -> Result<u64, String> {
+    // Synchronize in-flight segment id allocation per (columnar_dir, table_id)
+    // so two concurrent flushes can never pick the same id before either writes
+    // its RocksDB meta key.
+    let dir_key = columnar_dir(&shared.conf).to_string_lossy().into_owned();
+    let mut hwm = segment_id_hwm()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let start = match hwm.get(&(dir_key.clone(), table_id)) {
+        Some(&last) => base.max(last.saturating_add(1)),
+        None => base,
+    };
     // Treat store errors as taken: never overwrite on a failed read.
     let free = |id: u64| {
         matches!(
@@ -167,15 +185,17 @@ pub fn local_segment_id(shared: &Shared, table_id: u32, base: u64) -> Result<u64
             Ok(None)
         )
     };
-    let Some(r) = crate::sql::dist::routing(shared) else {
-        return choose_segment_id(table_id, base, &|_| true, &free);
+    let chosen = match crate::sql::dist::routing(shared) {
+        None => choose_segment_id(table_id, start, &|_| true, &free)?,
+        Some(r) => choose_segment_id(
+            table_id,
+            start,
+            &|slot| crate::sql::dist::owner(&r, slot) == r.host,
+            &free,
+        )?,
     };
-    choose_segment_id(
-        table_id,
-        base,
-        &|slot| crate::sql::dist::owner(&r, slot) == r.host,
-        &free,
-    )
+    hwm.insert((dir_key, table_id), chosen);
+    Ok(chosen)
 }
 
 /// Autocommit fast path: one segment + one meta key, published in ONE

@@ -561,3 +561,13 @@ async fn reserve_lenient_keeps_the_local_degraded_fallback() {
         "the fallback jumps the gap above the (absent) cursor"
     );
 }
+
+#[test]
+fn alloc_above_never_carves_at_or_below_floor() {
+    let (raft, topo) = stub_leader();
+    let ts = ClusterTs::new(deps_of(&raft, &topo));
+    install_block(&mut ts.state.lock().unwrap(), 10, 100);
+    // Tail starts at 10; requesting above floor=50 must NOT carve 10..12!
+    let r = ts.alloc_above(2, 50);
+    assert!(r.start > 50, "got {r:?}, expected > 50");
+}

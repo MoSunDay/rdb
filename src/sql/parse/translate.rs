@@ -45,9 +45,10 @@ pub fn placeholder_count(stmt: &Statement) -> usize {
         match x {
             Expr::Placeholder => 1,
             Expr::Lit(_) | Expr::Col { .. } | Expr::InsertValues(_) => 0,
-            Expr::Subquery(cq)
-            | Expr::InSubquery { query: cq, .. }
-            | Expr::Exists { query: cq, .. } => count_compound(cq),
+            Expr::Subquery(cq) | Expr::Exists { query: cq, .. } => count_compound(cq),
+            Expr::InSubquery {
+                expr, query: cq, ..
+            } => count_expr(expr) + count_compound(cq),
             // Bind-time node: placeholders in keys/lhs bound above.
             Expr::Correlated { .. } => 0,
             Expr::BinaryOp { left, right, .. } => count_expr(left) + count_expr(right),
@@ -87,6 +88,7 @@ pub fn placeholder_count(stmt: &Statement) -> usize {
             })
             .map(count_expr)
             .sum::<usize>()
+            + count_from(&q.from)
             + q.filter.as_ref().map(count_expr).unwrap_or(0)
             + q.group_by.iter().map(count_expr).sum::<usize>()
             + q.having.as_ref().map(count_expr).unwrap_or(0)
@@ -119,7 +121,7 @@ pub fn placeholder_count(stmt: &Statement) -> usize {
     }
     fn count_body(b: &QueryBody) -> usize {
         match b {
-            QueryBody::Select(q) => count_query(q) + count_from(&q.from),
+            QueryBody::Select(q) => count_query(q),
             QueryBody::Nested(inner) => count_compound(inner),
             QueryBody::SetOp { left, right, .. } => count_body(left) + count_body(right),
         }
@@ -128,11 +130,13 @@ pub fn placeholder_count(stmt: &Statement) -> usize {
         match t {
             TableRef::Table { .. } | TableRef::NoTable => 0,
             TableRef::Derived { query, .. } => count_compound(query),
-            TableRef::Join { left, right, .. } => count_from(left) + count_from(right),
+            TableRef::Join {
+                left, right, on, ..
+            } => count_from(left) + count_from(right) + on.as_ref().map(count_expr).unwrap_or(0),
         }
     }
     match stmt {
-        Statement::Select(q) => count_query(q) + count_from(&q.from),
+        Statement::Select(q) => count_query(q),
         Statement::SelectCompound(cq) => count_compound(cq),
         Statement::Insert {
             source, conflict, ..
@@ -278,6 +282,8 @@ pub fn bind_placeholders(stmt: &mut Statement, values: &[Value]) -> SqlResult<()
                 bind(expr, next, values);
             }
         }
+        // FROM (derived subqueries and JOIN ON) precedes WHERE in SQL text.
+        bind_from(&mut q.from, next, values);
         if let Some(f) = q.filter.as_mut() {
             bind(f, next, values);
         }
@@ -316,10 +322,7 @@ pub fn bind_placeholders(stmt: &mut Statement, values: &[Value]) -> SqlResult<()
     }
     fn bind_body(b: &mut QueryBody, next: &mut usize, values: &[Value]) {
         match b {
-            QueryBody::Select(q) => {
-                bind_query(q, next, values);
-                bind_from(&mut q.from, next, values);
-            }
+            QueryBody::Select(q) => bind_query(q, next, values),
             QueryBody::Nested(inner) => bind_compound(inner, next, values),
             QueryBody::SetOp { left, right, .. } => {
                 bind_body(left, next, values);
@@ -331,17 +334,19 @@ pub fn bind_placeholders(stmt: &mut Statement, values: &[Value]) -> SqlResult<()
         match t {
             TableRef::Table { .. } | TableRef::NoTable => {}
             TableRef::Derived { query, .. } => bind_compound(query, next, values),
-            TableRef::Join { left, right, .. } => {
+            TableRef::Join {
+                left, right, on, ..
+            } => {
                 bind_from(left, next, values);
                 bind_from(right, next, values);
+                if let Some(cond) = on.as_mut() {
+                    bind(cond, next, values);
+                }
             }
         }
     }
     match stmt {
-        Statement::Select(q) => {
-            bind_query(q, &mut next, values);
-            bind_from(&mut q.from, &mut next, values);
-        }
+        Statement::Select(q) => bind_query(q, &mut next, values),
         Statement::SelectCompound(cq) => bind_compound(cq, &mut next, values),
         Statement::Insert {
             source, conflict, ..
@@ -739,4 +744,37 @@ pub(crate) fn translate_order(keys: &[sqlparser::ast::OrderByExpr]) -> SqlResult
             })
         })
         .collect()
+}
+
+#[cfg(test)]
+mod wp5_placeholder_tests {
+    use super::*;
+
+    #[test]
+    fn placeholder_count_and_bind_cover_in_subquery_and_join_on_before_where() {
+        let mut s1 = parse_statement("SELECT 1 WHERE ? IN (SELECT id FROM t WHERE v = ?)").unwrap();
+        assert_eq!(placeholder_count(&s1), 2);
+        bind_placeholders(&mut s1, &[Value::Int(10), Value::Int(20)]).unwrap();
+
+        let mut s2 =
+            parse_statement("SELECT a.id FROM a JOIN b ON a.id = b.id AND b.v = ? WHERE a.v = ?")
+                .unwrap();
+        assert_eq!(placeholder_count(&s2), 2);
+        bind_placeholders(&mut s2, &[Value::Int(1), Value::Int(2)]).unwrap();
+        let Statement::Select(q) = s2 else {
+            panic!("expected select")
+        };
+        let TableRef::Join { on: Some(on), .. } = q.from else {
+            panic!("expected join on");
+        };
+        assert!(
+            format!("{on:?}").contains("Int(1)"),
+            "ON must bind first: {on:?}"
+        );
+        assert!(
+            format!("{:?}", q.filter).contains("Int(2)"),
+            "WHERE must bind second: {:?}",
+            q.filter
+        );
+    }
 }

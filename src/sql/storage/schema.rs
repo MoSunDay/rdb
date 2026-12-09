@@ -179,7 +179,10 @@ impl Value {
         let mantissa: u128 = int_part
             .bytes()
             .chain(frac_part.bytes())
-            .fold(0u128, |acc, b| acc * 10 + u128::from(b - b'0'));
+            .try_fold(0u128, |acc, b| {
+                acc.checked_mul(10)?.checked_add(u128::from(b - b'0'))
+            })
+            .ok_or_else(|| format!("DECIMAL value out of range: '{s}'"))?;
         let signed = if neg {
             // `1u128 << 127` has no positive i128 representation; the
             // unsigned fold still reaches it, so map it to i128::MIN.

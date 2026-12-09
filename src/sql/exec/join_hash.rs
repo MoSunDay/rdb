@@ -141,45 +141,88 @@ fn as_col(e: &Expr) -> Option<(Option<&str>, &str)> {
     }
 }
 
-/// Resolve only when the name is unambiguous within one scope.
+/// Resolve only when the name is unambiguous within one scope, returning
+/// the column's absolute index within that scope's combined row (`side.offset + pos`).
 fn resolve_one(scope: &FromScope, (table, name): (Option<&str>, &str)) -> Option<usize> {
-    let mut hits = scope.sides.iter().filter(|s| match table {
-        Some(t) => s.qualifier.eq_ignore_ascii_case(t) || s.table.eq_ignore_ascii_case(t),
-        None => true,
-    });
-    let side = hits.next()?;
-    if hits.next().is_some() {
-        return None;
+    let mut matched: Option<usize> = None;
+    for side in &scope.sides {
+        if let Some(t) = table {
+            if !(side.qualifier.eq_ignore_ascii_case(t) || side.table.eq_ignore_ascii_case(t)) {
+                continue;
+            }
+        }
+        if let Some(pos) = side
+            .columns
+            .iter()
+            .position(|c| c.eq_ignore_ascii_case(name))
+        {
+            if matched.is_some() {
+                return None;
+            }
+            matched = Some(side.offset + pos);
+        }
     }
-    side.columns
-        .iter()
-        .position(|c| c.eq_ignore_ascii_case(name))
+    matched
 }
 
-/// Canonical bytes per value variant; `None` (NULL or a variant the
+/// Canonical bytes per value variant; `false` (NULL or a variant the
 /// pair's types should not produce) never matches, matching SQL NULL
-/// join-key semantics.
+/// join-key semantics. Variable-length values are length-prefixed so
+/// multi-column keys cannot collide across boundaries.
 fn key_bytes(v: &Value, out: &mut Vec<u8>) -> bool {
     match v {
         Value::Int(i) => {
+            out.push(0x01);
             out.extend_from_slice(&i.to_be_bytes());
             true
         }
         Value::Double(d) => {
-            out.extend_from_slice(&d.to_bits().to_be_bytes());
+            out.push(0x02);
+            let bits = if *d == 0.0 {
+                0.0f64.to_bits()
+            } else {
+                d.to_bits()
+            };
+            out.extend_from_slice(&bits.to_be_bytes());
+            true
+        }
+        Value::Bool(b) => {
+            out.push(0x03);
+            out.push(u8::from(*b));
+            true
+        }
+        Value::Date(d) => {
+            out.push(0x04);
+            out.extend_from_slice(&d.to_be_bytes());
+            true
+        }
+        Value::DateTime(us) => {
+            out.push(0x05);
+            out.extend_from_slice(&us.to_be_bytes());
             true
         }
         Value::Str(s) => {
+            out.push(0x06);
+            out.extend_from_slice(&(s.len() as u64).to_be_bytes());
             out.extend_from_slice(s.as_bytes());
             true
         }
         Value::Bytes(b) => {
+            out.push(0x07);
+            out.extend_from_slice(&(b.len() as u64).to_be_bytes());
             out.extend_from_slice(b);
             true
         }
         Value::Vector(xs) => {
-            for x in xs {
-                out.extend_from_slice(&x.to_bits().to_be_bytes());
+            out.push(0x08);
+            out.extend_from_slice(&(xs.len() as u64).to_be_bytes());
+            for &x in xs {
+                let bits = if x == 0.0 {
+                    0.0f32.to_bits()
+                } else {
+                    x.to_bits()
+                };
+                out.extend_from_slice(&bits.to_be_bytes());
             }
             true
         }

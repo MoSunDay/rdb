@@ -249,7 +249,7 @@ impl ClusterTs {
     /// it read). The next fetch re-anchors the cursor above the bump.
     pub fn alloc_above(&self, n: u64, floor: u64) -> Range<u64> {
         let mut st = self.state.lock().unwrap();
-        if let Some(r) = carve(&mut st, n) {
+        if let Some(r) = carve_above_floor(&mut st, n, floor.saturating_add(1)) {
             return r;
         }
         st.block_lo = st.block_hi;
@@ -382,24 +382,31 @@ impl ClusterTs {
             return Ok(()); // local mode: nothing degrades, nothing to veto
         }
         self.sync_cursor_frontier();
-        let floor = floor.max(self.state.lock().unwrap().observed_floor + 1);
-        if !tail_covers(&self.state.lock().unwrap(), floor, want) {
+        let (min_ts, fetch_floor) = {
+            let st = self.state.lock().unwrap();
+            let min_ts = floor
+                .saturating_add(1)
+                .max(st.observed_floor.saturating_add(1));
+            let fetch_floor = min_ts.max(st.global_hi.saturating_add(1));
+            (min_ts, fetch_floor)
+        };
+        if !tail_covers(&self.state.lock().unwrap(), min_ts, want) {
             // Discard the stale or short tail (block_lo == block_hi
             // empties it); the fetch below re-leases above the frontier.
             {
                 let mut st = self.state.lock().unwrap();
-                if !tail_covers(&st, floor, want) {
+                if !tail_covers(&st, min_ts, want) {
                     st.block_lo = st.block_hi;
                 }
             }
-            if let Ok((lo, hi)) = self.fetch_serialized(want.max(TS_BLOCK), floor).await {
+            if let Ok((lo, hi)) = self.fetch_serialized(want.max(TS_BLOCK), fetch_floor).await {
                 let mut st = self.state.lock().unwrap();
                 if install_block(&mut st, lo, hi) {
                     st.degraded = false;
                 }
             }
         }
-        if strict && !tail_covers(&self.state.lock().unwrap(), floor, want) {
+        if strict && !tail_covers(&self.state.lock().unwrap(), min_ts, want) {
             return Err(TS_AUTHORITY_UNREACHABLE.to_string());
         }
         Ok(())
@@ -438,8 +445,8 @@ impl ClusterTs {
     /// against any raft write guard that ends up waiting on a ts
     /// fetch, a proven leader-wide deadlock.
     async fn fetch_serialized(&self, want: u64, floor: u64) -> Result<(u64, u64), String> {
-        let is_leader = self.deps.raft.read().unwrap().is_leader;
         let _fetch = self.fetch_mux.lock().await;
+        let is_leader = self.deps.raft.read().unwrap().is_leader;
         if is_leader {
             leader_fetch(&self.deps, want, floor).await
         } else {
@@ -464,16 +471,19 @@ pub async fn leader_fetch(
     };
     let lo = next_block_lo(cursor, floor);
     let size = want.clamp(TS_BLOCK, MAX_REMOTE_BLOCK.max(TS_BLOCK));
+    let end = lo
+        .checked_add(size)
+        .ok_or_else(|| "sql ts: cursor overflow".to_string())?;
     let entry = RaftLogEntryData {
         key: TS_CURSOR_KEY.to_string(),
-        value: (lo + size).to_string(),
+        value: end.to_string(),
     };
     let ticket = {
         let mut r = deps.raft.write().unwrap();
         state::raft_apply_start(&mut r, &entry)?
     };
     state::raft_apply_await(ticket).await?;
-    Ok((lo, lo + size))
+    Ok((lo, end))
 }
 
 /// Follower block fetch over the control API. The leader's http bind is
@@ -506,7 +516,10 @@ pub async fn route_sql_ts(
     let Some(ts) = ts else {
         return ("404 Not Found", "404 page not found\n".to_string());
     };
-    if crate::rcache::http::first_param(params, "raft-token") != token {
+    if !crate::utils::ct_eq(
+        crate::rcache::http::first_param(params, "raft-token").as_bytes(),
+        token.as_bytes(),
+    ) {
         return ("401 Unauthorized", "unauthorized\n".to_string());
     }
     if !ts.deps.raft.read().unwrap().is_leader {
