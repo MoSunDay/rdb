@@ -97,10 +97,9 @@ fn key(name: &str) -> String {
     format!("{{{TAG}}}{name}")
 }
 
-/// GETKEYSINSLOT's `count` is a PHYSICAL-row budget (cluster.rs:77-115
-/// collects `count` rows in RocksDB byte order, then keeps only rows
-/// whose suffix is empty): the distinct user keys of the first `count`
-/// rows of the ROWS model, sorted.
+/// WP2 closure: GETKEYSINSLOT's `count` counts logical top-level keys in
+/// RocksDB key order (meta rows `0x02/0x04/0x09` precede raw strings `0x7B`),
+/// matching Redis semantics.
 fn budgeted(count: usize) -> Vec<String> {
     let mut rows: Vec<(Vec<u8>, &str)> = ROWS
         .iter()
@@ -118,7 +117,10 @@ fn budgeted(count: usize) -> Vec<String> {
         .collect();
     rows.sort();
     let mut out: Vec<String> = Vec::new();
-    for (_, name) in rows.into_iter().take(count) {
+    for (_, name) in rows {
+        if out.len() >= count {
+            break;
+        }
         let k = key(name);
         if !out.contains(&k) {
             out.push(k);
@@ -346,10 +348,10 @@ async fn slot_dryrun_asks_then_moves_ownership() {
         )
         .await,
     ));
-    let full = keys_in_slot(&src, slot, ROWS.len()).await;
+    let full = keys_in_slot(&src, slot, SEED.len()).await;
     let wide = keys_in_slot(&src, slot, 1000).await;
-    let short = keys_in_slot(&src, slot, ROWS.len() - 1).await;
-    let tight = keys_in_slot(&src, slot, 3).await;
+    let short = keys_in_slot(&src, slot, SEED.len() - 1).await;
+    let tight = keys_in_slot(&src, slot, 1).await;
     let none = keys_in_slot(&dst, slot, 1000).await;
     scenario_common::perf::within("dry149/ask-probe-block", t, Duration::from_secs(2));
     assert_eq!(
@@ -393,8 +395,8 @@ async fn slot_dryrun_asks_then_moves_ownership() {
     );
     assert_eq!(
         short,
-        budgeted(ROWS.len() - 1),
-        "one row short = the model's first nine rows: {short:?}"
+        budgeted(SEED.len() - 1),
+        "one logical key short drops the last key in byte order: {short:?}"
     );
     assert!(
         !short.contains(&menu),
@@ -403,12 +405,12 @@ async fn slot_dryrun_asks_then_moves_ownership() {
     assert_eq!(
         short.len(),
         seeded.len() - 1,
-        "one physical row short drops exactly one key"
+        "one logical key short drops exactly one key"
     );
     assert_eq!(
         tight,
         [key("hash:party")],
-        "three rows are spent on the hash alone: {tight:?}"
+        "count 1 returns the first logical key in byte order: {tight:?}"
     );
     assert!(
         full.iter().all(|k| slot_of(k.as_bytes()) == slot),

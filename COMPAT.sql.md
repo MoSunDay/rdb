@@ -103,7 +103,9 @@ contract; module map lives in `agents/rust/sql.md`.
   Acquisition is all-or-nothing per statement and conflicts fail FAST with MySQL 1205
   ("Lock wait timeout exceeded; try restarting transaction"): rdb never blocks, has no
   lock-timeout knob and no deadlock detection, and `NOWAIT`/`SKIP LOCKED` are rejected
-  (1235). Explicit-txn latches release at COMMIT/ROLLBACK; autocommit locking reads are
+  (1235). DML writes (`INSERT`/`UPDATE`/`DELETE` and `COMMIT`) enforce
+  `latch::check_write_conflict` against active row latches held by other owners (failing
+  fast with 1205). Explicit-txn latches release at COMMIT/ROLLBACK; autocommit locking reads are
   ephemeral (released at statement end). Multi-node clusters veto the statement (1235):
   latches are process-local and the gather path cannot lock remote bands — the statement
   is refused rather than silently degraded.
@@ -125,10 +127,11 @@ contract; module map lives in `agents/rust/sql.md`.
   non-positive explicit values are kept verbatim (except 0). Every auto-allocating
   statement reserves a batch of 64 ids ahead (gaps accepted, like MySQL); explicit-only
   statements persist exactly value+1. `LAST_INSERT_ID()` returns the first id the
-  connection auto-generated and `LAST_INSERT_ID(n)` sets-and-returns n; because
-  expression evaluation cannot see the session, the value additionally lives in a
-  process-wide atomic mirror — connections in ONE process share it (a deliberate v1
-  deviation). `LAST_INSERT_ID()` result metadata is BIGINT, like MySQL. The OK packet of a
+  connection auto-generated and `LAST_INSERT_ID(n)` sets-and-returns n; execution wraps
+  each statement in a per-session `tokio::task_local!` cell synced with
+  `SqlSession::last_insert_id` (2026-12-09 WP5 `b7c729e`, resolving the earlier
+  process-wide mirror deviation so concurrent connections are isolated).
+  `LAST_INSERT_ID()` result metadata is BIGINT, like MySQL. The OK packet of a
   statement that ran an INSERT carries the session's last-insert-id in its
   `last_insert_id` field; every non-INSERT statement's OK packet carries 0 (resultset
   terminators do too — do not read the value after a SELECT).
@@ -480,7 +483,7 @@ never silent wrong data answered from the other engine's tables.
 | SELECT trunk (WHERE / ORDER BY / LIMIT incl. `LIMIT o,n` / aggregates / GROUP BY+HAVING) | yes | yes (IR renderer → SQLite; `LIMIT o,n` normalized to `LIMIT n OFFSET o`); SELECT DISTINCT and locking clauses (FOR UPDATE/FOR SHARE) → 1235; DECIMAL/AVG renderings drift | (k) |
 | JOIN / UNION / subquery / CTE | yes | yes (allowlist batch 1, 2026-11-10): JOIN trees INNER/LEFT/RIGHT/FULL OUTER/CROSS with ON or USING (every kind verified executing in turso 0.9.0-pre.2 — RIGHT/FULL are native), expression subqueries `[NOT] IN (SELECT…)`/`[NOT] EXISTS`/scalar `(SELECT…)` (correlation resolved natively), UNION [ALL]/INTERSECT/EXCEPT with the parsed tree shape (parenthesized operands render as a derived-table wrap — SQLite's compound grammar rejects parens), WITH prefixes incl. column aliases and chained CTEs, set-op + trailing ORDER BY/LIMIT; leftover 1235: `INTERSECT ALL`/`EXCEPT ALL` (engine grammar takes ALL on UNION only), derived tables (`FROM (SELECT …)`) | (z1),(z2) |
 | INSERT / UPDATE / DELETE / TRUNCATE | full surface (ODKU/REPLACE, INSERT…SELECT, ORDER BY/LIMIT forms) | multi-row literal VALUES + optional column list; ODKU/REPLACE/INSERT…SELECT/UPDATE|DELETE with ORDER BY|LIMIT → 1235; TRUNCATE = DELETE FROM (0 affected) | (l),(m),(n) |
-| Transactions (BEGIN/COMMIT/ROLLBACK) | host MVCC txn (`sess.txn`); DDL in txn rejected 1235 | string passthrough on the session's pinned engine connection (the connection IS the txn state); MySQL's BEGIN-implies-commit emulated app-side; COMMIT/ROLLBACK outside a txn = no-op OK; DDL in txn native (SQLite semantics) | (t),(v),(w) |
+| Transactions (BEGIN/COMMIT/ROLLBACK/SAVEPOINT) | host MVCC txn (`sess.txn`) + SAVEPOINT; DDL in txn rejected 1235 | BEGIN/COMMIT/ROLLBACK passthrough on pinned engine connection; MySQL BEGIN-implies-commit emulated; SAVEPOINT/ROLLBACK TO/RELEASE SAVEPOINT explicitly rejected 1235 (WP6 `85284a3`); DDL in txn native (SQLite semantics) | (t),(v),(w) |
 | Prepared statements | IR-stored, params bound then re-executed | same path (params bind into rdb's IR, then the router renders); prepared USE → 1235 on both | — |
 | SET TRANSACTION ISOLATION LEVEL | accepted+echoed; engine always snapshot RR | accepted+echoed; engine ignores (SQLite connection-level locking) | (u) |
 | Vector functions (STRING_TO_VECTOR / VECTOR_TO_STRING / VECTOR_DIM / DISTANCE cos·euclidean·dot; KNN) | rdb vecmath (f64), exact KNN + ANN | mapped onto turso built-ins (`vector32`/`vector_extract`/`length(vector32())/4`/`vector_distance_{cos,l2}` + sign-flipped dot); exact KNN only; wire text `'[..]'` on both engines; dim/format validated app-side (D6) | (q),(r),(s) |
@@ -497,8 +500,7 @@ never used one; (z1)/(z2) keep the suffix inside the turso block's letter space)
   rocks report CHANGED (0).
 - (m) multi-row INSERT last-insert id: turso reports the LAST rowid (OK packet and
   `LAST_INSERT_ID()` alike — the pinned connection's `last_insert_rowid()`),
-  MySQL/rocks report the FIRST generated id (rocks' process-wide mirror: main
-  ledger AUTO_INCREMENT bullet). An explicit-id INSERT also echoes that rowid on
+  MySQL/rocks report the FIRST generated id (session-isolated since WP5 `b7c729e`). An explicit-id INSERT also echoes that rowid on
   turso where MySQL keeps the previous value.
 - (n) TRUNCATE keeps the AUTOINCREMENT watermark (engine sequence table); rocks
   resets the counter to 1 in the truncating raft window.
@@ -572,3 +574,9 @@ never used one; (z1)/(z2) keep the suffix inside the turso block's letter space)
   `features/changelog/2026-11-27/batch14-defect-closure.md`). Both now render
   `({expr} IS NULL)` / `({expr} IS NOT NULL)` and are e2e'd on both engines with
   identical assertions; `<=>` keeps the uniform 1235 on turso.
+- Fixed security/rendering note (2026-12-09, WP6 `85284a3`): `Statement::Use` now shares
+  `exec::is_known_db` + `validate_db_chars` with `on_init` (blocking `/*comment*/ USE`
+  path traversal), `CREATE TABLE IF NOT EXISTS` places `IF NOT EXISTS` before the table
+  name, `Expr::Neg` renders `(- (expr))` (preventing `--` SQLite comment injection on
+  `-(-1)`), `SAVEPOINT` statements return 1235 on turso sessions, and process caches
+  (`DBS` = 256, `table_columns_cache` = 4096, missing tables uncached) are bounded.

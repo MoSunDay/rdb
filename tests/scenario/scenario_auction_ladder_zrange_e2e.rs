@@ -371,13 +371,9 @@ async fn unified_zrange_matches_legacy_and_sql_order() {
         "lex window = members in [bid-003, bid-007]"
     );
     assert_eq!(lex_count, ":5", "ZLEXCOUNT agrees with the window");
-    // DEVIATION (pinned, not in the byte-equal matrix): under BYLEX the REV
-    // switch does NOT swap the bounds (BYSCORE does) -- `zrange` hands
-    // (args[1], args[2]) to lex_window_reply unswapped, while the legacy
-    // twin swaps them, src/command/zset_range.rs:212-220 vs :391-395. So
-    // the Redis form `[max [min BYLEX REV` is an EMPTY window, and the
-    // ASCENDING bounds reproduce the ZREVRANGEBYLEX reply (reverse of the
-    // forward window, LIMIT counted in reply order).
+    // WP2 closure: `ZRANGE ... BYLEX REV` now swaps (max, min) to match
+    // Redis 6.2+ and `ZREVRANGEBYLEX`; ascending bounds under BYLEX REV
+    // yield an empty window.
     let lex_rev_redis_form = drain(
         &a,
         &[
@@ -406,15 +402,15 @@ async fn unified_zrange_matches_legacy_and_sql_order() {
     )
     .await;
     assert_eq!(
-        lex_rev_redis_form, "*0\r\n",
-        "ZRANGE key [max [min BYLEX REV: bounds are not swapped -> empty window"
+        lex_rev_redis_form, lex_rev_legacy,
+        "Redis form `[max [min BYLEX REV` matches ZREVRANGEBYLEX"
     );
     assert_eq!(
-        lex_rev_asc_bounds, lex_rev_legacy,
-        "ascending bounds under BYLEX REV == ZREVRANGEBYLEX"
+        lex_rev_asc_bounds, "*0\r\n",
+        "ascending bounds under BYLEX REV yield an empty window"
     );
     assert_eq!(
-        members(&lex_rev_asc_bounds),
+        members(&lex_rev_redis_form),
         members(&unified[5])
             .iter()
             .rev()
@@ -423,24 +419,24 @@ async fn unified_zrange_matches_legacy_and_sql_order() {
             .collect::<Vec<_>>()
     );
     assert_eq!(
-        drain(
-            &a,
-            &["ZRANGE", TIES, "[bid-d", "[bid-b", "BYLEX", "REV", "LIMIT", "0", "2"]
-        )
-        .await,
-        "*0\r\n",
-        "tie ladder: Redis form is empty too"
-    );
-    assert_eq!(
         members(
             &drain(
                 &a,
-                &["ZRANGE", TIES, "[bid-b", "[bid-d", "BYLEX", "REV", "LIMIT", "0", "2"]
+                &["ZRANGE", TIES, "[bid-d", "[bid-b", "BYLEX", "REV", "LIMIT", "0", "2"]
             )
             .await
         ),
         vec!["bid-d", "bid-c"],
-        "tie ladder: ascending bounds, REV -> reverse lex order"
+        "tie ladder: Redis form `[max [min BYLEX REV` -> reverse lex order"
+    );
+    assert_eq!(
+        drain(
+            &a,
+            &["ZRANGE", TIES, "[bid-b", "[bid-d", "BYLEX", "REV", "LIMIT", "0", "2"]
+        )
+        .await,
+        "*0\r\n",
+        "tie ladder: ascending bounds under BYLEX REV is empty"
     );
     assert_eq!(
         members(&unified[6]),

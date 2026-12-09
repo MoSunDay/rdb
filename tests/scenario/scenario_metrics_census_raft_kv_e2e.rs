@@ -711,35 +711,26 @@ async fn metrics_census_and_raft_kv() {
     let t_depart = scenario_common::perf::now();
     let depart = spawn_membership(&http, "depart", peer);
     let (status, body) = join.await.expect("join task");
-    scenario_common::perf::at_least("census160/join-held", t_join, Duration::from_secs(30));
+    // WP4 closure: unreachable learner catch-up times out after 15s and
+    // rolls back before promoting to voter, preserving single-node quorum.
+    scenario_common::perf::at_least("census160/join-held", t_join, Duration::from_secs(14));
     assert_eq!(
         (status, body.as_str()),
         (200, "internal error\n"),
-        "the mux timeout answer"
+        "unreachable join rolls back and reports error"
     );
     let (status, body) = depart.await.expect("depart task");
-    scenario_common::perf::at_least("census160/depart-queued", t_depart, Duration::from_secs(28));
+    scenario_common::perf::at_least("census160/depart-queued", t_depart, Duration::from_secs(13));
     assert_eq!(
         (status, body.as_str()),
         (200, "internal error\n"),
-        "queued behind the aborted join's uncommitted config"
+        "queued depart sees peer already rolled back and absent from configuration"
     );
-    // Aftermath: still the Leader, FSM intact -- but the aborted join
-    // left a JOINT config (self + dead peer) effective and uncommitted:
-    // `add_learner(blocking)` returns at once (replication_lag_threshold),
-    // `change_membership` then parks on the unreachable voter, so `raft
-    // nodes` (effective membership) lists the dead peer as a second voter
-    // (numeric node-id order, so either sequence).
-    let (me, it) = (
-        format!("{{Suffrage:Voter ID:{raft} Address:{raft}}}"),
-        format!("{{Suffrage:Voter ID:{peer} Address:{peer}}}"),
-    );
+    // Aftermath: still the Leader, FSM intact, AND the unreachable learner
+    // was rolled back cleanly (no poisoned joint config).
+    let me = format!("{{Suffrage:Voter ID:{raft} Address:{raft}}}");
     let nodes = rt(&a, &[b"RAFT", b"NODES"]).await;
-    assert!(
-        nodes == format!("+{raft} [Leader], nodes: [{it} {me}]")
-            || nodes == format!("+{raft} [Leader], nodes: [{me} {it}]"),
-        "{nodes}"
-    );
+    assert_eq!(nodes, format!("+{raft} [Leader], nodes: [{me}]"), "{nodes}");
     assert_eq!(
         rb(&a, &[b"RAFT", b"GET", KEY.as_bytes()]).await,
         VALUE,

@@ -217,15 +217,19 @@ async fn s3_expect_continue_incomplete() {
     let mut stored: Vec<(String, Vec<u8>, String)> = Vec::new();
     let target = format!("/rdb/{}", key("a"));
 
-    // a) The interim precedes auth: a bearer-less PUT with Expect still gets
-    //    `100 Continue` FIRST, then the 401 envelope (http.rs:266-283).
+    // a) WP1 closure (RFC 9110 §10.1.1): auth precedes `100 Continue`, so a
+    //    bearer-less PUT is rejected immediately with 401 without inviting a
+    //    body upload.
     let req = head(
         "PUT",
         &target,
         &[("Content-Length", "5"), ("Expect", "100-continue")],
     );
     let (status, hd, body, interim) = exchange(&s3, &req, b"hello", false, false).await;
-    assert_eq!(interim, 1, "exactly one interim block: {hd}");
+    assert_eq!(
+        interim, 0,
+        "unauthenticated Expect must not emit 100 Continue: {hd}"
+    );
     assert_eq!(
         (status, xml_tag(&body, "Code"), xml_tag(&body, "Message")),
         (401, "AccessDenied".to_string(), NO_BEARER.to_string()),

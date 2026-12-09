@@ -53,7 +53,7 @@ pub fn parse_ndjson(body: &[u8]) -> BulkParseResult {
                 if op.action == "delete" {
                     if out.len() >= MAX_BULK_OPS {
                         return Err(format!(
-                            "bulk request exceeds maximum {MAX_BULK_OPS} operations"
+                            "bulk request exceeds the maximum allowed number of items ({MAX_BULK_OPS})"
                         ));
                     }
                     out.push((op, None));
@@ -64,7 +64,7 @@ pub fn parse_ndjson(body: &[u8]) -> BulkParseResult {
             Some(op) => {
                 if out.len() >= MAX_BULK_OPS {
                     return Err(format!(
-                        "bulk request exceeds maximum {MAX_BULK_OPS} operations"
+                        "bulk request exceeds the maximum allowed number of items ({MAX_BULK_OPS})"
                     ));
                 }
                 out.push((op, Some(line.as_bytes().to_vec())));

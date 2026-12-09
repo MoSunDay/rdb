@@ -155,7 +155,10 @@ expire idx = <slot_prefix> ++ 0xFD ++ <expire_ms:u64 BE> ++ <data key from kind 
   active-expire sweep, not a client-visible write. The backup store additionally gets
   its own active-expire sweep
   (`spawn_active_expire` on the backup `Shared`), so keys landing there vanish on schedule
-  without needing a read; previously only the normal listener's store was swept.
+  without needing a read; previously only the normal listener's store was swept. Note:
+  `backup_bind` serves read-only queries against its local RocksDB store and does NOT run
+  a built-in real-time master→backup replication stream (use S3 checkpoints or external
+  storage sync to populate standby replicas).
 - **Lite Mode (RocketMQ-style, rdb extension)**: parent topics with dynamic per-group queues
   exposed through Streams-verb commands (XADD/XLEN/XRANGE/XTRIM/XDEL/XIDLE/XREAD/XREADGROUP/
   XACK/XGROUP [CREATE|SETID|DESTROY|CREATECONSUMER|DELCONSUMER]/XPENDING/XCLAIM/XAUTOCLAIM/
@@ -268,10 +271,12 @@ expire idx = <slot_prefix> ++ 0xFD ++ <expire_ms:u64 BE> ++ <data key from kind 
     created_ms). Removal reuses the XGROUP DELCONSUMER path in one synced batch
     (kill -9 durable — a collected member never reappears), at most 32 groups per
     round; an ordered owner's exemption is lease-scoped, not permanent.
-  - XTRIM/XDEL ledger guard: a stream with ANY kind-0x20 committed-offset ledger row
-    rejects both commands with `ERR stream <name> has committed consumer-group
-    offsets; delete the groups first`; RENAME moves the rows with the stream family,
-    old-name OffsetCommit answers error 3 UNKNOWN_TOPIC_OR_PARTITION.
+  - XTRIM/XDEL ledger guard: a stream with ANY kind-0x1E (`KIND_STREAM_OFFSET`,
+    relocated from 0x20 in WP2 `cc94eee` to isolate from SQL `KIND_SQL_ROW=0x20`)
+    committed-offset ledger row rejects both commands with `ERR stream <name> has
+    committed consumer-group offsets; delete the groups first`; RENAME moves the
+    rows with the stream family, old-name OffsetCommit answers error 3
+    UNKNOWN_TOPIC_OR_PARTITION.
   - Explicit-id XREADGROUP (any id other than `>`) reads only that consumer's own PEL
     history from disk; consumer idle times derive from the PEL's delivered_ms (no
     per-activity tracking).
@@ -726,4 +731,13 @@ such frontend. Spec: [features/s3-object-storage.md](../features/s3-object-stora
 - HA: leader kill -9 → new leader in ~6s → writes commit → node restart rejoins as follower
   and catches up (verified both pre- and post-failover keys).
 - `cargo fmt --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test
-  --workspace` green (995 tests).
+  --workspace --no-fail-fast` green (2,224 tests, 0 failed, 0 ignored; 2026-12-09
+  production-readiness closure WP0–WP7), plus `kafka-codecs`, two-way `build_guard`, and
+  `cargo build --release --workspace` green.
+- **Network / protocol hardening (2026-12-09, WP1/WP2/WP4)**: `allow_ip_list` is enforced
+  across RESP, Raft/control HTTP, MySQL, Kafka, ES, S3, RocksMQ, and SQL RPC listeners;
+  S3 rejects unauthenticated `Expect: 100-continue` immediately with 401 before sending
+  `100 Continue`; `ZRANGE ... BYLEX REV` swaps `(max, min)` to match Redis 6.2+ and
+  `ZREVRANGEBYLEX`; `CLUSTER GETKEYSINSLOT` counts logical top-level keys; `/join` waits
+  for learner replication catch-up and rolls back unreachable peers cleanly without
+  poisoning leader quorum.
