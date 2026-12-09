@@ -62,17 +62,16 @@ pub async fn watch(ctx: &mut Ctx<'_>) {
         return;
     }
     for key in &ctx.args {
-        // Hash under the key's own latch: a concurrent RMW on this key is
-        // either fully before (same hash we see) or fully after (different
-        // hash -> abort at EXEC); no torn middle states. A lite stream
-        // name has TWO windows -- the routed slot (a plain key of that
-        // name) and its PARENT slot, where the node-local X-* verbs store
-        // the stream (batch-14 closure, form A) -- and both are watched,
-        // so an XADD on the stream dirties the transaction like any other
-        // write; EXEC re-hashes every entry under its own prefix.
-        let _guards = keys_core::lock_key_latches(ctx.shared, &ctx.prefix_key, key).await;
-        let mut prefixes = vec![ctx.prefix_key.clone()];
-        prefixes.extend(crate::lite::model::stream_key_target(key));
+        // Compute EACH key's own slot prefix so multi-key WATCH k1 k2 hashes
+        // k2 under k2's slot rather than k1's slot.
+        let (_, key_prefix) = crate::hash::slot_with_prefix(crate::hash::hash_tag(key));
+        let _guards = keys_core::lock_key_latches(ctx.shared, &key_prefix, key).await;
+        let mut prefixes = vec![key_prefix];
+        if let Some(stream_pfx) = crate::lite::model::stream_key_target(key) {
+            if !prefixes.contains(&stream_pfx) {
+                prefixes.push(stream_pfx);
+            }
+        }
         for prefix in prefixes {
             let hash = watch::value_hash(&ctx.shared.store, &prefix, key);
             ctx.conn.watches.push(WatchEntry {

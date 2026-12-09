@@ -226,7 +226,11 @@ async fn rank(ctx: &mut Ctx<'_>, rev: bool, cmd: &str) {
             return;
         }
     };
-    let reply = if rev { count - 1 - rank } else { rank };
+    let reply = if rev {
+        count.saturating_sub(1).saturating_sub(rank)
+    } else {
+        rank
+    };
     if withscore {
         append_array(ctx.out, 2);
     }
@@ -308,9 +312,18 @@ pub async fn zrandmember(ctx: &mut Ctx<'_>) {
                 return;
             }
             if c < 0 {
-                // Repeating draws: |c| independent picks.
-                append_array(ctx.out, c.unsigned_abs() as usize * per);
-                for _ in 0..c.unsigned_abs() {
+                const MAX_RAND_COUNT: u64 = 1_000_000;
+                let draws = c.unsigned_abs();
+                if draws > MAX_RAND_COUNT {
+                    append_error(ctx.out, "ERR value is out of range");
+                    return;
+                }
+                let Some(total) = (draws as usize).checked_mul(per) else {
+                    append_error(ctx.out, "ERR value is out of range");
+                    return;
+                };
+                append_array(ctx.out, total);
+                for _ in 0..draws {
                     let (m, s) = &items[(rand_u64() % n as u64) as usize];
                     emit(ctx.out, m, *s);
                 }

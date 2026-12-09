@@ -35,6 +35,8 @@ pub enum Shape {
     /// NUMKEYS KEY... [options] -- SINTERCARD / LMPOP: args[0] is a
     /// count, the next `numkeys` words are keys, the tail is options.
     NumKeys,
+    /// KEY [KEY ...] TAIL -- JSON.MGET: every argument except the trailing path is a key.
+    AllButLast,
 }
 
 /// Static shape of a command; unlisted commands use [`Shape::First`].
@@ -45,9 +47,10 @@ pub fn shape_of(cmd: &str) -> Shape {
         | "select" | "flushdb" => Shape::None,
         "bitop" => Shape::Skip1,
         "sintercard" | "lmpop" => Shape::NumKeys,
-        "xgroup" | "xinfo" | "xpick" | "xack" => Shape::Second, // xidle keys at argv[1]
+        "json.mget" => Shape::AllButLast,
+        "xgroup" | "xinfo" | "xpick" => Shape::Second, // xidle & xack key at argv[1]
         // Lite PEL verbs: key at argv[1] (args[0]).
-        "xpending" | "xclaim" | "xautoclaim" => Shape::First,
+        "xack" | "xpending" | "xclaim" | "xautoclaim" => Shape::First,
         "rename" | "renamenx" | "smove" | "lmove" | "blmove" | "rpoplpush" | "brpoplpush" => {
             Shape::FirstTwo
         }
@@ -74,6 +77,13 @@ pub fn keys_of(cmd: &str, args: &[Vec<u8>]) -> Vec<Vec<u8>> {
         Shape::FirstTwo => args.iter().take(2).cloned().collect(),
         Shape::Second => args.get(1).map(|k| vec![k.clone()]).unwrap_or_default(),
         Shape::Skip1 => args.iter().skip(1).cloned().collect(),
+        Shape::AllButLast => {
+            if args.len() > 1 {
+                args[..args.len() - 1].to_vec()
+            } else {
+                Vec::new()
+            }
+        }
         Shape::NumKeys => {
             // NUMKEYS KEY [KEY ...] [options]: parse the count like
             // ZStore does; a malformed count keeps only the certain keys.

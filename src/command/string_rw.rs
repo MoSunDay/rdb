@@ -48,6 +48,10 @@ pub async fn append(ctx: &mut Ctx<'_>) {
         OldValue::Str(v) => v,
         OldValue::WrongType => return wrongtype(ctx),
     };
+    if (val.len() as u64).saturating_add(extra.len() as u64) > SETRANGE_MAX + 1 {
+        append_error(ctx.out, "ERR string exceeds maximum allowed size (512MB)");
+        return;
+    }
     val.extend_from_slice(&extra);
     let (len, dl) = (val.len() as i64, state.expire_ms());
     let mut batch = WriteBatch::default();
@@ -208,8 +212,21 @@ pub async fn setrange(ctx: &mut Ctx<'_>) {
         OldValue::Str(v) => v,
         OldValue::WrongType => return wrongtype(ctx),
     };
-    new_val.resize(new_val.len().max(offset + val.len()), 0);
-    new_val[offset..offset + val.len()].copy_from_slice(&val);
+    // Empty value never pads/allocates (missing -> :0; non-empty existing -> current len;
+    // existing empty string falls through to the empty-result delete below).
+    if val.is_empty() {
+        if !new_val.is_empty() {
+            append_int(ctx.out, new_val.len() as i64);
+            return;
+        }
+        if !state.is_present() {
+            append_int(ctx.out, 0);
+            return;
+        }
+    } else {
+        new_val.resize(new_val.len().max(offset + val.len()), 0);
+        new_val[offset..offset + val.len()].copy_from_slice(&val);
+    }
     let mut batch = WriteBatch::default();
     clear_key_family(&mut batch, &ctx.prefix_key, &key, &state);
     if new_val.is_empty() {

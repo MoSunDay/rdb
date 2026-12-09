@@ -31,10 +31,16 @@ pub(super) async fn migrate_data(ctx: &mut Ctx<'_>) {
     let host = String::from_utf8_lossy(&ctx.args[0]).into_owned();
     let port = String::from_utf8_lossy(&ctx.args[1]).into_owned();
     let key = &ctx.args[2];
-    let timeout_ms: u64 = std::str::from_utf8(&ctx.args[4])
+    let raw_timeout: u64 = std::str::from_utf8(&ctx.args[4])
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(0);
+    // Bound MIGRATE transport waits (0 -> default 60s, cap 300s).
+    let timeout_ms = if raw_timeout == 0 {
+        60_000
+    } else {
+        raw_timeout.min(300_000)
+    };
 
     let mut copy = false;
     let mut replace = false;
@@ -233,18 +239,42 @@ pub async fn restore(ctx: &mut Ctx<'_>) {
             }
         }
     }
+    let key = ctx.args[0].clone();
+    let _guard = latch::lock(
+        &ctx.shared.latch,
+        &keys_core::latch_key(&ctx.prefix_key, &key),
+    )
+    .await;
     let now = expire::now_ms();
-    let state = keys_core::resolve_arc(&ctx.shared.store, &ctx.prefix_key, &ctx.args[0], now);
+    let state = keys_core::resolve_arc(&ctx.shared.store, &ctx.prefix_key, &key, now);
     if state.is_present() && !replace {
         append_error(ctx.out, "BUSYKEY Target key name already exists.");
         return;
     }
-    let _guard = latch::lock(
-        &ctx.shared.latch,
-        &keys_core::latch_key(&ctx.prefix_key, &ctx.args[0]),
-    )
-    .await;
     let mut batch = WriteBatch::default();
+    // Under REPLACE, clear the existing key family so old sub-elements never survive.
+    match &state {
+        keys_core::KeyState::Missing => {}
+        keys_core::KeyState::RawString { .. } => {
+            crate::command::string::clear_key_family(&mut batch, &ctx.prefix_key, &key, &state);
+        }
+        keys_core::KeyState::Enveloped {
+            kind, expire_ms, ..
+        } => {
+            let family = codec::family_of(*kind).unwrap_or(codec::STRING_FAMILY);
+            expire::family_delete_entries(
+                &mut batch,
+                Some(&ctx.shared.store),
+                &ctx.prefix_key,
+                family,
+                &key,
+                *expire_ms,
+            );
+            if family == codec::STREAM_FAMILY {
+                ctx.shared.lite.stream_reaped(&ctx.prefix_key, &key);
+            }
+        }
+    }
     match dump::restore_key(
         &mut batch,
         &ctx.prefix_key,

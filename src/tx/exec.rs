@@ -53,13 +53,18 @@ pub async fn run(shared: &Shared, conn: &mut ConnState, out: &mut Vec<u8>, close
         return;
     }
 
-    // 2. latch every physical root, byte-sorted.
+    // 2. latch every physical root (queued keys + their parent stream targets + WATCH keys), byte-sorted.
     let prefix = slot_prefix(multi.slot);
-    let latch_keys: BTreeSet<Vec<u8>> = multi
-        .queued_keys()
-        .into_iter()
-        .map(|k| latch_key(&prefix, &k))
-        .collect();
+    let mut latch_keys: BTreeSet<Vec<u8>> = BTreeSet::new();
+    for k in multi.queued_keys() {
+        latch_keys.insert(latch_key(&prefix, &k));
+        if let Some(stream_pfx) = crate::lite::model::stream_key_target(&k) {
+            latch_keys.insert(latch_key(&stream_pfx, &k));
+        }
+    }
+    for w in &conn.watches {
+        latch_keys.insert(latch_key(&w.prefix, &w.key));
+    }
     let mut guards = Vec::with_capacity(latch_keys.len());
     for key in &latch_keys {
         guards.push(latch::lock(&shared.latch, key).await);

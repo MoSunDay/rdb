@@ -31,6 +31,9 @@ pub fn fit(vectors: &[Vec<f64>], dim: usize) -> Calibration {
         }
         for (axis, &x) in v.iter().enumerate() {
             let x = x as f32;
+            if !x.is_finite() {
+                continue;
+            }
             if x < min[axis] {
                 min[axis] = x;
             }
@@ -39,11 +42,16 @@ pub fn fit(vectors: &[Vec<f64>], dim: usize) -> Calibration {
             }
         }
     }
-    let scale = min
-        .iter()
-        .zip(&max)
-        .map(|(&lo, &hi)| ((hi - lo) / 255.0).max(1e-9))
-        .collect();
+    let mut scale = Vec::with_capacity(dim);
+    for axis in 0..dim {
+        if !min[axis].is_finite() || !max[axis].is_finite() || min[axis] > max[axis] {
+            min[axis] = 0.0;
+            scale.push(1e-9);
+        } else {
+            let s = (max[axis] - min[axis]) / 255.0;
+            scale.push(if s.is_finite() { s.max(1e-9) } else { 1e-9 });
+        }
+    }
     Calibration { min, scale }
 }
 

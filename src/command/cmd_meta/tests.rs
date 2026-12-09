@@ -291,6 +291,7 @@ mod routing_consistency_tests {
                 b"AGGREGATE".to_vec(),
                 b"sum".to_vec(),
             ],
+            Shape::AllButLast => vec![key(1), key(2), b"$".to_vec()],
         }
     }
 

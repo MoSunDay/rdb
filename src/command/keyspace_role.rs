@@ -29,6 +29,9 @@ pub(crate) fn record_role(physical: &[u8], value: &[u8]) -> RecordRole {
     let Some(plen) = expire::slot_prefix_len(physical) else {
         return RecordRole::Foreign;
     };
+    if crate::sql::storage::is_sql_physical_key(physical) {
+        return RecordRole::Foreign;
+    }
     match codec::classify(&physical[plen..]) {
         codec::Classification::Raw => RecordRole::Root { deadline: 0 },
         codec::Classification::Typed(kind) => {

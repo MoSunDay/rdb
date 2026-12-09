@@ -128,7 +128,8 @@ fn classify_raw_vs_typed() {
     assert_eq!(classify(b""), Classification::Raw);
     assert_eq!(classify(&[0x1A]), Classification::Typed(0x1A)); // KIND_SEARCH_POSTING2 (v2 postings)
     assert_eq!(classify(&[0x1B]), Classification::Raw); // unassigned, > KIND_SEARCH_POSTING2
-    assert_eq!(classify(&[0x20]), Classification::Typed(0x20)); // KIND_STREAM_OFFSET (space byte; documented misread)
+    assert_eq!(classify(&[0x1E]), Classification::Typed(0x1E)); // KIND_STREAM_OFFSET (moved off 0x20 to avoid SQL row / space collision)
+    assert_eq!(classify(b" space-key"), Classification::Raw);
     assert_eq!(
         classify(&[KIND_HASH_META, 0, 0, 0, 1]),
         Classification::Typed(KIND_HASH_META)

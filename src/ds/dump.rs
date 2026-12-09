@@ -250,7 +250,7 @@ pub fn restore_key(
         pk.extend_from_slice(&(key.len() as u32).to_be_bytes());
         pk.extend_from_slice(key);
         pk.extend_from_slice(suffix);
-        if suffix.is_empty() {
+        if i == 0 {
             let (embedded, payload) = codec::decode_envelope(&r.value);
             let deadline = if ttl > 0 { ttl } else { embedded };
             batch.put(&pk, codec::encode_envelope(deadline, payload));

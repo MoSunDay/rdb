@@ -58,6 +58,13 @@ pub async fn ft_build(ctx: &mut Ctx<'_>) {
         }
         i += 2;
     }
+    if ctx.args.is_empty() {
+        append_error(
+            ctx.out,
+            "ERR wrong number of arguments for 'ft.build' command",
+        );
+        return;
+    }
     let index = ctx.args[0].clone();
     let _guard = latch::lock(
         &ctx.shared.latch,

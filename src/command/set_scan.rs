@@ -63,9 +63,14 @@ pub async fn srandmember(ctx: &mut Ctx<'_>) {
                 return;
             }
             if c < 0 {
-                // Repeating draws: |c| members, independent picks.
-                append_array(ctx.out, c.unsigned_abs() as usize);
-                for _ in 0..c.unsigned_abs() {
+                const MAX_RAND_COUNT: u64 = 1_000_000;
+                let draws = c.unsigned_abs();
+                if draws > MAX_RAND_COUNT {
+                    append_error(ctx.out, "ERR value is out of range");
+                    return;
+                }
+                append_array(ctx.out, draws as usize);
+                for _ in 0..draws {
                     append_bulk(ctx.out, &page.members[(rand_u64() % n as u64) as usize]);
                 }
             } else {

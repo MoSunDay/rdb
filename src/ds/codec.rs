@@ -92,7 +92,7 @@ pub const KIND_STREAM_DELAY: u8 = 0x1D;
 /// delete across 0x0C..=0x20 would swallow JSON/vectorset/search kinds;
 /// instead the stream-reclaim paths fold the ledger window in
 /// explicitly (see `ds::expire::family_delete_entries`).
-pub const KIND_STREAM_OFFSET: u8 = 0x20;
+pub const KIND_STREAM_OFFSET: u8 = 0x1E;
 /// Never a user-visible type: the active-expiration index record.
 pub const KIND_EXPIRE_INDEX: u8 = 0xFD;
 

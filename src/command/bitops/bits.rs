@@ -157,7 +157,7 @@ pub(super) fn find_bit(v: &[u8], lo: usize, hi: usize, bit: u8) -> Option<usize>
         if (bit == 1 && byte != 0) || (bit == 0 && byte != m) {
             return (0..8)
                 .map(|p| b * 8 + p)
-                .find(|&p| bit_at(v, p as u64) == bit);
+                .find(|&p| p >= lo && p <= hi && bit_at(v, p as u64) == bit);
         }
     }
     None

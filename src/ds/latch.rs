@@ -29,16 +29,21 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 /// Shard count; 256 keeps shard-mutex contention negligible.
 pub const SHARDS: usize = 256;
 
+type ShardMap = Arc<Mutex<HashMap<Vec<u8>, Arc<Semaphore>>>>;
+
 /// Latch table: fixed shards of root-key -> semaphore maps. One permit
-/// per key semaphore = at most one holder at a time.
+/// per key semaphore = at most one holder at a time. Idle entries are
+/// pruned race-freely when the last guard releases under the shard mutex.
 pub struct Latch {
-    shards: Vec<Mutex<HashMap<Vec<u8>, Arc<Semaphore>>>>,
+    shards: Vec<ShardMap>,
 }
 
 impl Latch {
     pub fn new() -> Latch {
         Latch {
-            shards: (0..SHARDS).map(|_| Mutex::new(HashMap::new())).collect(),
+            shards: (0..SHARDS)
+                .map(|_| Arc::new(Mutex::new(HashMap::new())))
+                .collect(),
         }
     }
 }
@@ -51,14 +56,16 @@ impl Default for Latch {
 
 /// RAII holder of one latched key; dropping the permit releases the key
 /// and hands the permit to the next queued waiter (semaphores are
-/// FIFO-fair and wake on release). Pure data carrier: the token's own
-/// Drop does the work, no business logic here.
+/// FIFO-fair and wake on release). When no concurrent waiters reference
+/// the semaphore, the idle map entry is removed under the shard mutex.
 pub struct KeyGuard {
     permit: Option<OwnedSemaphorePermit>,
     /// Key this acquisition registered in the task-local EXEC tracking
     /// set; dropped guards unregister it. `None` for untracked (normal
     /// path) or reentrant (EXEC already holds the key) guards.
     tracked: Option<Vec<u8>>,
+    /// Shard map + key for race-free idle cleanup on drop.
+    cleanup: Option<(ShardMap, Vec<u8>)>,
 }
 
 impl Drop for KeyGuard {
@@ -71,7 +78,21 @@ impl Drop for KeyGuard {
             })
             .ok();
         }
-        // `permit` dropping releases the semaphore when `Some`.
+        let permit = self.permit.take();
+        if let Some((shard_mu, key)) = self.cleanup.take() {
+            let mut shard = shard_mu
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            drop(permit);
+            if shard
+                .get(&key)
+                .is_some_and(|sem| Arc::strong_count(sem) == 1)
+            {
+                shard.remove(&key);
+            }
+        } else {
+            drop(permit);
+        }
     }
 }
 
@@ -94,34 +115,34 @@ pub async fn lock(latch: &Latch, key: &[u8]) -> KeyGuard {
     // handler in the same replay also sees them as held. Outside an
     // EXEC (or without a connection scope) tracking is skipped entirely
     // -- the normal path pays only a task-local lookup.
+    let shard_mu = Arc::clone(&latch.shards[shard_of(key)]);
     match tracking_mode(key) {
         Tracking::Reentrant => KeyGuard {
             permit: None,
             tracked: None,
+            cleanup: None,
         },
         Tracking::Owned => {
-            // Registered BEFORE the wait: while the task is parked no
-            // other code on THIS task runs (task-local scope), and if
-            // the future is cancelled the half-built guard's Drop
-            // unregisters the key. Safe.
             let mut guard = KeyGuard {
                 permit: None,
                 tracked: Some(key.to_vec()),
+                cleanup: Some((Arc::clone(&shard_mu), key.to_vec())),
             };
-            guard.permit = Some(acquire(latch, key).await);
+            guard.permit = Some(acquire(&shard_mu, key).await);
             guard
         }
         Tracking::Untracked => KeyGuard {
-            permit: Some(acquire(latch, key).await),
+            permit: Some(acquire(&shard_mu, key).await),
             tracked: None,
+            cleanup: Some((shard_mu, key.to_vec())),
         },
     }
 }
 
 /// Raw semaphore acquisition shared by every tracking mode.
-async fn acquire(latch: &Latch, key: &[u8]) -> OwnedSemaphorePermit {
+async fn acquire(shard_mu: &ShardMap, key: &[u8]) -> OwnedSemaphorePermit {
     let sem = {
-        let mut shard = latch.shards[shard_of(key)]
+        let mut shard = shard_mu
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         shard
@@ -129,20 +150,16 @@ async fn acquire(latch: &Latch, key: &[u8]) -> OwnedSemaphorePermit {
             .or_insert_with(|| Arc::new(Semaphore::new(1)))
             .clone()
     };
-    // Wait while ANOTHER holder owns the key; the permit is handed over
-    // on drop, waking exactly one waiter in FIFO order. The semaphore is
-    // never closed, so the acquire error is impossible.
     sem.acquire_owned().await.expect("latch semaphore closed")
 }
 
 /// Opportunistic (non-awaiting) twin of [`lock`] for callers that
 /// cannot park a task -- the sync background sweeps parked on the
-/// blocking pool. `None` when another holder owns the key RIGHT NOW:
-/// such callers skip their round and retry later instead of blocking a
-/// thread, which keeps the one-permit FIFO semantics intact.
+/// blocking pool.
 pub fn try_lock(latch: &Latch, key: &[u8]) -> Option<KeyGuard> {
+    let shard_mu = Arc::clone(&latch.shards[shard_of(key)]);
     let sem = {
-        let mut shard = latch.shards[shard_of(key)]
+        let mut shard = shard_mu
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         shard
@@ -150,19 +167,36 @@ pub fn try_lock(latch: &Latch, key: &[u8]) -> Option<KeyGuard> {
             .or_insert_with(|| Arc::new(Semaphore::new(1)))
             .clone()
     };
-    let permit = sem.try_acquire_owned().ok()?;
+    let permit = match sem.try_acquire_owned() {
+        Ok(p) => p,
+        Err(_) => {
+            let mut shard = shard_mu
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if shard.get(key).is_some_and(|s| Arc::strong_count(s) == 1) {
+                shard.remove(key);
+            }
+            return None;
+        }
+    };
     match tracking_mode(key) {
-        Tracking::Reentrant => Some(KeyGuard {
-            permit: None,
-            tracked: None,
-        }),
+        Tracking::Reentrant => {
+            drop(permit);
+            Some(KeyGuard {
+                permit: None,
+                tracked: None,
+                cleanup: None,
+            })
+        }
         Tracking::Owned => Some(KeyGuard {
             permit: Some(permit),
             tracked: Some(key.to_vec()),
+            cleanup: Some((shard_mu, key.to_vec())),
         }),
         Tracking::Untracked => Some(KeyGuard {
             permit: Some(permit),
             tracked: None,
+            cleanup: Some((shard_mu, key.to_vec())),
         }),
     }
 }
@@ -353,5 +387,16 @@ mod tests {
     fn untracked_outside_scope_is_plain() {
         // no scope: tracking_mode must not panic and stays untracked.
         assert!(matches!(tracking_mode(b"x"), Tracking::Untracked));
+    }
+
+    #[tokio::test]
+    async fn idle_latch_entries_are_reclaimed_on_drop() {
+        let latch = Latch::new();
+        for i in 0..500u32 {
+            let key = format!("70/tmp-{i}");
+            let _g = lock(&latch, key.as_bytes()).await;
+        }
+        let total: usize = latch.shards.iter().map(|s| s.lock().unwrap().len()).sum();
+        assert_eq!(total, 0, "idle latch entries must be reclaimed after drop");
     }
 }

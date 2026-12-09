@@ -40,8 +40,12 @@ pub(crate) fn parse_path(arg: &[u8]) -> Option<Vec<PathSeg>> {
         Some((b'$', tail)) if !tail.is_empty() => tail,
         _ => arg,
     };
+    const MAX_JSON_PATH_DEPTH: usize = 128;
     let mut segs = Vec::new();
     while !rest.is_empty() {
+        if segs.len() >= MAX_JSON_PATH_DEPTH {
+            return None;
+        }
         let (b, tail) = rest.split_first()?;
         match b {
             b'.' => {

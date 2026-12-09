@@ -132,6 +132,7 @@ pub async fn lock_key_latches(shared: &Shared, prefix: &[u8], key: &[u8]) -> Vec
     if let Some(stream) = crate::lite::model::stream_key_target(key) {
         keys.push(latch_key(&stream, key));
         keys.sort();
+        keys.dedup();
     }
     let mut guards = Vec::with_capacity(keys.len());
     for k in &keys {
@@ -227,24 +228,19 @@ pub async fn delete_records(
     key: &[u8],
     now: u64,
 ) -> Result<bool, String> {
-    // The matched window (routed slot, or the PARENT slot of a lite
-    // stream name) is the one deleted AND latched.
+    // Acquire latches BEFORE resolving so a concurrent write/EXPIRE cannot
+    // race between resolve and delete (fixes DEL TOCTOU).
+    let _guards = lock_key_latches(shared, prefix, key).await;
     let (prefix, state) = resolve_located(shared, prefix, key, now);
     match state {
         KeyState::Missing => Ok(false),
         KeyState::RawString { .. } => {
-            // Fast path: one bare record, atomic single delete — but
-            // still latched, or a concurrent EXPIRE (raw -> enveloped
-            // RMW) could leave the migrated record behind after a
-            // reported delete.
-            let _guard = latch::lock(&shared.latch, &latch_key(&prefix, key)).await;
             store::del_async(Arc::clone(&shared.store), prefix.to_vec(), key.to_vec()).await
         }
         KeyState::Enveloped {
             kind, expire_ms, ..
         } => {
             let family = codec::family_of(kind).unwrap_or(codec::STRING_FAMILY);
-            let _guard = latch::lock(&shared.latch, &latch_key(&prefix, key)).await;
             let mut batch = WriteBatch::default();
             expire::family_delete_entries(
                 &mut batch,

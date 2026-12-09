@@ -226,6 +226,11 @@ pub async fn hrandfield(ctx: &mut Ctx<'_>) {
             None => append_null(ctx.out),
         },
         Some(n) => {
+            const MAX_RAND_COUNT: u64 = 1_000_000;
+            if n < 0 && n.unsigned_abs() > MAX_RAND_COUNT {
+                append_error(ctx.out, "ERR value is out of range");
+                return;
+            }
             let picks = pick_many(&page.fields, n);
             let per = if with_values { 2 } else { 1 };
             append_array(ctx.out, picks.len() * per);

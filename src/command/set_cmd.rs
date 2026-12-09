@@ -417,14 +417,27 @@ pub async fn smove(ctx: &mut Ctx<'_>) {
             return;
         }
     }
+    if src == dst {
+        append_int(ctx.out, 1);
+        return;
+    }
     let (dst_expire, dst_base) = match write_meta_of(ctx, &dst) {
         Some(pair) => pair,
         None => return,
     };
+    let dst_has = match has_member(ctx, &dst, &member) {
+        Ok(b) => b,
+        Err(_) => {
+            append_error(ctx.out, "ERR: smove failed");
+            return;
+        }
+    };
     let mut batch = WriteBatch::default();
-    // dst_base + 1 also creates the destination meta when it was missing.
-    set_ds::write_meta(&mut batch, &ctx.prefix_key, &dst, dst_expire, dst_base + 1);
-    batch.put(set_ds::member_key(&ctx.prefix_key, &dst, &member), b"");
+    if !dst_has {
+        // dst_base + 1 also creates the destination meta when it was missing.
+        set_ds::write_meta(&mut batch, &ctx.prefix_key, &dst, dst_expire, dst_base + 1);
+        batch.put(set_ds::member_key(&ctx.prefix_key, &dst, &member), b"");
+    }
     if src_base <= 1 {
         set_ds::delete_family(&mut batch, &ctx.prefix_key, &src, src_expire);
     } else {

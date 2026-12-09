@@ -41,6 +41,17 @@ pub fn sample_once(
     from: &[u8],
     lite: Option<&crate::lite::Runtime>,
 ) -> (usize, Vec<u8>) {
+    sample_once_latched(store, None, now, budget, from, lite)
+}
+
+pub fn sample_once_latched(
+    store: &Store,
+    latch: Option<&crate::ds::latch::Latch>,
+    now: u64,
+    budget: usize,
+    from: &[u8],
+    lite: Option<&crate::lite::Runtime>,
+) -> (usize, Vec<u8>) {
     let mut purged = 0usize;
     let mut scanned = 0usize;
     let mut cursor = from.to_vec();
@@ -49,26 +60,22 @@ pub fn sample_once(
         scanned += 1;
         if purged >= budget || scanned >= SCAN_LIMIT {
             stopped = true;
-            // This key was never processed: leave the cursor on the last
-            // key that WAS so the next round re-examines it.
             return false;
         }
-        process_scan_key(store, k, now, &mut purged, lite);
+        process_scan_key(store, latch, k, now, &mut purged, lite);
         cursor = k.to_vec();
         true
     });
     if stopped {
         (purged, cursor)
     } else {
-        (purged, Vec::new()) // hit the tail: the next round wraps to the head
+        (purged, Vec::new())
     }
 }
 
-/// Handle one examined scan key for [`sample_once`]: a due index entry
-/// is confirm-and-purged (and counted); data records, non-index kinds,
-/// undecodable entries and not-yet-due deadlines are merely passed over.
 fn process_scan_key(
     store: &Store,
+    latch: Option<&crate::ds::latch::Latch>,
     k: &[u8],
     now: u64,
     purged: &mut usize,
@@ -84,20 +91,16 @@ fn process_scan_key(
         return;
     };
     if !is_expired(expire, now) {
-        return; // not due; another slot may still hold due entries
+        return;
     }
-    if purge_indexed(store, &k[..plen], &body, expire, now, lite) {
+    if purge_indexed(store, latch, &k[..plen], &body, expire, now, lite) {
         *purged += 1;
     }
 }
 
-/// Re-read the indexed record, then purge it (record + index) if it is
-/// still expired, or drop just the stale index entry if the record
-/// vanished or changed its TTL. Stays sync: it only ever runs inside
-/// [`sample_once`], which the active-expire loop executes on tokio's
-/// blocking pool, so the synced `batch_write` never lands on a worker.
 fn purge_indexed(
     store: &Store,
+    latch: Option<&crate::ds::latch::Latch>,
     prefix: &[u8],
     body: &[u8],
     expire: u64,
@@ -115,14 +118,24 @@ fn purge_indexed(
         return false;
     };
     let Some(family) = codec::family_of(kind) else {
-        return false; // raw strings never carry index entries
+        return false;
     };
     let mut data_key = prefix.to_vec();
     data_key.extend_from_slice(body);
+    let user_key = codec::decode_data_key(&data_key, prefix.len()).map(|(_, k, _)| k);
+    let _guard = match (latch, user_key.as_ref()) {
+        (Some(l), Some(k)) => {
+            let lkey = crate::command::keys_core::latch_key(prefix, k);
+            match crate::ds::latch::try_lock(l, &lkey) {
+                Some(g) => Some(g),
+                None => return false, // busy writer holds the key: retry next round
+            }
+        }
+        _ => None,
+    };
     match ops::get_physical(store, &data_key) {
         Err(_) => false,
         Ok(None) => {
-            // record already gone: stale index entry only
             let mut batch = WriteBatch::default();
             batch.delete(index_key);
             ops::batch_write(store, batch).is_ok()
@@ -131,21 +144,17 @@ fn purge_indexed(
             let (current, _) = codec::decode_envelope(&val);
             let mut batch = WriteBatch::default();
             if current == expire && is_expired(current, now) {
-                let Some((_, key, _)) = codec::decode_data_key(&data_key, prefix.len()) else {
+                let Some(key) = user_key else {
                     return false;
                 };
                 family_delete_entries(&mut batch, Some(store), prefix, family, &key, expire);
-                // A reaped Lite stream family must also drop its cached
-                // group offsets and queue the latched orphan sweep, or
-                // the 200ms offset flusher writes orphan group records
-                // onto the deleted family (lite::Runtime::stream_reaped).
                 if family == codec::STREAM_FAMILY {
                     if let Some(rt) = lite {
                         rt.stream_reaped(prefix, &key);
                     }
                 }
             } else {
-                batch.delete(index_key); // TTL moved or cleared: stale entry
+                batch.delete(index_key);
             }
             ops::batch_write(store, batch).is_ok()
         }
@@ -171,11 +180,17 @@ pub fn spawn_active_expire(shared: Arc<state::Shared>) {
                 rounds += 1;
                 // A round is sync RocksDB iteration plus synced writes:
                 // park it on the blocking pool, never a tokio worker.
-                let store = Arc::clone(&shared.store);
-                let lite = Arc::clone(&shared.lite);
+                let shared_bg = Arc::clone(&shared);
                 let from = cursor.clone();
                 let Ok((purged, next)) = tokio::task::spawn_blocking(move || {
-                    sample_once(&store, now_ms(), BUDGET, &from, Some(&lite))
+                    sample_once_latched(
+                        &shared_bg.store,
+                        Some(&shared_bg.latch),
+                        now_ms(),
+                        BUDGET,
+                        &from,
+                        Some(&shared_bg.lite),
+                    )
                 })
                 .await
                 else {

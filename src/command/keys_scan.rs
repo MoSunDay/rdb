@@ -16,6 +16,9 @@ use crate::store::{ops, Store};
 /// `ds::type_name`. Internal records (elements, expire index) yield
 /// `None`.
 fn user_entry_of(physical: &[u8]) -> Option<(Vec<u8>, &'static str)> {
+    if crate::sql::storage::is_sql_physical_key(physical) {
+        return None;
+    }
     let plen = expire::slot_prefix_len(physical)?;
     let after = physical.get(plen..)?;
     match codec::classify(after) {

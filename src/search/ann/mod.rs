@@ -165,6 +165,9 @@ pub fn knn(
         .iter()
         .map(|c| c.iter().map(|&x| f64::from(x)).collect())
         .collect();
+    if centroids_f64.is_empty() {
+        return brute_force(store, prefix, index, dim, query, k);
+    }
     let nprobe = nprobe.clamp(1, centroids_f64.len());
     let mut order: Vec<(f64, usize)> = centroids_f64
         .iter()

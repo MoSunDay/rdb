@@ -89,7 +89,7 @@ pub async fn ft_create(ctx: &mut Ctx<'_>) {
                 .get(i + 1)
                 .and_then(|a| std::str::from_utf8(a).ok())
                 .and_then(|t| t.parse::<f64>().ok())
-                .filter(|v| v.is_finite() && *v >= 0.0);
+                .filter(|v| v.is_finite() && *v >= 0.0 && (is_k1 || *v <= 1.0));
             match val {
                 Some(v) if is_k1 => k1 = v,
                 Some(v) => b = v,

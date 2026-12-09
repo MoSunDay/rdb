@@ -208,8 +208,24 @@ fn highlight_str(s: &str, terms: &[HLToken], open: &[u8], close: &[u8]) -> Strin
     if hits.is_empty() {
         return s.to_string();
     }
+    // Merge overlapping spans (e.g. Han bigrams [0..6] and [3..9]) so back-to-front
+    // splicing never corrupts UTF-8 boundaries or panics on out-of-range slices.
+    let mut sorted = hits;
+    sorted.sort_unstable();
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(sorted.len());
+    for (st, e) in sorted {
+        if let Some(last) = merged.last_mut() {
+            if st <= last.1 {
+                if e > last.1 {
+                    last.1 = e;
+                }
+                continue;
+            }
+        }
+        merged.push((st, e));
+    }
     let mut out = s.as_bytes().to_vec();
-    for &(st, e) in hits.iter().rev() {
+    for &(st, e) in merged.iter().rev() {
         let mut seg = open.to_vec();
         seg.extend_from_slice(&out[st..e]);
         seg.extend_from_slice(close);

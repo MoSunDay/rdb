@@ -87,27 +87,26 @@ pub fn cluster_get_keys_in_slot(ctx: &mut Ctx<'_>) {
             .ok()
             .and_then(|s| s.parse::<u16>().ok())
     };
-    let Some(slot) = parse_u16(&ctx.args[1]) else {
+    let Some(slot) = parse_u16(&ctx.args[1]).filter(|&s| (s as usize) < topology::SLOT_NUMBER)
+    else {
         append_error(ctx.out, "ERR Invalid slot");
         return;
     };
     let count = parse_u16(&ctx.args[2]).map(|c| c as usize).unwrap_or(0);
     let prefix = crate::store::rocksdb::slot_prefix(slot);
-    let prefix_len = prefix.len();
     let mut user_keys: Vec<Vec<u8>> = Vec::new();
-    for pk in crate::store::ops::prefix_keys_collect(&ctx.shared.store, &prefix, count) {
-        let after = &pk[prefix_len..];
-        match crate::ds::codec::classify(after) {
-            crate::ds::codec::Classification::Raw => user_keys.push(after.to_vec()),
-            crate::ds::codec::Classification::Typed(_) => {
-                if let Some((_, key, rest)) = crate::ds::codec::decode_data_key(&pk, prefix_len) {
-                    if rest.is_empty() {
-                        user_keys.push(key);
-                    }
-                }
+    let _ = crate::store::ops::for_each_from(&ctx.shared.store, &prefix, false, &mut |pk, _| {
+        if !pk.starts_with(&prefix) {
+            return false;
+        }
+        if let Some(key) = crate::command::keys_scan::user_key_of(pk) {
+            user_keys.push(key);
+            if count > 0 && user_keys.len() >= count {
+                return false;
             }
         }
-    }
+        true
+    });
     append_array(ctx.out, user_keys.len());
     for k in &user_keys {
         crate::resp::codec::append_bulk(ctx.out, k);
@@ -231,14 +230,10 @@ fn cluster_nodes(ctx: &mut Ctx<'_>) {
             .unwrap_or(0);
         let slots = ranges
             .iter()
-            .find(|(id, _)| *id == uuid)
-            .map(|(_, rs)| {
-                rs.iter()
-                    .map(|r| render_range(*r))
-                    .collect::<Vec<_>>()
-                    .join(",")
-            })
-            .unwrap_or_default();
+            .filter(|(id, _)| *id == uuid)
+            .flat_map(|(_, rs)| rs.iter().map(|r| render_range(*r)))
+            .collect::<Vec<_>>()
+            .join(" ");
         response.push_str(&format!(
             "{uuid} {addr}@{port} {flag}master - 0 {timestamp_ms} 1 connected {slots}\r\n"
         ));
@@ -252,6 +247,7 @@ fn cluster_slots(ctx: &mut Ctx<'_>) {
     let ranges = attributed_ranges(&topo);
     drop(topo);
     let mut entries = 0usize;
+    let mut body = Vec::new();
     for (id, rs) in &ranges {
         let addr = addrs
             .iter()
@@ -262,19 +258,16 @@ fn cluster_slots(ctx: &mut Ctx<'_>) {
         let ip = parts.next().unwrap_or("");
         let port = parse_or_zero(parts.next());
         for (start, end) in rs {
-            append_array(ctx.out, 3);
-            append_int(ctx.out, *start as i64);
-            append_int(ctx.out, *end as i64);
-            append_array(ctx.out, 3);
-            append_bulk_string(ctx.out, ip);
-            append_int(ctx.out, port);
-            append_bulk_string(ctx.out, id);
+            append_array(&mut body, 3);
+            append_int(&mut body, *start as i64);
+            append_int(&mut body, *end as i64);
+            append_array(&mut body, 3);
+            append_bulk_string(&mut body, ip);
+            append_int(&mut body, port);
+            append_bulk_string(&mut body, id);
             entries += 1;
         }
     }
-    // Redis writes the array header before its elements; re-emit by
-    // prepending the header to the already-appended frames.
-    let body = std::mem::take(ctx.out);
     crate::resp::codec::append_array(ctx.out, entries);
     ctx.out.extend_from_slice(&body);
 }

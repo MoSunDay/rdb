@@ -210,10 +210,13 @@ mod tests {
             keys,
             vec![b"{b}alpha".to_vec(), b"{b}beta".to_vec(), b"{b}h".to_vec()]
         );
-        // count limit respected: physical order starts with the hash data
-        // key (`{b}h`), its field elem is filtered out, so 2 rows yield 1.
+        // count limit counts USER keys (skipping internal sub-elements & foreign SQL keys):
+        // asking for 2 yields 2 top-level keys (`{b}h` and `{b}alpha`).
         let out = call(&shared, &[b"getkeysinslot", b"3300", b"2"]);
-        assert_eq!(decode_bulk_array(&out), vec![b"{b}h".to_vec()]);
+        assert_eq!(
+            decode_bulk_array(&out),
+            vec![b"{b}h".to_vec(), b"{b}alpha".to_vec()]
+        );
         // errors
         assert!(
             call(&shared, &[b"getkeysinslot", b"99999", b"0"]).starts_with(b"-ERR Invalid slot")

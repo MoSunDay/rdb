@@ -211,7 +211,12 @@ pub async fn zrange(ctx: &mut Ctx<'_>) {
     }
     let key = ctx.args[0].clone();
     if opts.by_lex {
-        let parsed = (parse_lex_bound(&ctx.args[1]), parse_lex_bound(&ctx.args[2]));
+        let (min_arg, max_arg) = if opts.rev {
+            (&ctx.args[2], &ctx.args[1])
+        } else {
+            (&ctx.args[1], &ctx.args[2])
+        };
+        let parsed = (parse_lex_bound(min_arg), parse_lex_bound(max_arg));
         let (Some(min), Some(max)) = parsed else {
             append_error(ctx.out, "ERR min or max not valid string range item");
             return;

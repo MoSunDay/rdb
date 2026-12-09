@@ -25,7 +25,8 @@ use crate::store::Store;
 /// layout (0x00) is hashed separately below; the expire index is
 /// derived state (its contents follow the data records) and is covered
 /// transitively.
-const USER_KINDS: std::ops::RangeInclusive<u8> = codec::KIND_STRING_TTL..=codec::KIND_SEARCH_NUMVAL;
+const USER_KINDS: std::ops::RangeInclusive<u8> =
+    codec::KIND_STRING_TTL..=codec::KIND_SEARCH_POSTING2;
 
 /// Hash every physical byte stored for `key` under `prefix`.
 ///
@@ -44,8 +45,8 @@ pub fn value_hash(store: &Store, prefix: &[u8], key: &[u8]) -> u64 {
         _ => h.write_u8(0),
     }
 
-    // Typed layouts: every kind's family range [data_key, upper_bound).
-    for kind in USER_KINDS {
+    // Typed layouts: every data_key-shaped kind (0x01..=0x1A plus 0x1E offset ledger).
+    for kind in USER_KINDS.chain(std::iter::once(codec::KIND_STREAM_OFFSET)) {
         h.write_u8(kind);
         let lower = codec::data_key(prefix, kind, key);
         let upper = key_upper_bound(&lower).unwrap_or_default();
@@ -57,11 +58,27 @@ pub fn value_hash(store: &Store, prefix: &[u8], key: &[u8]) -> u64 {
             v.hash(&mut h);
             true
         }) {
-            // A read error cannot be distinguished from absence; fold the
-            // error text in so it still differs from a clean read.
             h.write_u8(0xFF);
             e.hash(&mut h);
         }
+    }
+    // Staged delay rows (0x1D) are due-major; include matching stream rows.
+    let (dlo, dhi) = codec::delay_window(prefix);
+    h.write_u8(codec::KIND_STREAM_DELAY);
+    if let Err(e) = for_each_from(store, &dlo, false, &mut |k, v| {
+        if k >= dhi.as_slice() {
+            return false;
+        }
+        if let Some((_, stream, _)) = codec::decode_delay_row_key(k, prefix.len()) {
+            if stream == key {
+                k.hash(&mut h);
+                v.hash(&mut h);
+            }
+        }
+        true
+    }) {
+        h.write_u8(0xFF);
+        e.hash(&mut h);
     }
     h.finish()
 }

@@ -351,6 +351,7 @@ async fn rename_common(ctx: &mut Ctx<'_>, cmd: &str, nx: bool) {
     };
     match outcome {
         Ok(RenameOutcome::Moved) => {
+            ctx.wrote = true;
             if nx {
                 append_int(ctx.out, 1);
             } else {
