@@ -58,11 +58,12 @@ pub fn store_slot() -> StoreSlot {
 /// Read deadline for one request head; the Go server has none, but a
 /// stalled client must not pin a task forever.
 const HEAD_TIMEOUT: Duration = Duration::from_secs(10);
-/// Upper bound for one mux-held membership mutation (`/join` or
-/// `/depart`): add_learner with blocking=true waits for the learner to
-/// catch up, so an unreachable peer would hold the mux forever and wedge
-/// every control-plane op on this server. No Go/config counterpart
-/// exists; 30s is a generous bound for a healthy catch-up.
+/// Upper bound for waiting for a newly added learner to replicate up to its
+/// own add-learner membership log entry before promoting it to voter.
+const LEARNER_CATCHUP_TIMEOUT: Duration = Duration::from_secs(15);
+/// Upper bound for one mux-held membership mutation (`/join` or `/depart`).
+/// Must exceed `LEARNER_CATCHUP_TIMEOUT` so catch-up timeout + learner
+/// rollback completes cleanly inside the outer guard.
 const MEMBERSHIP_TIMEOUT: Duration = Duration::from_secs(30);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_HTTP_CONNS: usize = 512;
@@ -432,14 +433,73 @@ async fn do_depart(
     }
 }
 
-/// Go `AddVoter(id, addr, 0, 0)`: openraft needs the learner first
-/// (blocking until caught up), then a membership change to the current
-/// voters plus the new id.
+/// Go `AddVoter(id, addr, 0, 0)`: add as non-blocking learner first, wait
+/// explicitly for replication catch-up (openraft 0.9.25's `add_learner(..., true)`
+/// silently ignores wait timeouts and returns `Ok`), and rollback the learner
+/// instead of promoting an unreachable peer to voter (which would poison a
+/// 1-node cluster's quorum permanently).
 async fn add_voter(raft: &RdbRaft, peer: &str) -> Result<(), String> {
+    add_voter_with_timeout(raft, peer, LEARNER_CATCHUP_TIMEOUT).await
+}
+
+async fn add_voter_with_timeout(
+    raft: &RdbRaft,
+    peer: &str,
+    catchup_timeout: Duration,
+) -> Result<(), String> {
     let id = transport::node_id_of(peer);
-    raft.add_learner(id, peer.to_string(), true)
+    let (self_id, already_voter) = {
+        let m = raft.metrics().borrow().clone();
+        let is_voter = m.membership_config.voter_ids().any(|v| v == id)
+            && m.membership_config
+                .membership()
+                .get_node(&id)
+                .map(String::as_str)
+                == Some(peer);
+        (m.id, is_voter)
+    };
+    if already_voter {
+        return Ok(());
+    }
+    let resp = raft
+        .add_learner(id, peer.to_string(), false)
         .await
         .map_err(|e| e.to_string())?;
+    if id != self_id {
+        let target_log_id = resp.log_id;
+        let mut rx = raft.metrics();
+        let caught_up = tokio::time::timeout(catchup_timeout, async {
+            loop {
+                let matched = {
+                    let m = rx.borrow_and_update();
+                    m.replication
+                        .as_ref()
+                        .and_then(|r| r.get(&id))
+                        .and_then(|opt| *opt)
+                        .is_some_and(|log_id| log_id >= target_log_id)
+                };
+                if matched {
+                    return Ok::<(), &'static str>(());
+                }
+                if rx.changed().await.is_err() {
+                    return Err("raft shut down");
+                }
+            }
+        })
+        .await;
+        if !matches!(caught_up, Ok(Ok(()))) {
+            let rollback = openraft::ChangeMembers::RemoveNodes(BTreeSet::from([id]));
+            let _ = tokio::time::timeout(
+                Duration::from_secs(5),
+                raft.change_membership(rollback, false),
+            )
+            .await;
+            return Err(format!(
+                "learner {peer} did not catch up within {}ms",
+                catchup_timeout.as_millis()
+            ));
+        }
+    }
     let mut members: BTreeSet<NodeId> = raft
         .metrics()
         .borrow()
@@ -453,27 +513,38 @@ async fn add_voter(raft: &RdbRaft, peer: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Go `RemoveServer(id, 0, 0)`: voters minus the peer. Removing an id
-/// that is not a voter is an error, like hashicorp's RemoveServer.
+/// Go `RemoveServer(id, 0, 0)`: voters minus the peer. Rejects removing the
+/// sole remaining voter (would brick the cluster), and also allows removing
+/// a lingering non-voter learner.
 async fn remove_voter(raft: &RdbRaft, peer: &str) -> Result<(), String> {
     let id = transport::node_id_of(peer);
-    let voters: BTreeSet<NodeId> = raft
-        .metrics()
-        .borrow()
-        .membership_config
-        .voter_ids()
-        .collect();
-    if !voters.contains(&id) {
-        return Err(format!("peer {peer} not found in configuration"));
+    let (voters, is_node) = {
+        let m = raft.metrics().borrow().clone();
+        let voters: BTreeSet<NodeId> = m.membership_config.voter_ids().collect();
+        let is_node = m.membership_config.membership().get_node(&id).is_some();
+        (voters, is_node)
+    };
+    if voters.contains(&id) {
+        if voters.len() <= 1 {
+            return Err("cannot remove the last voter".to_string());
+        }
+        let members: BTreeSet<NodeId> = voters.into_iter().filter(|v| *v != id).collect();
+        // retain=false: the removed voter must leave the cluster entirely;
+        // openraft's retain=true would keep it as a learner forever, so a
+        // departed node could never really rejoin.
+        raft.change_membership(members, false)
+            .await
+            .map_err(|e| e.to_string())?;
+        return Ok(());
     }
-    let members: BTreeSet<NodeId> = voters.into_iter().filter(|v| *v != id).collect();
-    // retain=false: the removed voter must leave the cluster entirely;
-    // openraft's retain=true would keep it as a learner forever, so a
-    // departed node could never really rejoin.
-    raft.change_membership(members, false)
-        .await
-        .map_err(|e| e.to_string())?;
-    Ok(())
+    if is_node {
+        let remove = openraft::ChangeMembers::RemoveNodes(BTreeSet::from([id]));
+        raft.change_membership(remove, false)
+            .await
+            .map_err(|e| e.to_string())?;
+        return Ok(());
+    }
+    Err(format!("peer {peer} not found in configuration"))
 }
 
 /// Go `http.ResponseWriter` defaults: text/plain, explicit Content-Length,
@@ -582,5 +653,64 @@ mod tests {
         let head = "GET /get?key=k HTTP/1.1\r\nHost: x\r\n\r\n";
         assert_eq!(request_target(head), Some("/get?key=k"));
         assert_eq!(request_target("GARBAGE"), None);
+    }
+
+    #[tokio::test]
+    async fn unreachable_join_rolls_back_learner_and_preserves_quorum() {
+        let dir = tempfile::tempdir().unwrap();
+        let node =
+            crate::rcache::new_raft_node(dir.path().to_str().unwrap(), "127.0.0.1:29981", true)
+                .await
+                .unwrap();
+        // Wait for single-node election.
+        let mut rx = node.raft.metrics();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if rx.borrow_and_update().current_leader
+                    == Some(transport::node_id_of("127.0.0.1:29981"))
+                {
+                    break;
+                }
+                let _ = rx.changed().await;
+            }
+        })
+        .await
+        .expect("single node elects itself");
+
+        // Joining a closed/unreachable peer must fail and roll back the learner.
+        let err = add_voter_with_timeout(&node.raft, "127.0.0.1:1", Duration::from_millis(400))
+            .await
+            .unwrap_err();
+        assert!(err.contains("did not catch up"), "got: {err}");
+
+        // Quorum must stay intact: removing sole voter fails, and writes succeed immediately.
+        let rm_err = remove_voter(&node.raft, "127.0.0.1:29981")
+            .await
+            .unwrap_err();
+        assert!(rm_err.contains("last voter"), "got: {rm_err}");
+
+        let write = tokio::time::timeout(
+            Duration::from_secs(3),
+            node.raft.client_write(crate::rtypes::RaftLogEntryData {
+                key: "probe".to_string(),
+                value: "ok".to_string(),
+            }),
+        )
+        .await;
+        assert!(
+            matches!(write, Ok(Ok(_))),
+            "leader must still commit after rejected join: {write:?}"
+        );
+
+        let m = node.raft.metrics().borrow().clone();
+        let dead_id = transport::node_id_of("127.0.0.1:1");
+        assert!(
+            m.membership_config
+                .membership()
+                .get_node(&dead_id)
+                .is_none(),
+            "unreachable learner must be rolled back from membership"
+        );
+        let _ = node.raft.shutdown().await;
     }
 }

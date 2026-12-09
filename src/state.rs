@@ -172,6 +172,9 @@ pub async fn raft_apply_await(ticket: ApplyTicket) -> Result<(), String> {
 pub fn spawn_apply_loop(raft: Arc<RdbRaft>, mut rx: tokio::sync::mpsc::Receiver<ApplyReq>) {
     tokio::spawn(async move {
         while let Some(req) = rx.recv().await {
+            if req.reply.is_closed() {
+                continue;
+            }
             let result = apply_entry(&raft, req.entry).await;
             let _ = req.reply.send(result);
         }

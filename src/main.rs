@@ -100,32 +100,28 @@ fn raft_data_dir(conf: &conf::Config) -> String {
     format!("{}/{}/raft", conf.store_path, conf.bind)
 }
 
-/// Go 3s ticker: refresh the `RaftState.kv` dump from the live FSM map
-/// and resync the routing tables from the raft FSM.
-fn spawn_topology_sync(
-    raft: Arc<RwLock<state::RaftState>>,
-    topo: Arc<RwLock<topology::Topology>>,
-    kv: KvMap,
-) {
+/// Go 3s ticker: resync the routing tables from the live raft FSM.
+/// On a live server `RaftState.live_kv` points directly at `kv`, so we read
+/// directly from `kv` without copying the full FSM map under `raft.write()`.
+fn spawn_topology_sync(topo: Arc<RwLock<topology::Topology>>, kv: KvMap) {
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(Duration::from_secs(3));
         ticker.tick().await; // consume the immediate first tick
         loop {
             ticker.tick().await;
-            {
-                let mut st = raft.write().unwrap();
-                st.kv = kv
-                    .read()
-                    .unwrap()
-                    .iter()
-                    .map(|(k, v)| (k.clone(), v.clone()))
-                    .collect();
-            }
-            let raft_guard = raft.read().unwrap();
-            let val = state::raft_get(&raft_guard, TOPOLOGY_KEY);
-            let owners = state::raft_get(&raft_guard, topology::OWNER_MAP_KEY);
-            drop(raft_guard);
-            *topo.write().unwrap() = topology::refresh_with_owners(&val, &owners);
+            let (val, owners) = {
+                let map = kv.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+                (
+                    map.get(TOPOLOGY_KEY).cloned().unwrap_or_default(),
+                    map.get(topology::OWNER_MAP_KEY)
+                        .cloned()
+                        .unwrap_or_default(),
+                )
+            };
+            *topo
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                topology::refresh_with_owners(&val, &owners);
         }
         // Unreachable today (loop never breaks); proves exit if it ever does.
         #[allow(unreachable_code)]
@@ -206,38 +202,35 @@ async fn shutdown_flush_lite_offsets(shared: &Arc<state::Shared>) {
     }
 }
 
-/// E1: SIGTERM/SIGINT watcher. On the FIRST signal: log one line, flush
-/// the Lite offsets (bounded), exit 0. Stopping accepts: there is no
-/// accept-loop cancellation handle (`resp::serve` owns the listener inside
-/// its own task and never returns), so the accept loops -- and every other
-/// spawned task -- die with the process; the OS closes the sockets on
-/// exit. Only the normal listener's Lite runtime is flushed (the backup
-/// listener is read-only and holds no dirty offsets).
-fn spawn_signal_shutdown(shared: Arc<state::Shared>) {
-    tokio::spawn(async move {
-        let mut term =
-            match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
-                Ok(s) => s,
-                Err(e) => {
-                    eprintln!("[shutdown] cannot watch SIGTERM: {e}");
-                    return;
-                }
-            };
-        let mut interrupt =
-            match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt()) {
-                Ok(s) => s,
-                Err(e) => {
-                    eprintln!("[shutdown] cannot watch SIGINT: {e}");
-                    return;
-                }
-            };
-        tokio::select! {
-            _ = term.recv() => eprintln!("received SIGTERM, shutting down gracefully"),
-            _ = interrupt.recv() => eprintln!("received SIGINT, shutting down gracefully"),
+/// Wait for the first SIGTERM or SIGINT. Returning control to `do_main`
+/// instead of calling `std::process::exit(0)` directly lets `main()` shut down
+/// the Tokio runtime cleanly before C++ `atexit` destructors (RocksDB global
+/// static mutexes) run, preventing `pthread lock: Invalid argument` aborts.
+async fn wait_for_shutdown_signal() {
+    let term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate());
+    let interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt());
+    match (term, interrupt) {
+        (Ok(mut t), Ok(mut i)) => {
+            tokio::select! {
+                _ = t.recv() => eprintln!("received SIGTERM, shutting down gracefully"),
+                _ = i.recv() => eprintln!("received SIGINT, shutting down gracefully"),
+            }
         }
-        shutdown_flush_lite_offsets(&shared).await;
-        std::process::exit(0);
-    });
+        (Ok(mut t), Err(e)) => {
+            eprintln!("[shutdown] cannot watch SIGINT: {e}");
+            let _ = t.recv().await;
+            eprintln!("received SIGTERM, shutting down gracefully");
+        }
+        (Err(e), Ok(mut i)) => {
+            eprintln!("[shutdown] cannot watch SIGTERM: {e}");
+            let _ = i.recv().await;
+            eprintln!("received SIGINT, shutting down gracefully");
+        }
+        (Err(e1), Err(e2)) => {
+            eprintln!("[shutdown] cannot watch SIGTERM ({e1}) or SIGINT ({e2})");
+            std::future::pending::<()>().await;
+        }
+    }
 }
 
 fn main() {
@@ -271,6 +264,7 @@ fn main() {
         "tokio LIFO slot: ENABLED (DANGER: rebuild with RUSTFLAGS=\"--cfg tokio_unstable\" -- see COMPAT.md)"
     );
     runtime.block_on(do_main());
+    runtime.shutdown_timeout(Duration::from_secs(2));
 }
 
 async fn do_main() {
@@ -430,10 +424,13 @@ async fn do_main() {
 
     let topo = Arc::new(RwLock::new(topology::empty()));
 
-    // Go NewRDB performs one immediate topology read at startup.
+    // Go NewRDB performs one immediate topology read at startup (preserving
+    // any persisted post-migration `slot_owner_map` overrides immediately).
     {
-        let val = state::raft_get(&raft_state.read().unwrap(), TOPOLOGY_KEY);
-        *topo.write().unwrap() = topology::refresh(&val);
+        let r = raft_state.read().unwrap();
+        let val = state::raft_get(&r, TOPOLOGY_KEY);
+        let owners = state::raft_get(&r, topology::OWNER_MAP_KEY);
+        *topo.write().unwrap() = topology::refresh_with_owners(&val, &owners);
     }
 
     // Standalone quick-start: once the (force-bootstrapped) node leads,
@@ -497,7 +494,7 @@ async fn do_main() {
         .await;
     });
 
-    spawn_topology_sync(raft_state.clone(), topo.clone(), node.kv.clone());
+    spawn_topology_sync(topo.clone(), node.kv.clone());
     spawn_metrics_sync(
         raft_state.clone(),
         raft.clone(),
@@ -745,10 +742,29 @@ async fn do_main() {
         tokio::spawn(sql::dist::server::serve_on(listener, Arc::clone(&shared)));
     }
     sql::dist::recover::spawn_recover(Arc::clone(&shared));
-    // E1: install signal handling AFTER every listener/task is up; the
-    // watcher flushes the Lite offsets and exits 0 (see spawn_signal_shutdown).
-    spawn_signal_shutdown(Arc::clone(&shared));
-    resp::serve(listener, shared).await // -> !, never returns
+    // E1: stop accepting on SIGTERM/SIGINT, flush Lite offsets, checkpoint
+    // Turso WALs, shut down Raft cleanly, then return so `main()` tears down
+    // the Tokio runtime before exiting 0.
+    tokio::select! {
+        _ = resp::serve(listener, Arc::clone(&shared)) => {}
+        _ = wait_for_shutdown_signal() => {}
+    }
+    shutdown_flush_lite_offsets(&shared).await;
+    #[cfg(feature = "turso-engine")]
+    if tokio::time::timeout(Duration::from_secs(3), sql::turso::shutdown_all())
+        .await
+        .is_err()
+    {
+        eprintln!("[shutdown] turso checkpoint timed out after 3s");
+    }
+    match tokio::time::timeout(Duration::from_secs(3), raft.shutdown()).await {
+        Ok(Ok(())) => eprintln!("[shutdown] raft shutdown done"),
+        Ok(Err(e)) => eprintln!("[shutdown] raft shutdown failed: {e}"),
+        Err(_) => eprintln!("[shutdown] raft shutdown timed out after 3s"),
+    }
+    *http_store_slot
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
 }
 
 #[cfg(test)]

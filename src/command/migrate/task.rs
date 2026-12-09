@@ -22,6 +22,17 @@ const TASK_KEY: &str = "migrate_task";
 /// own default (60000 ms): one batch may hold up to 1024 keys and each
 /// RESTORE on the destination is a synced write.
 const STEP_TIMEOUT_MS: u64 = 60_000;
+/// Maximum GETKEYSINSLOT + MIGRATE batches per slot drain before giving up.
+const MAX_DRAIN_ROUNDS: usize = 100_000;
+
+/// RAII guard clearing `migrate_busy` even on panic or future cancellation.
+struct BusyGuard<'a>(&'a std::sync::atomic::AtomicBool);
+
+impl Drop for BusyGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
 
 /// `migrate list` — the single most recent task as one JSON bulk.
 pub(super) fn migrate_list(ctx: &mut Ctx<'_>) {
@@ -52,10 +63,10 @@ pub(super) async fn migrate_task(ctx: &mut Ctx<'_>) {
     }
     let slot: u16 = match std::str::from_utf8(&ctx.args[1])
         .ok()
-        .and_then(|s| s.parse().ok())
+        .and_then(|s| s.parse::<u16>().ok())
     {
-        Some(s) => s,
-        None => {
+        Some(s) if (s as usize) < crate::topology::SLOT_NUMBER => s,
+        _ => {
             append_error(ctx.out, "ERR Invalid slot");
             return;
         }
@@ -66,8 +77,9 @@ pub(super) async fn migrate_task(ctx: &mut Ctx<'_>) {
         append_error(ctx.out, "BUSY a slot migration is already running");
         return;
     }
+    let busy_guard = BusyGuard(&ctx.shared.migrate_busy);
     let result = run_migration(ctx, slot, &src, &dst).await;
-    ctx.shared.migrate_busy.store(false, Ordering::SeqCst);
+    drop(busy_guard);
     let json = task_json(slot, &src, &dst, &result);
     persist_task(ctx, &json).await;
     match &result {
@@ -103,7 +115,7 @@ async fn run_migration(ctx: &Ctx<'_>, slot: u16, src: &str, dst: &str) -> Result
     )
     .await
     .map_err(|e| format!("src MIGRATING: {e}"))?;
-    cmd_ok(
+    if let Err(e) = cmd_ok(
         &mut dst_conn,
         &[
             b"CLUSTER",
@@ -114,36 +126,71 @@ async fn run_migration(ctx: &Ctx<'_>, slot: u16, src: &str, dst: &str) -> Result
         ],
     )
     .await
-    .map_err(|e| format!("dst IMPORTING: {e}"))?;
-
-    let mut moved = 0usize;
-    for _ in 0..1024 {
-        let keys = keys_in_slot(&mut src_conn, &slot_b)
-            .await
-            .map_err(|e| format!("src GETKEYSINSLOT: {e}"))?;
-        if keys.is_empty() {
-            break;
-        }
-        let mut args: Vec<Vec<u8>> = vec![
-            b"MIGRATE".to_vec(),
-            dst_host.as_bytes().to_vec(),
-            dst_port.as_bytes().to_vec(),
-            b"".to_vec(),
-            b"0".to_vec(),
-            STEP_TIMEOUT_MS.to_string().into_bytes(),
-            b"KEYS".to_vec(),
-        ];
-        for k in &keys {
-            args.push(k.clone());
-        }
-        let refs: Vec<&[u8]> = args.iter().map(|a| a.as_slice()).collect();
-        cmd_ok(&mut src_conn, &refs)
-            .await
-            .map_err(|e| format!("src MIGRATE: {e}"))?;
-        moved += keys.len();
+    {
+        let _ = cmd_ok(
+            &mut src_conn,
+            &[b"CLUSTER", b"SETSLOT", slot_b.as_bytes(), b"STABLE"],
+        )
+        .await;
+        return Err(format!("dst IMPORTING: {e}"));
     }
 
-    cmd_ok(
+    let drain_res: Result<usize, String> = async {
+        let mut moved = 0usize;
+        let mut drained = false;
+        for _ in 0..MAX_DRAIN_ROUNDS {
+            let keys = keys_in_slot(&mut src_conn, &slot_b)
+                .await
+                .map_err(|e| format!("src GETKEYSINSLOT: {e}"))?;
+            if keys.is_empty() {
+                drained = true;
+                break;
+            }
+            let mut args: Vec<Vec<u8>> = vec![
+                b"MIGRATE".to_vec(),
+                dst_host.as_bytes().to_vec(),
+                dst_port.as_bytes().to_vec(),
+                b"".to_vec(),
+                b"0".to_vec(),
+                STEP_TIMEOUT_MS.to_string().into_bytes(),
+                b"KEYS".to_vec(),
+            ];
+            for k in &keys {
+                args.push(k.clone());
+            }
+            let refs: Vec<&[u8]> = args.iter().map(|a| a.as_slice()).collect();
+            cmd_ok(&mut src_conn, &refs)
+                .await
+                .map_err(|e| format!("src MIGRATE: {e}"))?;
+            moved += keys.len();
+        }
+        if !drained {
+            return Err(format!(
+                "slot {slot} still non-empty after {MAX_DRAIN_ROUNDS} rounds"
+            ));
+        }
+        Ok(moved)
+    }
+    .await;
+
+    let moved = match drain_res {
+        Ok(m) => m,
+        Err(e) => {
+            let _ = cmd_ok(
+                &mut src_conn,
+                &[b"CLUSTER", b"SETSLOT", slot_b.as_bytes(), b"STABLE"],
+            )
+            .await;
+            let _ = cmd_ok(
+                &mut dst_conn,
+                &[b"CLUSTER", b"SETSLOT", slot_b.as_bytes(), b"STABLE"],
+            )
+            .await;
+            return Err(e);
+        }
+    };
+
+    if let Err(e) = cmd_ok(
         &mut src_conn,
         &[
             b"CLUSTER",
@@ -154,8 +201,20 @@ async fn run_migration(ctx: &Ctx<'_>, slot: u16, src: &str, dst: &str) -> Result
         ],
     )
     .await
-    .map_err(|e| format!("src NODE: {e}"))?;
-    cmd_ok(
+    {
+        let _ = cmd_ok(
+            &mut src_conn,
+            &[b"CLUSTER", b"SETSLOT", slot_b.as_bytes(), b"STABLE"],
+        )
+        .await;
+        let _ = cmd_ok(
+            &mut dst_conn,
+            &[b"CLUSTER", b"SETSLOT", slot_b.as_bytes(), b"STABLE"],
+        )
+        .await;
+        return Err(format!("src NODE: {e}"));
+    }
+    if let Err(e) = cmd_ok(
         &mut dst_conn,
         &[
             b"CLUSTER",
@@ -166,7 +225,18 @@ async fn run_migration(ctx: &Ctx<'_>, slot: u16, src: &str, dst: &str) -> Result
         ],
     )
     .await
-    .map_err(|e| format!("dst NODE: {e}"))?;
+    {
+        let _ = cmd_ok(
+            &mut dst_conn,
+            &[b"CLUSTER", b"SETSLOT", slot_b.as_bytes(), b"STABLE"],
+        )
+        .await;
+        return Err(format!("dst NODE: {e}"));
+    }
+    // Ensure the Raft leader replicates `slot_owner_map` even when neither
+    // `src` nor `dst` is the current Raft leader.
+    notify_leader_node(ctx, slot, &slot_b, src, dst, &dst_id).await?;
+
     cmd_ok(
         &mut src_conn,
         &[b"CLUSTER", b"SETSLOT", slot_b.as_bytes(), b"STABLE"],
@@ -222,16 +292,98 @@ fn split_addr(addr: &str) -> Result<(&str, &str), String> {
         .ok_or_else(|| format!("ERR bad address {addr}"))
 }
 
-/// Final task document; `moved` or the failing error (JSON-escaped).
+/// Replicate `slot_owner_map` via the Raft leader when neither `src` nor `dst`
+/// is the leader (otherwise `src NODE` / `dst NODE` already ran on the leader).
+async fn notify_leader_node(
+    ctx: &Ctx<'_>,
+    slot: u16,
+    slot_b: &str,
+    src: &str,
+    dst: &str,
+    dst_id: &str,
+) -> Result<(), String> {
+    let (is_leader, leader_resp) = {
+        let r = ctx.shared.raft.read().unwrap();
+        if r.is_leader {
+            (true, None)
+        } else {
+            let reg = crate::sql::tx::nodes::parse_registry(&state::raft_get(
+                &r,
+                crate::sql::tx::nodes::SQL_NODES_KEY,
+            ));
+            let resp = reg.get(&r.leader_addr).map(|b| b.resp.clone());
+            (false, resp)
+        }
+    };
+    if is_leader {
+        if ctx.shared.conf.bind != src && ctx.shared.conf.bind != dst {
+            let entry = {
+                let mut owners = ctx.shared.topology.read().unwrap().owner_map.clone();
+                owners.insert(slot, dst.to_string());
+                rtypes::RaftLogEntryData {
+                    key: crate::topology::OWNER_MAP_KEY.to_string(),
+                    value: crate::topology::owner_map_json(&owners),
+                }
+            };
+            let ticket = {
+                let mut raft = ctx.shared.raft.write().unwrap();
+                state::raft_apply_start(&mut raft, &entry)
+                    .map_err(|e| format!("leader NODE: {e}"))?
+            };
+            state::raft_apply_await(ticket)
+                .await
+                .map_err(|e| format!("leader NODE: {e}"))?;
+            ctx.shared
+                .topology
+                .write()
+                .unwrap()
+                .owner_map
+                .insert(slot, dst.to_string());
+        }
+        return Ok(());
+    }
+    if let Some(resp) = leader_resp {
+        if !resp.is_empty() && resp != src && resp != dst {
+            let mut leader_conn =
+                client::connect_authed(&resp, &ctx.shared.conf.raft_token, STEP_TIMEOUT_MS)
+                    .await
+                    .map_err(|e| format!("leader {resp}: {e}"))?;
+            cmd_ok(
+                &mut leader_conn,
+                &[
+                    b"CLUSTER",
+                    b"SETSLOT",
+                    slot_b.as_bytes(),
+                    b"NODE",
+                    dst_id.as_bytes(),
+                ],
+            )
+            .await
+            .map_err(|e| format!("leader NODE: {e}"))?;
+        }
+    }
+    Ok(())
+}
+
+/// Final task document; `moved` or the failing error (JSON-escaped via serde_json).
 fn task_json(slot: u16, src: &str, dst: &str, result: &Result<usize, String>) -> String {
     match result {
-        Ok(moved) => format!(
-            r#"{{"slot":{slot},"src":"{src}","dst":"{dst}","status":"done","moved":{moved}}}"#
-        ),
-        Err(e) => format!(
-            r#"{{"slot":{slot},"src":"{src}","dst":"{dst}","status":"failed","error":"{}"}}"#,
-            e.replace('"', "\\\"")
-        ),
+        Ok(moved) => serde_json::json!({
+            "slot": slot,
+            "src": src,
+            "dst": dst,
+            "status": "done",
+            "moved": moved,
+        })
+        .to_string(),
+        Err(e) => serde_json::json!({
+            "slot": slot,
+            "src": src,
+            "dst": dst,
+            "status": "failed",
+            "error": e,
+        })
+        .to_string(),
     }
 }
 
@@ -268,10 +420,14 @@ mod tests {
     }
 
     #[test]
-    fn task_rejects_non_numeric_slot() {
+    fn task_rejects_non_numeric_and_out_of_range_slot() {
         let (_guard, shared) = shared_for("127.0.0.1:40407");
         assert_eq!(
             call(&shared, &[b"task", b"abc", b"x", b"y"]),
+            b"-ERR Invalid slot\r\n"
+        );
+        assert_eq!(
+            call(&shared, &[b"task", b"16384", b"x", b"y"]),
             b"-ERR Invalid slot\r\n"
         );
     }

@@ -17,5 +17,5 @@ pub mod translate;
 pub mod catalog;
 
 pub use catalog::list_dbs;
-pub use engine::{check_use, db_path, enabled, is_turso_db, run_execute, ConnHandle};
+pub use engine::{check_use, db_path, enabled, is_turso_db, run_execute, shutdown_all, ConnHandle};
 pub use route::route;

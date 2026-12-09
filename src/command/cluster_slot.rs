@@ -26,10 +26,10 @@ pub async fn cluster_set_slot(ctx: &mut Ctx<'_>) {
     }
     let slot: u16 = match std::str::from_utf8(&ctx.args[1])
         .ok()
-        .and_then(|s| s.parse().ok())
+        .and_then(|s| s.parse::<u16>().ok())
     {
-        Some(s) => s,
-        None => {
+        Some(s) if (s as usize) < topology::SLOT_NUMBER => s,
+        _ => {
             append_error(ctx.out, "ERR Invalid slot");
             return;
         }
@@ -93,26 +93,41 @@ pub async fn cluster_set_slot(ctx: &mut Ctx<'_>) {
                 return;
             };
             let entry = {
-                let mut topo = ctx.shared.topology.write().unwrap();
-                topo.owner_map.insert(slot, addr.clone());
-                drop(topo);
-                ctx.shared.migrating.write().unwrap().remove(&slot);
-                ctx.shared.importing.write().unwrap().remove(&slot);
-                let topo = ctx.shared.topology.read().unwrap();
+                let mut owners = ctx.shared.topology.read().unwrap().owner_map.clone();
+                owners.insert(slot, addr.clone());
                 rtypes::RaftLogEntryData {
                     key: topology::OWNER_MAP_KEY.to_string(),
-                    value: topology::owner_map_json(&topo.owner_map),
+                    value: topology::owner_map_json(&owners),
                 }
             };
-            // Best-effort raft replication; not-leader falls back to the
-            // optimistic local update above (accepted risk).
+            // On the Raft leader, replication failure must surface as `-ERR`
+            // instead of returning a silent `+OK`; non-leaders fall back to
+            // the optimistic local update (the leader receives `NODE` too).
             let started = {
                 let mut raft = ctx.shared.raft.write().unwrap();
                 state::raft_apply_start(&mut raft, &entry)
             };
-            if let Ok(ticket) = started {
-                let _ = state::raft_apply_await(ticket).await;
+            match started {
+                Ok(ticket) => {
+                    if let Err(e) = state::raft_apply_await(ticket).await {
+                        append_error(ctx.out, &format!("ERR {e}"));
+                        return;
+                    }
+                }
+                Err(ref e) if e == "not leader" => {}
+                Err(e) => {
+                    append_error(ctx.out, &format!("ERR {e}"));
+                    return;
+                }
             }
+            ctx.shared
+                .topology
+                .write()
+                .unwrap()
+                .owner_map
+                .insert(slot, addr);
+            ctx.shared.migrating.write().unwrap().remove(&slot);
+            ctx.shared.importing.write().unwrap().remove(&slot);
             append_string(ctx.out, "OK");
         }
         _ => {

@@ -91,6 +91,10 @@ impl LogStore {
     /// old meta pointing at a removed file, crash-looping `load_snapshot`
     /// forever.
     pub fn save_snapshot(&self, meta: &Meta, data: &[u8]) -> StorageResult<()> {
+        let _guard = self
+            .snap_mu
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let err = |verb: ErrorVerb, e: &std::io::Error| Self::snap_err(meta, verb, e);
 
         let file_name = snapshot_file_name(meta);

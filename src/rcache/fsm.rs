@@ -5,9 +5,8 @@
 //! - `FSM.Apply` unmarshals `rtypes.RaftLogEntryData` JSON and sets
 //!   Key -> Value;
 //! - `FSM.Snapshot` serializes the FULL map as JSON;
-//! - `FSM.Restore` MERGES the snapshot into the current map: keys present
-//!   in the snapshot are overwritten, keys absent from it survive
-//!   (Go `cacheManager.UnMarshal`).
+//! - `FSM.Restore` REPLACES the current map per Raft §7 so stale
+//!   pre-snapshot keys never survive a snapshot installation.
 #![allow(clippy::result_large_err)]
 
 use std::collections::HashMap;
@@ -62,17 +61,27 @@ impl StateMachine {
         Ok(sm)
     }
 
-    /// Go `cacheManager.UnMarshal`: overwrite keys present in the
-    /// snapshot, keep every other key.
+    /// Replace the in-memory state machine from a validated snapshot map.
+    fn apply_restored(
+        &mut self,
+        meta: &SnapshotMeta<NodeId, Node>,
+        incoming: HashMap<String, String>,
+    ) {
+        self.data.last_applied_log_id = meta.last_log_id;
+        self.data.last_membership = meta.last_membership.clone();
+        let mut kv = self
+            .data
+            .kv
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        kv.clear();
+        kv.extend(incoming);
+    }
+
     fn restore_(&mut self, snap: &StoredSnapshot) -> Result<(), StorageError<NodeId>> {
         let incoming: HashMap<String, String> = serde_json::from_slice(&snap.data)
             .map_err(|e| StorageIOError::read_snapshot(Some(snap.meta.signature()), &e))?;
-        self.data.last_applied_log_id = snap.meta.last_log_id;
-        self.data.last_membership = snap.meta.last_membership.clone();
-        let mut kv = self.data.kv.write().unwrap();
-        for (k, v) in incoming {
-            kv.insert(k, v);
-        }
+        self.apply_restored(&snap.meta, incoming);
         Ok(())
     }
 }
@@ -84,7 +93,11 @@ impl RaftSnapshotBuilder<TypeConfig> for StateMachine {
 
         // Go FSM.Snapshot: JSON of the full map.
         let kv_json = {
-            let kv = self.data.kv.read().unwrap();
+            let kv = self
+                .data
+                .kv
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             serde_json::to_vec(&*kv).map_err(|e| StorageIOError::read_state_machine(&e))?
         };
 
@@ -100,7 +113,12 @@ impl RaftSnapshotBuilder<TypeConfig> for StateMachine {
             snapshot_id,
         };
 
-        self.store.save_snapshot(&meta, &kv_json)?;
+        let store = self.store.clone();
+        let meta_for_save = meta.clone();
+        let data_for_save = kv_json.clone();
+        tokio::task::spawn_blocking(move || store.save_snapshot(&meta_for_save, &data_for_save))
+            .await
+            .map_err(|e| StorageIOError::write_snapshot(Some(meta.signature()), &e))??;
 
         Ok(Snapshot {
             meta,
@@ -140,7 +158,11 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
                     // Go FSM.Apply: set Key -> Value, reply the value
                     // (Go replies the error of Set, which is always nil).
                     reply = req.value.clone();
-                    let mut kv = self.data.kv.write().unwrap();
+                    let mut kv = self
+                        .data
+                        .kv
+                        .write()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
                     kv.insert(req.key, req.value);
                 }
                 EntryPayload::Membership(mem) => {
@@ -155,7 +177,23 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
 
     async fn get_snapshot_builder(&mut self) -> Self::SnapshotBuilder {
         self.snapshot_idx += 1;
-        self.clone()
+        // Freeze the KV map at snapshot-capture time so concurrent `apply()`
+        // writes cannot tear the snapshot being serialized to disk.
+        let frozen_kv = self
+            .data
+            .kv
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        StateMachine {
+            data: StateMachineData {
+                last_applied_log_id: self.data.last_applied_log_id,
+                last_membership: self.data.last_membership.clone(),
+                kv: Arc::new(RwLock::new(frozen_kv)),
+            },
+            snapshot_idx: self.snapshot_idx,
+            store: self.store.clone(),
+        }
     }
 
     async fn begin_receiving_snapshot(
@@ -169,14 +207,18 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
         meta: &SnapshotMeta<NodeId, Node>,
         snapshot: Box<SnapshotData>,
     ) -> Result<(), StorageError<NodeId>> {
-        let stored = StoredSnapshot {
-            meta: meta.clone(),
-            data: snapshot.into_inner(),
-        };
-        // Go semantics: merge (in practice openraft only installs a
-        // snapshot when the local log is empty, so the map is empty too).
-        self.restore_(&stored)?;
-        self.store.save_snapshot(&stored.meta, &stored.data)?;
+        let data = snapshot.into_inner();
+        // Validate JSON first, then persist durably BEFORE mutating in-memory
+        // state so a corrupt payload or disk write failure never leaves memory
+        // ahead of disk.
+        let incoming: HashMap<String, String> = serde_json::from_slice(&data)
+            .map_err(|e| StorageIOError::read_snapshot(Some(meta.signature()), &e))?;
+        let store = self.store.clone();
+        let meta_for_save = meta.clone();
+        tokio::task::spawn_blocking(move || store.save_snapshot(&meta_for_save, &data))
+            .await
+            .map_err(|e| StorageIOError::write_snapshot(Some(meta.signature()), &e))??;
+        self.apply_restored(meta, incoming);
         Ok(())
     }
 
@@ -290,7 +332,7 @@ pub mod tests {
     }
 
     #[tokio::test]
-    async fn install_snapshot_merges_state() {
+    async fn install_snapshot_replaces_state() {
         let dir = tempfile::tempdir().unwrap();
         let mut sm = new_sm(dir.path());
         sm.apply([test_entry(1, 1)]).await.unwrap(); // k1 -> v1
@@ -306,14 +348,31 @@ pub mod tests {
         let map = kv(&sm);
         assert_eq!(
             map.get("k1"),
-            Some(&"v1".to_string()),
-            "key absent from snapshot must survive"
+            None,
+            "stale pre-snapshot key must be cleared on snapshot install"
         );
         assert_eq!(map.get("k9"), Some(&"v9".to_string()));
         assert_eq!(sm.applied_state().await.unwrap().0.unwrap().index, 5);
 
         let cur = sm.get_current_snapshot().await.unwrap().unwrap();
         assert_eq!(cur.meta.snapshot_id, "installed");
+    }
+
+    #[tokio::test]
+    async fn snapshot_builder_freezes_kv_against_concurrent_apply() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut sm = new_sm(dir.path());
+        sm.apply([test_entry(1, 1)]).await.unwrap();
+
+        let mut builder = sm.get_snapshot_builder().await;
+        // Subsequent apply must not leak into the already-captured builder.
+        sm.apply([test_entry(2, 1)]).await.unwrap();
+
+        let snap = builder.build_snapshot().await.unwrap();
+        let parsed: HashMap<String, String> = serde_json::from_slice(&snap_data(&snap)).unwrap();
+        assert_eq!(snap.meta.last_log_id.unwrap().index, 1);
+        assert_eq!(parsed.get("k1"), Some(&"v1".to_string()));
+        assert_eq!(parsed.get("k2"), None);
     }
 
     #[tokio::test]

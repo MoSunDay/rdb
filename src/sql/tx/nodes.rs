@@ -187,7 +187,10 @@ pub async fn route_register(
     let Some(deps) = deps else {
         return ("404 Not Found", "404 page not found\n".to_string());
     };
-    if first_param(params, "raft-token") != token {
+    if !crate::utils::ct_eq(
+        first_param(params, "raft-token").as_bytes(),
+        token.as_bytes(),
+    ) {
         return ("401 Unauthorized", "unauthorized\n".to_string());
     }
     let binds = NodeBinds {

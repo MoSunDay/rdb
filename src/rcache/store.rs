@@ -11,7 +11,7 @@ use std::fmt::Debug;
 use std::fs;
 use std::ops::{Bound, RangeBounds};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use openraft::storage::{LogFlushed, LogState, RaftLogStorage};
 use openraft::{
@@ -46,6 +46,9 @@ pub struct LogStore {
     db: Arc<DB>,
     /// `<data_dir>/snapshots`; retention is 1, like the Go original.
     snapshot_dir: PathBuf,
+    /// Serializes concurrent `save_snapshot` calls so `.tmp` staging and retention
+    /// sweeps never race each other.
+    pub(super) snap_mu: Arc<Mutex<()>>,
 }
 
 /// Big-endian index encoding so RocksDB key order matches log order.
@@ -91,6 +94,7 @@ pub fn open<P: AsRef<Path>>(data_dir: P) -> StorageResult<LogStore> {
     Ok(LogStore {
         db: Arc::new(db),
         snapshot_dir,
+        snap_mu: Arc::new(Mutex::new(())),
     })
 }
 
@@ -146,18 +150,46 @@ impl LogStore {
         Ok(())
     }
 
-    /// Write log entries; shared by [`RaftLogStorage::append`] and tests.
+    /// Write log entries atomically in a single `WriteBatch` and fsync the WAL;
+    /// shared by [`RaftLogStorage::append`] and tests.
     fn append_(&self, entries: impl IntoIterator<Item = Entry<TypeConfig>>) -> StorageResult<()> {
+        let mut batch = rocksdb::WriteBatch::default();
+        let logs = self.logs();
+        let mut count = 0usize;
         for entry in entries {
-            self.db
-                .put_cf(
-                    self.logs(),
-                    id_to_bin(entry.log_id.index),
-                    serde_json::to_vec(&entry).map_err(|e| StorageIOError::write_logs(&e))?,
-                )
-                .map_err(|e| StorageIOError::write_logs(&e))?;
+            let bytes = serde_json::to_vec(&entry).map_err(|e| StorageIOError::write_logs(&e))?;
+            batch.put_cf(logs, id_to_bin(entry.log_id.index), bytes);
+            count += 1;
         }
-        Ok(())
+        if count == 0 {
+            return Ok(());
+        }
+        self.db
+            .write(batch)
+            .map_err(|e| StorageIOError::write_logs(&e))?;
+        self.flush(ErrorSubject::Logs, ErrorVerb::Write)
+    }
+
+    fn truncate_(&self, log_id: LogId<NodeId>) -> StorageResult<()> {
+        self.db
+            .delete_range_cf(self.logs(), id_to_bin(log_id.index), id_to_bin(u64::MAX))
+            .map_err(|e| StorageIOError::write_logs(&e))?;
+        self.flush(ErrorSubject::Logs, ErrorVerb::Write)
+    }
+
+    fn purge_(&self, log_id: LogId<NodeId>) -> StorageResult<()> {
+        let mut batch = rocksdb::WriteBatch::default();
+        let purged_bytes = serde_json::to_vec(&log_id).map_err(|e| StorageIOError::write(&e))?;
+        batch.put_cf(self.store(), KEY_LAST_PURGED, purged_bytes);
+        batch.delete_range_cf(
+            self.logs(),
+            id_to_bin(0),
+            id_to_bin(log_id.index.saturating_add(1)),
+        );
+        self.db
+            .write(batch)
+            .map_err(|e| StorageIOError::write_logs(&e))?;
+        self.flush(ErrorSubject::Logs, ErrorVerb::Write)
     }
 }
 
@@ -217,8 +249,14 @@ impl RaftLogStorage<TypeConfig> for LogStore {
     }
 
     async fn save_vote(&mut self, vote: &Vote<NodeId>) -> StorageResult<()> {
-        self.put_cf_json(KEY_VOTE, vote, |e| StorageIOError::write_vote(e))?;
-        self.flush(ErrorSubject::Vote, ErrorVerb::Write)
+        let store = self.clone();
+        let vote = *vote;
+        tokio::task::spawn_blocking(move || {
+            store.put_cf_json(KEY_VOTE, &vote, |e| StorageIOError::write_vote(e))?;
+            store.flush(ErrorSubject::Vote, ErrorVerb::Write)
+        })
+        .await
+        .map_err(|e| io_err(ErrorSubject::Vote, ErrorVerb::Write, AnyError::new(&e)))?
     }
 
     async fn read_vote(&mut self) -> StorageResult<Option<Vote<NodeId>>> {
@@ -250,26 +288,29 @@ impl RaftLogStorage<TypeConfig> for LogStore {
         I: IntoIterator<Item = Entry<TypeConfig>> + OptionalSend,
         I::IntoIter: OptionalSend,
     {
-        self.append_(entries)?;
+        let entries: Vec<_> = entries.into_iter().collect();
+        let store = self.clone();
+        tokio::task::spawn_blocking(move || store.append_(entries))
+            .await
+            .map_err(|e| io_err(ErrorSubject::Logs, ErrorVerb::Write, AnyError::new(&e)))??;
         callback.log_io_completed(Ok(()));
         Ok(())
     }
 
     /// Delete logs from `log_id.index`, inclusive, to the end.
     async fn truncate(&mut self, log_id: LogId<NodeId>) -> StorageResult<()> {
-        self.db
-            .delete_range_cf(self.logs(), id_to_bin(log_id.index), id_to_bin(u64::MAX))
-            .map_err(|e| StorageIOError::write_logs(&e))?;
-        Ok(())
+        let store = self.clone();
+        tokio::task::spawn_blocking(move || store.truncate_(log_id))
+            .await
+            .map_err(|e| io_err(ErrorSubject::Logs, ErrorVerb::Write, AnyError::new(&e)))?
     }
 
     /// Delete logs from the start up to `log_id.index`, inclusive.
     async fn purge(&mut self, log_id: LogId<NodeId>) -> StorageResult<()> {
-        self.put_cf_json(KEY_LAST_PURGED, &log_id, |e| StorageIOError::write(e))?;
-        self.db
-            .delete_range_cf(self.logs(), id_to_bin(0), id_to_bin(log_id.index + 1))
-            .map_err(|e| StorageIOError::write_logs(&e))?;
-        Ok(())
+        let store = self.clone();
+        tokio::task::spawn_blocking(move || store.purge_(log_id))
+            .await
+            .map_err(|e| io_err(ErrorSubject::Logs, ErrorVerb::Write, AnyError::new(&e)))?
     }
 }
 

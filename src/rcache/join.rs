@@ -9,11 +9,13 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
-use crate::rcache::http::read_head;
+use crate::rcache::http::read_head_with_timeout;
 
-/// Generous single deadline; Go relied on net/http defaults plus the
-/// process exiting on failure, with no retry loop either.
+/// Connect deadline.
 const JOIN_TIMEOUT: Duration = Duration::from_secs(10);
+/// Response-head read deadline: must exceed the server's 30s `MEMBERSHIP_TIMEOUT`
+/// so a slow snapshot catch-up during `/join` is not prematurely aborted by the joiner.
+const JOIN_READ_TIMEOUT: Duration = Duration::from_secs(35);
 
 /// Upper bound on the response body: the only expected bodies are the
 /// tiny "ok" / "unauthorized\n" strings, so anything larger means a
@@ -92,7 +94,9 @@ pub async fn http_get_status(url: &str) -> Result<(u16, String), String> {
     let request = format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
     stream.write_all(request.as_bytes()).await.map_err(io_err)?;
 
-    let (head, mut body) = read_head(&mut stream).await.map_err(io_err)?;
+    let (head, mut body) = read_head_with_timeout(&mut stream, JOIN_READ_TIMEOUT)
+        .await
+        .map_err(io_err)?;
     let status = head
         .split_whitespace()
         .nth(1)

@@ -138,6 +138,33 @@ fn contains_element(list: &str, elem: &str) -> bool {
     list.split(',').any(|e| e == elem)
 }
 
+/// Rewrite every `slot_owner_map` entry pointing at `from` to `to`. Returns
+/// `None` when the owner map has no entries owned by `from` (no extra Raft
+/// write needed).
+fn rewrite_owner_map(owner_map_raw: &str, from: &str, to: &str) -> Option<String> {
+    if owner_map_raw.is_empty() || from.is_empty() || to.is_empty() || from == to {
+        return None;
+    }
+    let mut map = topology::parse_owner_map(owner_map_raw);
+    let mut changed = false;
+    for owner in map.values_mut() {
+        if owner == from {
+            *owner = to.to_string();
+            changed = true;
+        }
+    }
+    changed.then(|| topology::owner_map_json(&map))
+}
+
+async fn sync_owner_map_failover(raft: &RdbRaft, kv: &KvMap, from: &str, to: &str) {
+    let raw = kv_get(kv, topology::OWNER_MAP_KEY);
+    if let Some(updated) = rewrite_owner_map(&raw, from, to) {
+        if let Err(e) = raft_apply(raft, topology::OWNER_MAP_KEY, &updated).await {
+            eprintln!("raft.Apply slot_owner_map failover failed:{e}");
+        }
+    }
+}
+
 /// Testable pure core: the new `cluster_slots_stable_instances` value, or
 /// `None` whenever Go would not replicate (bad map/no-op/unchanged/unknown).
 pub fn failover_action(ret_type: &str, backup_map_val: &str, instances: &str) -> Option<String> {
@@ -247,6 +274,15 @@ async fn converge_instances(raft: &RdbRaft, kv: &KvMap, ret_type: &str, peer_add
         match observer_round(applied, ret_type, &backup_val, &instances) {
             RoundAction::Apply(new) => match raft_apply(raft, INSTANCES_KEY, &new).await {
                 Ok(()) => {
+                    let parts: Vec<&str> = backup_val.split(',').collect();
+                    if parts.len() == 2 {
+                        let (from, to) = if ret_type == RET_FAILED {
+                            (parts[0], parts[1])
+                        } else {
+                            (parts[1], parts[0])
+                        };
+                        sync_owner_map_failover(raft, kv, from, to).await;
+                    }
                     eprintln!("{ret_type} {peer_addr} done");
                     applied = true;
                 }
@@ -329,6 +365,7 @@ async fn self_recover(raft: &RdbRaft, kv: &KvMap, self_addr: &str, mux: &Observe
             eprintln!("raft.Apply failed:{e}");
             return; // no "done": the write did not land (Go deviation)
         }
+        sync_owner_map_failover(raft, kv, parts[1], parts[0]).await;
         eprintln!("{RET_RESUMED} {} done", parts[0]);
         applied = true;
     }
@@ -633,6 +670,21 @@ mod tests {
         assert_eq!(
             observer_round(false, RET_FAILED, "solo", "a,b"),
             RoundAction::BadMap(vec!["solo".to_string()])
+        );
+    }
+
+    #[test]
+    fn rewrite_owner_map_updates_failed_over_slots_only() {
+        let raw = r#"{"10":"10.0.0.1:32681","20":"10.0.0.2:32681","30":"10.0.0.1:32681"}"#;
+        let updated = rewrite_owner_map(raw, "10.0.0.1:32681", "10.0.0.4:32681").unwrap();
+        let parsed = topology::parse_owner_map(&updated);
+        assert_eq!(parsed.get(&10).map(String::as_str), Some("10.0.0.4:32681"));
+        assert_eq!(parsed.get(&20).map(String::as_str), Some("10.0.0.2:32681"));
+        assert_eq!(parsed.get(&30).map(String::as_str), Some("10.0.0.4:32681"));
+        // Unrelated node -> None (no Raft write).
+        assert_eq!(
+            rewrite_owner_map(raw, "10.0.0.9:32681", "10.0.0.4:32681"),
+            None
         );
     }
 }

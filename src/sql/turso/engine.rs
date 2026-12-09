@@ -116,6 +116,23 @@ pub async fn evict_database(name: &str) {
     databases().lock().await.remove(name);
 }
 
+/// Checkpoint WAL and drop every cached Turso database handle on graceful shutdown.
+pub async fn shutdown_all() {
+    let dbs: Vec<(String, turso::Database)> = {
+        let mut cache = databases().lock().await;
+        cache.drain().collect()
+    };
+    for (name, db) in dbs {
+        match db.connect() {
+            Ok(conn) => match conn.query("PRAGMA wal_checkpoint(TRUNCATE)", ()).await {
+                Ok(mut rows) => while let Ok(Some(_)) = rows.next().await {},
+                Err(e) => eprintln!("[shutdown] turso checkpoint {name} failed: {e}"),
+            },
+            Err(e) => eprintln!("[shutdown] turso connect {name} failed: {e}"),
+        }
+    }
+}
+
 /// Get-or-create the session's pinned connection to `name`, storing it
 /// on `sess.turso`. A pinned connection to a DIFFERENT database is
 /// replaced (one connection per (session, database) at any time).
