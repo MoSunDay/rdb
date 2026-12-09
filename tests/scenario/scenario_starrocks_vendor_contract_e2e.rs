@@ -65,13 +65,22 @@ fn fact_of(table: &str, render: &str, row_count: i64) -> (String, String, String
         .and_then(|rest| rest.split(|ch: char| !ch.is_ascii_digit()).next())
         .and_then(|d| d.parse::<i64>().ok())
         .unwrap_or(0);
-    (table.to_string(), key_model.to_string(), engine.to_string(), buckets, row_count)
+    (
+        table.to_string(),
+        key_model.to_string(),
+        engine.to_string(),
+        buckets,
+        row_count,
+    )
 }
 
 /// ES call that must succeed (200 / 201) -> parsed JSON body.
 async fn es_ok(es: &str, method: &str, path: &str, body: Option<&str>) -> Json {
     let (status, out) = http(es, method, path, body).await;
-    assert!(status == 200 || status == 201, "{method} {path} -> {status}: {out}");
+    assert!(
+        status == 200 || status == 201,
+        "{method} {path} -> {status}: {out}"
+    );
     json_of(&out)
 }
 
@@ -85,7 +94,13 @@ async fn hits(es: &str, index: &str, body: &str) -> i64 {
 
 /// Sorted `_id`s of a POST `_search` (size 100).
 async fn hit_ids(es: &str, index: &str, body: &str) -> Vec<String> {
-    let v = es_ok(es, "POST", &format!("/{index}/_search?size=100"), Some(body)).await;
+    let v = es_ok(
+        es,
+        "POST",
+        &format!("/{index}/_search?size=100"),
+        Some(body),
+    )
+    .await;
     let mut ids: Vec<String> = v["hits"]["hits"]
         .as_array()
         .map(|a| {
@@ -212,18 +227,34 @@ async fn starrocks_ddl_round_trips_show_create() {
     // e) Aggregates: the fact table kept both 'emea' rows (COUNT 4,
     //    SUM 35), the dimension upserted apac (COUNT 2, new name).
     let agg = rows(&mut c, "SELECT COUNT(*), SUM(units) FROM sr_events").await;
-    assert_eq!((txt(&agg[0][0]), txt(&agg[0][1])), ("4".into(), "35".into()), "{agg:?}");
-    let by_region = rows(&mut c, "SELECT region, COUNT(*) FROM sr_events GROUP BY region ORDER BY region").await;
+    assert_eq!(
+        (txt(&agg[0][0]), txt(&agg[0][1])),
+        ("4".into(), "35".into()),
+        "{agg:?}"
+    );
+    let by_region = rows(
+        &mut c,
+        "SELECT region, COUNT(*) FROM sr_events GROUP BY region ORDER BY region",
+    )
+    .await;
     let got: Vec<(String, String)> = by_region.iter().map(|r| (txt(&r[0]), txt(&r[1]))).collect();
     assert_eq!(
         got,
-        vec![("amer".into(), "1".into()), ("apac".into(), "1".into()), ("emea".into(), "2".into())],
+        vec![
+            ("amer".into(), "1".into()),
+            ("apac".into(), "1".into()),
+            ("emea".into(), "2".into())
+        ],
         "{by_region:?}"
     );
     assert_eq!(row_count(&mut c, "sr_traffic").await, 3);
     assert_eq!(row_count(&mut c, "sr_regions").await, 2, "upsert dimension");
     assert_eq!(
-        txt(&one(&mut c, "SELECT region_name FROM sr_regions WHERE region_code = 20").await),
+        txt(&one(
+            &mut c,
+            "SELECT region_name FROM sr_regions WHERE region_code = 20"
+        )
+        .await),
         "apac-ops",
         "second INSERT ... SELECT replaced the row"
     );
@@ -244,7 +275,12 @@ async fn starrocks_ddl_round_trips_show_create() {
     assert_eq!(
         shape,
         vec![
-            ("event_time".into(), "datetime".into(), "NO".into(), "PRI".into()),
+            (
+                "event_time".into(),
+                "datetime".into(),
+                "NO".into(),
+                "PRI".into()
+            ),
             ("region".into(), "varchar".into(), "NO".into(), "".into()),
             ("units".into(), "bigint".into(), "NO".into(), "".into()),
             ("note".into(), "varchar".into(), "YES".into(), "".into()),
@@ -252,7 +288,10 @@ async fn starrocks_ddl_round_trips_show_create() {
         "{desc:?}"
     );
     let cols = rows(&mut c, "SHOW COLUMNS FROM sr_regions").await;
-    let shape: Vec<Vec<String>> = cols.iter().map(|r| (0..4).map(|i| txt(&r[i])).collect()).collect();
+    let shape: Vec<Vec<String>> = cols
+        .iter()
+        .map(|r| (0..4).map(|i| txt(&r[i])).collect())
+        .collect();
     assert_eq!(
         shape,
         [
@@ -293,7 +332,10 @@ async fn starrocks_ddl_round_trips_show_create() {
     ] {
         assert!(r_events.contains(frag), "{frag:?} in:\n{r_events}");
     }
-    assert!(!r_events.contains("OLAP") && !r_events.contains("COMMENT"), "{r_events}");
+    assert!(
+        !r_events.contains("OLAP") && !r_events.contains("COMMENT"),
+        "{r_events}"
+    );
     for frag in [
         "CREATE TABLE `sr_regions` (",
         "`region_code` bigint NOT NULL,",
@@ -308,26 +350,42 @@ async fn starrocks_ddl_round_trips_show_create() {
         "PK-model render keeps the distribution out of the text:\n{r_regions}"
     );
     assert!(
-        r_traffic.contains(") DUPLICATE KEY(`hit_date`) DISTRIBUTED BY HASH(`path`) BUCKETS 10 ENGINE=columnar"),
+        r_traffic.contains(
+            ") DUPLICATE KEY(`hit_date`) DISTRIBUTED BY HASH(`path`) BUCKETS 10 ENGINE=columnar"
+        ),
         "{r_traffic}"
     );
     let round_trip = r_events.replace("CREATE TABLE `sr_events`", "CREATE TABLE `sr_events_rt`");
     ddl(&mut c, &round_trip).await;
-    assert_eq!(show_create(&mut c, "sr_events_rt").await, round_trip, "render re-parses to itself");
+    assert_eq!(
+        show_create(&mut c, "sr_events_rt").await,
+        round_trip,
+        "render re-parses to itself"
+    );
 
     let facts = [
         fact_of("sr_events", &r_events, row_count(&mut c, "sr_events").await),
-        fact_of("sr_regions", &r_regions, row_count(&mut c, "sr_regions").await),
-        fact_of("sr_traffic", &r_traffic, row_count(&mut c, "sr_traffic").await),
+        fact_of(
+            "sr_regions",
+            &r_regions,
+            row_count(&mut c, "sr_regions").await,
+        ),
+        fact_of(
+            "sr_traffic",
+            &r_traffic,
+            row_count(&mut c, "sr_traffic").await,
+        ),
     ];
     let idx = "srs_srs140";
     es_ok(
         &es,
         "PUT",
         &format!("/{idx}"),
-        Some(r#"{"mappings":{"properties":{"table":{"type":"keyword"},
+        Some(
+            r#"{"mappings":{"properties":{"table":{"type":"keyword"},
             "key_model":{"type":"keyword"},"engine":{"type":"keyword"},
-            "buckets":{"type":"integer"},"row_count":{"type":"integer"}}}}"#),
+            "buckets":{"type":"integer"},"row_count":{"type":"integer"}}}}"#,
+        ),
     )
     .await;
     for (table, model, engine, buckets, rows_n) in &facts {
@@ -338,19 +396,46 @@ async fn starrocks_ddl_round_trips_show_create() {
         assert_eq!(v["result"], "created", "{doc}: {v}");
     }
     let mirror = es_ok(&es, "GET", &format!("/{idx}"), None).await;
-    assert_eq!(mirror[idx]["mappings"]["properties"]["table"]["type"], "keyword", "{mirror}");
-    assert_eq!(mirror[idx]["mappings"]["properties"]["buckets"]["type"], "long", "{mirror}");
-    assert_eq!(mirror[idx]["settings"]["index"]["number_of_shards"], "1", "{mirror}");
+    assert_eq!(
+        mirror[idx]["mappings"]["properties"]["table"]["type"], "keyword",
+        "{mirror}"
+    );
+    assert_eq!(
+        mirror[idx]["mappings"]["properties"]["buckets"]["type"], "long",
+        "{mirror}"
+    );
+    assert_eq!(
+        mirror[idx]["settings"]["index"]["number_of_shards"], "1",
+        "{mirror}"
+    );
     let of_model = |m: &str| -> Vec<String> {
-        facts.iter().filter(|f| f.1 == m).map(|f| f.0.clone()).collect()
+        facts
+            .iter()
+            .filter(|f| f.1 == m)
+            .map(|f| f.0.clone())
+            .collect()
     };
     let (dup, pk) = (of_model("duplicate"), of_model("primary_key"));
     assert_eq!(dup.len(), 2, "two DUPLICATE tables on the SQL side");
     let q = |f: &str, v: &str| format!(r#"{{"query":{{"term":{{"{f}":"{v}"}}}}}}"#);
-    assert_eq!(hit_ids(&es, idx, &q("key_model", "duplicate")).await, dup, "{dup:?}");
-    assert_eq!(hit_ids(&es, idx, &q("key_model", "primary_key")).await, pk, "{pk:?}");
-    assert_eq!(hits(&es, idx, &q("key_model", "duplicate")).await, dup.len() as i64);
-    assert_eq!(hits(&es, idx, &q("engine", "innodb")).await, pk.len() as i64);
+    assert_eq!(
+        hit_ids(&es, idx, &q("key_model", "duplicate")).await,
+        dup,
+        "{dup:?}"
+    );
+    assert_eq!(
+        hit_ids(&es, idx, &q("key_model", "primary_key")).await,
+        pk,
+        "{pk:?}"
+    );
+    assert_eq!(
+        hits(&es, idx, &q("key_model", "duplicate")).await,
+        dup.len() as i64
+    );
+    assert_eq!(
+        hits(&es, idx, &q("engine", "innodb")).await,
+        pk.len() as i64
+    );
     let expect_b10 = facts.iter().filter(|f| f.3 == 10).count() as i64;
     assert_eq!(
         hits(&es, idx, r#"{"query":{"term":{"buckets":10}}}"#).await,
@@ -363,7 +448,10 @@ async fn starrocks_ddl_round_trips_show_create() {
         expect_ge3,
         "mirror row_count == SQL COUNT(*)"
     );
-    assert_eq!(es_ok(&es, "POST", &format!("/{idx}/_count"), Some("{}")).await["count"], 3);
+    assert_eq!(
+        es_ok(&es, "POST", &format!("/{idx}/_count"), Some("{}")).await["count"],
+        3
+    );
     scenario_common::perf::within("srs140/show-create-roundtrip", t, Duration::from_secs(2));
 
     scenario_common::perf::scenario("srs140", t0);

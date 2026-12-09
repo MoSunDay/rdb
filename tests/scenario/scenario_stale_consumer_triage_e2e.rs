@@ -30,7 +30,9 @@ fn argv<'a>(args: &[&'a str]) -> Vec<&'a [u8]> {
 /// Full-drain reply text with a short quiet gap (the fixture's `rf`
 /// parks 250ms per call).
 async fn drain(a: &str, args: &[&str]) -> String {
-    common::lite::text(&common::lite::cmd_full_reply_wait(a, common::TOKEN, &argv(args), 20, 10_000).await)
+    common::lite::text(
+        &common::lite::cmd_full_reply_wait(a, common::TOKEN, &argv(args), 20, 10_000).await,
+    )
 }
 
 /// One-shot reply text (status / error / single bulk).
@@ -66,7 +68,10 @@ fn summary_per(reply: &str) -> Vec<(String, i64)> {
     let mut per = Vec::new();
     let mut i = 6; // *N, :total, $len, min, $len, max
     while i + 2 < toks.len() && toks[i].starts_with('$') {
-        let n: i64 = toks[i + 2].trim_start_matches(':').parse().expect("count cell");
+        let n: i64 = toks[i + 2]
+            .trim_start_matches(':')
+            .parse()
+            .expect("count cell");
         per.push((toks[i + 1].to_string(), n));
         i += 3;
     }
@@ -147,7 +152,9 @@ fn strs(items: &[&str]) -> Vec<String> {
 
 /// `(id, consumer, deliveries)` rows typed for assert_eq against a reply.
 fn rows_of(rows: &[(&str, &str, i64)]) -> Vec<(String, String, i64)> {
-    rows.iter().map(|(i, c, n)| (i.to_string(), c.to_string(), *n)).collect()
+    rows.iter()
+        .map(|(i, c, n)| (i.to_string(), c.to_string(), *n))
+        .collect()
 }
 
 #[tokio::test]
@@ -165,24 +172,81 @@ async fn stale_consumer_triage_claims_and_sweeps() {
     for n in 1..=8 {
         let id = format!("{n}-{n}");
         let subject = format!("ticket {n} needs a look");
-        let reply = one(&a, &["XADD", STREAM, &id, "sev", "high", "subject", &subject]).await;
-        assert_eq!(reply, format!("${}\r\n{id}", id.len()), "explicit id echoed");
+        let reply = one(
+            &a,
+            &["XADD", STREAM, &id, "sev", "high", "subject", &subject],
+        )
+        .await;
+        assert_eq!(
+            reply,
+            format!("${}\r\n{id}", id.len()),
+            "explicit id echoed"
+        );
     }
-    assert_eq!(int_of(&r(&a, &argv(&["XLEN", STREAM])).await), 8, "eight tickets");
-    one_ok(&a, &["XGROUP", "CREATE", STREAM, GROUP, "0-0"], "create triage").await;
+    assert_eq!(
+        int_of(&r(&a, &argv(&["XLEN", STREAM])).await),
+        8,
+        "eight tickets"
+    );
+    one_ok(
+        &a,
+        &["XGROUP", "CREATE", STREAM, GROUP, "0-0"],
+        "create triage",
+    )
+    .await;
 
     // b) Rationed delivery: alice takes four, bob the fifth.
-    let alice = drain(&a, &["XREADGROUP", "GROUP", GROUP, "alice", "COUNT", "4", "STREAMS", STREAM, ">"]).await;
-    assert_eq!(stream_ids(&alice), strs(&["1-1", "2-2", "3-3", "4-4"]), "alice's ration");
-    let bob = drain(&a, &["XREADGROUP", "GROUP", GROUP, "bob", "COUNT", "1", "STREAMS", STREAM, ">"]).await;
+    let alice = drain(
+        &a,
+        &[
+            "XREADGROUP",
+            "GROUP",
+            GROUP,
+            "alice",
+            "COUNT",
+            "4",
+            "STREAMS",
+            STREAM,
+            ">",
+        ],
+    )
+    .await;
+    assert_eq!(
+        stream_ids(&alice),
+        strs(&["1-1", "2-2", "3-3", "4-4"]),
+        "alice's ration"
+    );
+    let bob = drain(
+        &a,
+        &[
+            "XREADGROUP",
+            "GROUP",
+            GROUP,
+            "bob",
+            "COUNT",
+            "1",
+            "STREAMS",
+            STREAM,
+            ">",
+        ],
+    )
+    .await;
     assert_eq!(stream_ids(&bob), strs(&["5-5"]), "bob's ration");
 
     // c) XPENDING: the summary frame byte-for-byte, the range rows with
     //    their idle bracket and fresh counters, the consumer filter, and
     //    the idle floor that nothing reaches yet.
     let sum = drain(&a, &["XPENDING", STREAM, GROUP]).await;
-    assert_eq!(sum, summary_frame("1-1", "5-5", &[("alice", 4), ("bob", 1)]), "summary frame");
-    let all = drain(&a, &["XPENDING", STREAM, GROUP, "IDLE", "0", "-", "+", "10"]).await;
+    assert_eq!(
+        sum,
+        summary_frame("1-1", "5-5", &[("alice", 4), ("bob", 1)]),
+        "summary frame"
+    );
+    let all = drain(
+        &a,
+        &["XPENDING", STREAM, GROUP, "IDLE", "0", "-", "+", "10"],
+    )
+    .await;
     assert_eq!(
         triage_rows(&all),
         rows_of(&[
@@ -204,9 +268,17 @@ async fn stale_consumer_triage_claims_and_sweeps() {
         "no COUNT keyword: the count is positional"
     );
     let mine = drain(&a, &["XPENDING", STREAM, GROUP, "-", "+", "10", "alice"]).await;
-    assert_eq!(stream_ids(&mine), strs(&["1-1", "2-2", "3-3", "4-4"]), "consumer filter");
     assert_eq!(
-        drain(&a, &["XPENDING", STREAM, GROUP, "IDLE", "3600000", "-", "+", "10"]).await,
+        stream_ids(&mine),
+        strs(&["1-1", "2-2", "3-3", "4-4"]),
+        "consumer filter"
+    );
+    assert_eq!(
+        drain(
+            &a,
+            &["XPENDING", STREAM, GROUP, "IDLE", "3600000", "-", "+", "10"]
+        )
+        .await,
         "*0\r\n",
         "nothing idle for an hour"
     );
@@ -216,29 +288,61 @@ async fn stale_consumer_triage_claims_and_sweeps() {
     //    RETRYCOUNT rewrites the counter), FORCE mints a row for a
     //    logged-but-undelivered ticket, and the refusals stay empty.
     let t = scenario_common::perf::now();
-    let c1 = drain(&a, &claim_args("carol", "0", &["1-1", "2-2", "IDLE", "60000"])).await;
-    assert_eq!(stream_ids(&c1), strs(&["1-1", "2-2"]), "plain claim, entries echoed");
+    let c1 = drain(
+        &a,
+        &claim_args("carol", "0", &["1-1", "2-2", "IDLE", "60000"]),
+    )
+    .await;
+    assert_eq!(
+        stream_ids(&c1),
+        strs(&["1-1", "2-2"]),
+        "plain claim, entries echoed"
+    );
     let backdated = (now_ms() - 120_000).to_string();
     let c2 = drain(&a, &claim_args("carol", "0", &["3-3", "TIME", &backdated])).await;
     assert_eq!(stream_ids(&c2), strs(&["3-3"]), "TIME claim");
     assert_eq!(
-        drain(&a, &claim_args("carol", "0", &["4-4", "JUSTID", "RETRYCOUNT", "7"])).await,
+        drain(
+            &a,
+            &claim_args("carol", "0", &["4-4", "JUSTID", "RETRYCOUNT", "7"])
+        )
+        .await,
         "*1\r\n$3\r\n4-4\r\n",
         "JUSTID replies ids only"
     );
     let c4 = drain(&a, &claim_args("carol", "0", &["7-7", "FORCE"])).await;
     assert_eq!(stream_ids(&c4), strs(&["7-7"]), "FORCE mints a pending row");
-    assert_eq!(drain(&a, &claim_args("carol", "0", &["99-0", "FORCE"])).await, "*0\r\n", "FORCE cannot mint a trimmed id");
-    assert_eq!(drain(&a, &claim_args("carol", "0", &["6-6"])).await, "*0\r\n", "no FORCE: an undelivered id is skipped");
-    assert_eq!(drain(&a, &claim_args("dave", "3600000", &["5-5"])).await, "*0\r\n", "bob's fresh row stays with bob");
+    assert_eq!(
+        drain(&a, &claim_args("carol", "0", &["99-0", "FORCE"])).await,
+        "*0\r\n",
+        "FORCE cannot mint a trimmed id"
+    );
+    assert_eq!(
+        drain(&a, &claim_args("carol", "0", &["6-6"])).await,
+        "*0\r\n",
+        "no FORCE: an undelivered id is skipped"
+    );
+    assert_eq!(
+        drain(&a, &claim_args("dave", "3600000", &["5-5"])).await,
+        "*0\r\n",
+        "bob's fresh row stays with bob"
+    );
     scenario_common::perf::within("triage147/7-claims", t, Duration::from_secs(2));
 
     // e) The PEL after the claims: the summary, the owners + counters
     //    the hints produced, the idle brackets, and the 90s floor that
     //    names only the TIME-backdated ticket.
     let sum = drain(&a, &["XPENDING", STREAM, GROUP]).await;
-    assert_eq!(sum, summary_frame("1-1", "7-7", &[("bob", 1), ("carol", 5)]), "post-claim summary");
-    let claimed = drain(&a, &["XPENDING", STREAM, GROUP, "IDLE", "0", "-", "+", "10"]).await;
+    assert_eq!(
+        sum,
+        summary_frame("1-1", "7-7", &[("bob", 1), ("carol", 5)]),
+        "post-claim summary"
+    );
+    let claimed = drain(
+        &a,
+        &["XPENDING", STREAM, GROUP, "IDLE", "0", "-", "+", "10"],
+    )
+    .await;
     assert_eq!(
         triage_rows(&claimed),
         rows_of(&[
@@ -258,10 +362,21 @@ async fn stale_consumer_triage_claims_and_sweeps() {
             _ => 0,
         };
         let idle = cell_i64(&row[4]);
-        assert!((floor..floor + 30_000).contains(&idle), "idle {idle} of {row:?}");
+        assert!(
+            (floor..floor + 30_000).contains(&idle),
+            "idle {idle} of {row:?}"
+        );
     }
-    let stale = drain(&a, &["XPENDING", STREAM, GROUP, "IDLE", "90000", "-", "+", "10"]).await;
-    assert_eq!(stream_ids(&stale), strs(&["3-3"]), "90s floor: only the TIME-backdated ticket");
+    let stale = drain(
+        &a,
+        &["XPENDING", STREAM, GROUP, "IDLE", "90000", "-", "+", "10"],
+    )
+    .await;
+    assert_eq!(
+        stream_ids(&stale),
+        strs(&["3-3"]),
+        "90s floor: only the TIME-backdated ticket"
+    );
 
     // f) MySQL keeps the claim ledger: its per-consumer totals equal the
     //    XPENDING summary's consumer section.
@@ -276,7 +391,11 @@ async fn stale_consumer_triage_claims_and_sweeps() {
     for (i, (id, who, _)) in triage_rows(&claimed).iter().enumerate() {
         values.push_str(&format!("{}('{id}','{who}')", if i > 0 { "," } else { "" }));
     }
-    run(&mut c, &format!("INSERT INTO triage_claims (ticket_id, consumer) VALUES {values}")).await;
+    run(
+        &mut c,
+        &format!("INSERT INTO triage_claims (ticket_id, consumer) VALUES {values}"),
+    )
+    .await;
     let ledger: Vec<(String, i64)> = sql_rows(
         &mut c,
         "SELECT consumer, COUNT(*) FROM triage_claims GROUP BY consumer ORDER BY consumer",
@@ -285,16 +404,24 @@ async fn stale_consumer_triage_claims_and_sweeps() {
     .iter()
     .map(|r| (cell_s(&r[0]), cell_i(&r[1])))
     .collect();
-    assert_eq!(ledger, summary_per(&sum), "ledger totals == XPENDING consumer section");
+    assert_eq!(
+        ledger,
+        summary_per(&sum),
+        "ledger totals == XPENDING consumer section"
+    );
     let carol: Vec<String> = sql_rows(
         &mut c,
         "SELECT ticket_id FROM triage_claims WHERE consumer = 'carol' ORDER BY ticket_id",
     )
-        .await
-        .iter()
-        .map(|r| cell_s(&r[0]))
-        .collect();
-    assert_eq!(carol, strs(&["1-1", "2-2", "3-3", "4-4", "7-7"]), "carol's ledger page");
+    .await
+    .iter()
+    .map(|r| cell_s(&r[0]))
+    .collect();
+    assert_eq!(
+        carol,
+        strs(&["1-1", "2-2", "3-3", "4-4", "7-7"]),
+        "carol's ledger page"
+    );
 
     // g) XAUTOCLAIM sweeps the PEL for erin, COUNT 2 at a time: the
     //    cursor is the successor of the last scanned id, the page past
@@ -302,14 +429,26 @@ async fn stale_consumer_triage_claims_and_sweeps() {
     //    re-claims (min-idle 0 always passes), and JUSTID moves rows
     //    without touching the delivery counters.
     let t = scenario_common::perf::now();
-    assert_eq!(autoclaim(&a, &["0-0", "COUNT", "2"]).await, ("2-3".to_string(), strs(&["1-1", "2-2"])), "page 1");
-    assert_eq!(autoclaim(&a, &["2-3", "COUNT", "2"]).await, ("4-5".to_string(), strs(&["3-3", "4-4"])), "page 2");
+    assert_eq!(
+        autoclaim(&a, &["0-0", "COUNT", "2"]).await,
+        ("2-3".to_string(), strs(&["1-1", "2-2"])),
+        "page 1"
+    );
+    assert_eq!(
+        autoclaim(&a, &["2-3", "COUNT", "2"]).await,
+        ("4-5".to_string(), strs(&["3-3", "4-4"])),
+        "page 2"
+    );
     assert_eq!(
         autoclaim(&a, &["4-5", "COUNT", "2"]).await,
         ("0-0".to_string(), strs(&["5-5", "7-7"])),
         "page 3 runs off the end"
     );
-    assert_eq!(autoclaim(&a, &["7-8", "COUNT", "2"]).await, ("0-0".to_string(), Vec::new()), "past the end: empty page");
+    assert_eq!(
+        autoclaim(&a, &["7-8", "COUNT", "2"]).await,
+        ("0-0".to_string(), Vec::new()),
+        "past the end: empty page"
+    );
     let all_ids = strs(&["1-1", "2-2", "3-3", "4-4", "5-5", "7-7"]);
     assert_eq!(
         autoclaim(&a, &["0-0", "COUNT", "10"]).await,
@@ -317,7 +456,11 @@ async fn stale_consumer_triage_claims_and_sweeps() {
         "restart from 0-0 re-claims every row"
     );
     let before = pending_rows(&a).await;
-    assert_eq!(autoclaim(&a, &["0-0", "COUNT", "10", "JUSTID"]).await, ("0-0".to_string(), all_ids), "JUSTID sweep: ids only");
+    assert_eq!(
+        autoclaim(&a, &["0-0", "COUNT", "10", "JUSTID"]).await,
+        ("0-0".to_string(), all_ids),
+        "JUSTID sweep: ids only"
+    );
     let after = pending_rows(&a).await;
     assert_eq!(before, after, "JUSTID leaves owners and counters untouched");
     assert_eq!(
@@ -336,16 +479,39 @@ async fn stale_consumer_triage_claims_and_sweeps() {
 
     // h) XACK drains the PEL: 6 ids beyond the 0-0 watermark, the empty
     //    summary [0, nil, nil], and the committed-id promoted to 7-7.
-    let acked = drain(&a, &["XACK", STREAM, GROUP, "1-1", "2-2", "3-3", "4-4", "5-5", "7-7"]).await;
+    let acked = drain(
+        &a,
+        &[
+            "XACK", STREAM, GROUP, "1-1", "2-2", "3-3", "4-4", "5-5", "7-7",
+        ],
+    )
+    .await;
     assert_eq!(acked, ":6\r\n", "six acks");
-    assert_eq!(drain(&a, &["XPENDING", STREAM, GROUP]).await, "*3\r\n:0\r\n$-1\r\n$-1\r\n", "empty summary");
-    assert_eq!(drain(&a, &["XPENDING", STREAM, GROUP, "-", "+", "10"]).await, "*0\r\n", "empty range");
+    assert_eq!(
+        drain(&a, &["XPENDING", STREAM, GROUP]).await,
+        "*3\r\n:0\r\n$-1\r\n$-1\r\n",
+        "empty summary"
+    );
+    assert_eq!(
+        drain(&a, &["XPENDING", STREAM, GROUP, "-", "+", "10"]).await,
+        "*0\r\n",
+        "empty range"
+    );
     let groups = drain(&a, &["XINFO", "GROUPS", STREAM]).await;
-    assert!(groups.starts_with("*1\r\n*13\r\n$6\r\ntriage\r\n"), "13-element flat group: {groups}");
     assert!(
-        groups.contains("$17\r\nlast-delivered-id\r\n$3\r\n7-7\r\n$12\r\ncommitted-id\r\n$3\r\n7-7\r\n"),
+        groups.starts_with("*1\r\n*13\r\n$6\r\ntriage\r\n"),
+        "13-element flat group: {groups}"
+    );
+    assert!(
+        groups.contains(
+            "$17\r\nlast-delivered-id\r\n$3\r\n7-7\r\n$12\r\ncommitted-id\r\n$3\r\n7-7\r\n"
+        ),
         "committed-id promoted: {groups}"
     );
-    assert_eq!(int_of(&r(&a, &argv(&["XLEN", STREAM])).await), 8, "acks never trim the log");
+    assert_eq!(
+        int_of(&r(&a, &argv(&["XLEN", STREAM])).await),
+        8,
+        "acks never trim the log"
+    );
     scenario_common::perf::scenario("triage147", t0);
 }

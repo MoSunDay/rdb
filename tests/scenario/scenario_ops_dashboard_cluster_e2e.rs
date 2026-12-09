@@ -25,8 +25,7 @@ use common::mysql::{connect_root, ddl, int, run, s, wait_table};
 use common::{cluster_init, wait_cluster_nodes_list_all, wait_leader};
 use md5::{Digest, Md5};
 use scenario_common::{
-    front_world, int_of, ok, r, rb, rt, spawn_front_node, wait_fronts, world_dir,
-    FrontSpec,
+    front_world, int_of, ok, r, rb, rt, spawn_front_node, wait_fronts, world_dir, FrontSpec,
 };
 use std::time::{Duration, Instant};
 
@@ -43,7 +42,11 @@ fn crc16(key: &[u8]) -> u16 {
     for &b in key {
         crc ^= (b as u16) << 8;
         for _ in 0..8 {
-            crc = if crc & 0x8000 != 0 { (crc << 1) ^ 0x1021 } else { crc << 1 };
+            crc = if crc & 0x8000 != 0 {
+                (crc << 1) ^ 0x1021
+            } else {
+                crc << 1
+            };
         }
     }
     crc
@@ -73,13 +76,20 @@ fn node_id(addr: &str) -> String {
 }
 
 fn port_of(addr: &str) -> u16 {
-    addr.rsplit(':').next().and_then(|p| p.parse().ok()).expect("host:port")
+    addr.rsplit(':')
+        .next()
+        .and_then(|p| p.parse().ok())
+        .expect("host:port")
 }
 
 /// Band of node `k` of a two-node equal split, as CLUSTER NODES renders it.
 fn band(k: usize) -> String {
     let start = if k == 0 { 0 } else { PER_NODE * k as u32 + 1 };
-    let end = if k == 1 { SLOTS - 1 } else { PER_NODE * (k as u32 + 1) };
+    let end = if k == 1 {
+        SLOTS - 1
+    } else {
+        PER_NODE * (k as u32 + 1)
+    };
     format!("{start}-{end}")
 }
 
@@ -107,7 +117,11 @@ fn cells(full: &str) -> Vec<String> {
             out.push(n.to_string());
         } else if let Some(len) = t.strip_prefix('$') {
             if let Ok(n) = len.parse::<usize>() {
-                out.push(if n == 0 { String::new() } else { toks.get(i + 1).unwrap_or(&"").to_string() });
+                out.push(if n == 0 {
+                    String::new()
+                } else {
+                    toks.get(i + 1).unwrap_or(&"").to_string()
+                });
                 i += 1;
             }
         }
@@ -119,22 +133,37 @@ fn cells(full: &str) -> Vec<String> {
 /// `key: value` rows of a panel body (CLUSTER INFO lines / RAFT stats bulks).
 fn fields<I: IntoIterator<Item = String>>(rows: I) -> Vec<(String, String)> {
     rows.into_iter()
-        .filter_map(|l| l.split_once(':').map(|(k, v)| (k.trim().to_string(), v.trim().to_string())))
+        .filter_map(|l| {
+            l.split_once(':')
+                .map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))
+        })
         .collect()
 }
 
 fn field<'a>(rows: &'a [(String, String)], key: &str) -> &'a str {
-    rows.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str()).unwrap_or_else(|| panic!("no {key}: {rows:?}"))
+    rows.iter()
+        .find(|(k, _)| k == key)
+        .map(|(_, v)| v.as_str())
+        .unwrap_or_else(|| panic!("no {key}: {rows:?}"))
 }
 
 /// `(id, addr, port, myself?, slot ranges)` rows of a CLUSTER NODES body.
 fn node_rows(body: &str) -> Vec<(String, String, u16, bool, String)> {
-    body.split("\r\n").filter(|l| !l.is_empty()).map(|l| {
-        let t: Vec<&str> = l.split_whitespace().collect();
-        assert_eq!(t.len(), 9, "CLUSTER NODES line: {l:?}");
-        let (addr, port) = t[1].split_once('@').unwrap();
-        (t[0].to_string(), addr.to_string(), port.parse().unwrap(), t[2] == "myself,master", t[8].to_string())
-    }).collect()
+    body.split("\r\n")
+        .filter(|l| !l.is_empty())
+        .map(|l| {
+            let t: Vec<&str> = l.split_whitespace().collect();
+            assert_eq!(t.len(), 9, "CLUSTER NODES line: {l:?}");
+            let (addr, port) = t[1].split_once('@').unwrap();
+            (
+                t[0].to_string(),
+                addr.to_string(),
+                port.parse().unwrap(),
+                t[2] == "myself,master",
+                t[8].to_string(),
+            )
+        })
+        .collect()
 }
 
 /// `(start, end, ip, port, id)` rows of a CLUSTER SLOTS reply (each row
@@ -143,8 +172,22 @@ fn slot_rows(full: &str) -> Vec<(u32, u32, String, u16, String)> {
     let head = full.split("\r\n").next().unwrap_or("");
     let c = cells(full);
     assert_eq!(c.len() % 5, 0, "CLUSTER SLOTS rows of 5 cells: {full}");
-    assert_eq!(head.strip_prefix('*').and_then(|n| n.parse::<usize>().ok()), Some(c.len() / 5), "array head {head:?}");
-    c.chunks(5).map(|r| (r[0].parse().unwrap(), r[1].parse().unwrap(), r[2].clone(), r[3].parse().unwrap(), r[4].clone())).collect()
+    assert_eq!(
+        head.strip_prefix('*').and_then(|n| n.parse::<usize>().ok()),
+        Some(c.len() / 5),
+        "array head {head:?}"
+    );
+    c.chunks(5)
+        .map(|r| {
+            (
+                r[0].parse().unwrap(),
+                r[1].parse().unwrap(),
+                r[2].clone(),
+                r[3].parse().unwrap(),
+                r[4].clone(),
+            )
+        })
+        .collect()
 }
 
 /// Poll `raft get sql_nodes` (JSON: raft addr -> binds) until both nodes
@@ -157,14 +200,20 @@ async fn wait_registry(leader: &str, nodes: &[common::ProcNode], secs: u64) -> s
             if let Ok(v) = serde_json::from_str::<serde_json::Value>(&first_bulk(&reply)) {
                 let ready = nodes.iter().all(|n| {
                     let e = &v[n.raft.as_str()];
-                    e["resp"] == n.resp && e["mysql"] == n.mysql && e["http"] == n.http && e["sql_rpc"] != ""
+                    e["resp"] == n.resp
+                        && e["mysql"] == n.mysql
+                        && e["http"] == n.http
+                        && e["sql_rpc"] != ""
                 });
                 if ready {
                     return v;
                 }
             }
         }
-        assert!(Instant::now() < deadline, "sql_nodes registry never converged: {reply:?}");
+        assert!(
+            Instant::now() < deadline,
+            "sql_nodes registry never converged: {reply:?}"
+        );
         tokio::time::sleep(Duration::from_millis(300)).await;
     }
 }
@@ -173,7 +222,11 @@ async fn wait_registry(leader: &str, nodes: &[common::ProcNode], secs: u64) -> s
 async fn cluster_raft_panels_line_up_with_probe_and_registry() {
     let _serial = scenario_common::serial_guard().await;
     let t0 = scenario_common::perf::now();
-    let spec = FrontSpec { mysql: true, sql_rpc: true, ..Default::default() };
+    let spec = FrontSpec {
+        mysql: true,
+        sql_rpc: true,
+        ..Default::default()
+    };
     let (n0, _) = front_world(TAG, &spec).await;
     let join = n0.node.http.clone();
     let mut n1 = spawn_front_node(&world_dir("ops131b"), 1, false, Some(&join), &spec);
@@ -197,14 +250,51 @@ async fn cluster_raft_panels_line_up_with_probe_and_registry() {
         // RAFT stats right BEFORE and AFTER the panels: the ticker keeps
         // committing entries, so INFO's epoch (term ++ commit_index) is
         // bracketed by the two snapshots instead of compared to one.
-        stats.push(fields(cells(&common::lite::text(&common::lite::cmd_full_reply_wait(&n.resp, common::TOKEN, &[b"RAFT", b"STATS"], 25, 10_000).await))));
-        infos.push(fields(first_bulk(&r(&n.resp, &[b"CLUSTER", b"INFO"]).await).split('\n').map(str::to_string)));
+        stats.push(fields(cells(&common::lite::text(
+            &common::lite::cmd_full_reply_wait(
+                &n.resp,
+                common::TOKEN,
+                &[b"RAFT", b"STATS"],
+                25,
+                10_000,
+            )
+            .await,
+        ))));
+        infos.push(fields(
+            first_bulk(&r(&n.resp, &[b"CLUSTER", b"INFO"]).await)
+                .split('\n')
+                .map(str::to_string),
+        ));
         bodies.push(first_bulk(&r(&n.resp, &[b"CLUSTER", b"NODES"]).await));
-        slots.push(common::lite::text(&common::lite::cmd_full_reply_wait(&n.resp, common::TOKEN, &[b"CLUSTER", b"SLOTS"], 25, 10_000).await));
-        stats_after.push(fields(cells(&common::lite::text(&common::lite::cmd_full_reply_wait(&n.resp, common::TOKEN, &[b"RAFT", b"STATS"], 25, 10_000).await))));
+        slots.push(common::lite::text(
+            &common::lite::cmd_full_reply_wait(
+                &n.resp,
+                common::TOKEN,
+                &[b"CLUSTER", b"SLOTS"],
+                25,
+                10_000,
+            )
+            .await,
+        ));
+        stats_after.push(fields(cells(&common::lite::text(
+            &common::lite::cmd_full_reply_wait(
+                &n.resp,
+                common::TOKEN,
+                &[b"RAFT", b"STATS"],
+                25,
+                10_000,
+            )
+            .await,
+        ))));
     }
-    let raft_nodes = [rt(&nodes[0].resp, &[b"RAFT", b"NODES"]).await, rt(&nodes[1].resp, &[b"RAFT", b"NODES"]).await];
-    let raft_leader = [rt(&nodes[0].resp, &[b"RAFT", b"LEADER"]).await, rt(&nodes[1].resp, &[b"RAFT", b"LEADER"]).await];
+    let raft_nodes = [
+        rt(&nodes[0].resp, &[b"RAFT", b"NODES"]).await,
+        rt(&nodes[1].resp, &[b"RAFT", b"NODES"]).await,
+    ];
+    let raft_leader = [
+        rt(&nodes[0].resp, &[b"RAFT", b"LEADER"]).await,
+        rt(&nodes[1].resp, &[b"RAFT", b"LEADER"]).await,
+    ];
     let cluster_test = rt(&nodes[leader].resp, &[b"CLUSTER", b"test"]).await;
     let cluster_test_upper = rt(&nodes[leader].resp, &[b"CLUSTER", b"TEST"]).await;
     let keyslot = int_of(&r(&nodes[leader].resp, &[b"CLUSTER", b"KEYSLOT", b"foo"]).await);
@@ -212,9 +302,19 @@ async fn cluster_raft_panels_line_up_with_probe_and_registry() {
 
     // b) RAFT panels: one term, one leader, both voters, on both nodes;
     //    CLUSTER INFO's epoch is this node's term+commit_index.
-    assert_eq!(field(&stats[0], "term"), field(&stats[1], "term"), "one term");
-    assert_eq!(raft_leader[0], format!("+raft addr: {}", nodes[leader].raft));
-    assert_eq!(raft_leader[1], raft_leader[0], "both nodes resolve the same leader");
+    assert_eq!(
+        field(&stats[0], "term"),
+        field(&stats[1], "term"),
+        "one term"
+    );
+    assert_eq!(
+        raft_leader[0],
+        format!("+raft addr: {}", nodes[leader].raft)
+    );
+    assert_eq!(
+        raft_leader[1], raft_leader[0],
+        "both nodes resolve the same leader"
+    );
     for i in 0..2 {
         let st = &stats[i];
         let state = if i == leader { "Leader" } else { "Follower" };
@@ -222,39 +322,83 @@ async fn cluster_raft_panels_line_up_with_probe_and_registry() {
         assert_eq!(field(st, "num_peers"), "1");
         assert_eq!(field(st, "protocol_version"), "3");
         assert_eq!(field(st, "applied_index"), field(st, "commit_index"));
-        assert!(field(st, "commit_index").parse::<u64>().unwrap() >= 1, "init entries applied: {st:?}");
+        assert!(
+            field(st, "commit_index").parse::<u64>().unwrap() >= 1,
+            "init entries applied: {st:?}"
+        );
         let voters = field(st, "latest_configuration");
         for addr in [&nodes[0].raft, &nodes[1].raft] {
-            assert!(voters.contains(&format!("{{Suffrage:Voter ID:{addr} Address:{addr}}}")), "{voters}");
+            assert!(
+                voters.contains(&format!("{{Suffrage:Voter ID:{addr} Address:{addr}}}")),
+                "{voters}"
+            );
         }
-        assert_eq!(voters.matches("Suffrage:Voter").count(), 2, "exactly two voters: {voters}");
-        assert_eq!(raft_nodes[i], format!("+{} [{state}], nodes: {voters}", nodes[i].raft));
-        assert_eq!(raft_nodes[i].contains("[Leader]"), i == leader, "matches wait_leader");
+        assert_eq!(
+            voters.matches("Suffrage:Voter").count(),
+            2,
+            "exactly two voters: {voters}"
+        );
+        assert_eq!(
+            raft_nodes[i],
+            format!("+{} [{state}], nodes: {voters}", nodes[i].raft)
+        );
+        assert_eq!(
+            raft_nodes[i].contains("[Leader]"),
+            i == leader,
+            "matches wait_leader"
+        );
         // CLUSTER INFO on the same node.
         let info = &infos[i];
         assert_eq!(field(info, "cluster_state"), "true");
-        for (k, v) in [("cluster_slots_assigned", "16384"), ("cluster_slots_ok", "16384"), ("cluster_slots_pfail", "0"), ("cluster_slots_fail", "0"), ("cluster_known_nodes", "2"), ("cluster_size", "2"), ("cluster_stats_messages_sent", "0"), ("cluster_stats_messages_received", "0")] {
+        for (k, v) in [
+            ("cluster_slots_assigned", "16384"),
+            ("cluster_slots_ok", "16384"),
+            ("cluster_slots_pfail", "0"),
+            ("cluster_slots_fail", "0"),
+            ("cluster_known_nodes", "2"),
+            ("cluster_size", "2"),
+            ("cluster_stats_messages_sent", "0"),
+            ("cluster_stats_messages_received", "0"),
+        ] {
             assert_eq!(field(info, k), v, "{k}");
         }
         let term = field(st, "term");
         let epoch = field(info, "cluster_current_epoch");
-        let commit: u64 = epoch.strip_prefix(term).unwrap_or_else(|| panic!("epoch {epoch} is not term {term} ++ commit: {info:?}")).parse().unwrap_or_else(|_| panic!("epoch {epoch}: {info:?}"));
+        let commit: u64 = epoch
+            .strip_prefix(term)
+            .unwrap_or_else(|| panic!("epoch {epoch} is not term {term} ++ commit: {info:?}"))
+            .parse()
+            .unwrap_or_else(|_| panic!("epoch {epoch}: {info:?}"));
         let before: u64 = field(st, "commit_index").parse().unwrap();
         let after: u64 = field(&stats_after[i], "commit_index").parse().unwrap();
-        assert_eq!(field(&stats_after[i], "term"), term, "no election between the two RAFT stats snapshots");
-        assert!(before <= commit && commit <= after, "epoch {epoch} = term {term} ++ commit inside [{before}, {after}]");
+        assert_eq!(
+            field(&stats_after[i], "term"),
+            term,
+            "no election between the two RAFT stats snapshots"
+        );
+        assert!(
+            before <= commit && commit <= after,
+            "epoch {epoch} = term {term} ++ commit inside [{before}, {after}]"
+        );
         assert_eq!(field(info, "cluster_my_epoch"), epoch);
         // CLUSTER NODES: both ids, both binds, myself flag, equal bands.
         let rows = node_rows(&bodies[i]);
         assert_eq!(rows.len(), 2, "{}", bodies[i]);
         for k in 0..2 {
-            let row = rows.iter().find(|r| r.1 == peers[k]).unwrap_or_else(|| panic!("{k} missing: {rows:?}"));
+            let row = rows
+                .iter()
+                .find(|r| r.1 == peers[k])
+                .unwrap_or_else(|| panic!("{k} missing: {rows:?}"));
             assert_eq!(row.0, ids[k], "id is the md5 rule over the bind");
             assert_eq!(row.2, port_of(&peers[k]));
             assert_eq!(row.4, band(k));
         }
         let mine: Vec<_> = rows.iter().filter(|r| r.3).collect();
-        assert_eq!((mine.len(), mine[0].1.as_str()), (1, peers[i].as_str()), "myself marks the polled node");
+        assert_eq!(
+            (mine.len(), mine[0].1.as_str()),
+            (1, peers[i].as_str()),
+            "myself marks the polled node"
+        );
         // CLUSTER SLOTS: ranges tile 0..=16383 exactly, same ids/addrs.
         let sr = slot_rows(&slots[i]);
         assert_eq!(sr.len(), 2, "{}", slots[i]);
@@ -263,13 +407,33 @@ async fn cluster_raft_panels_line_up_with_probe_and_registry() {
         assert_eq!((sr[0].0, sr[1].1), (0, SLOTS - 1), "tiles from 0 to 16383");
         assert_eq!(sr[0].1 + 1, sr[1].0, "contiguous");
         for k in 0..2 {
-            assert_eq!(sr[k], (band_range(k).0, band_range(k).1, "127.0.0.1".to_string(), port_of(&peers[k]), ids[k].clone()));
+            assert_eq!(
+                sr[k],
+                (
+                    band_range(k).0,
+                    band_range(k).1,
+                    "127.0.0.1".to_string(),
+                    port_of(&peers[k]),
+                    ids[k].clone()
+                )
+            );
         }
     }
     // c) The two quirks the dashboard must know about.
-    assert_eq!(cluster_test_upper, "+cluster [ help | nodes | slots | test | keyslot | getkeysinslot | setslot ]", "CLUSTER TEST (uppercase) is the one case-sensitive arm -> help text");
-    assert_eq!(cluster_test, "-MOVED 5465 127.0.0.1:32681", "CLUSTER test is a hard-coded reply");
-    assert_eq!(keyslot, i64::from(crc16(b"foo") % 16384), "KEYSLOT of an untagged key");
+    assert_eq!(
+        cluster_test_upper,
+        "+cluster [ help | nodes | slots | test | keyslot | getkeysinslot | setslot ]",
+        "CLUSTER TEST (uppercase) is the one case-sensitive arm -> help text"
+    );
+    assert_eq!(
+        cluster_test, "-MOVED 5465 127.0.0.1:32681",
+        "CLUSTER test is a hard-coded reply"
+    );
+    assert_eq!(
+        keyslot,
+        i64::from(crc16(b"foo") % 16384),
+        "KEYSLOT of an untagged key"
+    );
 
     // d) Probe: a key whose tag lands in node1's band is -MOVED from
     //    node0 to node1's resp bind (slot == KEYSLOT), served there, and
@@ -288,24 +452,53 @@ async fn cluster_raft_panels_line_up_with_probe_and_registry() {
             break;
         }
     }
-    assert!(!home.is_empty() && !foreign.is_empty(), "{home:?} {foreign:?}");
+    assert!(
+        !home.is_empty() && !foreign.is_empty(),
+        "{home:?} {foreign:?}"
+    );
     let (fslot, hslot) = (slot_of(foreign.as_bytes()), slot_of(home.as_bytes()));
-    assert_eq!(int_of(&r(&peers[0], &[b"CLUSTER", b"KEYSLOT", foreign.as_bytes()]).await), i64::from(fslot));
+    assert_eq!(
+        int_of(&r(&peers[0], &[b"CLUSTER", b"KEYSLOT", foreign.as_bytes()]).await),
+        i64::from(fslot)
+    );
     let moved = rt(&peers[0], &[b"GET", foreign.as_bytes()]).await;
     assert_eq!(moved, format!("-MOVED {fslot} {}", peers[1]));
-    ok(&r(&peers[1], &[b"SET", foreign.as_bytes(), b"laptop-x1"]).await, "set on the owner");
-    assert_eq!(rb(&peers[1], &[b"GET", foreign.as_bytes()]).await, "laptop-x1");
-    assert_eq!(rt(&peers[0], &[b"GET", foreign.as_bytes()]).await, moved, "still redirected");
-    assert_eq!(rb(&peers[0], &[b"GET", home.as_bytes()]).await, "", "home key served locally");
-    ok(&r(&peers[0], &[b"SET", home.as_bytes(), b"v"]).await, "set home");
-    assert_eq!(rt(&peers[1], &[b"GET", home.as_bytes()]).await, format!("-MOVED {hslot} {}", peers[0]));
+    ok(
+        &r(&peers[1], &[b"SET", foreign.as_bytes(), b"laptop-x1"]).await,
+        "set on the owner",
+    );
+    assert_eq!(
+        rb(&peers[1], &[b"GET", foreign.as_bytes()]).await,
+        "laptop-x1"
+    );
+    assert_eq!(
+        rt(&peers[0], &[b"GET", foreign.as_bytes()]).await,
+        moved,
+        "still redirected"
+    );
+    assert_eq!(
+        rb(&peers[0], &[b"GET", home.as_bytes()]).await,
+        "",
+        "home key served locally"
+    );
+    ok(
+        &r(&peers[0], &[b"SET", home.as_bytes(), b"v"]).await,
+        "set home",
+    );
+    assert_eq!(
+        rt(&peers[1], &[b"GET", home.as_bytes()]).await,
+        format!("-MOVED {hslot} {}", peers[0])
+    );
 
     // e) Registry: `raft get sql_nodes` lists both MySQL binds.
     let reg = wait_registry(&nodes[leader].resp, &nodes, 30).await;
     assert_eq!(reg.as_object().map(|o| o.len()), Some(2), "{reg}");
     for n in &nodes {
         let e = &reg[n.raft.as_str()];
-        assert_eq!((e["resp"].as_str(), e["mysql"].as_str()), (Some(n.resp.as_str()), Some(n.mysql.as_str())));
+        assert_eq!(
+            (e["resp"].as_str(), e["mysql"].as_str()),
+            (Some(n.resp.as_str()), Some(n.mysql.as_str()))
+        );
     }
 
     // f) SQL snapshot row on the leader's MySQL plane mirrors RESP.
@@ -314,11 +507,31 @@ async fn cluster_raft_panels_line_up_with_probe_and_registry() {
     ddl(&mut c, "CREATE TABLE ops_snapshot (panel VARCHAR(16) PRIMARY KEY, cluster_state VARCHAR(16) NOT NULL, known_nodes INT NOT NULL, slots_assigned INT NOT NULL, moved_slot INT NOT NULL, moved_target VARCHAR(48) NOT NULL)").await;
     wait_table(&mut fc, "ops_snapshot", true).await;
     let state = field(&infos[leader], "cluster_state").to_string();
-    run(&mut c, &format!("INSERT INTO ops_snapshot VALUES ('cluster', '{state}', 2, 16384, {fslot}, '{}')", peers[1])).await;
+    run(
+        &mut c,
+        &format!(
+            "INSERT INTO ops_snapshot VALUES ('cluster', '{state}', 2, 16384, {fslot}, '{}')",
+            peers[1]
+        ),
+    )
+    .await;
     let back = common::mysql::rows(&mut c, "SELECT panel, cluster_state, known_nodes, slots_assigned, moved_slot, moved_target FROM ops_snapshot WHERE panel = 'cluster'").await;
-    assert_eq!(back, vec![vec![s("cluster"), s(&state), int(2), int(16384), int(i64::from(fslot)), s(&peers[1])]]);
+    assert_eq!(
+        back,
+        vec![vec![
+            s("cluster"),
+            s(&state),
+            int(2),
+            int(16384),
+            int(i64::from(fslot)),
+            s(&peers[1])
+        ]]
+    );
     assert_eq!(common::mysql::ints(&mut c, "SELECT COUNT(*) FROM ops_snapshot WHERE known_nodes = 2 AND slots_assigned = 16384 AND moved_target <> ''").await, vec![1]);
-    assert_eq!(common::mysql::one(&mut c, "SELECT moved_target FROM ops_snapshot").await, s(&peers[1]));
+    assert_eq!(
+        common::mysql::one(&mut c, "SELECT moved_target FROM ops_snapshot").await,
+        s(&peers[1])
+    );
     scenario_common::perf::scenario("ops131", t0);
 }
 

@@ -104,11 +104,7 @@ async fn flag_documents_create_only_and_update_only() {
     let checkout = key("checkout");
     let v1 = doc(FLAGS[0].1, FLAGS[0].2, FLAGS[0].3);
     ok(
-        &r(
-            &a,
-            &[b"JSON.SET", checkout.as_bytes(), b"$", v1.as_bytes()],
-        )
-        .await,
+        &r(&a, &[b"JSON.SET", checkout.as_bytes(), b"$", v1.as_bytes()]).await,
         "first writer roots the flag",
     );
     let rogue = doc(false, 0, "rogue");
@@ -168,13 +164,7 @@ async fn flag_documents_create_only_and_update_only() {
     ok(
         &r(
             &a,
-            &[
-                b"JSON.SET",
-                checkout.as_bytes(),
-                b"$",
-                v5.as_bytes(),
-                b"XX"
-            ]
+            &[b"JSON.SET", checkout.as_bytes(), b"$", v5.as_bytes(), b"XX"],
         )
         .await,
         "XX updates the existing flag",
@@ -196,12 +186,7 @@ async fn flag_documents_create_only_and_update_only() {
     ok(
         &r(
             &a,
-            &[
-                b"JSON.SET",
-                checkout.as_bytes(),
-                b"$.enabled",
-                b"true",
-            ]
+            &[b"JSON.SET", checkout.as_bytes(), b"$.enabled", b"true"],
         )
         .await,
         "field-level overwrite",
@@ -252,12 +237,7 @@ async fn flag_documents_create_only_and_update_only() {
     assert_eq!(bulk_at(&flat, 1), "50", "entry 1 is $.rollout_pct");
     let holed = drained(
         &a,
-        &[
-            b"JSON.GET",
-            checkout.as_bytes(),
-            b"$.enabled",
-            b"$.nope",
-        ],
+        &[b"JSON.GET", checkout.as_bytes(), b"$.enabled", b"$.nope"],
     )
     .await;
     assert!(holed.starts_with(b"*2\r\n"), "{holed:?}");
@@ -272,13 +252,7 @@ async fn flag_documents_create_only_and_update_only() {
     assert_eq!(
         rt(
             &a,
-            &[
-                b"JSON.GET",
-                checkout.as_bytes(),
-                b"$",
-                b"INDENT",
-                b"\t",
-            ]
+            &[b"JSON.GET", checkout.as_bytes(), b"$", b"INDENT", b"\t",]
         )
         .await,
         "-ERR wrong static path",

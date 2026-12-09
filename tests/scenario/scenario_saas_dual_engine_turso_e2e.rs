@@ -13,7 +13,7 @@ use std::time::Duration;
 use crate::common;
 use crate::scenario_common;
 use common::mysql::{
-    col, connect_root, ddl, rows, server_error, s, ER_BAD_DB_ERROR, ER_DB_CREATE_EXISTS,
+    col, connect_root, ddl, rows, s, server_error, ER_BAD_DB_ERROR, ER_DB_CREATE_EXISTS,
     ER_NOT_SUPPORTED_YET,
 };
 use mysql_async::prelude::Queryable;
@@ -25,10 +25,8 @@ async fn saas_crm_runs_on_both_engines_of_one_node() {
     let t0 = scenario_common::perf::now();
     // The turso library root must live OUTSIDE the scenario world dir
     // (`front_world` wipes that first), so create it before spawning.
-    let turso_dir = std::env::temp_dir().join(format!(
-        "rdb-scenario-turso120-db-{}",
-        std::process::id()
-    ));
+    let turso_dir =
+        std::env::temp_dir().join(format!("rdb-scenario-turso120-db-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&turso_dir);
     std::fs::create_dir_all(&turso_dir).expect("create turso db dir");
     let extra_yaml = format!(
@@ -56,10 +54,12 @@ async fn saas_crm_runs_on_both_engines_of_one_node() {
     )
     .await
     .expect("create deals"); // 2
-    c.query_drop("CREATE TABLE crm_accounts (id BIGINT AUTO_INCREMENT PRIMARY KEY, \
-                  name VARCHAR(32) NOT NULL)")
-        .await
-        .expect("create accounts"); // 3
+    c.query_drop(
+        "CREATE TABLE crm_accounts (id BIGINT AUTO_INCREMENT PRIMARY KEY, \
+                  name VARCHAR(32) NOT NULL)",
+    )
+    .await
+    .expect("create accounts"); // 3
     for (id, account, amount) in [(1, 1, 100), (2, 2, 200), (3, 3, 50)] {
         c.query_drop(format!(
             "INSERT INTO crm_deals (id, account_id, amount) VALUES ({id}, {account}, {amount})"
@@ -91,12 +91,12 @@ async fn saas_crm_runs_on_both_engines_of_one_node() {
     .await; // 13
     let mut rejected = Vec::new();
     for sql in [
-        "SELECT id FROM crm_accounts WHERE id <=> 1",                        // 14
-        "SELECT LEFT('abc', 2)",                                             // 15
-        "SELECT name, GROUP_CONCAT(name) FROM crm_accounts GROUP BY name",   // 16
+        "SELECT id FROM crm_accounts WHERE id <=> 1", // 14
+        "SELECT LEFT('abc', 2)",                      // 15
+        "SELECT name, GROUP_CONCAT(name) FROM crm_accounts GROUP BY name", // 16
         "CREATE TABLE vc (id INT PRIMARY KEY, v VECTOR(3) NOT NULL) ENGINE=columnar", // 17
-        "SELECT 1 INTERSECT ALL SELECT 2",                                   // 18
-        "SELECT t.n FROM (SELECT name AS n FROM crm_accounts) AS t",         // 19
+        "SELECT 1 INTERSECT ALL SELECT 2",            // 18
+        "SELECT t.n FROM (SELECT name AS n FROM crm_accounts) AS t", // 19
     ] {
         let e = server_error(&mut c, sql).await;
         assert_eq!(e.code, ER_NOT_SUPPORTED_YET, "{sql}: {e:?}");
@@ -152,7 +152,11 @@ async fn saas_crm_runs_on_both_engines_of_one_node() {
     //    CRM tables are not visible there (they live in the library),
     //    while the constant projection answers from the host engine.
     c.query_drop("USE rdb").await.expect("use rdb");
-    assert_eq!(rows(&mut c, "SELECT 1+1").await, vec![vec![s("2")]], "host engine");
+    assert_eq!(
+        rows(&mut c, "SELECT 1+1").await,
+        vec![vec![s("2")]],
+        "host engine"
+    );
     let e = server_error(&mut c, "SELECT id FROM crm_accounts").await;
     assert_eq!(e.code, 1146, "host engine cannot see the library: {e:?}");
 
@@ -160,7 +164,9 @@ async fn saas_crm_runs_on_both_engines_of_one_node() {
     //    (per-session routing, not process-wide).
     let mut c2 = connect_root(&front.node).await;
     assert_eq!(rows(&mut c2, "SELECT 1+1").await, vec![vec![s("2")]]);
-    c2.query_drop("USE turso_crm").await.expect("c2 use turso_crm");
+    c2.query_drop("USE turso_crm")
+        .await
+        .expect("c2 use turso_crm");
     assert_eq!(
         col(&mut c2, "SELECT name FROM crm_accounts ORDER BY id").await,
         vec![s("ada"), s("bob"), s("cyd")],

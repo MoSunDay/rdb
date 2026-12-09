@@ -15,15 +15,15 @@ use crate::common;
 use crate::kafka_front_common;
 use crate::scenario_common;
 use kafka_front_common::groups::{
-    DescribeView, JoinView, commit_v2, describe_v0, heartbeat_v0, join_v1, leave_v0, list_groups,
-    sync_v1,
+    commit_v2, describe_v0, heartbeat_v0, join_v1, leave_v0, list_groups, sync_v1, DescribeView,
+    JoinView,
 };
 use kafka_front_common::topics::{create_topics, fetch_all_sections_v0, fetch_offset_v0_raw};
 use kafka_front_common::{kafka_req, kafka_round};
-use rdb::kafka::frame::{Reader, put_array_len, put_i32, put_i64, put_string};
-use rdb::kafka::record::{BatchRecord, Record, parse_batch};
+use rdb::kafka::frame::{put_array_len, put_i32, put_i64, put_string, Reader};
+use rdb::kafka::record::{parse_batch, BatchRecord, Record};
 use scenario_common::kafka::kafka_produce_v3;
-use scenario_common::{FrontSpec, front_world, int_of, r};
+use scenario_common::{front_world, int_of, r, FrontSpec};
 use std::time::{Duration, Instant};
 use tokio::net::TcpStream;
 
@@ -61,7 +61,10 @@ async fn connect(addr: &str, what: &str) -> TcpStream {
         match TcpStream::connect(addr).await {
             Ok(s) => return s,
             Err(_) => {
-                assert!(Instant::now() < deadline, "kafka front never accepted for {what}");
+                assert!(
+                    Instant::now() < deadline,
+                    "kafka front never accepted for {what}"
+                );
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
         }
@@ -70,7 +73,12 @@ async fn connect(addr: &str, what: &str) -> TcpStream {
 
 /// Fetch v0 round for (topic, partition 0, offset): (error, hwm, records);
 /// a 0-length record set (the EOF poll) decodes to no records.
-async fn fetch_v0(sock: &mut TcpStream, corr: i32, topic: &str, offset: i64) -> (i16, i64, Vec<Record>) {
+async fn fetch_v0(
+    sock: &mut TcpStream,
+    corr: i32,
+    topic: &str,
+    offset: i64,
+) -> (i16, i64, Vec<Record>) {
     let mut b = Vec::new();
     put_i32(&mut b, -1); // replica_id
     put_i32(&mut b, 0); // max_wait_ms
@@ -97,14 +105,19 @@ async fn fetch_v0(sock: &mut TcpStream, corr: i32, topic: &str, offset: i64) -> 
     let records = if raw.is_empty() {
         Vec::new()
     } else {
-        parse_batch(&raw).expect("CRC-verified record batch").records
+        parse_batch(&raw)
+            .expect("CRC-verified record batch")
+            .records
     };
     (error, hwm, records)
 }
 
 /// Record values in offset order.
 fn values_of(records: &[Record]) -> Vec<&[u8]> {
-    records.iter().map(|rec| rec.value.as_deref().unwrap_or(&[])).collect()
+    records
+        .iter()
+        .map(|rec| rec.value.as_deref().unwrap_or(&[]))
+        .collect()
 }
 
 /// The leader's member rows of a JoinGroup reply as (id, subscription bytes).
@@ -116,13 +129,40 @@ fn rows(view: &JoinView) -> Vec<(String, Vec<u8>)> {
 }
 
 /// Heartbeat v0 round for the desk, pinned to `want`.
-async fn beat(sock: &mut TcpStream, corr: &mut i32, generation: i32, member: &str, want: i16, what: &str) {
-    assert_eq!(heartbeat_v0(sock, next(corr), GROUP, generation, member).await, want, "{what}");
+async fn beat(
+    sock: &mut TcpStream,
+    corr: &mut i32,
+    generation: i32,
+    member: &str,
+    want: i16,
+    what: &str,
+) {
+    assert_eq!(
+        heartbeat_v0(sock, next(corr), GROUP, generation, member).await,
+        want,
+        "{what}"
+    );
 }
 
 /// OffsetCommit v2 of (topic, partition 0) for the desk: the partition's error code.
-async fn commit(sock: &mut TcpStream, corr: &mut i32, generation: i32, member: &str, offset: i64) -> i16 {
-    commit_v2(sock, next(corr), GROUP, generation, member, TOPIC, 0, offset).await
+async fn commit(
+    sock: &mut TcpStream,
+    corr: &mut i32,
+    generation: i32,
+    member: &str,
+    offset: i64,
+) -> i16 {
+    commit_v2(
+        sock,
+        next(corr),
+        GROUP,
+        generation,
+        member,
+        TOPIC,
+        0,
+        offset,
+    )
+    .await
 }
 
 /// OffsetFetch v0 of the desk's partition: (partition error, committed offset).
@@ -212,24 +252,63 @@ async fn kafka_fenced_commit() {
         ERR_NONE,
         "create {TOPIC}: {ctx}"
     );
-    assert_eq!(xlen(&resp).await, 0, "the lite stream under the topic name is live and empty");
+    assert_eq!(
+        xlen(&resp).await,
+        0,
+        "the lite stream under the topic name is live and empty"
+    );
     let records: Vec<BatchRecord> = VALUES
         .iter()
-        .map(|v| BatchRecord { timestamp_delta: 0, key: None, value: Some(v.as_bytes()), headers: vec![] })
+        .map(|v| BatchRecord {
+            timestamp_delta: 0,
+            key: None,
+            value: Some(v.as_bytes()),
+            headers: vec![],
+        })
         .collect();
-    assert_eq!(kafka_produce_v3(&front.kafka, 11, TOPIC, &records).await, 0, "base offset of the produce");
-    assert_eq!(xlen(&resp).await, log_end, "the RESP face counts the same log");
-    assert_eq!(offset_of(&mut probe, &mut cp).await, (ERR_NONE, -1), "no checkpoint before the desk opened");
+    assert_eq!(
+        kafka_produce_v3(&front.kafka, 11, TOPIC, &records).await,
+        0,
+        "base offset of the produce"
+    );
+    assert_eq!(
+        xlen(&resp).await,
+        log_end,
+        "the RESP face counts the same log"
+    );
+    assert_eq!(
+        offset_of(&mut probe, &mut cp).await,
+        (ERR_NONE, -1),
+        "no checkpoint before the desk opened"
+    );
 
     // 1) Formation: m1 passes the two-phase handshake (generation 1); m2
     //    arrives with a client-chosen id and parks; the kick tells m1 to
     //    rejoin (Heartbeat 27) and the barrier hands generation 2 to both.
     let mut s1 = connect(&front.kafka, "m1").await;
     let mut c1 = 0;
-    let hello = join_v1(&mut s1, next(&mut c1), GROUP, SESSION_MS, REBALANCE_MS, "", SUB_A).await;
+    let hello = join_v1(
+        &mut s1,
+        next(&mut c1),
+        GROUP,
+        SESSION_MS,
+        REBALANCE_MS,
+        "",
+        SUB_A,
+    )
+    .await;
     assert_eq!(hello.error, ERR_MEMBER_ID_REQUIRED, "empty member id");
     let m1 = hello.member_id.clone();
-    let solo = join_v1(&mut s1, next(&mut c1), GROUP, SESSION_MS, REBALANCE_MS, &m1, SUB_A).await;
+    let solo = join_v1(
+        &mut s1,
+        next(&mut c1),
+        GROUP,
+        SESSION_MS,
+        REBALANCE_MS,
+        &m1,
+        SUB_A,
+    )
+    .await;
     assert_eq!(
         (solo.error, solo.generation, solo.leader.as_str()),
         (ERR_NONE, 1, m1.as_str()),
@@ -241,10 +320,32 @@ async fn kafka_fenced_commit() {
         let view = join_v1(&mut sb, 1, GROUP, SESSION_MS, REBALANCE_MS, MEMBER_B, SUB_B).await;
         (sb, view)
     });
-    poll_describe(&mut probe, &mut cp, |d| d.state == "PreparingRebalance" && d.member_ids.len() == 2, "m2's kick")
-        .await;
-    beat(&mut s1, &mut c1, 1, &m1, ERR_REBALANCE_IN_PROGRESS, "m1 is told to rejoin").await;
-    let pair = join_v1(&mut s1, next(&mut c1), GROUP, SESSION_MS, REBALANCE_MS, &m1, SUB_A).await;
+    poll_describe(
+        &mut probe,
+        &mut cp,
+        |d| d.state == "PreparingRebalance" && d.member_ids.len() == 2,
+        "m2's kick",
+    )
+    .await;
+    beat(
+        &mut s1,
+        &mut c1,
+        1,
+        &m1,
+        ERR_REBALANCE_IN_PROGRESS,
+        "m1 is told to rejoin",
+    )
+    .await;
+    let pair = join_v1(
+        &mut s1,
+        next(&mut c1),
+        GROUP,
+        SESSION_MS,
+        REBALANCE_MS,
+        &m1,
+        SUB_A,
+    )
+    .await;
     assert_eq!(
         (pair.error, pair.generation, pair.leader.as_str()),
         (ERR_NONE, 2, m1.as_str()),
@@ -252,7 +353,10 @@ async fn kafka_fenced_commit() {
     );
     assert_eq!(
         rows(&pair),
-        vec![(m1.clone(), SUB_A.to_vec()), (MEMBER_B.to_string(), SUB_B.to_vec())],
+        vec![
+            (m1.clone(), SUB_A.to_vec()),
+            (MEMBER_B.to_string(), SUB_B.to_vec())
+        ],
         "the leader sees both subscriptions, in join order"
     );
     let (s2, view_b) = tokio::time::timeout(Duration::from_secs(5), join_b)
@@ -260,16 +364,37 @@ async fn kafka_fenced_commit() {
         .expect("m2's parked join returned within 5s")
         .expect("m2 join task alive");
     assert_eq!(
-        (view_b.error, view_b.generation, view_b.leader.as_str(), view_b.members.len()),
+        (
+            view_b.error,
+            view_b.generation,
+            view_b.leader.as_str(),
+            view_b.members.len()
+        ),
         (ERR_NONE, 2, m1.as_str(), 0),
         "the follower's reply: generation 2, an empty roster"
     );
-    let (err, own) = sync_v1(&mut s1, next(&mut c1), GROUP, &m1, 2, &[(m1.as_str(), b"p0"), (MEMBER_B, b"")]).await;
-    assert_eq!((err, own), (ERR_NONE, b"p0".to_vec()), "leader sync: its own slice");
+    let (err, own) = sync_v1(
+        &mut s1,
+        next(&mut c1),
+        GROUP,
+        &m1,
+        2,
+        &[(m1.as_str(), b"p0"), (MEMBER_B, b"")],
+    )
+    .await;
+    assert_eq!(
+        (err, own),
+        (ERR_NONE, b"p0".to_vec()),
+        "leader sync: its own slice"
+    );
     let mut s2 = s2;
     let mut c2 = 2;
     let (err, own) = sync_v1(&mut s2, next(&mut c2), GROUP, MEMBER_B, 2, &[]).await;
-    assert_eq!((err, own), (ERR_NONE, Vec::new()), "follower sync: its empty slice");
+    assert_eq!(
+        (err, own),
+        (ERR_NONE, Vec::new()),
+        "follower sync: its empty slice"
+    );
     let d = describe_v0(&mut probe, next(&mut cp), GROUP).await;
     assert_eq!(
         (d.state.as_str(), d.protocol.as_deref(), d.member_ids.len()),
@@ -282,56 +407,166 @@ async fn kafka_fenced_commit() {
     //    returns exactly the records the desk still owes; the RESP face
     //    shows the same five entries, the checkpointed one included.
     let t = scenario_common::perf::now();
-    beat(&mut s1, &mut c1, 2, &m1, ERR_NONE, "the stable pair heartbeats cleanly").await;
-    assert_eq!(commit(&mut s1, &mut c1, 2, &m1, CHECKPOINT).await, ERR_NONE, "leader commit at generation 2");
-    assert_eq!(offset_of(&mut probe, &mut cp).await, (ERR_NONE, CHECKPOINT), "OffsetFetch reads the checkpoint");
+    beat(
+        &mut s1,
+        &mut c1,
+        2,
+        &m1,
+        ERR_NONE,
+        "the stable pair heartbeats cleanly",
+    )
+    .await;
+    assert_eq!(
+        commit(&mut s1, &mut c1, 2, &m1, CHECKPOINT).await,
+        ERR_NONE,
+        "leader commit at generation 2"
+    );
+    assert_eq!(
+        offset_of(&mut probe, &mut cp).await,
+        (ERR_NONE, CHECKPOINT),
+        "OffsetFetch reads the checkpoint"
+    );
     let (err, hwm, batch) = fetch_v0(&mut s1, next(&mut c1), TOPIC, CHECKPOINT).await;
-    assert_eq!((err, hwm, batch.len()), (ERR_NONE, log_end, owed.len()), "fetch from the checkpoint");
-    assert_eq!(values_of(&batch), owed_bytes, "exactly the records still owed");
+    assert_eq!(
+        (err, hwm, batch.len()),
+        (ERR_NONE, log_end, owed.len()),
+        "fetch from the checkpoint"
+    );
+    assert_eq!(
+        values_of(&batch),
+        owed_bytes,
+        "exactly the records still owed"
+    );
     let xrange = drain(&resp, &[b"XRANGE", STREAM.as_bytes(), b"-", b"+"]).await;
     let flat = bullets(&xrange);
-    assert_eq!(flat.len(), 3 * VALUES.len(), "one entry = (id, v, value): {}", String::from_utf8_lossy(&xrange));
+    assert_eq!(
+        flat.len(),
+        3 * VALUES.len(),
+        "one entry = (id, v, value): {}",
+        String::from_utf8_lossy(&xrange)
+    );
     for (i, v) in VALUES.iter().enumerate() {
-        assert_eq!((flat[3 * i + 1].as_str(), flat[3 * i + 2].as_str()), ("v", *v), "entry {i} on the RESP face");
+        assert_eq!(
+            (flat[3 * i + 1].as_str(), flat[3 * i + 2].as_str()),
+            ("v", *v),
+            "entry {i} on the RESP face"
+        );
     }
 
     // 3) Generation fence: a stale (1) and a future (3) generation both
     //    answer 22 and write nothing.
-    assert_eq!(commit(&mut s1, &mut c1, 1, &m1, 0).await, ERR_ILLEGAL_GENERATION, "stale generation commit fenced");
-    assert_eq!(commit(&mut s1, &mut c1, 3, &m1, log_end).await, ERR_ILLEGAL_GENERATION, "future generation fenced");
-    assert_eq!(offset_of(&mut probe, &mut cp).await, (ERR_NONE, CHECKPOINT), "the fenced commits wrote nothing");
+    assert_eq!(
+        commit(&mut s1, &mut c1, 1, &m1, 0).await,
+        ERR_ILLEGAL_GENERATION,
+        "stale generation commit fenced"
+    );
+    assert_eq!(
+        commit(&mut s1, &mut c1, 3, &m1, log_end).await,
+        ERR_ILLEGAL_GENERATION,
+        "future generation fenced"
+    );
+    assert_eq!(
+        offset_of(&mut probe, &mut cp).await,
+        (ERR_NONE, CHECKPOINT),
+        "the fenced commits wrote nothing"
+    );
 
     // 4) m2 leaves the desk: 0, the survivor is kicked (27), rejoins alone
     //    into generation 3 and the group is Stable with the checkpoint intact.
-    assert_eq!(leave_v0(&mut s2, next(&mut c2), GROUP, MEMBER_B).await, ERR_NONE, "m2 leaves");
+    assert_eq!(
+        leave_v0(&mut s2, next(&mut c2), GROUP, MEMBER_B).await,
+        ERR_NONE,
+        "m2 leaves"
+    );
     let left = describe_v0(&mut probe, next(&mut cp), GROUP).await;
     assert_eq!(
         (left.state.as_str(), left.member_ids.clone()),
         ("PreparingRebalance", vec![m1.clone()]),
         "the leaver is gone, the survivor is kicked"
     );
-    beat(&mut s1, &mut c1, 2, &m1, ERR_REBALANCE_IN_PROGRESS, "m1 is told to rejoin after the leave").await;
-    let solo3 = join_v1(&mut s1, next(&mut c1), GROUP, SESSION_MS, REBALANCE_MS, &m1, SUB_A).await;
+    beat(
+        &mut s1,
+        &mut c1,
+        2,
+        &m1,
+        ERR_REBALANCE_IN_PROGRESS,
+        "m1 is told to rejoin after the leave",
+    )
+    .await;
+    let solo3 = join_v1(
+        &mut s1,
+        next(&mut c1),
+        GROUP,
+        SESSION_MS,
+        REBALANCE_MS,
+        &m1,
+        SUB_A,
+    )
+    .await;
     assert_eq!(
         (solo3.error, solo3.generation, solo3.leader.as_str()),
         (ERR_NONE, 3, m1.as_str()),
         "third barrier: generation 3, m1 alone"
     );
-    assert_eq!(rows(&solo3), vec![(m1.clone(), SUB_A.to_vec())], "m1 alone again");
-    let (err, own) = sync_v1(&mut s1, next(&mut c1), GROUP, &m1, 3, &[(m1.as_str(), b"p0")]).await;
+    assert_eq!(
+        rows(&solo3),
+        vec![(m1.clone(), SUB_A.to_vec())],
+        "m1 alone again"
+    );
+    let (err, own) = sync_v1(
+        &mut s1,
+        next(&mut c1),
+        GROUP,
+        &m1,
+        3,
+        &[(m1.as_str(), b"p0")],
+    )
+    .await;
     assert_eq!((err, own), (ERR_NONE, b"p0".to_vec()), "solo sync");
-    assert_eq!(offset_of(&mut probe, &mut cp).await, (ERR_NONE, CHECKPOINT), "the checkpoint survives the rebalance");
+    assert_eq!(
+        offset_of(&mut probe, &mut cp).await,
+        (ERR_NONE, CHECKPOINT),
+        "the checkpoint survives the rebalance"
+    );
 
     // 5) Member fence: the leaver is a stranger whatever generation it
     //    quotes (25 before any generation check) -- commit, heartbeat,
     //    sync and a second leave all bounce off the Stable desk.
-    assert_eq!(commit(&mut s2, &mut c2, 3, MEMBER_B, 0).await, ERR_UNKNOWN_MEMBER_ID, "leaver's commit: current gen");
-    assert_eq!(commit(&mut s2, &mut c2, 2, MEMBER_B, 0).await, ERR_UNKNOWN_MEMBER_ID, "stale gen: member check first");
-    beat(&mut s2, &mut c2, 3, MEMBER_B, ERR_UNKNOWN_MEMBER_ID, "the leaver's heartbeat fenced").await;
+    assert_eq!(
+        commit(&mut s2, &mut c2, 3, MEMBER_B, 0).await,
+        ERR_UNKNOWN_MEMBER_ID,
+        "leaver's commit: current gen"
+    );
+    assert_eq!(
+        commit(&mut s2, &mut c2, 2, MEMBER_B, 0).await,
+        ERR_UNKNOWN_MEMBER_ID,
+        "stale gen: member check first"
+    );
+    beat(
+        &mut s2,
+        &mut c2,
+        3,
+        MEMBER_B,
+        ERR_UNKNOWN_MEMBER_ID,
+        "the leaver's heartbeat fenced",
+    )
+    .await;
     let (err, own) = sync_v1(&mut s2, next(&mut c2), GROUP, MEMBER_B, 3, &[]).await;
-    assert_eq!((err, own), (ERR_UNKNOWN_MEMBER_ID, Vec::new()), "the leaver's sync fenced");
-    assert_eq!(leave_v0(&mut s2, next(&mut c2), GROUP, MEMBER_B).await, ERR_UNKNOWN_MEMBER_ID, "leaving twice");
-    assert_eq!(offset_of(&mut probe, &mut cp).await, (ERR_NONE, CHECKPOINT), "leaver's fenced commits wrote nothing");
+    assert_eq!(
+        (err, own),
+        (ERR_UNKNOWN_MEMBER_ID, Vec::new()),
+        "the leaver's sync fenced"
+    );
+    assert_eq!(
+        leave_v0(&mut s2, next(&mut c2), GROUP, MEMBER_B).await,
+        ERR_UNKNOWN_MEMBER_ID,
+        "leaving twice"
+    );
+    assert_eq!(
+        offset_of(&mut probe, &mut cp).await,
+        (ERR_NONE, CHECKPOINT),
+        "leaver's fenced commits wrote nothing"
+    );
     let held = describe_v0(&mut probe, next(&mut cp), GROUP).await;
     assert_eq!(
         (held.state.as_str(), held.member_ids.clone()),
@@ -343,25 +578,66 @@ async fn kafka_fenced_commit() {
     //    generation 3; OffsetFetch reads 5 (one topic section in the
     //    all-view), a Fetch from the new checkpoint (= log end) is the
     //    EOF poll, the whole log is still on both faces and the desk is Stable.
-    beat(&mut s1, &mut c1, 3, &m1, ERR_NONE, "the solo desk heartbeats cleanly").await;
-    assert_eq!(commit(&mut s1, &mut c1, 3, &m1, log_end).await, ERR_NONE, "leader commit at generation 3");
-    assert_eq!(offset_of(&mut probe, &mut cp).await, (ERR_NONE, log_end), "OffsetFetch reads the new checkpoint");
-    assert_eq!(fetch_all_sections_v0(&mut probe, next(&mut cp), GROUP).await, 1, "the ledger knows one topic");
+    beat(
+        &mut s1,
+        &mut c1,
+        3,
+        &m1,
+        ERR_NONE,
+        "the solo desk heartbeats cleanly",
+    )
+    .await;
+    assert_eq!(
+        commit(&mut s1, &mut c1, 3, &m1, log_end).await,
+        ERR_NONE,
+        "leader commit at generation 3"
+    );
+    assert_eq!(
+        offset_of(&mut probe, &mut cp).await,
+        (ERR_NONE, log_end),
+        "OffsetFetch reads the new checkpoint"
+    );
+    assert_eq!(
+        fetch_all_sections_v0(&mut probe, next(&mut cp), GROUP).await,
+        1,
+        "the ledger knows one topic"
+    );
     let (err, hwm, batch) = fetch_v0(&mut s1, next(&mut c1), TOPIC, log_end).await;
-    assert_eq!((err, hwm, batch.len()), (ERR_NONE, log_end, 0), "nothing left to consume");
+    assert_eq!(
+        (err, hwm, batch.len()),
+        (ERR_NONE, log_end, 0),
+        "nothing left to consume"
+    );
     let (err, hwm, batch) = fetch_v0(&mut s1, next(&mut c1), TOPIC, 0).await;
-    assert_eq!((err, hwm, batch.len()), (ERR_NONE, log_end, VALUES.len()), "fetch from 0: the whole log");
+    assert_eq!(
+        (err, hwm, batch.len()),
+        (ERR_NONE, log_end, VALUES.len()),
+        "fetch from 0: the whole log"
+    );
     assert_eq!(values_of(&batch), all_bytes, "values in offset order");
-    assert_eq!(xlen(&resp).await, log_end, "the RESP face still counts the same log");
+    assert_eq!(
+        xlen(&resp).await,
+        log_end,
+        "the RESP face still counts the same log"
+    );
     let done = describe_v0(&mut probe, next(&mut cp), GROUP).await;
     assert_eq!(
-        (done.state.as_str(), done.protocol_type.as_str(), done.protocol.as_deref(), done.member_ids.clone()),
+        (
+            done.state.as_str(),
+            done.protocol_type.as_str(),
+            done.protocol.as_deref(),
+            done.member_ids.clone()
+        ),
         ("Stable", "consumer", Some("range"), vec![m1.clone()]),
         "stable solo desk"
     );
     assert_eq!(
         list_groups(&mut probe, next(&mut cp), 1, &[]).await,
-        vec![(GROUP.to_string(), "consumer".to_string(), "Stable".to_string())],
+        vec![(
+            GROUP.to_string(),
+            "consumer".to_string(),
+            "Stable".to_string()
+        )],
         "ListGroups v1 shows the desk Stable"
     );
     scenario_common::perf::within("kfence/fence-ladder", t, Duration::from_secs(2));

@@ -16,7 +16,7 @@ use crate::scenario_common;
 use common::mysql::{connect_root, ddl, int, one, rows, run, s};
 use mysql_async::Value as MVal;
 use scenario_common::s3_extra::header_value;
-use scenario_common::{FrontSpec, front_world, s3_call};
+use scenario_common::{front_world, s3_call, FrontSpec};
 use std::time::Duration;
 
 const TAG: &str = "list144";
@@ -71,7 +71,9 @@ fn contents(doc: &str) -> Vec<(String, i64)> {
     xml_all(doc, "Contents")
         .iter()
         .map(|blk| {
-            let size = xml_tag(blk, "Size").and_then(|v| v.parse().ok()).unwrap_or(-1);
+            let size = xml_tag(blk, "Size")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(-1);
             (xml_tag(blk, "Key").unwrap_or_default(), size)
         })
         .collect()
@@ -107,7 +109,10 @@ async fn get_text(s3: &str, target: &str) -> (u16, String, String) {
 /// The S3 error document's (Code, Message, Resource).
 fn error_doc(doc: &str) -> (String, String, String) {
     assert!(doc.starts_with("<?xml"), "error is an XML document: {doc}");
-    assert!(xml_tag(doc, "RequestId").is_some(), "RequestId present: {doc}");
+    assert!(
+        xml_tag(doc, "RequestId").is_some(),
+        "RequestId present: {doc}"
+    );
     (
         xml_tag(doc, "Code").unwrap_or_default(),
         xml_tag(doc, "Message").unwrap_or_default(),
@@ -159,10 +164,18 @@ async fn s3_listings_and_errors_match_the_manifest() {
 
     // a) The manifest: one SQL row per audited key, sized from what the
     //    PUT wrote. The stray object is deliberately left untracked.
-    ddl(&mut c, "CREATE TABLE manifest (object_key VARCHAR(128) PRIMARY KEY, size BIGINT NOT NULL)").await;
+    ddl(
+        &mut c,
+        "CREATE TABLE manifest (object_key VARCHAR(128) PRIMARY KEY, size BIGINT NOT NULL)",
+    )
+    .await;
     for k in &audited {
         let size = put(&s3, k).await;
-        run(&mut c, &format!("INSERT INTO manifest VALUES ('{k}', {size})")).await;
+        run(
+            &mut c,
+            &format!("INSERT INTO manifest VALUES ('{k}', {size})"),
+        )
+        .await;
     }
     put(&s3, STRAY).await;
 
@@ -173,9 +186,21 @@ async fn s3_listings_and_errors_match_the_manifest() {
     let (status, head, doc) = get_text(&s3, "/").await;
     assert_eq!(status, 200, "ListBuckets: {head}");
     assert!(doc.contains("<ListAllMyBucketsResult xmlns="), "{doc}");
-    assert_eq!(xml_all(&doc, "Name"), vec!["rdb".to_string()], "one bucket: {doc}");
-    assert_eq!(xml_tag(&doc, "ID").as_deref(), Some("rdb"), "owner id: {doc}");
-    assert_eq!(xml_tag(&doc, "DisplayName").as_deref(), Some("rdb"), "{doc}");
+    assert_eq!(
+        xml_all(&doc, "Name"),
+        vec!["rdb".to_string()],
+        "one bucket: {doc}"
+    );
+    assert_eq!(
+        xml_tag(&doc, "ID").as_deref(),
+        Some("rdb"),
+        "owner id: {doc}"
+    );
+    assert_eq!(
+        xml_tag(&doc, "DisplayName").as_deref(),
+        Some("rdb"),
+        "{doc}"
+    );
     assert_eq!(
         xml_all(&doc, "CreationDate"),
         vec!["1970-01-01T00:00:00.000Z".to_string()],
@@ -184,24 +209,41 @@ async fn s3_listings_and_errors_match_the_manifest() {
 
     let (pages, docs, listed) = walk_v1(&s3, &v1).await;
     assert_eq!(pages, vec![4, 4, 2], "three v1 pages at max-keys=4");
-    assert_eq!(listed, audited, "the v1 walk == the ten audited keys, sorted");
+    assert_eq!(
+        listed, audited,
+        "the v1 walk == the ten audited keys, sorted"
+    );
     assert_eq!(docs.len(), 3, "one document per page");
     for d in &docs {
         assert_eq!(xml_tag(d, "Name").as_deref(), Some(BUCKET), "{d}");
         assert_eq!(xml_tag(d, "Prefix").as_deref(), Some(PREFIX), "{d}");
         assert_eq!(xml_tag(d, "MaxKeys").as_deref(), Some("4"), "{d}");
-        assert!(xml_tag(d, "NextContinuationToken").is_none(), "v1 never speaks tokens: {d}");
+        assert!(
+            xml_tag(d, "NextContinuationToken").is_none(),
+            "v1 never speaks tokens: {d}"
+        );
         assert!(xml_tag(d, "Marker").is_none(), "no <Marker> echo: {d}");
         assert!(xml_tag(d, "EncodingType").is_none(), "{d}");
     }
-    assert_eq!(xml_tag(&docs[0], "KeyCount").as_deref(), Some("4"), "{}", docs[0]);
+    assert_eq!(
+        xml_tag(&docs[0], "KeyCount").as_deref(),
+        Some("4"),
+        "{}",
+        docs[0]
+    );
     assert_eq!(
         xml_tag(&docs[0], "NextMarker").as_deref(),
         Some(audited[3].as_str()),
         "NextMarker == last key of the page"
     );
-    assert_eq!(xml_tag(&docs[1], "NextMarker").as_deref(), Some(audited[7].as_str()));
-    assert!(xml_tag(&docs[2], "NextMarker").is_none(), "last page has no marker");
+    assert_eq!(
+        xml_tag(&docs[1], "NextMarker").as_deref(),
+        Some(audited[7].as_str())
+    );
+    assert!(
+        xml_tag(&docs[2], "NextMarker").is_none(),
+        "last page has no marker"
+    );
 
     // max-keys=1: the marker is percent-encoded even without
     // encoding-type (the documented deviation), and resumes strictly
@@ -210,25 +252,53 @@ async fn s3_listings_and_errors_match_the_manifest() {
     let (_, _, doc) = get_text(&s3, &one_key).await;
     assert_eq!(keys(&doc), vec![audited[0].clone()], "{doc}");
     let marker = xml_tag(&doc, "NextMarker").expect("truncated single-key page");
-    assert_eq!(marker, "lake/list144/a%20b.bin", "NextMarker is percent-encoded");
+    assert_eq!(
+        marker, "lake/list144/a%20b.bin",
+        "NextMarker is percent-encoded"
+    );
     let (_, _, doc) = get_text(&s3, &format!("{one_key}&marker={marker}")).await;
-    assert_eq!(keys(&doc), vec![audited[1].clone()], "marker resumes strictly after: {doc}");
-    assert_eq!(xml_tag(&doc, "NextMarker").as_deref(), Some("lake/list144/c%2Bd.bin"));
+    assert_eq!(
+        keys(&doc),
+        vec![audited[1].clone()],
+        "marker resumes strictly after: {doc}"
+    );
+    assert_eq!(
+        xml_tag(&doc, "NextMarker").as_deref(),
+        Some("lake/list144/c%2Bd.bin")
+    );
 
     // v2: start-after is exclusive; a last page carries neither a
     //    token nor a marker; sizes are the real object sizes.
     let (status, _, doc) = get_text(
         &s3,
-        &format!("/{BUCKET}?list-type=2&prefix={}&start-after={}", penc(PREFIX), penc(&audited[1])),
+        &format!(
+            "/{BUCKET}?list-type=2&prefix={}&start-after={}",
+            penc(PREFIX),
+            penc(&audited[1])
+        ),
     )
     .await;
     assert_eq!(status, 200, "{doc}");
-    assert_eq!(keys(&doc), audited[2..].to_vec(), "start-after skips the first two: {doc}");
+    assert_eq!(
+        keys(&doc),
+        audited[2..].to_vec(),
+        "start-after skips the first two: {doc}"
+    );
     assert_eq!(xml_tag(&doc, "KeyCount").as_deref(), Some("8"), "{doc}");
-    assert_eq!(xml_tag(&doc, "IsTruncated").as_deref(), Some("false"), "{doc}");
+    assert_eq!(
+        xml_tag(&doc, "IsTruncated").as_deref(),
+        Some("false"),
+        "{doc}"
+    );
     assert!(xml_tag(&doc, "NextContinuationToken").is_none(), "{doc}");
-    assert!(xml_tag(&doc, "NextMarker").is_none(), "v2 never speaks markers: {doc}");
-    let sizes: Vec<(String, i64)> = audited[2..].iter().map(|k| (k.clone(), body_of(k).len() as i64)).collect();
+    assert!(
+        xml_tag(&doc, "NextMarker").is_none(),
+        "v2 never speaks markers: {doc}"
+    );
+    let sizes: Vec<(String, i64)> = audited[2..]
+        .iter()
+        .map(|k| (k.clone(), body_of(k).len() as i64))
+        .collect();
     assert_eq!(contents(&doc), sizes, "listed sizes are the PUT sizes");
 
     // v2 tokens: the token is the percent-encoded last key of the page.
@@ -242,21 +312,44 @@ async fn s3_listings_and_errors_match_the_manifest() {
     assert!(xml_tag(&doc, "NextContinuationToken").is_none(), "{doc}");
 
     // encoding-type=url: every key percent-encoded, EncodingType echoed.
-    let (_, _, doc) = get_text(&s3, &format!("/{BUCKET}?list-type=2&prefix={}&encoding-type=url", penc(PREFIX))).await;
-    assert_eq!(xml_tag(&doc, "EncodingType").as_deref(), Some("url"), "{doc}");
+    let (_, _, doc) = get_text(
+        &s3,
+        &format!(
+            "/{BUCKET}?list-type=2&prefix={}&encoding-type=url",
+            penc(PREFIX)
+        ),
+    )
+    .await;
+    assert_eq!(
+        xml_tag(&doc, "EncodingType").as_deref(),
+        Some("url"),
+        "{doc}"
+    );
     let encoded: Vec<String> = audited.iter().map(|k| penc(k)).collect();
     assert_eq!(keys(&doc), encoded, "keys percent-encoded: {doc}");
-    assert_eq!(keys(&doc)[1], "lake/list144/c%2Bd.bin", "`+` is %2B, `/` kept");
+    assert_eq!(
+        keys(&doc)[1],
+        "lake/list144/c%2Bd.bin",
+        "`+` is %2B, `/` kept"
+    );
 
     // max-keys edges: 0 -> empty, NOT truncated; -1 / garbage -> 400
     //    InvalidArgument; 5000 -> clamped to 1000 (one full page); an
     //    unknown token -> an empty page, not an error.
-    let (status, _, doc) = get_text(&s3, &format!("/{BUCKET}?prefix={}&max-keys=0", penc(PREFIX))).await;
+    let (status, _, doc) = get_text(
+        &s3,
+        &format!("/{BUCKET}?prefix={}&max-keys=0", penc(PREFIX)),
+    )
+    .await;
     assert_eq!(status, 200, "{doc}");
     assert!(keys(&doc).is_empty(), "max-keys=0 is an empty page: {doc}");
     assert_eq!(xml_tag(&doc, "MaxKeys").as_deref(), Some("0"), "{doc}");
     assert_eq!(xml_tag(&doc, "KeyCount").as_deref(), Some("0"), "{doc}");
-    assert_eq!(xml_tag(&doc, "IsTruncated").as_deref(), Some("false"), "{doc}");
+    assert_eq!(
+        xml_tag(&doc, "IsTruncated").as_deref(),
+        Some("false"),
+        "{doc}"
+    );
     assert!(xml_tag(&doc, "NextMarker").is_none(), "{doc}");
     for bad in ["-1", "abc"] {
         let (status, _, doc) = get_text(&s3, &format!("/{BUCKET}?max-keys={bad}")).await;
@@ -271,14 +364,34 @@ async fn s3_listings_and_errors_match_the_manifest() {
             "max-keys={bad}"
         );
     }
-    let (status, _, full) = get_text(&s3, &format!("/{BUCKET}?prefix={}&max-keys=5000", penc(PREFIX))).await;
+    let (status, _, full) = get_text(
+        &s3,
+        &format!("/{BUCKET}?prefix={}&max-keys=5000", penc(PREFIX)),
+    )
+    .await;
     assert_eq!(status, 200, "{full}");
-    assert_eq!(xml_tag(&full, "MaxKeys").as_deref(), Some("1000"), "clamped: {full}");
-    assert_eq!(keys(&full), audited, "the whole prefix fits one page: {full}");
-    let (status, _, doc) = get_text(&s3, &format!("/{BUCKET}?list-type=2&continuation-token=zzz")).await;
+    assert_eq!(
+        xml_tag(&full, "MaxKeys").as_deref(),
+        Some("1000"),
+        "clamped: {full}"
+    );
+    assert_eq!(
+        keys(&full),
+        audited,
+        "the whole prefix fits one page: {full}"
+    );
+    let (status, _, doc) = get_text(
+        &s3,
+        &format!("/{BUCKET}?list-type=2&continuation-token=zzz"),
+    )
+    .await;
     assert_eq!(status, 200, "an unknown token is not an error: {doc}");
     assert!(keys(&doc).is_empty(), "{doc}");
-    assert_eq!(xml_tag(&doc, "IsTruncated").as_deref(), Some("false"), "{doc}");
+    assert_eq!(
+        xml_tag(&doc, "IsTruncated").as_deref(),
+        Some("false"),
+        "{doc}"
+    );
 
     // Name rules and missing buckets: an ill-formed name is refused
     //    before any lookup (400), a well-formed absent one is 404 at
@@ -289,13 +402,24 @@ async fn s3_listings_and_errors_match_the_manifest() {
     assert_eq!(status, 400, "{doc}");
     assert_eq!(
         error_doc(&doc),
-        ("InvalidBucketName".to_string(), "the specified bucket name is ill-formed".to_string(), "/UPPER".to_string())
+        (
+            "InvalidBucketName".to_string(),
+            "the specified bucket name is ill-formed".to_string(),
+            "/UPPER".to_string()
+        )
     );
     let (status, _, doc) = get_text(&s3, "/ab").await;
-    assert_eq!(status, 404, "two-char name is well-formed but absent: {doc}");
+    assert_eq!(
+        status, 404,
+        "two-char name is well-formed but absent: {doc}"
+    );
     assert_eq!(
         error_doc(&doc),
-        ("NoSuchBucket".to_string(), "the specified bucket does not exist".to_string(), "/ab".to_string())
+        (
+            "NoSuchBucket".to_string(),
+            "the specified bucket does not exist".to_string(),
+            "/ab".to_string()
+        )
     );
     let (status, head, body) = s3_call(&s3, "HEAD", "/no-such-bucket-list144", b"").await;
     assert_eq!(status, 404, "HEAD on a missing bucket: {head}");
@@ -303,7 +427,11 @@ async fn s3_listings_and_errors_match_the_manifest() {
     let head_len = header_value(&head, "Content-Length").expect("Content-Length on HEAD");
     let (status, _, body) = s3_call(&s3, "GET", "/no-such-bucket-list144", b"").await;
     assert_eq!(status, 404, "{}", String::from_utf8_lossy(&body));
-    assert_eq!(head_len.parse::<usize>().ok(), Some(body.len()), "HEAD Content-Length == GET body");
+    assert_eq!(
+        head_len.parse::<usize>().ok(),
+        Some(body.len()),
+        "HEAD Content-Length == GET body"
+    );
     assert_eq!(error_doc(&String::from_utf8_lossy(&body)).0, "NoSuchBucket");
     let (status, _, body) = s3_call(&s3, "GET", "/no-such-bucket-list144/obj", b"").await;
     assert_eq!(status, 404, "{}", String::from_utf8_lossy(&body));
@@ -320,7 +448,8 @@ async fn s3_listings_and_errors_match_the_manifest() {
     // HEAD every audited object: Content-Length == the body's size.
     let mut head_sum = 0i64;
     for k in &audited {
-        let (status, head, body) = s3_call(&s3, "HEAD", &format!("/{BUCKET}/{}", penc(k)), b"").await;
+        let (status, head, body) =
+            s3_call(&s3, "HEAD", &format!("/{BUCKET}/{}", penc(k)), b"").await;
         assert_eq!(status, 200, "HEAD {k}: {head}");
         assert!(body.is_empty(), "HEAD {k} suppresses the body");
         let len: i64 = header_value(&head, "Content-Length")
@@ -339,16 +468,45 @@ async fn s3_listings_and_errors_match_the_manifest() {
     // c) Reconciliation: the manifest IS the audited object set (keys
     //    and sizes, both views), the HEAD sum is SUM(size), and the
     //    full-page listing's <Size> cells are the manifest's sizes.
-    let manifest = rows(&mut c, "SELECT object_key, size FROM manifest ORDER BY object_key").await;
-    let want: Vec<Vec<MVal>> = audited.iter().map(|k| vec![s(k), int(body_of(k).len() as i64)]).collect();
-    assert_eq!(manifest, want, "manifest == audited keys with the PUT sizes");
-    assert_eq!(one(&mut c, "SELECT SUM(size) FROM manifest").await, int(head_sum), "SUM(size) == HEAD sum");
-    assert_eq!(one(&mut c, "SELECT COUNT(*) FROM manifest").await, int(audited.len() as i64));
+    let manifest = rows(
+        &mut c,
+        "SELECT object_key, size FROM manifest ORDER BY object_key",
+    )
+    .await;
+    let want: Vec<Vec<MVal>> = audited
+        .iter()
+        .map(|k| vec![s(k), int(body_of(k).len() as i64)])
+        .collect();
+    assert_eq!(
+        manifest, want,
+        "manifest == audited keys with the PUT sizes"
+    );
+    assert_eq!(
+        one(&mut c, "SELECT SUM(size) FROM manifest").await,
+        int(head_sum),
+        "SUM(size) == HEAD sum"
+    );
+    assert_eq!(
+        one(&mut c, "SELECT COUNT(*) FROM manifest").await,
+        int(audited.len() as i64)
+    );
     let manifest_ks: Vec<(String, i64)> = manifest
         .iter()
-        .map(|r| (cell_text(&r[0]), cell_text(&r[1]).parse().expect("size digits")))
+        .map(|r| {
+            (
+                cell_text(&r[0]),
+                cell_text(&r[1]).parse().expect("size digits"),
+            )
+        })
         .collect();
-    assert_eq!(contents(&full), manifest_ks, "listed (key, size) == the manifest");
-    assert!(manifest_ks.iter().all(|(k, _)| !k.starts_with("other-")), "the stray was never tracked");
+    assert_eq!(
+        contents(&full),
+        manifest_ks,
+        "listed (key, size) == the manifest"
+    );
+    assert!(
+        manifest_ks.iter().all(|(k, _)| !k.starts_with("other-")),
+        "the stray was never tracked"
+    );
     scenario_common::perf::scenario("list144", t0);
 }

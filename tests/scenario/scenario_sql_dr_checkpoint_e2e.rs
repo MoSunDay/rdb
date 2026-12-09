@@ -14,7 +14,7 @@ use crate::common;
 use crate::scenario_common;
 use common::mysql::{connect_root, ddl, ints, one, rows_ordered, run, s};
 use mysql_async::Value as MVal;
-use scenario_common::{FrontSpec, front_world, int_of, ok, r, rb, rf, wait_fronts};
+use scenario_common::{front_world, int_of, ok, r, rb, rf, wait_fronts, FrontSpec};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 

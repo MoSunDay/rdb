@@ -16,9 +16,9 @@ use crate::kafka_front_common::{kafka_req, kafka_round};
 use crate::scenario_common;
 use common::mysql::{connect_root, ddl, ints, rows_ordered, run, s};
 use mysql_async::Value as MVal;
-use rdb::kafka::frame::{Reader, put_array_len, put_i32, put_i64, put_string};
+use rdb::kafka::frame::{put_array_len, put_i32, put_i64, put_string, Reader};
 use rdb::kafka::record::BatchRecord;
-use scenario_common::{FrontSpec, bulk_at, front_world, int_of, r, rt, stream_ids};
+use scenario_common::{bulk_at, front_world, int_of, r, rt, stream_ids, FrontSpec};
 use std::time::{Duration, Instant};
 use tokio::net::TcpStream;
 use tokio::sync::oneshot;
@@ -58,7 +58,11 @@ async fn xadd(a: &str, sev: &str, text: &str) -> String {
     )
     .await;
     assert!(reply.starts_with("*2\r\n"), "xadd pair: {reply}");
-    assert_eq!(bulk_at(reply.as_bytes(), 0), STREAM, "auto-picked queue: {reply}");
+    assert_eq!(
+        bulk_at(reply.as_bytes(), 0),
+        STREAM,
+        "auto-picked queue: {reply}"
+    );
     let id = bulk_at(reply.as_bytes(), 1);
     assert!(id.contains('-'), "generated id: {reply}");
     id
@@ -81,7 +85,9 @@ async fn spawn_block(addr: &str, args: &[&[u8]]) -> oneshot::Receiver<String> {
         .expect("auth answered within 10s")
         .expect("auth read");
     assert_eq!(&ok, b"+OK\r\n", "auth handshake");
-    sock.write_all(&common::lite::frame(args)).await.expect("block cmd write");
+    sock.write_all(&common::lite::frame(args))
+        .await
+        .expect("block cmd write");
     let (tx, rx) = oneshot::channel();
     tokio::spawn(async move {
         let mut buf = Vec::new();
@@ -118,7 +124,12 @@ fn id_key(id: &str) -> (u64, u64) {
 
 /// Fetch v0 round for (topic, partition 0, offset): (error, hwm,
 /// record-set bytes) -- the shape of scenario_kafka_offset_epoch_e2e.
-async fn fetch_v0(sock: &mut TcpStream, corr: i32, topic: &str, offset: i64) -> (i16, i64, Vec<u8>) {
+async fn fetch_v0(
+    sock: &mut TcpStream,
+    corr: i32,
+    topic: &str,
+    offset: i64,
+) -> (i16, i64, Vec<u8>) {
     let mut b = Vec::new();
     put_i32(&mut b, -1); // replica_id
     put_i32(&mut b, 0); // max_wait_ms
@@ -180,18 +191,51 @@ async fn tail_wakes_one_reader_and_times_out_cleanly() {
     }
     let keys: Vec<(u64, u64)> = ids.iter().map(|i| id_key(i)).collect();
     assert!(keys.windows(2).all(|w| w[0] < w[1]), "ids ascend: {ids:?}");
-    assert_eq!(int_of(&r(&a, &[b"XLEN", STREAM.as_bytes()]).await), 3, "xlen");
+    assert_eq!(
+        int_of(&r(&a, &[b"XLEN", STREAM.as_bytes()]).await),
+        3,
+        "xlen"
+    );
     let range = drain(&a, &[b"XRANGE", STREAM.as_bytes(), b"-", b"+"]).await;
-    assert_eq!(stream_ids(&range), ids, "xrange ascending in id order: {range}");
+    assert_eq!(
+        stream_ids(&range),
+        ids,
+        "xrange ascending in id order: {range}"
+    );
     let head = drain(
         &a,
-        &[b"XREAD", b"COUNT", b"1", b"STREAMS", STREAM.as_bytes(), b"0-0"],
+        &[
+            b"XREAD",
+            b"COUNT",
+            b"1",
+            b"STREAMS",
+            STREAM.as_bytes(),
+            b"0-0",
+        ],
     )
     .await;
-    assert_eq!(stream_ids(&head), ids[..1], "count 1 -> first entry: {head}");
-    assert!(head.contains("db-cpu-92") && !head.contains("disk-81"), "only the first: {head}");
     assert_eq!(
-        rt(&a, &[b"XREAD", b"COUNT", b"1", b"STREAMS", STREAM.as_bytes(), b"0"]).await,
+        stream_ids(&head),
+        ids[..1],
+        "count 1 -> first entry: {head}"
+    );
+    assert!(
+        head.contains("db-cpu-92") && !head.contains("disk-81"),
+        "only the first: {head}"
+    );
+    assert_eq!(
+        rt(
+            &a,
+            &[
+                b"XREAD",
+                b"COUNT",
+                b"1",
+                b"STREAMS",
+                STREAM.as_bytes(),
+                b"0"
+            ]
+        )
+        .await,
         "-ERR Invalid stream ID specified as stream command argument",
         "a bare `0` id is refused (ms-seq required)"
     );
@@ -199,8 +243,21 @@ async fn tail_wakes_one_reader_and_times_out_cleanly() {
     // b) An idle tail: `$` is the last id, nothing follows, so the
     //    reader parks the whole BLOCK budget and answers the nil array.
     let t = scenario_common::perf::now();
-    let idle = answered(spawn_block(&a, &[b"XREAD", b"BLOCK", b"1500", b"STREAMS", STREAM.as_bytes(), b"$"]).await)
-        .await;
+    let idle = answered(
+        spawn_block(
+            &a,
+            &[
+                b"XREAD",
+                b"BLOCK",
+                b"1500",
+                b"STREAMS",
+                STREAM.as_bytes(),
+                b"$",
+            ],
+        )
+        .await,
+    )
+    .await;
     assert_eq!(idle, "*-1\r\n", "idle tail times out to nil");
     scenario_common::perf::at_least("tail146/idle-park", t, Duration::from_millis(1400));
 
@@ -209,12 +266,27 @@ async fn tail_wakes_one_reader_and_times_out_cleanly() {
     //    handshake proves the session is live; the settle sleep covers
     //    the dispatch, so `$` is resolved before the XADD below.
     let t = scenario_common::perf::now();
-    let reader = spawn_block(&a, &[b"XREAD", b"BLOCK", b"3000", b"STREAMS", STREAM.as_bytes(), b"$"]).await;
+    let reader = spawn_block(
+        &a,
+        &[
+            b"XREAD",
+            b"BLOCK",
+            b"3000",
+            b"STREAMS",
+            STREAM.as_bytes(),
+            b"$",
+        ],
+    )
+    .await;
     tokio::time::sleep(Duration::from_millis(200)).await;
     let id4 = xadd(&a, "critical", "page-db-replica-lag").await;
     let woke = answered(reader).await;
     scenario_common::perf::within("tail146/parked-xadd-wake", t, Duration::from_secs(2));
-    assert_eq!(stream_ids(&woke), vec![id4.clone()], "exactly the new entry: {woke}");
+    assert_eq!(
+        stream_ids(&woke),
+        vec![id4.clone()],
+        "exactly the new entry: {woke}"
+    );
     assert!(
         woke.contains("page-db-replica-lag") && !woke.contains("deploy-done"),
         "no replay of consumed entries: {woke}"
@@ -229,12 +301,36 @@ async fn tail_wakes_one_reader_and_times_out_cleanly() {
     );
     let c1 = spawn_block(
         &a,
-        &[b"XREADGROUP", b"GROUP", GROUP, b"c1", b"COUNT", b"1", b"BLOCK", b"800", b"STREAMS", STREAM.as_bytes(), b">"],
+        &[
+            b"XREADGROUP",
+            b"GROUP",
+            GROUP,
+            b"c1",
+            b"COUNT",
+            b"1",
+            b"BLOCK",
+            b"800",
+            b"STREAMS",
+            STREAM.as_bytes(),
+            b">",
+        ],
     )
     .await;
     let c2 = spawn_block(
         &a,
-        &[b"XREADGROUP", b"GROUP", GROUP, b"c2", b"COUNT", b"1", b"BLOCK", b"800", b"STREAMS", STREAM.as_bytes(), b">"],
+        &[
+            b"XREADGROUP",
+            b"GROUP",
+            GROUP,
+            b"c2",
+            b"COUNT",
+            b"1",
+            b"BLOCK",
+            b"800",
+            b"STREAMS",
+            STREAM.as_bytes(),
+            b">",
+        ],
     )
     .await;
     tokio::time::sleep(Duration::from_millis(200)).await;
@@ -248,12 +344,19 @@ async fn tail_wakes_one_reader_and_times_out_cleanly() {
         },
     };
     let rows = common::lite::pel_rows(
-        drain(&a, &[b"XPENDING", STREAM.as_bytes(), GROUP, b"-", b"+", b"10"])
-            .await
-            .as_bytes(),
+        drain(
+            &a,
+            &[b"XPENDING", STREAM.as_bytes(), GROUP, b"-", b"+", b"10"],
+        )
+        .await
+        .as_bytes(),
     );
     assert_eq!(rows.len(), 1, "one pending row: {rows:?}");
-    assert_eq!((rows[0][1].as_str(), rows[0][3].as_str()), (id5.as_str(), winner), "PEL owner");
+    assert_eq!(
+        (rows[0][1].as_str(), rows[0][3].as_str()),
+        (id5.as_str(), winner),
+        "PEL owner"
+    );
 
     // e) Kafka: topic `alerts` p0 IS the stream `alerts/q0` (no `p0`
     //    queue exists, so the front maps p0 -> q0). The hand-framed
@@ -264,7 +367,11 @@ async fn tail_wakes_one_reader_and_times_out_cleanly() {
         match TcpStream::connect(&front.kafka).await {
             Ok(s) => break s,
             Err(_) => {
-                assert!(Instant::now() < deadline, "kafka front never accepted; {}", front.node.ctx());
+                assert!(
+                    Instant::now() < deadline,
+                    "kafka front never accepted; {}",
+                    front.node.ctx()
+                );
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
         }
@@ -285,9 +392,16 @@ async fn tail_wakes_one_reader_and_times_out_cleanly() {
     assert_eq!(base, 5, "produce base offset = log end after five XADDs");
     let (error, hwm, records) = fetch_v0(&mut sock, 2, TOPIC, 0).await;
     assert_eq!((error, hwm), (0, 6), "fetch from 0 clean, hwm = log end");
-    assert_eq!(batch_head(&records), (0, 6), "one batch from the head: six records");
+    assert_eq!(
+        batch_head(&records),
+        (0, 6),
+        "one batch from the head: six records"
+    );
     let body = String::from_utf8_lossy(&records).into_owned();
-    assert!(body.contains(std::str::from_utf8(KAFKA_VALUE).unwrap()), "record rides the fetch: {body}");
+    assert!(
+        body.contains(std::str::from_utf8(KAFKA_VALUE).unwrap()),
+        "record rides the fetch: {body}"
+    );
     let (error, _, tail) = fetch_v0(&mut sock, 3, TOPIC, i64::from(base)).await;
     assert_eq!(error, 0, "resume fetch clean");
     assert_eq!(
@@ -295,16 +409,28 @@ async fn tail_wakes_one_reader_and_times_out_cleanly() {
         (i64::from(base), 1),
         "the produced record alone at its base offset"
     );
-    assert_eq!(int_of(&r(&a, &[b"XLEN", STREAM.as_bytes()]).await), 6, "kafka record is a stream entry");
+    assert_eq!(
+        int_of(&r(&a, &[b"XLEN", STREAM.as_bytes()]).await),
+        6,
+        "kafka record is a stream entry"
+    );
     scenario_common::perf::within("tail146/kafka-produce+2-fetch", t, Duration::from_secs(2));
 
     // f) MySQL keeps the alert log: the first page's ids/severities/
     //    texts exactly as XADD'd, COUNT = 3.
     let mut values = String::new();
     for (i, (sev, text)) in FIRST_PAGE.iter().enumerate() {
-        values.push_str(&format!("{}('{}','{sev}','{text}')", if i > 0 { "," } else { "" }, ids[i]));
+        values.push_str(&format!(
+            "{}('{}','{sev}','{text}')",
+            if i > 0 { "," } else { "" },
+            ids[i]
+        ));
     }
-    run(&mut c, &format!("INSERT INTO alert_log (id, sev, body) VALUES {values}")).await;
+    run(
+        &mut c,
+        &format!("INSERT INTO alert_log (id, sev, body) VALUES {values}"),
+    )
+    .await;
     let logged = rows_ordered(&mut c, "SELECT id, sev, body FROM alert_log").await;
     let mut want: Vec<Vec<MVal>> = FIRST_PAGE
         .iter()
@@ -313,12 +439,29 @@ async fn tail_wakes_one_reader_and_times_out_cleanly() {
         .collect();
     want.sort_by(|a, b| format!("{a:?}").cmp(&format!("{b:?}")));
     assert_eq!(logged, want, "alert_log rows == the XADD fields");
-    assert_eq!(ints(&mut c, "SELECT COUNT(*) FROM alert_log").await, vec![3], "three alerts logged");
+    assert_eq!(
+        ints(&mut c, "SELECT COUNT(*) FROM alert_log").await,
+        vec![3],
+        "three alerts logged"
+    );
 
     // g) A consumed tail does not re-deliver: `$` again answers nil.
     let t = scenario_common::perf::now();
-    let again = answered(spawn_block(&a, &[b"XREAD", b"BLOCK", b"100", b"STREAMS", STREAM.as_bytes(), b"$"]).await)
-        .await;
+    let again = answered(
+        spawn_block(
+            &a,
+            &[
+                b"XREAD",
+                b"BLOCK",
+                b"100",
+                b"STREAMS",
+                STREAM.as_bytes(),
+                b"$",
+            ],
+        )
+        .await,
+    )
+    .await;
     assert_eq!(again, "*-1\r\n", "consumed tail stays nil");
     scenario_common::perf::within("tail146/consumed-tail-reread", t, Duration::from_secs(2));
     scenario_common::perf::scenario("tail146", t0);

@@ -135,7 +135,10 @@ async fn order_history_prepared_pages_and_es_window() {
     );
     let mut both = page1.clone();
     both.extend(page2.iter().copied());
-    assert!(both.windows(2).all(|w| w[0] < w[1]), "not ordered: {both:?}");
+    assert!(
+        both.windows(2).all(|w| w[0] < w[1]),
+        "not ordered: {both:?}"
+    );
     assert_eq!(both, (1..=20).collect::<Vec<i64>>(), "gap in the paging");
 
     // c) LIMIT 0 is a legal empty window (the bind coerces to u64 0).
@@ -189,7 +192,9 @@ async fn order_history_prepared_pages_and_es_window() {
     let mut d = connect_cache1(&front.node).await;
     let stale = d.prep(SQL).await.expect("prepare on the dealloc conn");
     let _evict = d.prep("SELECT 1").await.expect("prepare evicts + closes");
-    d.query_drop("SELECT 3").await.expect("session alive after the close");
+    d.query_drop("SELECT 3")
+        .await
+        .expect("session alive after the close");
     match d.exec::<mysql_async::Row, _, _>(&stale, (0, 10, 0)).await {
         Err(e) => assert!(
             matches!(e, mysql_async::Error::Io(_)),
@@ -245,4 +250,3 @@ async fn order_history_prepared_pages_and_es_window() {
 
     scenario_common::perf::scenario("prep121", t0);
 }
-

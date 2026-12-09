@@ -59,11 +59,21 @@ fn join_rows(left_outer: bool) -> Vec<Vec<MVal>> {
         for (tid, tname) in CITIES {
             if city == Some(tid) {
                 matched = true;
-                out.push(vec![common::mysql::int(cid), s(cname), common::mysql::int(tid), s(tname)]);
+                out.push(vec![
+                    common::mysql::int(cid),
+                    s(cname),
+                    common::mysql::int(tid),
+                    s(tname),
+                ]);
             }
         }
         if !matched && left_outer {
-            out.push(vec![common::mysql::int(cid), s(cname), MVal::NULL, MVal::NULL]);
+            out.push(vec![
+                common::mysql::int(cid),
+                s(cname),
+                MVal::NULL,
+                MVal::NULL,
+            ]);
         }
     }
     out
@@ -78,11 +88,21 @@ fn right_join_rows() -> Vec<Vec<MVal>> {
         for (cid, cname, city) in CUSTOMERS {
             if city == Some(tid) {
                 matched = true;
-                out.push(vec![common::mysql::int(cid), s(cname), common::mysql::int(tid), s(tname)]);
+                out.push(vec![
+                    common::mysql::int(cid),
+                    s(cname),
+                    common::mysql::int(tid),
+                    s(tname),
+                ]);
             }
         }
         if !matched {
-            out.push(vec![MVal::NULL, MVal::NULL, common::mysql::int(tid), s(tname)]);
+            out.push(vec![
+                MVal::NULL,
+                MVal::NULL,
+                common::mysql::int(tid),
+                s(tname),
+            ]);
         }
     }
     out
@@ -130,17 +150,25 @@ async fn seed(c: &mut mysql_async::Conn) {
     let cv: Vec<String> = CUSTOMERS
         .iter()
         .map(|(i, n, city)| {
-            let city = city.map(|x| x.to_string()).unwrap_or_else(|| "NULL".to_string());
+            let city = city
+                .map(|x| x.to_string())
+                .unwrap_or_else(|| "NULL".to_string());
             format!("({i}, '{n}', {city})")
         })
         .collect();
     let n = common::mysql::aff(
         c,
-        &format!("INSERT INTO customers (id, name, city_id) VALUES {}", cv.join(", ")),
+        &format!(
+            "INSERT INTO customers (id, name, city_id) VALUES {}",
+            cv.join(", ")
+        ),
     )
     .await;
     assert_eq!(n as usize, CUSTOMERS.len(), "customers inserted");
-    let tv: Vec<String> = CITIES.iter().map(|(i, n)| format!("({i}, '{n}')")).collect();
+    let tv: Vec<String> = CITIES
+        .iter()
+        .map(|(i, n)| format!("({i}, '{n}')"))
+        .collect();
     let n = common::mysql::aff(
         c,
         &format!("INSERT INTO cities (id, name) VALUES {}", tv.join(", ")),
@@ -155,7 +183,11 @@ async fn census_reads(c: &mut mysql_async::Conn) {
     //    every city (the unmatched one null-extended leftwards).
     let inner = "SELECT c.id, c.name, t.id, t.name FROM customers c JOIN cities t \
                  ON c.city_id = t.id ORDER BY c.id, t.id";
-    assert_eq!(grid(&rows(c, inner).await), grid(&join_rows(false)), "INNER join");
+    assert_eq!(
+        grid(&rows(c, inner).await),
+        grid(&join_rows(false)),
+        "INNER join"
+    );
     assert_eq!(
         grid(&rows(c, &inner.replace("JOIN", "LEFT JOIN")).await),
         grid(&join_rows(true)),
@@ -163,8 +195,19 @@ async fn census_reads(c: &mut mysql_async::Conn) {
     );
     let right = "SELECT c.id, c.name, t.id, t.name FROM customers c RIGHT JOIN cities t \
                  ON c.city_id = t.id ORDER BY t.id, c.id";
-    assert_eq!(grid(&rows(c, right).await), grid(&right_join_rows()), "RIGHT join");
-    assert_eq!(one(c, "SELECT COUNT(*) FROM customers c JOIN cities t ON c.city_id = t.id").await, s("4"));
+    assert_eq!(
+        grid(&rows(c, right).await),
+        grid(&right_join_rows()),
+        "RIGHT join"
+    );
+    assert_eq!(
+        one(
+            c,
+            "SELECT COUNT(*) FROM customers c JOIN cities t ON c.city_id = t.id"
+        )
+        .await,
+        s("4")
+    );
 
     // 2) Conjunct order: reversed and three-term chains (LENGTH is not
     //    sargable) answer the same rows.
@@ -174,8 +217,14 @@ async fn census_reads(c: &mut mysql_async::Conn) {
     for (w, want) in [
         ("t.name = 'oslo' AND c.id > 2", &oslo_above_2),
         ("c.id > 2 AND t.name = 'oslo'", &oslo_above_2),
-        ("t.name = 'oslo' AND c.id > 0 AND LENGTH(c.name) > 2", &oslo_long),
-        ("LENGTH(c.name) > 2 AND c.id > 0 AND t.name = 'oslo'", &oslo_long),
+        (
+            "t.name = 'oslo' AND c.id > 0 AND LENGTH(c.name) > 2",
+            &oslo_long,
+        ),
+        (
+            "LENGTH(c.name) > 2 AND c.id > 0 AND t.name = 'oslo'",
+            &oslo_long,
+        ),
     ] {
         let got = ints(
             c,
@@ -187,13 +236,33 @@ async fn census_reads(c: &mut mysql_async::Conn) {
     assert_eq!(oslo, vec![1, 4], "oslo customers");
 
     // 3) NULL ordering: FIRST ascending, LAST descending.
-    assert_eq!(col(c, "SELECT city_id FROM customers ORDER BY city_id ASC").await, city_order(false), "ASC");
-    assert_eq!(col(c, "SELECT city_id FROM customers ORDER BY city_id DESC").await, city_order(true), "DESC");
+    assert_eq!(
+        col(c, "SELECT city_id FROM customers ORDER BY city_id ASC").await,
+        city_order(false),
+        "ASC"
+    );
+    assert_eq!(
+        col(c, "SELECT city_id FROM customers ORDER BY city_id DESC").await,
+        city_order(true),
+        "DESC"
+    );
 
     // 4) Three-valued IN: NOT IN (1, NULL) is empty, IN (1, NULL) the
     //    city-1 rows.
-    assert!(ints(c, "SELECT id FROM customers WHERE city_id NOT IN (1, NULL) ORDER BY id").await.is_empty());
-    assert_eq!(ints(c, "SELECT id FROM customers WHERE city_id IN (1, NULL) ORDER BY id").await, oslo);
+    assert!(ints(
+        c,
+        "SELECT id FROM customers WHERE city_id NOT IN (1, NULL) ORDER BY id"
+    )
+    .await
+    .is_empty());
+    assert_eq!(
+        ints(
+            c,
+            "SELECT id FROM customers WHERE city_id IN (1, NULL) ORDER BY id"
+        )
+        .await,
+        oslo
+    );
 
     // 5) The census: every city exactly once, COUNT(c.id) 0 for the
     //    unmatched city.
@@ -207,20 +276,58 @@ async fn census_reads(c: &mut mysql_async::Conn) {
 /// after an IN list, the `IS NULL` / `IS NOT NULL` id sets, and the
 /// `IS NOT NULL` count. Host and turso answer the SAME rows.
 async fn null_predicates(c: &mut mysql_async::Conn) {
-    let nulls: Vec<i64> = (1..=3i64).filter(|i| CUSTOMERS[*i as usize - 1].2.is_none()).collect();
-    let residual = ints(c, "SELECT id FROM customers WHERE id IN (1, 2, 3) AND city_id IS NULL ORDER BY id").await;
+    let nulls: Vec<i64> = (1..=3i64)
+        .filter(|i| CUSTOMERS[*i as usize - 1].2.is_none())
+        .collect();
+    let residual = ints(
+        c,
+        "SELECT id FROM customers WHERE id IN (1, 2, 3) AND city_id IS NULL ORDER BY id",
+    )
+    .await;
     assert_eq!(residual, nulls, "IN + IS NULL residual");
-    let uncited: Vec<i64> = CUSTOMERS.iter().filter(|c| c.2.is_none()).map(|c| c.0).collect();
-    let cited: Vec<i64> = CUSTOMERS.iter().filter(|c| c.2.is_some()).map(|c| c.0).collect();
-    assert_eq!(ints(c, "SELECT id FROM customers WHERE city_id IS NULL ORDER BY id").await, uncited, "IS NULL ids");
+    let uncited: Vec<i64> = CUSTOMERS
+        .iter()
+        .filter(|c| c.2.is_none())
+        .map(|c| c.0)
+        .collect();
+    let cited: Vec<i64> = CUSTOMERS
+        .iter()
+        .filter(|c| c.2.is_some())
+        .map(|c| c.0)
+        .collect();
     assert_eq!(
-        ints(c, "SELECT id FROM customers WHERE city_id IS NOT NULL ORDER BY id").await,
+        ints(
+            c,
+            "SELECT id FROM customers WHERE city_id IS NULL ORDER BY id"
+        )
+        .await,
+        uncited,
+        "IS NULL ids"
+    );
+    assert_eq!(
+        ints(
+            c,
+            "SELECT id FROM customers WHERE city_id IS NOT NULL ORDER BY id"
+        )
+        .await,
         cited,
         "IS NOT NULL ids"
     );
-    assert_eq!(ints(c, "SELECT COUNT(*) FROM customers WHERE city_id IS NOT NULL").await, vec![cited.len() as i64]);
+    assert_eq!(
+        ints(
+            c,
+            "SELECT COUNT(*) FROM customers WHERE city_id IS NOT NULL"
+        )
+        .await,
+        vec![cited.len() as i64]
+    );
     // Three-valued logic: `= NULL` is never TRUE on either engine.
-    assert!(ints(c, "SELECT id FROM customers WHERE city_id = NULL").await.is_empty(), "= NULL is empty");
+    assert!(
+        ints(c, "SELECT id FROM customers WHERE city_id = NULL")
+            .await
+            .is_empty(),
+        "= NULL is empty"
+    );
 }
 
 /// Host-only: the NULL-safe `<=>` counts the NULL-key rows the way
@@ -228,7 +335,10 @@ async fn null_predicates(c: &mut mysql_async::Conn) {
 /// library leg and turso_crud_e2e's matrix).
 async fn null_safe_equal(c: &mut mysql_async::Conn) {
     let null_keys = CUSTOMERS.iter().filter(|c| c.2.is_none()).count();
-    assert_eq!(ints(c, "SELECT COUNT(*) FROM customers WHERE city_id <=> NULL").await, vec![null_keys as i64]);
+    assert_eq!(
+        ints(c, "SELECT COUNT(*) FROM customers WHERE city_id <=> NULL").await,
+        vec![null_keys as i64]
+    );
 }
 
 #[tokio::test]
@@ -237,20 +347,32 @@ async fn sql_conjunct_join_null() {
     let t0 = scenario_common::perf::now();
     // The turso library root lives OUTSIDE the scenario world dir (which
     // `front_world` wipes first), so create it before spawning.
-    let turso_dir = std::env::temp_dir().join(format!("rdb-scenario-turso171-db-{}", std::process::id()));
+    let turso_dir =
+        std::env::temp_dir().join(format!("rdb-scenario-turso171-db-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&turso_dir);
     std::fs::create_dir_all(&turso_dir).expect("create turso db dir");
     let spec = FrontSpec {
         mysql: true,
-        extra_yaml: format!("turso_engine: true\nturso_db_dir: \"{}\"\n", turso_dir.display()),
+        extra_yaml: format!(
+            "turso_engine: true\nturso_db_dir: \"{}\"\n",
+            turso_dir.display()
+        ),
         ..Default::default()
     };
     let (front, _resp) = front_world("conjnull171", &spec).await;
     let mut c = common::mysql::connect_root(&front.node).await;
 
     // a) The census on the host engine.
-    common::mysql::ddl(&mut c, "CREATE TABLE customers (id INT PRIMARY KEY, name VARCHAR(32), city_id INT)").await;
-    common::mysql::ddl(&mut c, "CREATE TABLE cities (id INT PRIMARY KEY, name VARCHAR(32))").await;
+    common::mysql::ddl(
+        &mut c,
+        "CREATE TABLE customers (id INT PRIMARY KEY, name VARCHAR(32), city_id INT)",
+    )
+    .await;
+    common::mysql::ddl(
+        &mut c,
+        "CREATE TABLE cities (id INT PRIMARY KEY, name VARCHAR(32))",
+    )
+    .await;
     seed(&mut c).await;
     // b) Hot block: the join / NULL block.
     let t = scenario_common::perf::now();
@@ -265,18 +387,40 @@ async fn sql_conjunct_join_null() {
     //    for every engine-agnostic read above, NULL predicates
     //    included. Only `<=>` stays host-only (1235 here).
     common::mysql::ddl(&mut c, "CREATE DATABASE turso_census").await;
-    c.query_drop("USE turso_census").await.expect("use turso_census");
-    common::mysql::ddl(&mut c, "CREATE TABLE customers (id INT PRIMARY KEY, name VARCHAR(32), city_id INT)").await;
-    common::mysql::ddl(&mut c, "CREATE TABLE cities (id INT PRIMARY KEY, name VARCHAR(32))").await;
+    c.query_drop("USE turso_census")
+        .await
+        .expect("use turso_census");
+    common::mysql::ddl(
+        &mut c,
+        "CREATE TABLE customers (id INT PRIMARY KEY, name VARCHAR(32), city_id INT)",
+    )
+    .await;
+    common::mysql::ddl(
+        &mut c,
+        "CREATE TABLE cities (id INT PRIMARY KEY, name VARCHAR(32))",
+    )
+    .await;
     seed(&mut c).await;
     let t = scenario_common::perf::now();
     census_reads(&mut c).await;
     scenario_common::perf::within("conjnull/turso-join-null", t, Duration::from_secs(2));
     null_predicates(&mut c).await;
-    let e = common::mysql::server_error(&mut c, "SELECT COUNT(*) FROM customers WHERE city_id <=> NULL").await;
-    assert_eq!(e.code, common::mysql::ER_NOT_SUPPORTED_YET, "turso `<=>`: {e:?}");
+    let e = common::mysql::server_error(
+        &mut c,
+        "SELECT COUNT(*) FROM customers WHERE city_id <=> NULL",
+    )
+    .await;
+    assert_eq!(
+        e.code,
+        common::mysql::ER_NOT_SUPPORTED_YET,
+        "turso `<=>`: {e:?}"
+    );
     c.query_drop("USE rdb").await.expect("back to the host");
-    assert_eq!(ints(&mut c, "SELECT COUNT(*) FROM customers").await, vec![6], "host census intact after the detour");
+    assert_eq!(
+        ints(&mut c, "SELECT COUNT(*) FROM customers").await,
+        vec![6],
+        "host census intact after the detour"
+    );
 
     // The library root sits outside the self-cleaning world: remove it
     // once the node is down.

@@ -60,7 +60,12 @@ fn gross(cents: i64) -> String {
     if neg {
         r = -r;
     }
-    format!("{}{}.{:02}", if r < 0 { "-" } else { "" }, r.abs() / 100, r.abs() % 100)
+    format!(
+        "{}{}.{:02}",
+        if r < 0 { "-" } else { "" },
+        r.abs() / 100,
+        r.abs() % 100
+    )
 }
 
 /// One CSV record: comma-joined cells, newline-terminated.
@@ -119,21 +124,23 @@ async fn function_breadth_feeds_the_s3_export() {
     //    every cell exact. Numeric: rounding set, MOD/POW/SQRT/SIGN and
     //    the GREATEST/LEAST reducers (typed at the widest input).
     let t = scenario_common::perf::now();
-    let got = cells(&rows(
-        &mut c,
-        "SELECT ABS(-7), CEIL(2.1), CEILING(-1.23), FLOOR(2.9), ROUND(2.567, 2), \
+    let got = cells(
+        &rows(
+            &mut c,
+            "SELECT ABS(-7), CEIL(2.1), CEILING(-1.23), FLOOR(2.9), ROUND(2.567, 2), \
          ROUND(2.5), ROUND(-2.5), TRUNCATE(2.567, 2), TRUNCATE(122, -2), MOD(7, 3), \
          MOD(-7, 3), POW(2, 10), POWER(2, 10), SQRT(9), SQRT(-9), SIGN(-42), SIGN(0), \
          SIGN(2.5), GREATEST(2, 10, 3), LEAST(4, 2, 8), GREATEST(5, 2.10), LEAST(5, 2.5), \
          GREATEST(2, NULL, 3), ABS(NULL)",
-    )
-    .await
-    .remove(0));
+        )
+        .await
+        .remove(0),
+    );
     assert_eq!(
         got,
         vec![
-            "7", "3", "-1", "2", "2.57", "3", "-3", "2.56", "100", "1", "-1", "1024", "1024",
-            "3", "<NULL>", "-1", "0", "1", "10", "2", "5.00", "2.5", "<NULL>", "<NULL>",
+            "7", "3", "-1", "2", "2.57", "3", "-3", "2.56", "100", "1", "-1", "1024", "1024", "3",
+            "<NULL>", "-1", "0", "1", "10", "2", "5.00", "2.5", "<NULL>", "<NULL>",
         ],
         "numeric family"
     );
@@ -142,10 +149,11 @@ async fn function_breadth_feeds_the_s3_export() {
     //    SUBSTRING spelling), padding, search, REPLACE, the TRIM forms,
     //    HEX/UNHEX, and the number->text coercions (CONCAT('x=', 42),
     //    LPAD(7, 3, '0')).
-    let got = cells(&rows(
-        &mut c,
-        &format!(
-            "SELECT UPPER('hej'), LOWER('HEJ'), LENGTH('{zh}'), CHAR_LENGTH('{zh}'), \
+    let got = cells(
+        &rows(
+            &mut c,
+            &format!(
+                "SELECT UPPER('hej'), LOWER('HEJ'), LENGTH('{zh}'), CHAR_LENGTH('{zh}'), \
              CONCAT('x=', 42), CONCAT('a', NULL), CONCAT_WS('-', 'a', NULL, 'c'), \
              CONCAT_WS(NULL, 'a', 'b'), SUBSTRING('Quadratically', 5, 6), \
              SUBSTR('Quadratically', -5), SUBSTRING('Quadratically' FROM 5 FOR 6), \
@@ -156,34 +164,70 @@ async fn function_breadth_feeds_the_s3_export() {
              TRIM(TRAILING 'x' FROM 'xxxbarxxx'), REVERSE('abc'), REVERSE(123), \
              REPEAT('ab', 3), HEX('abc'), HEX(255), UNHEX('4D7953514C'), UNHEX('zz'), \
              LEFT('abcdef', NULL), UPPER(NULL)"
-        ),
-    )
-    .await
-    .remove(0));
+            ),
+        )
+        .await
+        .remove(0),
+    );
     let mut want: Vec<String> = ["HEJ", "hej"].iter().map(|s| s.to_string()).collect();
     want.push(zh.len().to_string());
     want.push(zh.chars().count().to_string());
     want.extend(
         [
-            "x=42", "<NULL>", "a-c", "<NULL>", "ratica", "cally", "ratica", "foob", "rbar", "007",
-            "hi???", "he", "7", "4", "4", "www.rdb.com", "bar", "barxxx", "xxxbar", "cba", "321",
-            "ababab", "616263", "00000000000000FF", "MySQL", "<NULL>", "<NULL>", "<NULL>",
+            "x=42",
+            "<NULL>",
+            "a-c",
+            "<NULL>",
+            "ratica",
+            "cally",
+            "ratica",
+            "foob",
+            "rbar",
+            "007",
+            "hi???",
+            "he",
+            "7",
+            "4",
+            "4",
+            "www.rdb.com",
+            "bar",
+            "barxxx",
+            "xxxbar",
+            "cba",
+            "321",
+            "ababab",
+            "616263",
+            "00000000000000FF",
+            "MySQL",
+            "<NULL>",
+            "<NULL>",
+            "<NULL>",
         ]
         .iter()
         .map(|s| s.to_string()),
     );
     assert_eq!(got, want, "string family");
     //    Bitwise: MySQL's u64 semantics; NULL propagates.
-    let got = cells(&rows(
-        &mut c,
-        "SELECT 5 & 3, 5 | 3, 5 ^ 3, 1 << 10, 1024 >> 3, -1 & 255, 1 << 63, 1 << 64, NULL & 1",
-    )
-    .await
-    .remove(0));
+    let got = cells(
+        &rows(
+            &mut c,
+            "SELECT 5 & 3, 5 | 3, 5 ^ 3, 1 << 10, 1024 >> 3, -1 & 255, 1 << 63, 1 << 64, NULL & 1",
+        )
+        .await
+        .remove(0),
+    );
     assert_eq!(
         got,
         vec![
-            "1", "7", "6", "1024", "128", "255", "-9223372036854775808", "0", "<NULL>",
+            "1",
+            "7",
+            "6",
+            "1024",
+            "128",
+            "255",
+            "-9223372036854775808",
+            "0",
+            "<NULL>",
         ],
         "bitwise operators"
     );
@@ -273,7 +317,10 @@ async fn function_breadth_feeds_the_s3_export() {
     let (status, head, got) = s3_call(&front.s3, "GET", KEY, b"").await;
     assert_eq!(status, 200, "get: {head}");
     assert_eq!(got, body, "GET body == exported CSV");
-    assert_eq!(header_value(&head, "Content-Type"), Some("application/octet-stream"));
+    assert_eq!(
+        header_value(&head, "Content-Type"),
+        Some("application/octet-stream")
+    );
     let (status, head, got) = s3_call(&front.s3, "HEAD", KEY, b"").await;
     assert_eq!(status, 200, "head: {head}");
     assert!(got.is_empty(), "HEAD carries headers only");
@@ -284,25 +331,37 @@ async fn function_breadth_feeds_the_s3_export() {
 
     // d) Cross-checks: SQL COUNT(*) == CSV data lines == RESP mirror
     //    (one HSET per SQL cell), and the gross column reads back.
-    let count = cells(&rows(&mut c, "SELECT COUNT(*) FROM partner_rows").await.remove(0))[0]
-        .clone();
+    let count = cells(
+        &rows(&mut c, "SELECT COUNT(*) FROM partner_rows")
+            .await
+            .remove(0),
+    )[0]
+    .clone();
     let lines = doc.matches('\n').count();
     assert_eq!(count, "4", "SQL row count");
     assert_eq!(lines, PARTNERS.len() + 1, "header + one CSV line per row");
     for (p, _, cents, _) in PARTNERS {
-        let (k, f, v) = (
-            "fmt137:gross".to_string(),
-            p.to_string(),
-            gross(cents),
-        );
+        let (k, f, v) = ("fmt137:gross".to_string(), p.to_string(), gross(cents));
         assert_eq!(
             int_of(&r(&a, &[b"HSET", k.as_bytes(), f.as_bytes(), v.as_bytes()]).await),
             1,
             "hset mirror field"
         );
     }
-    assert_eq!(int_of(&r(&a, &[b"HLEN", b"fmt137:gross"]).await), 4, "mirror size");
-    assert_eq!(rb(&a, &[b"HGET", b"fmt137:gross", b"acme"]).await, report[0][3], "mirror acme");
-    assert_eq!(rb(&a, &[b"HGET", b"fmt137:gross", b"dover"]).await, report[3][3], "mirror dover");
+    assert_eq!(
+        int_of(&r(&a, &[b"HLEN", b"fmt137:gross"]).await),
+        4,
+        "mirror size"
+    );
+    assert_eq!(
+        rb(&a, &[b"HGET", b"fmt137:gross", b"acme"]).await,
+        report[0][3],
+        "mirror acme"
+    );
+    assert_eq!(
+        rb(&a, &[b"HGET", b"fmt137:gross", b"dover"]).await,
+        report[3][3],
+        "mirror dover"
+    );
     scenario_common::perf::scenario("fmt137", t0);
 }

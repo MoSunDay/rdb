@@ -14,7 +14,7 @@ use crate::scenario_common;
 use common::lite::{pel_rows, pending_rows};
 use common::mysql::{connect_root, ddl, int, ints, one, rows as sql_rows, run};
 use mysql_async::Value as MVal;
-use scenario_common::{FrontSpec, front_world, int_of, r, rb, rf, rt};
+use scenario_common::{front_world, int_of, r, rb, rf, rt, FrontSpec};
 use std::time::{Duration, Instant};
 
 const IDLE_MS: u64 = 300;

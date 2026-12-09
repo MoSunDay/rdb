@@ -14,7 +14,7 @@ use std::time::Duration;
 use crate::common;
 use crate::scenario_common;
 use common::mysql::{
-    col, connect_root, ddl, one, rows, run, server_error, s, ER_NOT_SUPPORTED_YET,
+    col, connect_root, ddl, one, rows, run, s, server_error, ER_NOT_SUPPORTED_YET,
     ER_TRUNCATED_WRONG_VALUE,
 };
 use mysql_async::prelude::Queryable;
@@ -23,10 +23,7 @@ use scenario_common::{front_world, http, json_of, FrontSpec};
 
 /// `(Field, Type)` pairs of a DESCRIBE result, in column order.
 fn field_types(reply: &[Vec<MVal>]) -> Vec<(String, String)> {
-    reply
-        .iter()
-        .map(|r| (cell(&r[0]), cell(&r[1])))
-        .collect()
+    reply.iter().map(|r| (cell(&r[0]), cell(&r[1]))).collect()
 }
 
 /// One wire cell as text.
@@ -116,8 +113,11 @@ async fn regulatory_typed_report_round_trip_and_es_mirror() {
         )
         .await;
         assert_eq!(head.len(), 2, "{head:?}");
-        let rejected =
-            col(&mut c, "SELECT id FROM report WHERE ok = FALSE ORDER BY id LIMIT 5").await;
+        let rejected = col(
+            &mut c,
+            "SELECT id FROM report WHERE ok = FALSE ORDER BY id LIMIT 5",
+        )
+        .await;
         assert_eq!(rejected.len(), 5, "{rejected:?}");
         let filed = col(&mut c, "SELECT COUNT(*) FROM report WHERE ok = TRUE").await;
         assert_eq!(filed, vec![s("25")], "{filed:?}");
@@ -157,9 +157,17 @@ async fn regulatory_typed_report_round_trip_and_es_mirror() {
     //    spelling lands as the canonical fixed-width form, and the
     //    compact integer spellings coerce the same way.
     let got = rows(&mut c, "SELECT d, ts FROM report WHERE id = 1").await;
-    assert_eq!(got, vec![vec![s("2024-03-05"), s("2024-03-05 09:05:01")]], "{got:?}");
+    assert_eq!(
+        got,
+        vec![vec![s("2024-03-05"), s("2024-03-05 09:05:01")]],
+        "{got:?}"
+    );
     let got = rows(&mut c, "SELECT d, ts FROM report WHERE id = 2").await;
-    assert_eq!(got, vec![vec![s("2024-03-05"), s("2024-03-05 09:05:01")]], "{got:?}");
+    assert_eq!(
+        got,
+        vec![vec![s("2024-03-05"), s("2024-03-05 09:05:01")]],
+        "{got:?}"
+    );
     // The compact integer spellings coerce the same way (CAST to a
     // temporal target is NOT supported -- 1235 -- so the coercion is
     // exercised through the column types instead).
@@ -206,11 +214,7 @@ async fn regulatory_typed_report_round_trip_and_es_mirror() {
     )
     .await;
     assert_eq!(e.code, ER_TRUNCATED_WRONG_VALUE, "{e:?}");
-    assert!(
-        e.message.contains("Incorrect DATE value"),
-        "{}",
-        e.message
-    );
+    assert!(e.message.contains("Incorrect DATE value"), "{}", e.message);
     assert_eq!(
         col(&mut c, "SELECT id FROM report WHERE id = 901").await,
         Vec::<MVal>::new(),
@@ -233,10 +237,7 @@ async fn regulatory_typed_report_round_trip_and_es_mirror() {
     );
     assert_eq!(vars.len(), 4, "exactly four char% rows: {names:?}");
     let status = col(&mut c, "SHOW STATUS LIKE 'Up%'").await;
-    assert!(
-        status.iter().map(cell).any(|n| n == "Uptime"),
-        "{status:?}"
-    );
+    assert!(status.iter().map(cell).any(|n| n == "Uptime"), "{status:?}");
     let version = one(&mut c, "SELECT @@version").await;
     assert_ne!(cell(&version), "", "@@version");
     assert!(cell(&version).contains('.'), "@@version {version:?}");
@@ -283,7 +284,11 @@ async fn regulatory_typed_report_round_trip_and_es_mirror() {
         "ES amount>250 must match SQL"
     );
     assert_eq!(
-        one(&mut c, "SELECT COUNT(*) FROM report WHERE amount > 250 AND id <= 50").await,
+        one(
+            &mut c,
+            "SELECT COUNT(*) FROM report WHERE amount > 250 AND id <= 50"
+        )
+        .await,
         s("25"),
         "SQL amount>250 agrees with ES"
     );

@@ -186,13 +186,8 @@ mod tests {
         let mut conn = ConnState::default();
         let mut out = Vec::new();
         {
-            let mut ctx = test_ctx_with_conn(
-                &sh,
-                routed.clone(),
-                vec![name.clone()],
-                &mut out,
-                &mut conn,
-            );
+            let mut ctx =
+                test_ctx_with_conn(&sh, routed.clone(), vec![name.clone()], &mut out, &mut conn);
             watch(&mut ctx).await;
         }
         assert_eq!(out, b"+OK\r\n".to_vec());

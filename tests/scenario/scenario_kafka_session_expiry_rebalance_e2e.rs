@@ -14,14 +14,14 @@ use crate::common;
 use crate::kafka_front_common;
 use crate::scenario_common;
 use kafka_front_common::groups::{
-    DescribeView, JoinView, commit_v2, describe_v0, heartbeat_v0, join_v1, list_groups, sync_v1,
+    commit_v2, describe_v0, heartbeat_v0, join_v1, list_groups, sync_v1, DescribeView, JoinView,
 };
 use kafka_front_common::topics::{create_topics, fetch_offset_v0_raw};
 use kafka_front_common::{kafka_req, kafka_round};
-use rdb::kafka::frame::{Reader, put_array_len, put_i32, put_i64, put_string};
-use rdb::kafka::record::{BatchRecord, RecordBatch, parse_batch};
+use rdb::kafka::frame::{put_array_len, put_i32, put_i64, put_string, Reader};
+use rdb::kafka::record::{parse_batch, BatchRecord, RecordBatch};
 use scenario_common::kafka::kafka_produce_v3;
-use scenario_common::{FrontSpec, front_world, int_of, r};
+use scenario_common::{front_world, int_of, r, FrontSpec};
 use std::time::{Duration, Instant};
 use tokio::net::TcpStream;
 
@@ -58,7 +58,10 @@ async fn connect(addr: &str, what: &str) -> TcpStream {
         match TcpStream::connect(addr).await {
             Ok(s) => return s,
             Err(_) => {
-                assert!(Instant::now() < deadline, "kafka front never accepted for {what}");
+                assert!(
+                    Instant::now() < deadline,
+                    "kafka front never accepted for {what}"
+                );
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
         }
@@ -66,7 +69,12 @@ async fn connect(addr: &str, what: &str) -> TcpStream {
 }
 
 /// Fetch v0 round for (topic, partition 0, offset): (error, hwm, batch).
-async fn fetch_v0(sock: &mut TcpStream, corr: i32, topic: &str, offset: i64) -> (i16, i64, RecordBatch) {
+async fn fetch_v0(
+    sock: &mut TcpStream,
+    corr: i32,
+    topic: &str,
+    offset: i64,
+) -> (i16, i64, RecordBatch) {
     let mut b = Vec::new();
     put_i32(&mut b, -1); // replica_id
     put_i32(&mut b, 0); // max_wait_ms
@@ -90,7 +98,11 @@ async fn fetch_v0(sock: &mut TcpStream, corr: i32, topic: &str, offset: i64) -> 
     let n = r.i32().unwrap_or(-1) as usize;
     let records = r.take(n).unwrap_or(&[]).to_vec();
     assert_eq!(r.remaining(), 0, "v0 reply fully drained");
-    (error, hwm, parse_batch(&records).expect("CRC-verified record batch"))
+    (
+        error,
+        hwm,
+        parse_batch(&records).expect("CRC-verified record batch"),
+    )
 }
 
 /// The leader's member rows of a JoinGroup reply as (id, subscription bytes).
@@ -181,18 +193,40 @@ async fn kafka_session_expiry_rebalance() {
     //    answers 79 + the generated id; the re-join barriers solo at gen 1.
     let mut s1 = connect(&front.kafka, "m1").await;
     let mut c1 = 0;
-    let hello = join_v1(&mut s1, next(&mut c1), GROUP, SESSION_MS, REBALANCE_MS, "", SUB_A).await;
+    let hello = join_v1(
+        &mut s1,
+        next(&mut c1),
+        GROUP,
+        SESSION_MS,
+        REBALANCE_MS,
+        "",
+        SUB_A,
+    )
+    .await;
     assert_eq!(hello.error, ERR_MEMBER_ID_REQUIRED, "empty member id");
     assert_eq!(hello.generation, 0, "no barrier before the rejoin");
     let m1 = hello.member_id.clone();
     assert!(m1.starts_with("rdb-fleetcrew-"), "generated id: {m1}");
-    let solo = join_v1(&mut s1, next(&mut c1), GROUP, SESSION_MS, REBALANCE_MS, &m1, SUB_A).await;
+    let solo = join_v1(
+        &mut s1,
+        next(&mut c1),
+        GROUP,
+        SESSION_MS,
+        REBALANCE_MS,
+        &m1,
+        SUB_A,
+    )
+    .await;
     assert_eq!(
         (solo.error, solo.generation, solo.leader.as_str()),
         (ERR_NONE, 1, m1.as_str()),
         "solo barrier: generation 1, m1 leads"
     );
-    assert_eq!(rows(&solo), vec![(m1.clone(), SUB_A.to_vec())], "m1 alone on the roster");
+    assert_eq!(
+        rows(&solo),
+        vec![(m1.clone(), SUB_A.to_vec())],
+        "m1 alone on the roster"
+    );
 
     // 2) m2 arrives with a client-chosen id: its JoinGroup PARKS (own socket,
     //    own task) until m1 re-joins; m1 is kicked (heartbeat 27) and the
@@ -204,10 +238,24 @@ async fn kafka_session_expiry_rebalance() {
         let view = join_v1(&mut sb, 1, GROUP, SESSION_MS, REBALANCE_MS, MEMBER_B, SUB_B).await;
         (sb, view)
     });
-    let kicked = poll_describe(&mut probe, &mut cp, |d| d.state == "PreparingRebalance" && d.member_ids.len() == 2, "the two-member rebalance").await;
+    let kicked = poll_describe(
+        &mut probe,
+        &mut cp,
+        |d| d.state == "PreparingRebalance" && d.member_ids.len() == 2,
+        "the two-member rebalance",
+    )
+    .await;
     assert_eq!(
-        (kicked.state.as_str(), kicked.protocol.as_deref(), kicked.member_ids.clone()),
-        ("PreparingRebalance", None, vec![m1.clone(), MEMBER_B.to_string()]),
+        (
+            kicked.state.as_str(),
+            kicked.protocol.as_deref(),
+            kicked.member_ids.clone()
+        ),
+        (
+            "PreparingRebalance",
+            None,
+            vec![m1.clone(), MEMBER_B.to_string()]
+        ),
         "m2's arrival kicked the group; both members listed, no protocol yet"
     );
     assert_eq!(
@@ -215,7 +263,16 @@ async fn kafka_session_expiry_rebalance() {
         ERR_REBALANCE_IN_PROGRESS,
         "m1 is told to rejoin"
     );
-    let again = join_v1(&mut s1, next(&mut c1), GROUP, SESSION_MS, REBALANCE_MS, &m1, SUB_A).await;
+    let again = join_v1(
+        &mut s1,
+        next(&mut c1),
+        GROUP,
+        SESSION_MS,
+        REBALANCE_MS,
+        &m1,
+        SUB_A,
+    )
+    .await;
     assert_eq!(
         (again.error, again.generation, again.leader.as_str()),
         (ERR_NONE, 2, m1.as_str()),
@@ -223,7 +280,10 @@ async fn kafka_session_expiry_rebalance() {
     );
     assert_eq!(
         rows(&again),
-        vec![(m1.clone(), SUB_A.to_vec()), (MEMBER_B.to_string(), SUB_B.to_vec())],
+        vec![
+            (m1.clone(), SUB_A.to_vec()),
+            (MEMBER_B.to_string(), SUB_B.to_vec())
+        ],
         "the leader sees both subscriptions, in join order"
     );
     let (mut s2, view_b) = tokio::time::timeout(Duration::from_secs(5), join_b)
@@ -231,24 +291,57 @@ async fn kafka_session_expiry_rebalance() {
         .expect("m2's parked join returned within 5s")
         .expect("m2 join task alive");
     assert_eq!(
-        (view_b.error, view_b.generation, view_b.leader.as_str(), view_b.members.len()),
+        (
+            view_b.error,
+            view_b.generation,
+            view_b.leader.as_str(),
+            view_b.members.len()
+        ),
         (ERR_NONE, 2, m1.as_str(), 0),
         "the follower's reply: generation 2, an empty roster"
     );
-    let (err, own) = sync_v1(&mut s1, next(&mut c1), GROUP, &m1, 2, &[(m1.as_str(), b"p0"), (MEMBER_B, b"")]).await;
-    assert_eq!((err, own), (ERR_NONE, b"p0".to_vec()), "leader sync: its own slice");
+    let (err, own) = sync_v1(
+        &mut s1,
+        next(&mut c1),
+        GROUP,
+        &m1,
+        2,
+        &[(m1.as_str(), b"p0"), (MEMBER_B, b"")],
+    )
+    .await;
+    assert_eq!(
+        (err, own),
+        (ERR_NONE, b"p0".to_vec()),
+        "leader sync: its own slice"
+    );
     let mut c2 = 1;
     let (err, own) = sync_v1(&mut s2, next(&mut c2), GROUP, MEMBER_B, 2, &[]).await;
-    assert_eq!((err, own), (ERR_NONE, Vec::new()), "follower sync: its empty slice");
+    assert_eq!(
+        (err, own),
+        (ERR_NONE, Vec::new()),
+        "follower sync: its empty slice"
+    );
     let d = describe_v0(&mut probe, next(&mut cp), GROUP).await;
     assert_eq!(
-        (d.state.as_str(), d.protocol.as_deref(), d.member_ids.clone()),
-        ("Stable", Some("range"), vec![m1.clone(), MEMBER_B.to_string()]),
+        (
+            d.state.as_str(),
+            d.protocol.as_deref(),
+            d.member_ids.clone()
+        ),
+        (
+            "Stable",
+            Some("range"),
+            vec![m1.clone(), MEMBER_B.to_string()]
+        ),
         "stable pair"
     );
     assert_eq!(
         list_groups(&mut probe, next(&mut cp), 1, &[]).await,
-        vec![(GROUP.to_string(), "consumer".to_string(), "Stable".to_string())],
+        vec![(
+            GROUP.to_string(),
+            "consumer".to_string(),
+            "Stable".to_string()
+        )],
         "ListGroups v1 shows the fleet Stable"
     );
     scenario_common::perf::within("kexpiry/rejoin-dance", t, Duration::from_secs(2));
@@ -271,23 +364,48 @@ async fn kafka_session_expiry_rebalance() {
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     };
-    scenario_common::perf::at_least("kexpiry/eviction-honors-session", t_evict, Duration::from_millis(1_000));
+    scenario_common::perf::at_least(
+        "kexpiry/eviction-honors-session",
+        t_evict,
+        Duration::from_millis(1_000),
+    );
     assert_eq!(
-        (evicted.state.as_str(), evicted.protocol.as_deref(), evicted.member_ids.clone()),
+        (
+            evicted.state.as_str(),
+            evicted.protocol.as_deref(),
+            evicted.member_ids.clone()
+        ),
         ("PreparingRebalance", None, vec![m1.clone()]),
         "the silent member is gone, the survivor is kicked"
     );
-    assert_eq!(codes.first(), Some(&ERR_NONE), "clean while m2's session lived: {codes:?}");
-    assert_eq!(codes.last(), Some(&ERR_REBALANCE_IN_PROGRESS), "27 after the eviction: {codes:?}");
-    let first_kick = codes.iter().position(|c| *c == ERR_REBALANCE_IN_PROGRESS).expect("a 27 was seen");
+    assert_eq!(
+        codes.first(),
+        Some(&ERR_NONE),
+        "clean while m2's session lived: {codes:?}"
+    );
+    assert_eq!(
+        codes.last(),
+        Some(&ERR_REBALANCE_IN_PROGRESS),
+        "27 after the eviction: {codes:?}"
+    );
+    let first_kick = codes
+        .iter()
+        .position(|c| *c == ERR_REBALANCE_IN_PROGRESS)
+        .expect("a 27 was seen");
     assert!(
         codes[..first_kick].iter().all(|c| *c == ERR_NONE)
-            && codes[first_kick..].iter().all(|c| *c == ERR_REBALANCE_IN_PROGRESS),
+            && codes[first_kick..]
+                .iter()
+                .all(|c| *c == ERR_REBALANCE_IN_PROGRESS),
         "0..0 then 27..27, nothing else: {codes:?}"
     );
     assert_eq!(
         list_groups(&mut probe, next(&mut cp), 1, &[]).await,
-        vec![(GROUP.to_string(), "consumer".to_string(), "PreparingRebalance".to_string())],
+        vec![(
+            GROUP.to_string(),
+            "consumer".to_string(),
+            "PreparingRebalance".to_string()
+        )],
         "ListGroups v1 reports the live stage"
     );
 
@@ -303,57 +421,152 @@ async fn kafka_session_expiry_rebalance() {
         "late commit fenced"
     );
     let (err, own) = sync_v1(&mut s2, next(&mut c2), GROUP, MEMBER_B, 2, &[]).await;
-    assert_eq!((err, own), (ERR_UNKNOWN_MEMBER_ID, Vec::new()), "late sync fenced");
+    assert_eq!(
+        (err, own),
+        (ERR_UNKNOWN_MEMBER_ID, Vec::new()),
+        "late sync fenced"
+    );
 
     // 5) m1 re-joins alone: generation 3, the fleet is stable again.
-    let solo3 = join_v1(&mut s1, next(&mut c1), GROUP, SESSION_MS, REBALANCE_MS, &m1, SUB_A).await;
+    let solo3 = join_v1(
+        &mut s1,
+        next(&mut c1),
+        GROUP,
+        SESSION_MS,
+        REBALANCE_MS,
+        &m1,
+        SUB_A,
+    )
+    .await;
     assert_eq!(
         (solo3.error, solo3.generation, solo3.leader.as_str()),
         (ERR_NONE, 3, m1.as_str()),
         "third barrier: generation 3"
     );
-    assert_eq!(rows(&solo3), vec![(m1.clone(), SUB_A.to_vec())], "m1 alone again");
-    let (err, own) = sync_v1(&mut s1, next(&mut c1), GROUP, &m1, 3, &[(m1.as_str(), b"p0")]).await;
+    assert_eq!(
+        rows(&solo3),
+        vec![(m1.clone(), SUB_A.to_vec())],
+        "m1 alone again"
+    );
+    let (err, own) = sync_v1(
+        &mut s1,
+        next(&mut c1),
+        GROUP,
+        &m1,
+        3,
+        &[(m1.as_str(), b"p0")],
+    )
+    .await;
     assert_eq!((err, own), (ERR_NONE, b"p0".to_vec()), "solo sync");
     let d = describe_v0(&mut probe, next(&mut cp), GROUP).await;
     assert_eq!(
-        (d.state.as_str(), d.protocol.as_deref(), d.member_ids.clone()),
+        (
+            d.state.as_str(),
+            d.protocol.as_deref(),
+            d.member_ids.clone()
+        ),
         ("Stable", Some("range"), vec![m1.clone()]),
         "stable solo fleet"
     );
-    assert_eq!(heartbeat_v0(&mut s1, next(&mut c1), GROUP, 3, &m1).await, ERR_NONE, "clean heartbeat again");
+    assert_eq!(
+        heartbeat_v0(&mut s1, next(&mut c1), GROUP, 3, &m1).await,
+        ERR_NONE,
+        "clean heartbeat again"
+    );
 
     // 6) Session timeout validation on a fresh socket: 26 for either bound,
     //    and a rejected join enrolls nothing.
     let mut s3 = connect(&front.kafka, "the timeout probe").await;
     let mut c3 = 0;
-    let bad_session = join_v1(&mut s3, next(&mut c3), PROBE_GROUP, 0, REBALANCE_MS, "probe-a", b"sub").await;
-    assert_eq!(bad_session.error, ERR_INVALID_SESSION_TIMEOUT, "session_timeout_ms 0");
-    let bad_rebalance = join_v1(&mut s3, next(&mut c3), PROBE_GROUP, SESSION_MS, 0, "probe-a", b"sub").await;
-    assert_eq!(bad_rebalance.error, ERR_INVALID_SESSION_TIMEOUT, "rebalance_timeout_ms 0");
+    let bad_session = join_v1(
+        &mut s3,
+        next(&mut c3),
+        PROBE_GROUP,
+        0,
+        REBALANCE_MS,
+        "probe-a",
+        b"sub",
+    )
+    .await;
+    assert_eq!(
+        bad_session.error, ERR_INVALID_SESSION_TIMEOUT,
+        "session_timeout_ms 0"
+    );
+    let bad_rebalance = join_v1(
+        &mut s3,
+        next(&mut c3),
+        PROBE_GROUP,
+        SESSION_MS,
+        0,
+        "probe-a",
+        b"sub",
+    )
+    .await;
+    assert_eq!(
+        bad_rebalance.error, ERR_INVALID_SESSION_TIMEOUT,
+        "rebalance_timeout_ms 0"
+    );
     let ghost = describe_v0(&mut probe, next(&mut cp), PROBE_GROUP).await;
-    assert_eq!((ghost.state.as_str(), ghost.member_ids.len()), ("Dead", 0), "no group from a rejected join");
+    assert_eq!(
+        (ghost.state.as_str(), ghost.member_ids.len()),
+        ("Dead", 0),
+        "no group from a rejected join"
+    );
 
     // 7) Data plane: two records, fetched in order over m1's socket, the same
     //    entries on the RESP stream, and the evicted member's commit wrote nothing.
     let records: Vec<BatchRecord> = VALUES
         .iter()
-        .map(|v| BatchRecord { timestamp_delta: 0, key: None, value: Some(v.as_bytes()), headers: vec![] })
+        .map(|v| BatchRecord {
+            timestamp_delta: 0,
+            key: None,
+            value: Some(v.as_bytes()),
+            headers: vec![],
+        })
         .collect();
-    assert_eq!(kafka_produce_v3(&front.kafka, 7, TOPIC, &records).await, 0, "base offset of the produce");
+    assert_eq!(
+        kafka_produce_v3(&front.kafka, 7, TOPIC, &records).await,
+        0,
+        "base offset of the produce"
+    );
     let (err, hwm, batch) = fetch_v0(&mut s1, next(&mut c1), TOPIC, 0).await;
-    assert_eq!((err, hwm, batch.base_offset, batch.records.len()), (ERR_NONE, 2, 0, 2), "fetch from 0: both records");
-    let got: Vec<&[u8]> = batch.records.iter().map(|rec| rec.value.as_deref().unwrap_or(&[])).collect();
-    assert_eq!(got, VALUES.iter().map(|v| v.as_bytes()).collect::<Vec<_>>(), "values in offset order");
+    assert_eq!(
+        (err, hwm, batch.base_offset, batch.records.len()),
+        (ERR_NONE, 2, 0, 2),
+        "fetch from 0: both records"
+    );
+    let got: Vec<&[u8]> = batch
+        .records
+        .iter()
+        .map(|rec| rec.value.as_deref().unwrap_or(&[]))
+        .collect();
+    assert_eq!(
+        got,
+        VALUES.iter().map(|v| v.as_bytes()).collect::<Vec<_>>(),
+        "values in offset order"
+    );
     let xrange = drain(&resp, &[b"XRANGE", STREAM.as_bytes(), b"-", b"+"]).await;
     let flat = bullets(&xrange);
-    assert_eq!(flat.len(), 6, "two entries x (id, v, value): {}", String::from_utf8_lossy(&xrange));
+    assert_eq!(
+        flat.len(),
+        6,
+        "two entries x (id, v, value): {}",
+        String::from_utf8_lossy(&xrange)
+    );
     let ids = scenario_common::stream_ids(&String::from_utf8_lossy(&xrange));
     assert_eq!(ids.len(), 2, "two stream ids: {ids:?}");
     for (i, v) in VALUES.iter().enumerate() {
-        assert_eq!((flat[3 * i + 1].as_str(), flat[3 * i + 2].as_str()), ("v", *v), "entry {i} on the RESP face");
+        assert_eq!(
+            (flat[3 * i + 1].as_str(), flat[3 * i + 2].as_str()),
+            ("v", *v),
+            "entry {i} on the RESP face"
+        );
     }
-    assert_eq!(int_of(&r(&resp, &[b"XLEN", STREAM.as_bytes()]).await), 2, "XLEN = log end");
+    assert_eq!(
+        int_of(&r(&resp, &[b"XLEN", STREAM.as_bytes()]).await),
+        2,
+        "XLEN = log end"
+    );
     assert_eq!(
         fetch_offset_v0_raw(&mut probe, next(&mut cp), GROUP, TOPIC, 0).await,
         (ERR_NONE, -1),

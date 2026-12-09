@@ -61,14 +61,8 @@ fn int_field(reply: &str, field: &str) -> i64 {
 /// budget (the fixture cost, not the engine's).
 async fn drain(addr: &str, args: &[&[u8]]) -> String {
     crate::common::lite::text(
-        &crate::common::lite::cmd_full_reply_wait(
-            addr,
-            crate::common::TOKEN,
-            args,
-            20,
-            10_000,
-        )
-        .await,
+        &crate::common::lite::cmd_full_reply_wait(addr, crate::common::TOKEN, args, 20, 10_000)
+            .await,
     )
 }
 
@@ -103,7 +97,11 @@ async fn telemetry_shards_topics_pel_and_lite_counters() {
     //    10 XINFO probes across the three shards.
     let t = scenario_common::perf::now();
     let mut ids = Vec::new();
-    for (queue, n) in [("telemetry/q0", 5u8), ("telemetry/q1", 3), ("telemetry/q2", 2)] {
+    for (queue, n) in [
+        ("telemetry/q0", 5u8),
+        ("telemetry/q1", 3),
+        ("telemetry/q2", 2),
+    ] {
         for i in 1..=n {
             let id = format!("1-{i}");
             let reply = r(
@@ -168,22 +166,27 @@ async fn telemetry_shards_topics_pel_and_lite_counters() {
 
     // d) Consumer group: CREATE registers, `>` hands all five samples
     //    to c1, the PEL summary counts them, XACK empties it again.
-    ok(&r(&a, &[b"XGROUP", b"CREATE", q0, b"auditors", b"0-0"]).await, "xgroup create");
-    let got = delivered_ids(&drain(
-        &a,
-        &[
-            b"XREADGROUP",
-            b"GROUP",
-            b"auditors",
-            b"c1",
-            b"COUNT",
-            b"10",
-            b"STREAMS",
-            q0,
-            b">",
-        ],
-    )
-    .await);
+    ok(
+        &r(&a, &[b"XGROUP", b"CREATE", q0, b"auditors", b"0-0"]).await,
+        "xgroup create",
+    );
+    let got = delivered_ids(
+        &drain(
+            &a,
+            &[
+                b"XREADGROUP",
+                b"GROUP",
+                b"auditors",
+                b"c1",
+                b"COUNT",
+                b"10",
+                b"STREAMS",
+                q0,
+                b">",
+            ],
+        )
+        .await,
+    );
     assert_eq!(got, ids, "q0 delivered in append order");
     let pending = drain(&a, &[b"XPENDING", q0, b"auditors"]).await;
     assert_eq!(pending.split("\r\n").nth(1), Some(":5"), "{pending}");
@@ -228,7 +231,11 @@ async fn telemetry_shards_topics_pel_and_lite_counters() {
         .await
         .expect("register shard");
     }
-    let registered = rows(&mut c, "SELECT shard, depth FROM shard_registry ORDER BY shard").await;
+    let registered = rows(
+        &mut c,
+        "SELECT shard, depth FROM shard_registry ORDER BY shard",
+    )
+    .await;
     assert_eq!(
         registered,
         vec![
@@ -249,7 +256,11 @@ async fn telemetry_shards_topics_pel_and_lite_counters() {
     .await;
     assert_eq!(aff, 1, "replayed registration reports one row");
     assert_eq!(
-        rows(&mut c, "SELECT shard, depth FROM shard_registry ORDER BY shard").await,
+        rows(
+            &mut c,
+            "SELECT shard, depth FROM shard_registry ORDER BY shard"
+        )
+        .await,
         vec![
             vec![s("telemetry/q0"), s("7")],
             vec![s("telemetry/q1"), s("3")],

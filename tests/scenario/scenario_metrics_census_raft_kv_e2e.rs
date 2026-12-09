@@ -17,7 +17,7 @@ use crate::scenario_common;
 use common::mysql::{connect_root, ddl, ints, run};
 use common::TOKEN;
 use kafka_front_common::{kafka_req, kafka_round};
-use rdb::kafka::frame::{Reader, put_array_len, put_i32, put_i64, put_string};
+use rdb::kafka::frame::{put_array_len, put_i32, put_i64, put_string, Reader};
 use scenario_common::kafka::kafka_produce_v3;
 use scenario_common::{bulk_at, front_world, int_of, ok, r, rb, rt, FrontSpec};
 use std::time::{Duration, Instant};
@@ -42,28 +42,76 @@ const GET_HIST: &str = "rdb_command_latency_count{ack=\"false\",mode=\"get\",typ
 const QUEUED: &str = "rdb_tx_events{event=\"queued\"}";
 const COMMITS: &str = "rdb_tx_events{event=\"commits\"}";
 /// `COMMAND DOCS get` / `COMMAND INFO get frobnicate` / `INFO nosuchsection`, wire-spelled.
-const DOCS_GET: &str = "*2\r\n$3\r\nget\r\n*4\r\n$7\r\nsummary\r\n$3\r\nget\r\n$5\r\nsince\r\n$5\r\n1.0.0\r\n";
+const DOCS_GET: &str =
+    "*2\r\n$3\r\nget\r\n*4\r\n$7\r\nsummary\r\n$3\r\nget\r\n$5\r\nsince\r\n$5\r\n1.0.0\r\n";
 const INFO_GET: &str = "*2\r\n*6\r\n$3\r\nget\r\n:2\r\n*0\r\n:1\r\n:1\r\n:1\r\n$-1\r\n";
 /// `(family, TYPE, HELP)` of every registered collector (src/monitor.rs:47-123).
 const FAMILIES: [(&str, &str, &str); 13] = [
-    ("rdb_command_latency", "histogram", "rdb command latency(millisecond)"),
+    (
+        "rdb_command_latency",
+        "histogram",
+        "rdb command latency(millisecond)",
+    ),
     ("raft_stats", "gauge", "raft stats"),
-    ("rdb_lite_messages", "counter", "lite mode message operations"),
+    (
+        "rdb_lite_messages",
+        "counter",
+        "lite mode message operations",
+    ),
     ("rdb_lite_streams", "gauge", "lite mode stream counts"),
-    ("rdb_lite_offset_dirty", "gauge", "lite group offsets pending flush"),
-    ("rdb_lite_backlog", "gauge", "lite unacked pending stream entries (PEL) across consumer groups"),
-    ("rdb_lite_dlq_depth", "gauge", "lite dead-letter stream entry depth (summed)"),
-    ("rdb_tx_events", "counter", "redis multi/exec transaction events"),
-    ("rdb_tx_commit_latency", "histogram", "multi/exec replay latency (millisecond)"),
-    ("rdb_sql_query_latency", "histogram", "sql statement latency(millisecond)"),
+    (
+        "rdb_lite_offset_dirty",
+        "gauge",
+        "lite group offsets pending flush",
+    ),
+    (
+        "rdb_lite_backlog",
+        "gauge",
+        "lite unacked pending stream entries (PEL) across consumer groups",
+    ),
+    (
+        "rdb_lite_dlq_depth",
+        "gauge",
+        "lite dead-letter stream entry depth (summed)",
+    ),
+    (
+        "rdb_tx_events",
+        "counter",
+        "redis multi/exec transaction events",
+    ),
+    (
+        "rdb_tx_commit_latency",
+        "histogram",
+        "multi/exec replay latency (millisecond)",
+    ),
+    (
+        "rdb_sql_query_latency",
+        "histogram",
+        "sql statement latency(millisecond)",
+    ),
     ("rdb_sql_tx_active", "gauge", "sql transactions in flight"),
     ("rdb_sql_tx_total", "counter", "sql transaction outcomes"),
-    ("rdb_kafka_api_latency", "histogram", "kafka front api latency(millisecond)"),
+    (
+        "rdb_kafka_api_latency",
+        "histogram",
+        "kafka front api latency(millisecond)",
+    ),
 ];
 /// The only families with zero-initialized children: `rdb_lite_messages`,
 /// `rdb_sql_query_latency` and `rdb_kafka_api_latency` stay out of the
 /// exposition until their first observation (prometheus drops empty families).
-const BOOT: [&str; 10] = ["raft_stats", "rdb_command_latency", "rdb_lite_backlog", "rdb_lite_dlq_depth", "rdb_lite_offset_dirty", "rdb_lite_streams", "rdb_sql_tx_active", "rdb_sql_tx_total", "rdb_tx_commit_latency", "rdb_tx_events"];
+const BOOT: [&str; 10] = [
+    "raft_stats",
+    "rdb_command_latency",
+    "rdb_lite_backlog",
+    "rdb_lite_dlq_depth",
+    "rdb_lite_offset_dirty",
+    "rdb_lite_streams",
+    "rdb_sql_tx_active",
+    "rdb_sql_tx_total",
+    "rdb_tx_commit_latency",
+    "rdb_tx_events",
+];
 
 /// One raw HTTP GET round trip (`Connection: close`) with its own client
 /// deadline: (status, body). The raft control plane parks a membership
@@ -71,7 +119,10 @@ const BOOT: [&str; 10] = ["raft_stats", "rdb_command_latency", "rdb_lite_backlog
 /// wait, hence the explicit `wait`.
 async fn http_raw(addr: &str, target: &str, wait: Duration) -> (u16, String) {
     let req = format!("GET {target} HTTP/1.1\r\nHost: census\r\nConnection: close\r\n\r\n");
-    let mut sock = match TcpStream::connect(addr).await { Ok(s) => s, Err(_) => return (0, String::new()) };
+    let mut sock = match TcpStream::connect(addr).await {
+        Ok(s) => s,
+        Err(_) => return (0, String::new()),
+    };
     sock.write_all(req.as_bytes()).await.expect("write request");
     let mut buf = Vec::new();
     let read = tokio::time::timeout(wait, sock.read_to_end(&mut buf)).await;
@@ -79,8 +130,15 @@ async fn http_raw(addr: &str, target: &str, wait: Duration) -> (u16, String) {
         return (0, String::new());
     };
     let text = String::from_utf8_lossy(&buf).into_owned();
-    let status = text.split(' ').nth(1).and_then(|t| t.parse().ok()).unwrap_or(0);
-    let body = text.split_once("\r\n\r\n").map_or("", |(_, b)| b).to_string();
+    let status = text
+        .split(' ')
+        .nth(1)
+        .and_then(|t| t.parse().ok())
+        .unwrap_or(0);
+    let body = text
+        .split_once("\r\n\r\n")
+        .map_or("", |(_, b)| b)
+        .to_string();
     (status, body)
 }
 
@@ -115,7 +173,10 @@ async fn metrics_leader(monitor: &str) -> String {
         if sample(&body, "raft_stats{status=\"Leader\"}") == Some(1.0) {
             return body;
         }
-        assert!(Instant::now() < deadline, "raft gauge never reached Leader: {body}");
+        assert!(
+            Instant::now() < deadline,
+            "raft gauge never reached Leader: {body}"
+        );
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
 }
@@ -126,22 +187,42 @@ async fn metrics_leader(monitor: &str) -> String {
 fn census(body: &str, present: &[&str]) {
     for (name, kind, help) in FAMILIES {
         if present.contains(&name) {
-            assert!(body.contains(&format!("# TYPE {name} {kind}\n")), "{name}: {body}");
-            assert!(body.contains(&format!("# HELP {name} {help}\n")), "{name}: {body}");
+            assert!(
+                body.contains(&format!("# TYPE {name} {kind}\n")),
+                "{name}: {body}"
+            );
+            assert!(
+                body.contains(&format!("# HELP {name} {help}\n")),
+                "{name}: {body}"
+            );
         } else {
-            assert!(!body.contains(&format!("# TYPE {name} ")), "{name} before first use: {body}");
+            assert!(
+                !body.contains(&format!("# TYPE {name} ")),
+                "{name} before first use: {body}"
+            );
         }
     }
-    let typed: Vec<&str> = body.lines().filter_map(|l| l.strip_prefix("# TYPE ")).collect();
+    let typed: Vec<&str> = body
+        .lines()
+        .filter_map(|l| l.strip_prefix("# TYPE "))
+        .collect();
     assert_eq!(typed.len(), present.len(), "unlisted families: {typed:?}");
     for line in typed {
-        assert!(FAMILIES.iter().any(|(n, k, _)| line == format!("{n} {k}")), "{line}");
+        assert!(
+            FAMILIES.iter().any(|(n, k, _)| line == format!("{n} {k}")),
+            "{line}"
+        );
     }
 }
 
 /// Fetch v0 round for (topic, partition 0, offset): (error, hwm,
 /// record-set bytes); shape of scenario_kafka_offset_epoch_e2e.
-async fn fetch_v0(sock: &mut TcpStream, corr: i32, topic: &str, offset: i64) -> (i16, i64, Vec<u8>) {
+async fn fetch_v0(
+    sock: &mut TcpStream,
+    corr: i32,
+    topic: &str,
+    offset: i64,
+) -> (i16, i64, Vec<u8>) {
     let mut b = Vec::new();
     put_i32(&mut b, -1); // replica_id
     put_i32(&mut b, 0); // max_wait_ms
@@ -156,8 +237,16 @@ async fn fetch_v0(sock: &mut TcpStream, corr: i32, topic: &str, offset: i64) -> 
     let mut r = Reader::new(&payload);
     assert_eq!(r.i32(), Some(corr), "correlation id echo");
     let mut r = Reader::new(&payload[r.pos()..]);
-    assert_eq!((r.array_len(), r.string()), (Some(Some(1)), Some(topic.to_string())), "one topic echoed");
-    assert_eq!((r.array_len(), r.i32()), (Some(Some(1)), Some(0)), "one partition 0");
+    assert_eq!(
+        (r.array_len(), r.string()),
+        (Some(Some(1)), Some(topic.to_string())),
+        "one topic echoed"
+    );
+    assert_eq!(
+        (r.array_len(), r.i32()),
+        (Some(Some(1)), Some(0)),
+        "one partition 0"
+    );
     let error = r.i16().unwrap();
     let hwm = r.i64().unwrap();
     let n = r.i32().unwrap_or(-1) as usize;
@@ -185,7 +274,9 @@ async fn session(addr: &str, cmds: &[&[&[u8]]]) -> Vec<u8> {
     let auth = common::lite::frame(&[b"AUTH", TOKEN.as_bytes()]);
     sock.write_all(&auth).await.expect("write auth");
     for args in cmds {
-        sock.write_all(&common::lite::frame(args)).await.expect("write");
+        sock.write_all(&common::lite::frame(args))
+            .await
+            .expect("write");
     }
     let deadline = Instant::now() + Duration::from_secs(3);
     let mut buf = Vec::new();
@@ -244,10 +335,33 @@ async fn metrics_census_and_raft_kv() {
     //    absent, nothing unlisted, one Leader, zero children from boot.
     let m0 = metrics_leader(&monitor).await;
     // Families sorted by name (prometheus `gather`), HELP before TYPE.
-    assert!(m0.starts_with("# HELP raft_stats raft stats\n# TYPE raft_stats gauge\n"), "text exposition: {}", &m0[..m0.len().min(200)]);
+    assert!(
+        m0.starts_with("# HELP raft_stats raft stats\n# TYPE raft_stats gauge\n"),
+        "text exposition: {}",
+        &m0[..m0.len().min(200)]
+    );
     census(&m0, &BOOT);
-    for state in ["Shutdown", "Follower", "Candidate", "Unknown"] { assert_eq!(sample(&m0, &format!("raft_stats{{status=\"{state}\"}}")), Some(0.0), "{m0}"); }
-    for series in ["rdb_lite_streams{kind=\"reaped\"}", "rdb_lite_offset_dirty", "rdb_lite_backlog", "rdb_lite_dlq_depth", "rdb_sql_tx_active", "rdb_sql_tx_total{outcome=\"commit\"}", "rdb_sql_tx_total{outcome=\"abort\"}", "rdb_tx_commit_latency_count", "rdb_tx_events{event=\"aborts\"}", "rdb_tx_events{event=\"conflicts\"}"] { assert_eq!(sample(&m0, series), Some(0.0), "{series} at boot: {m0}"); }
+    for state in ["Shutdown", "Follower", "Candidate", "Unknown"] {
+        assert_eq!(
+            sample(&m0, &format!("raft_stats{{status=\"{state}\"}}")),
+            Some(0.0),
+            "{m0}"
+        );
+    }
+    for series in [
+        "rdb_lite_streams{kind=\"reaped\"}",
+        "rdb_lite_offset_dirty",
+        "rdb_lite_backlog",
+        "rdb_lite_dlq_depth",
+        "rdb_sql_tx_active",
+        "rdb_sql_tx_total{outcome=\"commit\"}",
+        "rdb_sql_tx_total{outcome=\"abort\"}",
+        "rdb_tx_commit_latency_count",
+        "rdb_tx_events{event=\"aborts\"}",
+        "rdb_tx_events{event=\"conflicts\"}",
+    ] {
+        assert_eq!(sample(&m0, series), Some(0.0), "{series} at boot: {m0}");
+    }
 
     // b) Hot block: 12 INCRs + GET, bracketed by scrapes -- exactly one
     //    histogram sample per command, the GET reads back the same 12.
@@ -257,108 +371,309 @@ async fn metrics_census_and_raft_kv() {
     }
     let got = r(&a, &[b"GET", COUNTER.as_bytes()]).await;
     let m1 = scrape(&monitor).await;
-    scenario_common::perf::within("census160/12-incr+get+census-read", t, Duration::from_secs(2));
-    assert_eq!(bulk_at(&got, 0), INCRS.to_string(), "GET after 12 INCRs: {got:?}");
+    scenario_common::perf::within(
+        "census160/12-incr+get+census-read",
+        t,
+        Duration::from_secs(2),
+    );
+    assert_eq!(
+        bulk_at(&got, 0),
+        INCRS.to_string(),
+        "GET after 12 INCRs: {got:?}"
+    );
     assert_eq!(moved(&m0, &m1, INCR_HIST), 12.0, "{m1}");
     assert_eq!(moved(&m0, &m1, GET_HIST), 1.0, "{m1}");
 
     // c) MULTI/EXEC on one session: two QUEUED replies, one EXEC -> queued
     //    +2, commits +1, one replay latency sample, and the replayed INCR
     //    lands in the very same command histogram.
-    let tx: &[&[&[u8]]] = &[&[b"MULTI"], &[b"SET", TXKEY.as_bytes(), b"batch"], &[b"INCR", COUNTER.as_bytes()], &[b"EXEC"]];
+    let tx: &[&[&[u8]]] = &[
+        &[b"MULTI"],
+        &[b"SET", TXKEY.as_bytes(), b"batch"],
+        &[b"INCR", COUNTER.as_bytes()],
+        &[b"EXEC"],
+    ];
     let wire = session(&a, tx).await;
-    assert_eq!(wire, b"+OK\r\n+OK\r\n+QUEUED\r\n+QUEUED\r\n*2\r\n+OK\r\n:13\r\n", "ordered replay");
+    assert_eq!(
+        wire, b"+OK\r\n+OK\r\n+QUEUED\r\n+QUEUED\r\n*2\r\n+OK\r\n:13\r\n",
+        "ordered replay"
+    );
     let m2 = scrape(&monitor).await;
     assert_eq!(moved(&m1, &m2, QUEUED), 2.0, "{m2}");
     assert_eq!(moved(&m1, &m2, COMMITS), 1.0, "{m2}");
     assert_eq!(moved(&m1, &m2, "rdb_tx_commit_latency_count"), 1.0, "{m2}");
-    assert_eq!(moved(&m1, &m2, INCR_HIST), 1.0, "replayed INCR observed: {m2}");
-    assert_eq!(moved(&m1, &m2, "rdb_tx_events{event=\"aborts\"}"), 0.0, "{m2}");
-    assert_eq!(rb(&a, &[b"GET", TXKEY.as_bytes()]).await, "batch", "EXEC applied the SET");
+    assert_eq!(
+        moved(&m1, &m2, INCR_HIST),
+        1.0,
+        "replayed INCR observed: {m2}"
+    );
+    assert_eq!(
+        moved(&m1, &m2, "rdb_tx_events{event=\"aborts\"}"),
+        0.0,
+        "{m2}"
+    );
+    assert_eq!(
+        rb(&a, &[b"GET", TXKEY.as_bytes()]).await,
+        "batch",
+        "EXEC applied the SET"
+    );
 
     // d) SQL: one statement per kind (ddl / insert / select) of a committed
     //    unit of work; the SQL transaction counters stay put (deviation).
     let mut c = connect_root(node).await;
     let m3 = scrape(&monitor).await;
-    ddl(&mut c, "CREATE TABLE census160_notes(id INT PRIMARY KEY, note VARCHAR(32))").await;
+    ddl(
+        &mut c,
+        "CREATE TABLE census160_notes(id INT PRIMARY KEY, note VARCHAR(32))",
+    )
+    .await;
     run(&mut c, "BEGIN").await;
-    run(&mut c, "INSERT INTO census160_notes (id, note) VALUES (1, 'shipped'), (2, 'returned')").await;
+    run(
+        &mut c,
+        "INSERT INTO census160_notes (id, note) VALUES (1, 'shipped'), (2, 'returned')",
+    )
+    .await;
     run(&mut c, "COMMIT").await;
     let m4 = scrape(&monitor).await;
-    assert_eq!(moved(&m3, &m4, "rdb_sql_query_latency_count{kind=\"ddl\"}"), 1.0, "{m4}");
-    assert_eq!(moved(&m3, &m4, "rdb_sql_query_latency_count{kind=\"insert\"}"), 1.0, "{m4}");
-    assert_eq!(ints(&mut c, "SELECT id FROM census160_notes ORDER BY id").await, vec![1, 2], "committed");
+    assert_eq!(
+        moved(&m3, &m4, "rdb_sql_query_latency_count{kind=\"ddl\"}"),
+        1.0,
+        "{m4}"
+    );
+    assert_eq!(
+        moved(&m3, &m4, "rdb_sql_query_latency_count{kind=\"insert\"}"),
+        1.0,
+        "{m4}"
+    );
+    assert_eq!(
+        ints(&mut c, "SELECT id FROM census160_notes ORDER BY id").await,
+        vec![1, 2],
+        "committed"
+    );
     let m5 = scrape(&monitor).await;
-    assert_eq!(moved(&m4, &m5, "rdb_sql_query_latency_count{kind=\"select\"}"), 1.0, "{m5}");
-    for series in ["rdb_sql_tx_active", "rdb_sql_tx_total{outcome=\"commit\"}", "rdb_sql_tx_total{outcome=\"abort\"}"] { assert_eq!(sample(&m5, series), Some(0.0), "sql tx counters never move: {series} in {m5}"); }
+    assert_eq!(
+        moved(&m4, &m5, "rdb_sql_query_latency_count{kind=\"select\"}"),
+        1.0,
+        "{m5}"
+    );
+    for series in [
+        "rdb_sql_tx_active",
+        "rdb_sql_tx_total{outcome=\"commit\"}",
+        "rdb_sql_tx_total{outcome=\"abort\"}",
+    ] {
+        assert_eq!(
+            sample(&m5, series),
+            Some(0.0),
+            "sql tx counters never move: {series} in {m5}"
+        );
+    }
 
     // e) Hot block: one RESP XADD + two Kafka produces (auto-created topic)
     //    -> `add` +3, Produce +2; the 200ms loop then counts two live
     //    streams and both planes hold the same records.
-    assert!(r(&a, &[b"XADD", STREAM.as_bytes(), b"*", b"evt", b"resp"]).await.starts_with(b"*2"), "xadd");
+    assert!(
+        r(&a, &[b"XADD", STREAM.as_bytes(), b"*", b"evt", b"resp"])
+            .await
+            .starts_with(b"*2"),
+        "xadd"
+    );
     let t = scenario_common::perf::now();
-    assert_eq!(kafka_produce_v3(&front.kafka, 1, TOPIC, &[record(b"k1", b"v1")]).await, 0, "first batch");
-    assert_eq!(kafka_produce_v3(&front.kafka, 2, TOPIC, &[record(b"k2", b"v2")]).await, 1, "second batch");
+    assert_eq!(
+        kafka_produce_v3(&front.kafka, 1, TOPIC, &[record(b"k1", b"v1")]).await,
+        0,
+        "first batch"
+    );
+    assert_eq!(
+        kafka_produce_v3(&front.kafka, 2, TOPIC, &[record(b"k2", b"v2")]).await,
+        1,
+        "second batch"
+    );
     let m6 = scrape(&monitor).await;
-    scenario_common::perf::within("census160/2-produces+census-read", t, Duration::from_secs(2));
-    assert_eq!(moved(&m5, &m6, "rdb_lite_messages{op=\"add\"}"), 3.0, "{m6}");
-    assert_eq!(moved(&m5, &m6, "rdb_kafka_api_latency_count{api=\"Produce\"}"), 2.0, "{m6}");
+    scenario_common::perf::within(
+        "census160/2-produces+census-read",
+        t,
+        Duration::from_secs(2),
+    );
+    assert_eq!(
+        moved(&m5, &m6, "rdb_lite_messages{op=\"add\"}"),
+        3.0,
+        "{m6}"
+    );
+    assert_eq!(
+        moved(&m5, &m6, "rdb_kafka_api_latency_count{api=\"Produce\"}"),
+        2.0,
+        "{m6}"
+    );
     let live = "rdb_lite_streams{kind=\"live\"}";
     let want = sample(&m5, live).unwrap_or_default() + 2.0;
     let deadline = Instant::now() + Duration::from_secs(5);
     let m7 = loop {
         let m = scrape(&monitor).await;
-        if sample(&m, live) == Some(want) { break m; }
-        assert!(Instant::now() < deadline, "live streams never reached {want}: {m}");
+        if sample(&m, live) == Some(want) {
+            break m;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "live streams never reached {want}: {m}"
+        );
         tokio::time::sleep(Duration::from_millis(100)).await;
     };
     assert_eq!(moved(&m5, &m7, live), 2.0, "one stream per plane: {m7}");
-    assert_eq!(int_of(&r(&a, &[b"XLEN", b"census160/p0"]).await), 2, "kafka topic == stream census160/p0");
-    assert_eq!(int_of(&r(&a, &[b"XLEN", b"census160resp/q0"]).await), 1, "the XADD pinned q0");
+    assert_eq!(
+        int_of(&r(&a, &[b"XLEN", b"census160/p0"]).await),
+        2,
+        "kafka topic == stream census160/p0"
+    );
+    assert_eq!(
+        int_of(&r(&a, &[b"XLEN", b"census160resp/q0"]).await),
+        1,
+        "the XADD pinned q0"
+    );
 
     // f) The Kafka plane reads both records back in one batch at hwm 2;
     //    every histogram now shows its bucket/sum/count children.
-    let mut sock = TcpStream::connect(&front.kafka).await.expect("connect kafka front");
+    let mut sock = TcpStream::connect(&front.kafka)
+        .await
+        .expect("connect kafka front");
     let (err, hwm, records) = fetch_v0(&mut sock, 7, TOPIC, 0).await;
     let m8 = scrape(&monitor).await;
     assert_eq!((err, hwm), (0, 2), "fetch from 0");
     let batch = rdb::kafka::record::parse_batch(&records).expect("batch parses");
-    assert_eq!((batch.base_offset, batch.records.len() as i64), (0, 2), "one batch, two records");
+    assert_eq!(
+        (batch.base_offset, batch.records.len() as i64),
+        (0, 2),
+        "one batch, two records"
+    );
     let txt = |b: Option<&[u8]>| String::from_utf8_lossy(b.unwrap_or_default()).into_owned();
-    let pairs: Vec<(String, String)> = batch.records.iter().map(|rec| (txt(rec.key.as_deref()), txt(rec.value.as_deref()))).collect();
-    assert_eq!(pairs, [("k1".to_string(), "v1".to_string()), ("k2".to_string(), "v2".to_string())]);
-    assert_eq!(moved(&m6, &m8, "rdb_kafka_api_latency_count{api=\"Fetch\"}"), 1.0, "{m8}");
+    let pairs: Vec<(String, String)> = batch
+        .records
+        .iter()
+        .map(|rec| (txt(rec.key.as_deref()), txt(rec.value.as_deref())))
+        .collect();
+    assert_eq!(
+        pairs,
+        [
+            ("k1".to_string(), "v1".to_string()),
+            ("k2".to_string(), "v2".to_string())
+        ]
+    );
+    assert_eq!(
+        moved(&m6, &m8, "rdb_kafka_api_latency_count{api=\"Fetch\"}"),
+        1.0,
+        "{m8}"
+    );
     census(&m8, &FAMILIES.map(|f| f.0)); // every family has children now
-    for (name, kind, _) in FAMILIES { if kind == "histogram" { for suffix in ["_bucket", "_sum", "_count"] { assert!(m8.contains(&format!("{name}{suffix}")), "{name}{suffix}: {m8}"); } } }
+    for (name, kind, _) in FAMILIES {
+        if kind == "histogram" {
+            for suffix in ["_bucket", "_sum", "_count"] {
+                assert!(
+                    m8.contains(&format!("{name}{suffix}")),
+                    "{name}{suffix}: {m8}"
+                );
+            }
+        }
+    }
 
     // g) Raft control plane: RAFT SET/GET on RESP, `/get` on HTTP
     //    (lock-free), the wrong-token 401, `raft nodes` = one voter.
-    ok(&r(&a, &[b"RAFT", b"SET", KEY.as_bytes(), VALUE.as_bytes()]).await, "raft set");
-    assert_eq!(rb(&a, &[b"RAFT", b"GET", KEY.as_bytes()]).await, VALUE, "raft get");
-    assert_eq!(rb(&a, &[b"RAFT", b"GET", b"census160:absent"]).await, "", "missing key -> nil bulk");
-    assert_eq!(rt(&a, &[b"RAFT", b"SET", b"census160:only"]).await, "-ERR wrong number of arguments for set command");
-    assert_eq!(rt(&a, &[b"RAFT", b"GET"]).await, "-ERR wrong number of arguments for get command");
-    assert_eq!(rt(&a, &[b"RAFT", b"frobnicate"]).await, "+raft [ help | stats | nodes | leader ]");
+    ok(
+        &r(&a, &[b"RAFT", b"SET", KEY.as_bytes(), VALUE.as_bytes()]).await,
+        "raft set",
+    );
+    assert_eq!(
+        rb(&a, &[b"RAFT", b"GET", KEY.as_bytes()]).await,
+        VALUE,
+        "raft get"
+    );
+    assert_eq!(
+        rb(&a, &[b"RAFT", b"GET", b"census160:absent"]).await,
+        "",
+        "missing key -> nil bulk"
+    );
+    assert_eq!(
+        rt(&a, &[b"RAFT", b"SET", b"census160:only"]).await,
+        "-ERR wrong number of arguments for set command"
+    );
+    assert_eq!(
+        rt(&a, &[b"RAFT", b"GET"]).await,
+        "-ERR wrong number of arguments for get command"
+    );
+    assert_eq!(
+        rt(&a, &[b"RAFT", b"frobnicate"]).await,
+        "+raft [ help | stats | nodes | leader ]"
+    );
     let five = Duration::from_secs(5);
-    assert_eq!(http_raw(&http, &format!("/get?key={KEY}&raft-token={TOKEN}"), five).await, (200, "v160\n".to_string()), "/get reads the live FSM");
-    for query in [format!("/get?key=census160:absent&raft-token={TOKEN}"), format!("/get?key={KEY}&raft-token={WRONG}")] {
-        assert_eq!(http_raw(&http, &query, five).await, (200, "\n".to_string()), "{query}: empty value");
+    assert_eq!(
+        http_raw(&http, &format!("/get?key={KEY}&raft-token={TOKEN}"), five).await,
+        (200, "v160\n".to_string()),
+        "/get reads the live FSM"
+    );
+    for query in [
+        format!("/get?key=census160:absent&raft-token={TOKEN}"),
+        format!("/get?key={KEY}&raft-token={WRONG}"),
+    ] {
+        assert_eq!(
+            http_raw(&http, &query, five).await,
+            (200, "\n".to_string()),
+            "{query}: empty value"
+        );
     }
-    assert_eq!(http_raw(&http, &format!("/join?peerAddress=127.0.0.1:1&raft-token={WRONG}"), five).await, (401, "unauthorized\n".to_string()), "wrong token on /join");
-    assert_eq!(http_raw(&http, &format!("/join?raft-token={WRONG}"), five).await, (200, "invalid peerAddress\n".to_string()), "peerAddress checked first");
-    let nodes_line = format!("+{raft} [Leader], nodes: [{{Suffrage:Voter ID:{raft} Address:{raft}}}]");
-    assert_eq!(rt(&a, &[b"RAFT", b"NODES"]).await, nodes_line, "one voter, Leader");
+    assert_eq!(
+        http_raw(
+            &http,
+            &format!("/join?peerAddress=127.0.0.1:1&raft-token={WRONG}"),
+            five
+        )
+        .await,
+        (401, "unauthorized\n".to_string()),
+        "wrong token on /join"
+    );
+    assert_eq!(
+        http_raw(&http, &format!("/join?raft-token={WRONG}"), five).await,
+        (200, "invalid peerAddress\n".to_string()),
+        "peerAddress checked first"
+    );
+    let nodes_line =
+        format!("+{raft} [Leader], nodes: [{{Suffrage:Voter ID:{raft} Address:{raft}}}]");
+    assert_eq!(
+        rt(&a, &[b"RAFT", b"NODES"]).await,
+        nodes_line,
+        "one voter, Leader"
+    );
 
     // h) Server introspection agrees with the command table and the binds.
-    assert_eq!(full(&a, &["COMMAND", "DOCS", "get"]).await, DOCS_GET, "summary == name, since 1.0.0");
-    assert_eq!(full(&a, &["COMMAND", "INFO", "get", "frobnicate"]).await, INFO_GET, "nil for unknown");
+    assert_eq!(
+        full(&a, &["COMMAND", "DOCS", "get"]).await,
+        DOCS_GET,
+        "summary == name, since 1.0.0"
+    );
+    assert_eq!(
+        full(&a, &["COMMAND", "INFO", "get", "frobnicate"]).await,
+        INFO_GET,
+        "nil for unknown"
+    );
     let port = a.rsplit(':').next().unwrap_or("");
     let info = full(&a, &["INFO", "server"]).await;
-    assert!(info.contains("# Server\r\nredis_version:7.4.0\r\nrdb_implementation:RocksDB\r\n"), "{info}");
-    for field in [format!("tcp_port:{port}\r\n"), "process_id:".to_string(), "run_id:".to_string(), "uptime_in_seconds:".to_string()] {
-        assert!(info.contains(&field) && !info.contains("# Cluster"), "{field:?} in {info}");
+    assert!(
+        info.contains("# Server\r\nredis_version:7.4.0\r\nrdb_implementation:RocksDB\r\n"),
+        "{info}"
+    );
+    for field in [
+        format!("tcp_port:{port}\r\n"),
+        "process_id:".to_string(),
+        "run_id:".to_string(),
+        "uptime_in_seconds:".to_string(),
+    ] {
+        assert!(
+            info.contains(&field) && !info.contains("# Cluster"),
+            "{field:?} in {info}"
+        );
     }
-    assert_eq!(full(&a, &["INFO", "nosuchsection"]).await, "$0\r\n\r\n", "unknown section -> empty bulk");
+    assert_eq!(
+        full(&a, &["INFO", "nosuchsection"]).await,
+        "$0\r\n\r\n",
+        "unknown section -> empty bulk"
+    );
 
     // i) A join to an unreachable peer takes the membership mux for its
     //    whole 30s timeout (rcache/http.rs:65). Everything else answers
@@ -370,9 +685,26 @@ async fn metrics_census_and_raft_kv() {
     let join = spawn_membership(&http, "join", peer);
     tokio::time::sleep(Duration::from_millis(500)).await;
     let t = scenario_common::perf::now();
-    assert_eq!(int_of(&r(&a, &[b"INCR", COUNTER.as_bytes()]).await), INCRS + 2, "data plane answers");
-    assert_eq!(http_raw(&http, &format!("/get?key={KEY}&raft-token={TOKEN}"), five).await, (200, "v160\n".to_string()), "/get is lock-free");
-    assert_eq!(http_raw(&http, &format!("/join?peerAddress={peer}&raft-token={WRONG}"), five).await, (401, "unauthorized\n".to_string()), "401 before the mux");
+    assert_eq!(
+        int_of(&r(&a, &[b"INCR", COUNTER.as_bytes()]).await),
+        INCRS + 2,
+        "data plane answers"
+    );
+    assert_eq!(
+        http_raw(&http, &format!("/get?key={KEY}&raft-token={TOKEN}"), five).await,
+        (200, "v160\n".to_string()),
+        "/get is lock-free"
+    );
+    assert_eq!(
+        http_raw(
+            &http,
+            &format!("/join?peerAddress={peer}&raft-token={WRONG}"),
+            five
+        )
+        .await,
+        (401, "unauthorized\n".to_string()),
+        "401 before the mux"
+    );
     let m9 = scrape(&monitor).await;
     assert_eq!(sample(&m9, INCR_HIST), Some((INCRS + 2) as f64), "{m9}");
     scenario_common::perf::within("census160/mux-held-probes", t, Duration::from_secs(2));
@@ -380,19 +712,38 @@ async fn metrics_census_and_raft_kv() {
     let depart = spawn_membership(&http, "depart", peer);
     let (status, body) = join.await.expect("join task");
     scenario_common::perf::at_least("census160/join-held", t_join, Duration::from_secs(30));
-    assert_eq!((status, body.as_str()), (200, "internal error\n"), "the mux timeout answer");
+    assert_eq!(
+        (status, body.as_str()),
+        (200, "internal error\n"),
+        "the mux timeout answer"
+    );
     let (status, body) = depart.await.expect("depart task");
     scenario_common::perf::at_least("census160/depart-queued", t_depart, Duration::from_secs(28));
-    assert_eq!((status, body.as_str()), (200, "internal error\n"), "queued behind the aborted join's uncommitted config");
+    assert_eq!(
+        (status, body.as_str()),
+        (200, "internal error\n"),
+        "queued behind the aborted join's uncommitted config"
+    );
     // Aftermath: still the Leader, FSM intact -- but the aborted join
     // left a JOINT config (self + dead peer) effective and uncommitted:
     // `add_learner(blocking)` returns at once (replication_lag_threshold),
     // `change_membership` then parks on the unreachable voter, so `raft
     // nodes` (effective membership) lists the dead peer as a second voter
     // (numeric node-id order, so either sequence).
-    let (me, it) = (format!("{{Suffrage:Voter ID:{raft} Address:{raft}}}"), format!("{{Suffrage:Voter ID:{peer} Address:{peer}}}"));
+    let (me, it) = (
+        format!("{{Suffrage:Voter ID:{raft} Address:{raft}}}"),
+        format!("{{Suffrage:Voter ID:{peer} Address:{peer}}}"),
+    );
     let nodes = rt(&a, &[b"RAFT", b"NODES"]).await;
-    assert!(nodes == format!("+{raft} [Leader], nodes: [{it} {me}]") || nodes == format!("+{raft} [Leader], nodes: [{me} {it}]"), "{nodes}");
-    assert_eq!(rb(&a, &[b"RAFT", b"GET", KEY.as_bytes()]).await, VALUE, "FSM value survived");
+    assert!(
+        nodes == format!("+{raft} [Leader], nodes: [{it} {me}]")
+            || nodes == format!("+{raft} [Leader], nodes: [{me} {it}]"),
+        "{nodes}"
+    );
+    assert_eq!(
+        rb(&a, &[b"RAFT", b"GET", KEY.as_bytes()]).await,
+        VALUE,
+        "FSM value survived"
+    );
     scenario_common::perf::scenario(TAG, t0);
 }

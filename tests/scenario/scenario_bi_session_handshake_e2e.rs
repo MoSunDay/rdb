@@ -40,7 +40,11 @@ fn cells(row: &[MVal]) -> Vec<String> {
 
 /// `@@transaction_isolation, @@tx_isolation` of the session, as text.
 async fn isolation(c: &mut mysql_async::Conn) -> Vec<String> {
-    cells(&rows(c, "SELECT @@transaction_isolation, @@tx_isolation").await.remove(0))
+    cells(
+        &rows(c, "SELECT @@transaction_isolation, @@tx_isolation")
+            .await
+            .remove(0),
+    )
 }
 
 /// The KPI cards of the day, Rust side: (card, total, label).
@@ -74,10 +78,8 @@ fn expected_cards() -> Vec<Vec<String>> {
 async fn session_handshake_echoes_names_autocommit_isolation() {
     let _serial = scenario_common::serial_guard().await;
     let t0 = scenario_common::perf::now();
-    let turso_dir = std::env::temp_dir().join(format!(
-        "rdb-scenario-turso138-db-{}",
-        std::process::id()
-    ));
+    let turso_dir =
+        std::env::temp_dir().join(format!("rdb-scenario-turso138-db-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&turso_dir);
     std::fs::create_dir_all(&turso_dir).expect("create turso db dir");
     let extra_yaml = format!(
@@ -110,10 +112,15 @@ async fn session_handshake_echoes_names_autocommit_isolation() {
         run(&mut c, sql).await;
     }
     assert_eq!(
-        cells(&rows(&mut c, "SELECT @@character_set_client, @@character_set_connection, \
-                             @@character_set_results, @@autocommit, @@sql_mode, @@wait_timeout")
+        cells(
+            &rows(
+                &mut c,
+                "SELECT @@character_set_client, @@character_set_connection, \
+                             @@character_set_results, @@autocommit, @@sql_mode, @@wait_timeout"
+            )
             .await
-            .remove(0)),
+            .remove(0)
+        ),
         ["utf8mb4", "utf8mb4", "utf8mb4", "1", "", "28800"],
         "session variables after the hello script"
     );
@@ -130,7 +137,10 @@ async fn session_handshake_echoes_names_autocommit_isolation() {
             "SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED",
             "READ-COMMITTED",
         ),
-        ("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE", "SERIALIZABLE"),
+        (
+            "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE",
+            "SERIALIZABLE",
+        ),
         (
             "SET GLOBAL TRANSACTION ISOLATION LEVEL READ UNCOMMITTED",
             "READ-UNCOMMITTED",
@@ -161,9 +171,14 @@ async fn session_handshake_echoes_names_autocommit_isolation() {
     }
     //    The refused statements left the session intact.
     assert_eq!(
-        cells(&rows(&mut c, "SELECT @@version_comment, @@autocommit, @@max_allowed_packet")
+        cells(
+            &rows(
+                &mut c,
+                "SELECT @@version_comment, @@autocommit, @@max_allowed_packet"
+            )
             .await
-            .remove(0)),
+            .remove(0)
+        ),
         ["rdb", "1", "67108864"],
         "identity variables"
     );
@@ -178,18 +193,23 @@ async fn session_handshake_echoes_names_autocommit_isolation() {
     //    SESSION_USER() agree; CONNECTION_ID() is positive, stable on
     //    the connection and distinct on a second login, which starts
     //    over at the default isolation (the echo is session state).
-    let ident = cells(&rows(
-        &mut c,
-        "SELECT USER(), CURRENT_USER(), SESSION_USER(), CONNECTION_ID(), DATABASE(), SCHEMA()",
-    )
-    .await
-    .remove(0));
+    let ident = cells(
+        &rows(
+            &mut c,
+            "SELECT USER(), CURRENT_USER(), SESSION_USER(), CONNECTION_ID(), DATABASE(), SCHEMA()",
+        )
+        .await
+        .remove(0),
+    );
     assert!(ident[0].starts_with("root@"), "{ident:?}");
     assert_eq!(ident[1], ident[0], "CURRENT_USER()");
     assert_eq!(ident[2], ident[0], "SESSION_USER()");
     let id: i64 = ident[3].parse().expect("connection id digits");
     assert!(id > 0, "{ident:?}");
-    assert_eq!(ident[4], "rdb", "DATABASE() before USE (deviation: not NULL)");
+    assert_eq!(
+        ident[4], "rdb",
+        "DATABASE() before USE (deviation: not NULL)"
+    );
     assert_eq!(ident[5], "rdb", "SCHEMA()");
     assert_eq!(
         cell(&one(&mut c, "SELECT CONNECTION_ID()").await),
@@ -200,7 +220,10 @@ async fn session_handshake_echoes_names_autocommit_isolation() {
     let id2: i64 = cell(&one(&mut c2, "SELECT CONNECTION_ID()").await)
         .parse()
         .expect("second connection id");
-    assert!(id2 > 0 && id2 != id, "distinct connection ids: {id} vs {id2}");
+    assert!(
+        id2 > 0 && id2 != id,
+        "distinct connection ids: {id} vs {id2}"
+    );
     assert_eq!(
         isolation(&mut c2).await,
         ["REPEATABLE-READ", "REPEATABLE-READ"],
@@ -232,9 +255,12 @@ async fn session_handshake_echoes_names_autocommit_isolation() {
     // c) Today's KPI cards: two literal rows (CURDATE(), CJK labels) and
     //    one prepared INSERT with bound parameters. LENGTH counts bytes,
     //    CHAR_LENGTH counts characters -- expected values Rust side.
-    ddl(&mut c, "CREATE TABLE bi_cards (day DATE, card VARCHAR(16) PRIMARY KEY, total INT, \
-                 label VARCHAR(32))")
-        .await;
+    ddl(
+        &mut c,
+        "CREATE TABLE bi_cards (day DATE, card VARCHAR(16) PRIMARY KEY, total INT, \
+                 label VARCHAR(32))",
+    )
+    .await;
     let values: Vec<String> = CARDS
         .iter()
         .map(|(card, total, label)| format!("(CURDATE(), '{card}', {total}, '{label}')"))
@@ -277,7 +303,13 @@ async fn session_handshake_echoes_names_autocommit_isolation() {
     for row in &cards {
         let (card, total) = (cell(&row[0]), cell(&row[1]));
         assert_eq!(
-            int_of(&r(&a, &[b"HSET", b"dash:sess138", card.as_bytes(), total.as_bytes()]).await),
+            int_of(
+                &r(
+                    &a,
+                    &[b"HSET", b"dash:sess138", card.as_bytes(), total.as_bytes()]
+                )
+                .await
+            ),
             1,
             "hset dash card"
         );
@@ -288,7 +320,13 @@ async fn session_handshake_echoes_names_autocommit_isolation() {
         "HLEN == SQL COUNT(*)"
     );
     assert_eq!(
-        cell(&one(&mut c, "SELECT COUNT(*) FROM bi_cards WHERE day = CURDATE()").await),
+        cell(
+            &one(
+                &mut c,
+                "SELECT COUNT(*) FROM bi_cards WHERE day = CURDATE()"
+            )
+            .await
+        ),
         (CARDS.len() + 1).to_string()
     );
     assert_eq!(

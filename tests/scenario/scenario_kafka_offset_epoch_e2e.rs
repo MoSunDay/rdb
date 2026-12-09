@@ -17,8 +17,8 @@ use kafka_front_common::groups::{commit_v0, fetch_offset_v0};
 use kafka_front_common::topics::{list_offsets_v5, offset_for_leader_epoch};
 use kafka_front_common::{kafka_req, kafka_round};
 use mysql_async::Value as MVal;
-use rdb::kafka::frame::{Reader, put_array_len, put_i32, put_i64, put_string};
-use scenario_common::{FrontSpec, front_world, int_of, r};
+use rdb::kafka::frame::{put_array_len, put_i32, put_i64, put_string, Reader};
+use scenario_common::{front_world, int_of, r, FrontSpec};
 use std::time::{Duration, Instant};
 use tokio::net::TcpStream;
 

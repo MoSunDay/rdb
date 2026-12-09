@@ -15,10 +15,10 @@ use std::time::Duration;
 
 use crate::common;
 use crate::scenario_common;
-use common::mysql::{col, connect_root, ddl, int, rows, server_error, s};
+use common::mysql::{col, connect_root, ddl, int, rows, s, server_error};
 use mysql_async::prelude::Queryable;
 use mysql_async::Value as MVal;
-use scenario_common::{FrontSpec, front_world, r, rb};
+use scenario_common::{front_world, r, rb, FrontSpec};
 
 const TAG: &str = "turso155";
 const DB: &str = "turso_tenant155";
@@ -62,12 +62,16 @@ async fn turso_tenant_lifecycle_and_errors() {
     let t0 = scenario_common::perf::now();
     // The library root lives OUTSIDE the scenario world dir (front_world
     // wipes that first), so it is created before the spawn.
-    let turso_dir = std::env::temp_dir().join(format!("rdb-scenario-{TAG}-db-{}", std::process::id()));
+    let turso_dir =
+        std::env::temp_dir().join(format!("rdb-scenario-{TAG}-db-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&turso_dir);
     std::fs::create_dir_all(&turso_dir).expect("create turso db dir");
     let spec = FrontSpec {
         mysql: true,
-        extra_yaml: format!("turso_engine: true\nturso_db_dir: \"{}\"\n", turso_dir.display()),
+        extra_yaml: format!(
+            "turso_engine: true\nturso_db_dir: \"{}\"\n",
+            turso_dir.display()
+        ),
         ..Default::default()
     };
     let (front, a) = front_world(TAG, &spec).await;
@@ -82,29 +86,48 @@ async fn turso_tenant_lifecycle_and_errors() {
     assert!(msg.contains("only turso_"), "{msg}");
     ddl(&mut c, &format!("CREATE DATABASE {DB}")).await;
     let file_there = turso_dir.join(format!("{DB}.db")).is_file();
-    let re_create = expect_error(&mut c, &format!("CREATE DATABASE {DB}"), ER_DB_CREATE_EXISTS).await;
-    c.query_drop(format!("USE {DB}")).await.expect("use tenant library");
-    ddl(&mut c, "CREATE TABLE tenants (tenant_id INT NOT NULL, id INT NOT NULL, \
+    let re_create = expect_error(
+        &mut c,
+        &format!("CREATE DATABASE {DB}"),
+        ER_DB_CREATE_EXISTS,
+    )
+    .await;
+    c.query_drop(format!("USE {DB}"))
+        .await
+        .expect("use tenant library");
+    ddl(
+        &mut c,
+        "CREATE TABLE tenants (tenant_id INT NOT NULL, id INT NOT NULL, \
                   email VARCHAR(64) NOT NULL, plan VARCHAR(16) NOT NULL DEFAULT 'free', \
-                  PRIMARY KEY (tenant_id, id), KEY idx_email (email))")
-        .await;
+                  PRIMARY KEY (tenant_id, id), KEY idx_email (email))",
+    )
+    .await;
     let desc = rows(&mut c, "DESCRIBE tenants").await;
     let sct = rows(&mut c, "SHOW CREATE TABLE tenants").await;
     for (tid, id, mail) in [(1, 1, "ada@acme.test"), (1, 2, "bob@acme.test")] {
-        c.query_drop(format!("INSERT INTO tenants VALUES ({tid}, {id}, '{mail}', 'pro')"))
-            .await
-            .expect("insert tenant user");
+        c.query_drop(format!(
+            "INSERT INTO tenants VALUES ({tid}, {id}, '{mail}', 'pro')"
+        ))
+        .await
+        .expect("insert tenant user");
     }
-    ddl(&mut c, "CREATE TABLE invoices (id INT AUTO_INCREMENT PRIMARY KEY, \
-                  tenant_id INT NOT NULL, amount INT)")
-        .await;
+    ddl(
+        &mut c,
+        "CREATE TABLE invoices (id INT AUTO_INCREMENT PRIMARY KEY, \
+                  tenant_id INT NOT NULL, amount INT)",
+    )
+    .await;
     for amount in [100, 250] {
-        c.query_drop(format!("INSERT INTO invoices (tenant_id, amount) VALUES (1, {amount})"))
-            .await
-            .expect("insert invoice");
+        c.query_drop(format!(
+            "INSERT INTO invoices (tenant_id, amount) VALUES (1, {amount})"
+        ))
+        .await
+        .expect("insert invoice");
     }
     let ids = col(&mut c, "SELECT id FROM invoices ORDER BY id").await;
-    c.query_drop("TRUNCATE TABLE invoices").await.expect("truncate");
+    c.query_drop("TRUNCATE TABLE invoices")
+        .await
+        .expect("truncate");
     c.query_drop("INSERT INTO invoices (tenant_id, amount) VALUES (1, 300)")
         .await
         .expect("insert after truncate");
@@ -154,10 +177,18 @@ async fn turso_tenant_lifecycle_and_errors() {
         "INSERT INTO audit_log VALUES (1, 'created-in-txn')",
         "COMMIT",
     ] {
-        c.query_drop(sql).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+        c.query_drop(sql)
+            .await
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
     }
-    for sql in ["BEGIN", "INSERT INTO audit_log VALUES (2, 'rolled-back')", "ROLLBACK"] {
-        c.query_drop(sql).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+    for sql in [
+        "BEGIN",
+        "INSERT INTO audit_log VALUES (2, 'rolled-back')",
+        "ROLLBACK",
+    ] {
+        c.query_drop(sql)
+            .await
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
     }
     let audit = col(&mut c, "SELECT note FROM audit_log ORDER BY id").await;
     // Contrast: the same DDL inside a transaction on the HOST engine.
@@ -170,9 +201,14 @@ async fn turso_tenant_lifecycle_and_errors() {
     )
     .await;
     c.query_drop("ROLLBACK").await.expect("host rollback");
-    c.query_drop(format!("USE {DB}")).await.expect("back to the library");
+    c.query_drop(format!("USE {DB}"))
+        .await
+        .expect("back to the library");
     // The RESP mirror names the tenant exactly as the catalog does.
-    scenario_common::ok(&r(&a, &[b"SET", RESP_KEY.as_bytes(), DB.as_bytes()]).await, "set mirror");
+    scenario_common::ok(
+        &r(&a, &[b"SET", RESP_KEY.as_bytes(), DB.as_bytes()]).await,
+        "set mirror",
+    );
     let mirrored = rb(&a, &[b"GET", RESP_KEY.as_bytes()]).await;
     let dbs_before = col(&mut c, "SHOW DATABASES").await;
     // Drop the tenant library from the host database.
@@ -190,7 +226,14 @@ async fn turso_tenant_lifecycle_and_errors() {
     assert_eq!(
         desc,
         vec![
-            vec![s("tenant_id"), s("integer"), s("NO"), s("PRI"), s("NULL"), s("")],
+            vec![
+                s("tenant_id"),
+                s("integer"),
+                s("NO"),
+                s("PRI"),
+                s("NULL"),
+                s("")
+            ],
             vec![s("id"), s("integer"), s("NO"), s("PRI"), s("NULL"), s("")],
             vec![s("email"), s("text"), s("NO"), s(""), s("NULL"), s("")],
             vec![s("plan"), s("text"), s("NO"), s(""), s("NULL"), s("")],
@@ -210,22 +253,29 @@ async fn turso_tenant_lifecycle_and_errors() {
     // turso words a composite-PK clash as `tenants.(tenant_id, id)` and the
     // mapper echoes it verbatim after the errno swap (engine.rs:229-237).
     assert_eq!(dup, "Duplicate entry for key 'tenants.(tenant_id, id)'");
-    assert!(null.contains("Column 'tenants.email' cannot be null"), "{null}");
+    assert!(
+        null.contains("Column 'tenants.email' cannot be null"),
+        "{null}"
+    );
     // INT UNSIGNED is the parser's own loud rejection (both engines:
     // translate_type.rs:86-90 under the parse/error.rs:80 prefix).
     assert_eq!(unsigned, "not supported in this version: column type INT UNSIGNED (v1: BOOL/INT/DOUBLE/DECIMAL/VARCHAR/BLOB/DATE/DATETIME/TIMESTAMP/VECTOR)");
-    assert!(bad_ai.contains("must be the single INTEGER PRIMARY KEY"), "{bad_ai}");
+    assert!(
+        bad_ai.contains("must be the single INTEGER PRIMARY KEY"),
+        "{bad_ai}"
+    );
     assert!(no_table.contains("no such table: nope"), "{no_table}");
     assert_eq!(no_desc, "table 'nope' doesn't exist");
     assert_eq!(host_ddl, "DDL not allowed inside a transaction");
-    assert_eq!(audit, vec![s("created-in-txn")], "commit kept, rollback dropped: {audit:?}");
+    assert_eq!(
+        audit,
+        vec![s("created-in-txn")],
+        "commit kept, rollback dropped: {audit:?}"
+    );
     assert!(file_there, "library file right after CREATE DATABASE");
     assert!(re_create.contains("database exists"), "{re_create}");
     assert_eq!(use_after, format!("Unknown database '{DB}'"));
-    assert!(
-        re_drop.contains("doesn't exist"),
-        "{re_drop}"
-    );
+    assert!(re_drop.contains("doesn't exist"), "{re_drop}");
 
     // e) Cross-store: the RESP mirror value IS the catalog name before
     //    the drop, and both faces agree the tenant is gone after it.
@@ -238,7 +288,11 @@ async fn turso_tenant_lifecycle_and_errors() {
         "set state",
     );
     assert_eq!(rb(&a, &[b"GET", b"tenant:155:state"]).await, "dropped");
-    let dbs_after: Vec<String> = col(&mut c, "SHOW DATABASES").await.iter().map(text).collect();
+    let dbs_after: Vec<String> = col(&mut c, "SHOW DATABASES")
+        .await
+        .iter()
+        .map(text)
+        .collect();
     assert!(!dbs_after.iter().any(|n| n == DB), "{dbs_after:?}");
     assert!(file_gone, "library file must be unlinked by DROP DATABASE");
 
@@ -253,9 +307,18 @@ async fn turso_tenant_lifecycle_and_errors() {
         let mut perms = std::fs::metadata(&ro).expect("ro metadata").permissions();
         perms.set_mode(0o444);
         std::fs::set_permissions(&ro, perms).expect("strip write bits");
-        c.query_drop("USE turso_ro155").await.expect("use read-only library");
-        let ro_err = expect_error(&mut c, "CREATE TABLE t (id INT PRIMARY KEY)", ER_OPTION_PREVENTS).await;
-        c.query_drop("USE rdb").await.expect("leave read-only library");
+        c.query_drop("USE turso_ro155")
+            .await
+            .expect("use read-only library");
+        let ro_err = expect_error(
+            &mut c,
+            "CREATE TABLE t (id INT PRIMARY KEY)",
+            ER_OPTION_PREVENTS,
+        )
+        .await;
+        c.query_drop("USE rdb")
+            .await
+            .expect("leave read-only library");
         let _ = std::fs::remove_file(&ro);
         assert!(ro_err.contains("read-only: turso_ro155.db"), "{ro_err}");
     }

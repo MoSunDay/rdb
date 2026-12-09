@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use crate::common;
 use crate::scenario_common;
-use common::mysql::{connect_root, ddl, one, rows, run, server_error, s, ER_NOT_SUPPORTED_YET};
+use common::mysql::{connect_root, ddl, one, rows, run, s, server_error, ER_NOT_SUPPORTED_YET};
 use mysql_async::prelude::Queryable;
 use scenario_common::{front_world, FrontSpec};
 

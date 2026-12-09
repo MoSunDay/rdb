@@ -335,12 +335,18 @@ async fn rename_common(ctx: &mut Ctx<'_>, cmd: &str, nx: bool) {
             return;
         }
         ds::setops::RenameSlot::Ordinary => {
-            keys_core::rename_key(ctx.shared, &ctx.prefix_key, src, dst, nx, ds::expire::now_ms())
-                .await
+            keys_core::rename_key(
+                ctx.shared,
+                &ctx.prefix_key,
+                src,
+                dst,
+                nx,
+                ds::expire::now_ms(),
+            )
+            .await
         }
         ds::setops::RenameSlot::Stream(prefix) => {
-            keys_core::rename_stream(ctx.shared, &prefix, src, dst, nx, ds::expire::now_ms())
-                .await
+            keys_core::rename_stream(ctx.shared, &prefix, src, dst, nx, ds::expire::now_ms()).await
         }
     };
     match outcome {

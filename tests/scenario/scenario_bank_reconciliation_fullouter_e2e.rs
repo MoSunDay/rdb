@@ -205,11 +205,8 @@ async fn full_outer_reconciles_both_ledgers() {
     ] {
         common::mysql::rows(&mut c, sql).await;
     }
-    let elapsed = scenario_common::perf::within(
-        "recon117/200-join+3-setop",
-        t,
-        Duration::from_secs(2),
-    );
+    let elapsed =
+        scenario_common::perf::within("recon117/200-join+3-setop", t, Duration::from_secs(2));
     scenario_common::perf::rate("recon117/200-join+3-setop", 203, elapsed, 50.0);
 
     // d) The exact FULL OUTER row list: matched rows keep both sides,

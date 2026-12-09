@@ -177,13 +177,7 @@ fn resolve_located_with<'a>(
 }
 
 /// One window: both storage shapes under `prefix`, lazily purging.
-fn resolve_at(
-    store: &Store,
-    prefix: &[u8],
-    key: &[u8],
-    now: u64,
-    purge: PurgeFn<'_>,
-) -> KeyState {
+fn resolve_at(store: &Store, prefix: &[u8], key: &[u8], now: u64, purge: PurgeFn<'_>) -> KeyState {
     let raw = codec::string_key(prefix, key);
     if let Ok(Some(value)) = ops::get_physical(store, &raw) {
         return KeyState::RawString { value };

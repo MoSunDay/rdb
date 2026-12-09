@@ -32,7 +32,11 @@ fn crc16(key: &[u8]) -> u16 {
     for &b in key {
         crc ^= u16::from(b) << 8;
         for _ in 0..8 {
-            crc = if crc & 0x8000 != 0 { (crc << 1) ^ 0x1021 } else { crc << 1 };
+            crc = if crc & 0x8000 != 0 {
+                (crc << 1) ^ 0x1021
+            } else {
+                crc << 1
+            };
         }
     }
     crc
@@ -40,7 +44,10 @@ fn crc16(key: &[u8]) -> u16 {
 
 /// A stream's slot is the CRC16 of its PARENT part mod 16384 (`model::stream_prefix`).
 fn slot_of(stream: &[u8]) -> u16 {
-    let end = stream.iter().position(|&b| b == b'/').unwrap_or(stream.len());
+    let end = stream
+        .iter()
+        .position(|&b| b == b'/')
+        .unwrap_or(stream.len());
     crc16(&stream[..end]) % 16384
 }
 
@@ -65,7 +72,9 @@ fn succ(id: &str) -> String {
 }
 
 fn rows(list: &[(&str, &str, u64)]) -> Vec<(String, String, u64)> {
-    list.iter().map(|(i, c, n)| (i.to_string(), c.to_string(), *n)).collect()
+    list.iter()
+        .map(|(i, c, n)| (i.to_string(), c.to_string(), *n))
+        .collect()
 }
 
 /// One labeled value of `billing`'s `XINFO GROUPS` row (the token after `label`).
@@ -77,7 +86,10 @@ async fn gf(a: &str, label: &str) -> String {
         .map(|row| row.split("\r\n").map(str::to_string).collect::<Vec<_>>())
         .find(|row| row.len() > 9 && row[1] == "billing")
         .unwrap_or_else(|| panic!("no XINFO GROUPS row for billing: {full}"));
-    let at = row.iter().position(|t| t == label).unwrap_or_else(|| panic!("no {label} in {row:?}"));
+    let at = row
+        .iter()
+        .position(|t| t == label)
+        .unwrap_or_else(|| panic!("no {label} in {row:?}"));
     // A label is followed by its value's `$N` length (bulk) or by the
     // `:N` integer itself.
     let next = &row[at + 1];
@@ -94,7 +106,13 @@ async fn pel(a: &str) -> Vec<(String, String, u64)> {
     let mut out: Vec<(String, String, u64)> = common::lite::pel_rows(reply.as_bytes())
         .into_iter()
         .filter(|r| r.len() > 5)
-        .map(|r| (r[1].clone(), r[3].clone(), r[5].trim_start_matches(':').parse().unwrap_or(0)))
+        .map(|r| {
+            (
+                r[1].clone(),
+                r[3].clone(),
+                r[5].trim_start_matches(':').parse().unwrap_or(0),
+            )
+        })
         .collect();
     out.sort();
     out
@@ -134,19 +152,47 @@ async fn lite_dlq_contract() {
 
     // a) Slot facts computed here, then the option matrix on the still-MISSING
     //    stream: every DLQ refusal fires before the stream-exists check.
-    assert_ne!(slot_of(S), slot_of(OTHER), "the probe target must sit in another slot");
-    assert_eq!(slot_of(DLQ), slot_of(S), "the default target shares the source slot");
+    assert_ne!(
+        slot_of(S),
+        slot_of(OTHER),
+        "the probe target must sit in another slot"
+    );
+    assert_eq!(
+        slot_of(DLQ),
+        slot_of(S),
+        "the default target shares the source slot"
+    );
     let matrix: [(&str, &[&[u8]], &str); 6] = [
-        ("DLQ without MAXDELIVERY", &[b"DLQ", OTHER], "-ERR syntax error"),
-        ("DLQ without a name", &[b"MAXDELIVERY", b"2", b"DLQ"], "-ERR syntax error"),
-        ("empty DLQ name", &[b"MAXDELIVERY", b"2", b"DLQ", b""], "-ERR empty DLQ target name"),
-        ("self target", &[b"MAXDELIVERY", b"2", b"DLQ", S], "-ERR DLQ target must not be the source stream"),
+        (
+            "DLQ without MAXDELIVERY",
+            &[b"DLQ", OTHER],
+            "-ERR syntax error",
+        ),
+        (
+            "DLQ without a name",
+            &[b"MAXDELIVERY", b"2", b"DLQ"],
+            "-ERR syntax error",
+        ),
+        (
+            "empty DLQ name",
+            &[b"MAXDELIVERY", b"2", b"DLQ", b""],
+            "-ERR empty DLQ target name",
+        ),
+        (
+            "self target",
+            &[b"MAXDELIVERY", b"2", b"DLQ", S],
+            "-ERR DLQ target must not be the source stream",
+        ),
         (
             "other-slot target",
             &[b"MAXDELIVERY", b"2", b"DLQ", OTHER],
             "-ERR DLQ target must hash to the same slot as the source stream",
         ),
-        ("bare parent target", &[b"MAXDELIVERY", b"2", b"DLQ", b"otherdlq"], "-ERR invalid DLQ stream name"),
+        (
+            "bare parent target",
+            &[b"MAXDELIVERY", b"2", b"DLQ", b"otherdlq"],
+            "-ERR invalid DLQ stream name",
+        ),
     ];
     for (what, opts, want) in matrix {
         let mut args: Vec<&[u8]> = vec![b"XGROUP", b"CREATE", S, G, b"0-0"];
@@ -162,15 +208,44 @@ async fn lite_dlq_contract() {
         xadd(&a, id, v).await;
     }
     assert_eq!(xlen(&a, S).await, 3, "xlen");
-    assert_eq!(drain(&a, &[b"XINFO", b"GROUPS", S]).await, "*0\r\n", "no group yet");
-    ok(&r(&a, &[b"XGROUP", b"CREATE", S, G, b"0-0", b"MAXDELIVERY", b"2"]).await, "MAXDELIVERY 2 + default DLQ");
-    assert_eq!(xlen(&a, DLQ).await, 0, "no DLQ stream before the first transfer");
+    assert_eq!(
+        drain(&a, &[b"XINFO", b"GROUPS", S]).await,
+        "*0\r\n",
+        "no group yet"
+    );
+    ok(
+        &r(
+            &a,
+            &[b"XGROUP", b"CREATE", S, G, b"0-0", b"MAXDELIVERY", b"2"],
+        )
+        .await,
+        "MAXDELIVERY 2 + default DLQ",
+    );
+    assert_eq!(
+        xlen(&a, DLQ).await,
+        0,
+        "no DLQ stream before the first transfer"
+    );
 
     // b) Fan-out to c1: three PEL rows at delivery 1, watermarks untouched.
-    let read = drain(&a, &[b"XREADGROUP", b"GROUP", G, b"c1", b"STREAMS", S, b">"]).await;
-    assert_eq!(stream_ids(&read), IDS.map(String::from), "all three handed to c1: {read}");
-    assert_eq!(pel(&a).await, rows(&[(id1, "c1", 1), (id2, "c1", 1), (id3, "c1", 1)]));
-    let (last, committed) = (gf(&a, "last-delivered-id").await, gf(&a, "committed-id").await);
+    let read = drain(
+        &a,
+        &[b"XREADGROUP", b"GROUP", G, b"c1", b"STREAMS", S, b">"],
+    )
+    .await;
+    assert_eq!(
+        stream_ids(&read),
+        IDS.map(String::from),
+        "all three handed to c1: {read}"
+    );
+    assert_eq!(
+        pel(&a).await,
+        rows(&[(id1, "c1", 1), (id2, "c1", 1), (id3, "c1", 1)])
+    );
+    let (last, committed) = (
+        gf(&a, "last-delivered-id").await,
+        gf(&a, "committed-id").await,
+    );
     assert_eq!(
         (last.as_str(), committed.as_str()),
         ("0-0", "0-0"),
@@ -185,9 +260,20 @@ async fn lite_dlq_contract() {
         format!("*1\r\n{}", entry_frame(id2, &[("f", PAY[1])])),
         "plain claim reply: one entry frame: {claim}"
     );
-    assert_eq!(pel(&a).await, rows(&[(id1, "c1", 1), (id2, "c2", 2), (id3, "c1", 1)]));
-    let justid = drain(&a, &[b"XCLAIM", S, G, b"c3", b"0", id2.as_bytes(), b"JUSTID"]).await;
-    assert_eq!(justid, format!("*1\r\n${}\r\n{id2}\r\n", id2.len()), "JUSTID reply = ids");
+    assert_eq!(
+        pel(&a).await,
+        rows(&[(id1, "c1", 1), (id2, "c2", 2), (id3, "c1", 1)])
+    );
+    let justid = drain(
+        &a,
+        &[b"XCLAIM", S, G, b"c3", b"0", id2.as_bytes(), b"JUSTID"],
+    )
+    .await;
+    assert_eq!(
+        justid,
+        format!("*1\r\n${}\r\n{id2}\r\n", id2.len()),
+        "JUSTID reply = ids"
+    );
     assert_eq!(
         pel(&a).await,
         rows(&[(id1, "c1", 1), (id2, "c3", 2), (id3, "c1", 1)]),
@@ -200,8 +286,15 @@ async fn lite_dlq_contract() {
     let t = scenario_common::perf::now();
     let before = scrape(&front.node.monitor).await;
     let dead = drain(&a, &[b"XCLAIM", S, G, b"c3", b"0", id2.as_bytes()]).await;
-    assert_eq!(dead, "*0\r\n", "the dead-lettered id is omitted from the claim reply: {dead}");
-    assert_eq!(pel(&a).await, rows(&[(id1, "c1", 1), (id3, "c1", 1)]), "PEL row gone");
+    assert_eq!(
+        dead, "*0\r\n",
+        "the dead-lettered id is omitted from the claim reply: {dead}"
+    );
+    assert_eq!(
+        pel(&a).await,
+        rows(&[(id1, "c1", 1), (id3, "c1", 1)]),
+        "PEL row gone"
+    );
     assert_eq!(xlen(&a, S).await, 3, "the source entry stays");
     assert_eq!(xlen(&a, DLQ).await, 1, "one dead letter");
     let dlq = drain(&a, &[b"XRANGE", DLQ, b"-", b"+"]).await;
@@ -220,32 +313,78 @@ async fn lite_dlq_contract() {
         format!("*1\r\n{letter2}"),
         "original id, payload kept, trace fields appended, pre-bump times: {dlq}"
     );
-    assert_eq!(gf(&a, "committed-id").await, "0-0", "id1 still pending caps the watermark");
+    assert_eq!(
+        gf(&a, "committed-id").await,
+        "0-0",
+        "id1 still pending caps the watermark"
+    );
 
     // e) XAUTOCLAIM: COUNT 1 claims id1 (1 -> 2) and hands back the successor
     //    cursor; id3 is parked out of the idle gate by a JUSTID TIME hint in
     //    the future, so the second scan dead-letters id1 into segment three
     //    only and the claim segment stays empty.
-    let ac1 = drain(&a, &[b"XAUTOCLAIM", S, G, b"c3", b"0", b"0-0", b"COUNT", b"1"]).await;
+    let ac1 = drain(
+        &a,
+        &[b"XAUTOCLAIM", S, G, b"c3", b"0", b"0-0", b"COUNT", b"1"],
+    )
+    .await;
     let cursor = succ(id1);
     assert_eq!(
         ac1,
-        format!("*3\r\n${}\r\n{cursor}\r\n*1\r\n{}*0\r\n", cursor.len(), entry_frame(id1, &[("f", PAY[0])])),
+        format!(
+            "*3\r\n${}\r\n{cursor}\r\n*1\r\n{}*0\r\n",
+            cursor.len(),
+            entry_frame(id1, &[("f", PAY[0])])
+        ),
         "cursor = successor of the last scanned row, one claimed entry: {ac1}"
     );
-    let future = (SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as u64 + 3_600_000).to_string();
-    let parked =
-        drain(&a, &[b"XCLAIM", S, G, b"c3", b"0", id3.as_bytes(), b"JUSTID", b"TIME", future.as_bytes()]).await;
-    assert_eq!(parked, format!("*1\r\n${}\r\n{id3}\r\n", id3.len()), "ownership move only");
-    let ac2 = drain(&a, &[b"XAUTOCLAIM", S, G, b"c3", b"1", b"0-0", b"COUNT", b"1"]).await;
+    let future = (SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+        + 3_600_000)
+        .to_string();
+    let parked = drain(
+        &a,
+        &[
+            b"XCLAIM",
+            S,
+            G,
+            b"c3",
+            b"0",
+            id3.as_bytes(),
+            b"JUSTID",
+            b"TIME",
+            future.as_bytes(),
+        ],
+    )
+    .await;
+    assert_eq!(
+        parked,
+        format!("*1\r\n${}\r\n{id3}\r\n", id3.len()),
+        "ownership move only"
+    );
+    let ac2 = drain(
+        &a,
+        &[b"XAUTOCLAIM", S, G, b"c3", b"1", b"0-0", b"COUNT", b"1"],
+    )
+    .await;
     assert_eq!(
         ac2,
         format!("*3\r\n$3\r\n0-0\r\n*0\r\n*1\r\n${}\r\n{id1}\r\n", id1.len()),
         "dead-lettered id in the third segment only: {ac2}"
     );
-    assert_eq!(pel(&a).await, rows(&[(id3, "c3", 1)]), "only the parked survivor is left");
+    assert_eq!(
+        pel(&a).await,
+        rows(&[(id3, "c3", 1)]),
+        "only the parked survivor is left"
+    );
     let dlq = drain(&a, &[b"XRANGE", DLQ, b"-", b"+"]).await;
-    assert_eq!(stream_ids(&dlq), [id1, id2].map(String::from), "both dead letters at their original ids: {dlq}");
+    assert_eq!(
+        stream_ids(&dlq),
+        [id1, id2].map(String::from),
+        "both dead letters at their original ids: {dlq}"
+    );
     let letter1 = entry_frame(
         id1,
         &[
@@ -256,7 +395,11 @@ async fn lite_dlq_contract() {
             ("__dlq_src", "payin164/q0"),
         ],
     );
-    assert_eq!(dlq, format!("*2\r\n{letter1}{letter2}"), "XRANGE walks the DLQ in id order: {dlq}");
+    assert_eq!(
+        dlq,
+        format!("*2\r\n{letter1}{letter2}"),
+        "XRANGE walks the DLQ in id order: {dlq}"
+    );
     assert_eq!(
         (gf(&a, "committed-id").await, gf(&a, "last-delivered-id").await),
         (id1.to_string(), id3.to_string()),
@@ -270,16 +413,30 @@ async fn lite_dlq_contract() {
         if sample(&body, DEPTH) == 2.0 {
             break body;
         }
-        assert!(Instant::now() < deadline, "dlq depth gauge never reached 2: {body}");
+        assert!(
+            Instant::now() < deadline,
+            "dlq depth gauge never reached 2: {body}"
+        );
         tokio::time::sleep(Duration::from_millis(100)).await;
     };
-    assert_eq!(sample(&after, DLQ_OP) - sample(&before, DLQ_OP), 2.0, "one dlq count per transfer");
+    assert_eq!(
+        sample(&after, DLQ_OP) - sample(&before, DLQ_OP),
+        2.0,
+        "one dlq count per transfer"
+    );
     scenario_common::perf::within("dlq/transfers", t, Duration::from_secs(2));
 
     // f) XACK of the survivor lands the watermark on the stream position.
-    assert_eq!(int_of(&r(&a, &[b"XACK", S, G, id3.as_bytes()]).await), 1, "the survivor acks");
+    assert_eq!(
+        int_of(&r(&a, &[b"XACK", S, G, id3.as_bytes()]).await),
+        1,
+        "the survivor acks"
+    );
     assert!(pel(&a).await.is_empty(), "PEL drained");
-    let (committed, last) = (gf(&a, "committed-id").await, gf(&a, "last-delivered-id").await);
+    let (committed, last) = (
+        gf(&a, "committed-id").await,
+        gf(&a, "last-delivered-id").await,
+    );
     assert_eq!(
         (committed.as_str(), last.as_str()),
         (id3, id3),

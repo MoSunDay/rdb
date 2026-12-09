@@ -15,7 +15,9 @@ use crate::kafka_front_common::topics::list_offsets_v5;
 use crate::scenario_common;
 use rdb::kafka::record::BatchRecord;
 use scenario_common::kafka::kafka_produce_v3;
-use scenario_common::{bulk_at, front_world, int_of, json_of, ok, r, rb, rt, stream_ids, FrontSpec};
+use scenario_common::{
+    bulk_at, front_world, int_of, json_of, ok, r, rb, rt, stream_ids, FrontSpec,
+};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -66,7 +68,12 @@ async fn connect(addr: &str) -> TcpStream {
 /// included); `None` while it is still incomplete.
 fn value_len(buf: &[u8], pos: usize) -> Option<usize> {
     let eol = buf[pos..].windows(2).position(|w| w == b"\r\n")? + pos;
-    let count = || std::str::from_utf8(&buf[pos + 1..eol]).ok()?.parse::<i64>().ok();
+    let count = || {
+        std::str::from_utf8(&buf[pos + 1..eol])
+            .ok()?
+            .parse::<i64>()
+            .ok()
+    };
     match buf[pos] {
         b'$' => match count()? {
             len if len >= 0 => Some(eol - pos + 2 + len as usize + 2),
@@ -99,7 +106,9 @@ fn values(buf: &[u8]) -> Vec<String> {
 /// (no quiet gap: the reply count decides).
 async fn round(sock: &mut TcpStream, cmds: &[&[&[u8]]]) -> Vec<String> {
     for cmd in cmds {
-        sock.write_all(&common::lite::frame(cmd)).await.expect("write");
+        sock.write_all(&common::lite::frame(cmd))
+            .await
+            .expect("write");
     }
     let (mut buf, mut chunk) = (Vec::new(), [0u8; 4096]);
     loop {
@@ -144,7 +153,9 @@ fn payload(value: &str) -> &str {
 /// parks 250ms per call).
 async fn drain(a: &str, args: &[&str]) -> String {
     let argv: Vec<&[u8]> = args.iter().map(|t| t.as_bytes()).collect();
-    common::lite::text(&common::lite::cmd_full_reply_wait(a, common::TOKEN, &argv, 20, 10_000).await)
+    common::lite::text(
+        &common::lite::cmd_full_reply_wait(a, common::TOKEN, &argv, 20, 10_000).await,
+    )
 }
 
 /// The rival desk's edit: bump `$.rev` on another connection.
@@ -176,12 +187,32 @@ async fn watch_json_crossfront() {
     for key in [STORY, INDEX, BOARD] {
         assert_eq!(slot_of(key), slot, "slot of {key}");
     }
-    assert_eq!(rb(&a, &[b"XADD", STREAM.as_bytes(), b"1-1", b"seed", b"boot"]).await, "1-1", "seed");
+    assert_eq!(
+        rb(&a, &[b"XADD", STREAM.as_bytes(), b"1-1", b"seed", b"boot"]).await,
+        "1-1",
+        "seed"
+    );
     ok(
-        &r(&a, &[b"FT.CREATE", INDEX.as_bytes(), b"SCHEMA", b"title", b"TEXT", b"body", b"TEXT"]).await,
+        &r(
+            &a,
+            &[
+                b"FT.CREATE",
+                INDEX.as_bytes(),
+                b"SCHEMA",
+                b"title",
+                b"TEXT",
+                b"body",
+                b"TEXT",
+            ],
+        )
+        .await,
         "ft.create",
     );
-    assert_eq!(int_of(&r(&a, &[b"HSET", BOARD.as_bytes(), b"publishes", b"0"]).await), 1, "board");
+    assert_eq!(
+        int_of(&r(&a, &[b"HSET", BOARD.as_bytes(), b"publishes", b"0"]).await),
+        1,
+        "board"
+    );
     let mut ed = connect(&a).await;
     let (d1, d2) = (draft(1), draft(2));
 
@@ -189,36 +220,115 @@ async fn watch_json_crossfront() {
     //    Produce + board bump) aborting the stale transaction + the retry,
     //    and the JSON-rival abort + retry (five EXECs, one Produce).
     let t = scenario_common::perf::now();
-    let t1 = say(&mut ed, &[&["WATCH", STORY, BOARD], &["MULTI"], &["JSON.SET", STORY, "$", &d1], &["FT.ADD", INDEX, "story", &d1], &["XADD", STREAM, "*", "event", "publish", "rev", "1"], &["HINCRBY", BOARD, "publishes", "1"], &["EXEC"]]).await;
-    assert_eq!(&t1[..6], ["+OK", "+OK", "+QUEUED", "+QUEUED", "+QUEUED", "+QUEUED"], "T1 queue: {t1:?}");
+    let t1 = say(
+        &mut ed,
+        &[
+            &["WATCH", STORY, BOARD],
+            &["MULTI"],
+            &["JSON.SET", STORY, "$", &d1],
+            &["FT.ADD", INDEX, "story", &d1],
+            &["XADD", STREAM, "*", "event", "publish", "rev", "1"],
+            &["HINCRBY", BOARD, "publishes", "1"],
+            &["EXEC"],
+        ],
+    )
+    .await;
+    assert_eq!(
+        &t1[..6],
+        ["+OK", "+OK", "+QUEUED", "+QUEUED", "+QUEUED", "+QUEUED"],
+        "T1 queue: {t1:?}"
+    );
     let c1 = cells(&t1[6]);
-    assert_eq!((c1.len(), c1[0], c1[1], c1[2], c1[4]), (5, "*4", "+OK", ":1", ":1"), "T1 exec: {t1:?}");
-    assert_eq!(say(&mut ed, &[&["WATCH", BOARD]]).await, vec!["+OK"], "armed on the board");
+    assert_eq!(
+        (c1.len(), c1[0], c1[1], c1[2], c1[4]),
+        (5, "*4", "+OK", ":1", ":1"),
+        "T1 exec: {t1:?}"
+    );
+    assert_eq!(
+        say(&mut ed, &[&["WATCH", BOARD]]).await,
+        vec!["+OK"],
+        "armed on the board"
+    );
     let record = [BatchRecord {
         timestamp_delta: 0,
         key: Some(b"desk-b"),
         value: Some(br#"{"event":"retract","rev":1}"#),
         headers: vec![],
     }];
-    assert_eq!(kafka_produce_v3(&kafka, 1, TOPIC, &record).await, 2, "base offset = seed + T1 audit entry");
+    assert_eq!(
+        kafka_produce_v3(&kafka, 1, TOPIC, &record).await,
+        2,
+        "base offset = seed + T1 audit entry"
+    );
     let rival = int_of(&r(&a, &[b"HINCRBY", BOARD.as_bytes(), b"publishes", b"1"]).await);
     assert_eq!(rival, 2, "the second desk counted its publish");
     let audit = ["XADD", STREAM, "*", "event", "publish", "rev", "2"];
     let bump_board = ["HINCRBY", BOARD, "publishes", "1"];
     let t2 = say(&mut ed, &[&["MULTI"], &audit, &bump_board, &["EXEC"]]).await;
-    assert_eq!(t2, vec!["+OK", "+QUEUED", "+QUEUED", "*-1"], "the rival publish broke the watch: {t2:?}");
-    let t2r = say(&mut ed, &[&["WATCH", BOARD], &["MULTI"], &audit, &bump_board, &["EXEC"]]).await;
-    assert_eq!(&t2r[..4], ["+OK", "+OK", "+QUEUED", "+QUEUED"], "retry queue: {t2r:?}");
+    assert_eq!(
+        t2,
+        vec!["+OK", "+QUEUED", "+QUEUED", "*-1"],
+        "the rival publish broke the watch: {t2:?}"
+    );
+    let t2r = say(
+        &mut ed,
+        &[
+            &["WATCH", BOARD],
+            &["MULTI"],
+            &audit,
+            &bump_board,
+            &["EXEC"],
+        ],
+    )
+    .await;
+    assert_eq!(
+        &t2r[..4],
+        ["+OK", "+OK", "+QUEUED", "+QUEUED"],
+        "retry queue: {t2r:?}"
+    );
     let c2 = cells(&t2r[4]);
-    assert_eq!((c2.len(), c2[0], c2[2]), (3, "*2", ":3"), "retry exec: {t2r:?}");
+    assert_eq!(
+        (c2.len(), c2[0], c2[2]),
+        (3, "*2", ":3"),
+        "retry exec: {t2r:?}"
+    );
     assert_eq!(say(&mut ed, &[&["WATCH", STORY]]).await, vec!["+OK"]);
     assert_eq!(rival_bump(&resp).await, "2", "rival bump");
-    let t3 = say(&mut ed, &[&["MULTI"], &["JSON.SET", STORY, "$", &d2], &["FT.ADD", INDEX, "story", &d2], &["EXEC"]]).await;
-    assert_eq!(t3, vec!["+OK", "+QUEUED", "+QUEUED", "*-1"], "the rival edit broke the watch: {t3:?}");
-    let reread = json_of(payload(&say(&mut ed, &[&["JSON.GET", STORY]]).await[0]))["rev"].as_i64().expect("rev");
+    let t3 = say(
+        &mut ed,
+        &[
+            &["MULTI"],
+            &["JSON.SET", STORY, "$", &d2],
+            &["FT.ADD", INDEX, "story", &d2],
+            &["EXEC"],
+        ],
+    )
+    .await;
+    assert_eq!(
+        t3,
+        vec!["+OK", "+QUEUED", "+QUEUED", "*-1"],
+        "the rival edit broke the watch: {t3:?}"
+    );
+    let reread = json_of(payload(&say(&mut ed, &[&["JSON.GET", STORY]]).await[0]))["rev"]
+        .as_i64()
+        .expect("rev");
     let fresh = draft(reread + 1);
-    let t3r = say(&mut ed, &[&["WATCH", STORY], &["MULTI"], &["JSON.SET", STORY, "$", fresh.as_str()], &["FT.ADD", INDEX, "story", fresh.as_str()], &["EXEC"]]).await;
-    assert_eq!(t3r, vec!["+OK", "+OK", "+QUEUED", "+QUEUED", "*2\r\n+OK\r\n:1"], "retry exec: {t3r:?}");
+    let t3r = say(
+        &mut ed,
+        &[
+            &["WATCH", STORY],
+            &["MULTI"],
+            &["JSON.SET", STORY, "$", fresh.as_str()],
+            &["FT.ADD", INDEX, "story", fresh.as_str()],
+            &["EXEC"],
+        ],
+    )
+    .await;
+    assert_eq!(
+        t3r,
+        vec!["+OK", "+OK", "+QUEUED", "+QUEUED", "*2\r\n+OK\r\n:1"],
+        "retry exec: {t3r:?}"
+    );
     scenario_common::perf::within("watchjson/5-tx+1-produce", t, Duration::from_secs(2));
 
     // c) Both fronts read the SAME audit log: the produced key/value in
@@ -228,16 +338,34 @@ async fn watch_json_crossfront() {
     let xlen = int_of(&r(&a, &[b"XLEN", STREAM.as_bytes()]).await);
     let xrange = drain(&a, &["XRANGE", STREAM, "-", "+"]).await;
     assert_eq!(xlen, 4, "stream depth");
-    assert!(xrange.contains("desk-b") && xrange.contains("retract"), "produced record visible in RESP: {xrange}");
+    assert!(
+        xrange.contains("desk-b") && xrange.contains("retract"),
+        "produced record visible in RESP: {xrange}"
+    );
     let ids = stream_ids(&xrange);
     assert_eq!(ids.len(), 4, "four entries by id: {xrange}");
-    assert!(ids.contains(&c1[3].to_string()) && ids.contains(&c2[1].to_string()), "EXEC ids are the stream's: {ids:?}");
+    assert!(
+        ids.contains(&c1[3].to_string()) && ids.contains(&c2[1].to_string()),
+        "EXEC ids are the stream's: {ids:?}"
+    );
     let mut ksock = TcpStream::connect(&kafka).await.expect("kafka front");
-    assert_eq!(list_offsets_v5(&mut ksock, 1, TOPIC, 0, -1).await, (0, -1, xlen, -1), "Kafka latest == RESP XLEN");
-    assert_eq!(rb(&a, &[b"HGET", BOARD.as_bytes(), b"publishes"]).await, "3", "board");
+    assert_eq!(
+        list_offsets_v5(&mut ksock, 1, TOPIC, 0, -1).await,
+        (0, -1, xlen, -1),
+        "Kafka latest == RESP XLEN"
+    );
+    assert_eq!(
+        rb(&a, &[b"HGET", BOARD.as_bytes(), b"publishes"]).await,
+        "3",
+        "board"
+    );
     let found = drain(&a, &["FT.SEARCH", INDEX, "harbor", "WITHSCORES"]).await;
     let lagging = json_of(&bulk_at(found.as_bytes(), 2));
-    assert_eq!((lagging["rev"].as_i64(), lagging["title"].as_str()), (Some(3), Some("harbor bridge reopens r3")), "index follows the committed retry: {lagging}");
+    assert_eq!(
+        (lagging["rev"].as_i64(), lagging["title"].as_str()),
+        (Some(3), Some("harbor bridge reopens r3")),
+        "index follows the committed retry: {lagging}"
+    );
 
     // d) A READ keeps the watch: the same rival bump still aborts the stale
     //    draft (title r3 stays, the number is the rival's 4).
@@ -245,40 +373,160 @@ async fn watch_json_crossfront() {
     assert_eq!(t4[0], "+OK", "watch: {t4:?}");
     let read4 = json_of(payload(&t4[1]))["rev"].as_i64().expect("rev");
     assert_eq!(rival_bump(&resp).await, "4", "rival bump");
-    let t4x = say(&mut ed, &[&["MULTI"], &["JSON.SET", STORY, "$", draft(read4 + 1).as_str()], &["EXEC"]]).await;
-    assert_eq!(t4x, vec!["+OK", "+QUEUED", "*-1"], "read kept the watch: {t4x:?}");
+    let t4x = say(
+        &mut ed,
+        &[
+            &["MULTI"],
+            &["JSON.SET", STORY, "$", draft(read4 + 1).as_str()],
+            &["EXEC"],
+        ],
+    )
+    .await;
+    assert_eq!(
+        t4x,
+        vec!["+OK", "+QUEUED", "*-1"],
+        "read kept the watch: {t4x:?}"
+    );
     let after4 = stored(&a).await;
-    assert_eq!((after4["title"].as_str(), after4["rev"].as_i64()), (Some("harbor bridge reopens r3"), Some(4)), "stale draft NOT applied");
+    assert_eq!(
+        (after4["title"].as_str(), after4["rev"].as_i64()),
+        (Some("harbor bridge reopens r3"), Some(4)),
+        "stale draft NOT applied"
+    );
 
     // e) The connection's OWN write outside MULTI clears the watches: the
     //    same bump now lets the stale draft through (last writer wins).
-    let t5 = say(&mut ed, &[&["WATCH", STORY], &["JSON.GET", STORY], &["HSET", BOARD, "note", "recheck"]]).await;
+    let t5 = say(
+        &mut ed,
+        &[
+            &["WATCH", STORY],
+            &["JSON.GET", STORY],
+            &["HSET", BOARD, "note", "recheck"],
+        ],
+    )
+    .await;
     let read5 = json_of(payload(&t5[1]))["rev"].as_i64().expect("rev");
     assert_eq!(t5[2], ":1", "own write: {t5:?}");
     assert_eq!(rival_bump(&resp).await, "5", "rival bump");
-    let t5x = say(&mut ed, &[&["MULTI"], &["JSON.SET", STORY, "$", draft(read5 + 1).as_str()], &["EXEC"]]).await;
-    assert_eq!(t5x, vec!["+OK", "+QUEUED", "*1\r\n+OK"], "watch cleared by the own write: {t5x:?}");
-    assert_eq!(stored(&a).await["title"], "harbor bridge reopens r5", "the stale draft went through");
+    let t5x = say(
+        &mut ed,
+        &[
+            &["MULTI"],
+            &["JSON.SET", STORY, "$", draft(read5 + 1).as_str()],
+            &["EXEC"],
+        ],
+    )
+    .await;
+    assert_eq!(
+        t5x,
+        vec!["+OK", "+QUEUED", "*1\r\n+OK"],
+        "watch cleared by the own write: {t5x:?}"
+    );
+    assert_eq!(
+        stored(&a).await["title"],
+        "harbor bridge reopens r5",
+        "the stale draft went through"
+    );
 
     // f) DISCARD unwatches and applies nothing: the queued r6 draft is
     //    dropped, the rival's bump lands, the next EXEC commits it.
-    let t6 = say(&mut ed, &[&["WATCH", STORY], &["MULTI"], &["JSON.SET", STORY, "$", draft(6).as_str()], &["DISCARD"]]).await;
+    let t6 = say(
+        &mut ed,
+        &[
+            &["WATCH", STORY],
+            &["MULTI"],
+            &["JSON.SET", STORY, "$", draft(6).as_str()],
+            &["DISCARD"],
+        ],
+    )
+    .await;
     assert_eq!(t6, vec!["+OK", "+OK", "+QUEUED", "+OK"], "discard: {t6:?}");
-    assert_eq!(stored(&a).await["title"], "harbor bridge reopens r5", "DISCARD applied nothing");
+    assert_eq!(
+        stored(&a).await["title"],
+        "harbor bridge reopens r5",
+        "DISCARD applied nothing"
+    );
     assert_eq!(rival_bump(&resp).await, "6", "rival bump");
-    let t6x = say(&mut ed, &[&["MULTI"], &["JSON.SET", STORY, "$", draft(6).as_str()], &["FT.ADD", INDEX, "story", draft(6).as_str()], &["EXEC"]]).await;
-    assert_eq!(t6x, vec!["+OK", "+QUEUED", "+QUEUED", "*2\r\n+OK\r\n:1"], "post-DISCARD exec: {t6x:?}");
-    let hit = json_of(&bulk_at(drain(&a, &["FT.SEARCH", INDEX, "harbor", "WITHSCORES"]).await.as_bytes(), 2));
-    assert_eq!((hit["rev"].as_i64(), hit == stored(&a).await), (Some(6), true), "FT payload == JSON document: {hit}");
+    let t6x = say(
+        &mut ed,
+        &[
+            &["MULTI"],
+            &["JSON.SET", STORY, "$", draft(6).as_str()],
+            &["FT.ADD", INDEX, "story", draft(6).as_str()],
+            &["EXEC"],
+        ],
+    )
+    .await;
+    assert_eq!(
+        t6x,
+        vec!["+OK", "+QUEUED", "+QUEUED", "*2\r\n+OK\r\n:1"],
+        "post-DISCARD exec: {t6x:?}"
+    );
+    let hit = json_of(&bulk_at(
+        drain(&a, &["FT.SEARCH", INDEX, "harbor", "WITHSCORES"])
+            .await
+            .as_bytes(),
+        2,
+    ));
+    assert_eq!(
+        (hit["rev"].as_i64(), hit == stored(&a).await),
+        (Some(6), true),
+        "FT payload == JSON document: {hit}"
+    );
 
     // g) Session error pins, then a queue-time CROSSSLOT: the second
     //    queued key hashes elsewhere -> dirty -> EXECABORT, nothing written.
-    let pins = say(&mut ed, &[&["EXEC"], &["DISCARD"], &["UNWATCH"], &["MULTI"], &["MULTI"], &["WATCH", STORY], &["EXEC"]]).await;
-    assert_eq!(pins, vec!["-ERR EXEC without MULTI", "-ERR DISCARD without MULTI", "+OK", "+OK", "-ERR MULTI calls can not be nested", "-ERR WATCH inside MULTI is not allowed", ABORT], "pins: {pins:?}");
-    assert_ne!(slot_of("{x162}other"), slot_of("{y162}stream"), "distinct slots by construction");
-    let x = say(&mut ed, &[&["MULTI"], &["JSON.SET", "{x162}other", "$", &d1], &["XADD", "{y162}stream", "1-1", "f", "v"], &["EXEC"]]).await;
-    assert_eq!(x, vec!["+OK", "+QUEUED", CROSSSLOT, ABORT], "crossslot: {x:?}");
-    assert_eq!(int_of(&r(&a, &[b"EXISTS", b"{x162}other"]).await), 0, "nothing was written");
+    let pins = say(
+        &mut ed,
+        &[
+            &["EXEC"],
+            &["DISCARD"],
+            &["UNWATCH"],
+            &["MULTI"],
+            &["MULTI"],
+            &["WATCH", STORY],
+            &["EXEC"],
+        ],
+    )
+    .await;
+    assert_eq!(
+        pins,
+        vec![
+            "-ERR EXEC without MULTI",
+            "-ERR DISCARD without MULTI",
+            "+OK",
+            "+OK",
+            "-ERR MULTI calls can not be nested",
+            "-ERR WATCH inside MULTI is not allowed",
+            ABORT
+        ],
+        "pins: {pins:?}"
+    );
+    assert_ne!(
+        slot_of("{x162}other"),
+        slot_of("{y162}stream"),
+        "distinct slots by construction"
+    );
+    let x = say(
+        &mut ed,
+        &[
+            &["MULTI"],
+            &["JSON.SET", "{x162}other", "$", &d1],
+            &["XADD", "{y162}stream", "1-1", "f", "v"],
+            &["EXEC"],
+        ],
+    )
+    .await;
+    assert_eq!(
+        x,
+        vec!["+OK", "+QUEUED", CROSSSLOT, ABORT],
+        "crossslot: {x:?}"
+    );
+    assert_eq!(
+        int_of(&r(&a, &[b"EXISTS", b"{x162}other"]).await),
+        0,
+        "nothing was written"
+    );
 
     // h) WATCH on the audit stream's plain NAME: the key-space commands
     //    see the stream from a routed connection (it lives under the
@@ -286,20 +534,85 @@ async fn watch_json_crossfront() {
     //    rival XADD to the stream breaks the watch like any other write:
     //    the queued publish is dropped, neither face moved (control first:
     //    the same watch stays clean when no rival writes).
-    assert_ne!(slot_of(STREAM), slot_of("w162audit"), "the full name and its parent hash apart by construction");
-    let seen = (int_of(&r(&a, &[b"EXISTS", STREAM.as_bytes()]).await), rt(&a, &[b"TYPE", STREAM.as_bytes()]).await);
-    assert_eq!(seen, (1, "+stream".to_string()), "EXISTS/TYPE see the stream");
+    assert_ne!(
+        slot_of(STREAM),
+        slot_of("w162audit"),
+        "the full name and its parent hash apart by construction"
+    );
+    let seen = (
+        int_of(&r(&a, &[b"EXISTS", STREAM.as_bytes()]).await),
+        rt(&a, &[b"TYPE", STREAM.as_bytes()]).await,
+    );
+    assert_eq!(
+        seen,
+        (1, "+stream".to_string()),
+        "EXISTS/TYPE see the stream"
+    );
     let depth = int_of(&r(&a, &[b"XLEN", STREAM.as_bytes()]).await);
-    let t8c = say(&mut ed, &[&["WATCH", STREAM], &["MULTI"], &["HINCRBY", BOARD, "publishes", "1"], &["EXEC"]]).await;
-    assert_eq!(t8c, vec!["+OK", "+OK", "+QUEUED", "*1\r\n:4"], "no rival write: the stream watch stays clean: {t8c:?}");
-    let t8 = say(&mut ed, &[&["WATCH", STREAM], &["MULTI"], &["JSON.SET", STORY, "$", draft(7).as_str()], &["HINCRBY", BOARD, "publishes", "1"]]).await;
-    assert_eq!(t8, vec!["+OK", "+OK", "+QUEUED", "+QUEUED"], "stream watch + queue: {t8:?}");
-    let rival_x = rb(&resp, &[b"XADD", STREAM.as_bytes(), b"*", b"event", b"rival", b"rev", b"7"]).await;
-    assert_eq!(int_of(&r(&a, &[b"XLEN", STREAM.as_bytes()]).await), depth + 1, "the rival's XADD landed: {rival_x}");
+    let t8c = say(
+        &mut ed,
+        &[
+            &["WATCH", STREAM],
+            &["MULTI"],
+            &["HINCRBY", BOARD, "publishes", "1"],
+            &["EXEC"],
+        ],
+    )
+    .await;
+    assert_eq!(
+        t8c,
+        vec!["+OK", "+OK", "+QUEUED", "*1\r\n:4"],
+        "no rival write: the stream watch stays clean: {t8c:?}"
+    );
+    let t8 = say(
+        &mut ed,
+        &[
+            &["WATCH", STREAM],
+            &["MULTI"],
+            &["JSON.SET", STORY, "$", draft(7).as_str()],
+            &["HINCRBY", BOARD, "publishes", "1"],
+        ],
+    )
+    .await;
+    assert_eq!(
+        t8,
+        vec!["+OK", "+OK", "+QUEUED", "+QUEUED"],
+        "stream watch + queue: {t8:?}"
+    );
+    let rival_x = rb(
+        &resp,
+        &[
+            b"XADD",
+            STREAM.as_bytes(),
+            b"*",
+            b"event",
+            b"rival",
+            b"rev",
+            b"7",
+        ],
+    )
+    .await;
+    assert_eq!(
+        int_of(&r(&a, &[b"XLEN", STREAM.as_bytes()]).await),
+        depth + 1,
+        "the rival's XADD landed: {rival_x}"
+    );
     let t8x = say(&mut ed, &[&["EXEC"]]).await;
-    assert_eq!(t8x, vec!["*-1"], "the rival XADD broke the watch on the stream name: {t8x:?}");
+    assert_eq!(
+        t8x,
+        vec!["*-1"],
+        "the rival XADD broke the watch on the stream name: {t8x:?}"
+    );
     let after8 = stored(&a).await;
-    assert_eq!((after8["title"].as_str(), after8["rev"].as_i64()), (Some("harbor bridge reopens r6"), Some(6)), "the aborted draft NOT applied");
-    assert_eq!(rb(&a, &[b"HGET", BOARD.as_bytes(), b"publishes"]).await, "4", "only the control's publish was counted");
+    assert_eq!(
+        (after8["title"].as_str(), after8["rev"].as_i64()),
+        (Some("harbor bridge reopens r6"), Some(6)),
+        "the aborted draft NOT applied"
+    );
+    assert_eq!(
+        rb(&a, &[b"HGET", BOARD.as_bytes(), b"publishes"]).await,
+        "4",
+        "only the control's publish was counted"
+    );
     scenario_common::perf::scenario("watchjson", t0);
 }

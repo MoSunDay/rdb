@@ -18,12 +18,12 @@ use crate::kafka_front_common;
 use crate::scenario_common;
 use common::mysql::{col, connect_root, ddl, ints, run, s};
 use kafka_front_common::topics::{
-    API_CREATE_PARTITIONS, API_CREATE_TOPICS, API_DESCRIBE_CONFIGS, API_METADATA, body_of,
+    body_of, API_CREATE_PARTITIONS, API_CREATE_TOPICS, API_DESCRIBE_CONFIGS, API_METADATA,
 };
-use kafka_front_common::{kafka_req, kafka_port, kafka_round};
-use rdb::kafka::frame::{Reader, put_array_len, put_i16, put_i32, put_i64, put_i8, put_string};
+use kafka_front_common::{kafka_port, kafka_req, kafka_round};
+use rdb::kafka::frame::{put_array_len, put_i16, put_i32, put_i64, put_i8, put_string, Reader};
 use rdb::kafka::record::parse_batch;
-use scenario_common::{FrontSpec, bulk_at, front_world, int_of, r};
+use scenario_common::{bulk_at, front_world, int_of, r, FrontSpec};
 use tokio::net::TcpStream;
 
 const TAG: &str = "kadmin156";
@@ -89,7 +89,14 @@ async fn create_topics_raw(
 
 /// CreatePartitions v1 to a new TOTAL count (`assignments` empty
 /// broker_ids lists) with the validate_only flag.
-async fn create_partitions_raw(sock: &mut TcpStream, corr: i32, topic: &str, count: i32, assignments: usize, validate_only: bool) -> (i16, String) {
+async fn create_partitions_raw(
+    sock: &mut TcpStream,
+    corr: i32,
+    topic: &str,
+    count: i32,
+    assignments: usize,
+    validate_only: bool,
+) -> (i16, String) {
     let mut b = Vec::new();
     put_array_len(&mut b, 1);
     put_string(&mut b, topic);
@@ -144,11 +151,17 @@ async fn describe_configs(
 
 /// One `[i32]` array of a Reader.
 fn i32s(r: &mut Reader<'_>) -> Vec<i32> {
-    (0..r.array_len().unwrap().unwrap_or(0)).map(|_| r.i32().unwrap()).collect()
+    (0..r.array_len().unwrap().unwrap_or(0))
+        .map(|_| r.i32().unwrap())
+        .collect()
 }
 /// Metadata v1 for `topics`: (brokers [(id, host, port)], controller_id,
 /// [(error, name, [(error, idx, leader, replicas, isr)])]).
-async fn metadata_v1(sock: &mut TcpStream, corr: i32, topics: &[&str]) -> (
+async fn metadata_v1(
+    sock: &mut TcpStream,
+    corr: i32,
+    topics: &[&str],
+) -> (
     Vec<(i32, String, i32)>,
     i32,
     Vec<(i16, String, Vec<(i16, i32, i32, Vec<i32>, Vec<i32>)>)>,
@@ -232,17 +245,27 @@ async fn drain(a: &str, args: &[&[u8]]) -> String {
 
 /// The message a probed reply carried ("" = the null success message).
 fn ladder_msg(rows: &[(&str, String)], probe: &str) -> String {
-    rows.iter().find(|(p, _)| *p == probe).expect(probe).1.clone()
+    rows.iter()
+        .find(|(p, _)| *p == probe)
+        .expect(probe)
+        .1
+        .clone()
 }
 
 #[tokio::test]
 async fn topic_admin_validation_ladder() {
     let _serial = scenario_common::serial_guard().await;
     let t0 = scenario_common::perf::now();
-    let spec = FrontSpec { kafka: true, mysql: true, ..Default::default() };
+    let spec = FrontSpec {
+        kafka: true,
+        mysql: true,
+        ..Default::default()
+    };
     let (front, a) = front_world(TAG, &spec).await;
     let mut c = connect_root(&front.node).await;
-    let mut sock = TcpStream::connect(&front.kafka).await.expect("connect kafka front");
+    let mut sock = TcpStream::connect(&front.kafka)
+        .await
+        .expect("connect kafka front");
     // (probe, api, code): every reply becomes one audit row later;
     // (probe, message): the wording assertions.
     let mut audit: Vec<(&str, &str, i16)> = Vec::new();
@@ -255,17 +278,47 @@ async fn topic_admin_validation_ladder() {
     corr += 1;
     let assigned: [&[i32]; 1] = [&[1]]; // one replica on broker 1
     for (probe, topic, parts, rf, assign, want) in [
-        ("ct/bad-name", BAD_NAME, 1, 1, 0usize, INVALID_TOPIC_EXCEPTION),
-        ("ct/order-name-first", BAD_NAME, 0, 0, 1, INVALID_TOPIC_EXCEPTION),
+        (
+            "ct/bad-name",
+            BAD_NAME,
+            1,
+            1,
+            0usize,
+            INVALID_TOPIC_EXCEPTION,
+        ),
+        (
+            "ct/order-name-first",
+            BAD_NAME,
+            0,
+            0,
+            1,
+            INVALID_TOPIC_EXCEPTION,
+        ),
         ("ct/assign", TOPIC, 1, 1, 1, INVALID_REPLICA_ASSIGNMENT),
-        ("ct/order-assign-before-rf", TOPIC, 1, 2, 1, INVALID_REPLICA_ASSIGNMENT),
+        (
+            "ct/order-assign-before-rf",
+            TOPIC,
+            1,
+            2,
+            1,
+            INVALID_REPLICA_ASSIGNMENT,
+        ),
         ("ct/rf-0", TOPIC, 1, 0, 0, INVALID_REPLICATION_FACTOR),
         ("ct/rf-2", TOPIC, 1, 2, 0, INVALID_REPLICATION_FACTOR),
         ("ct/parts-0", TOPIC, 0, 1, 0, INVALID_PARTITIONS),
         ("ct/parts-10001", TOPIC, 10_001, 1, 0, INVALID_PARTITIONS),
         ("ct/validate-only", TOPIC, 3, 1, 0, 0),
     ] {
-        let (code, msg) = create_topics_raw(&mut sock, corr, topic, parts, rf, &assigned[..assign], probe.ends_with("only")).await;
+        let (code, msg) = create_topics_raw(
+            &mut sock,
+            corr,
+            topic,
+            parts,
+            rf,
+            &assigned[..assign],
+            probe.ends_with("only"),
+        )
+        .await;
         corr += 1;
         assert_eq!(code, want, "{probe}: {msg}");
         audit.push((probe, "CreateTopics", code));
@@ -273,7 +326,11 @@ async fn topic_admin_validation_ladder() {
     }
     let (_, _, rows) = metadata_v1(&mut sock, corr, &[TOPIC]).await;
     corr += 1;
-    assert_eq!(rows, vec![(UNKNOWN_TOPIC_OR_PARTITION, TOPIC.to_string(), vec![])], "validate_only created nothing: {rows:?}");
+    assert_eq!(
+        rows,
+        vec![(UNKNOWN_TOPIC_OR_PARTITION, TOPIC.to_string(), vec![])],
+        "validate_only created nothing: {rows:?}"
+    );
     for (probe, parts, rf, want) in [
         ("ct/default-1", -1, -1, 0),
         ("ct/duplicate", 1, 1, TOPIC_ALREADY_EXISTS),
@@ -286,19 +343,31 @@ async fn topic_admin_validation_ladder() {
     }
     let (_, _, rows) = metadata_v1(&mut sock, corr, &[TOPIC]).await;
     corr += 1;
-    assert_eq!(rows[0].2.iter().map(|p| p.1).collect::<Vec<_>>(), vec![0], "-1/-1 = one partition: {rows:?}");
+    assert_eq!(
+        rows[0].2.iter().map(|p| p.1).collect::<Vec<_>>(),
+        vec![0],
+        "-1/-1 = one partition: {rows:?}"
+    );
     for (probe, topic, count, assign, want) in [
         ("cp/unknown", MISSING, 3, 0usize, UNKNOWN_TOPIC_OR_PARTITION),
         ("cp/count-0", TOPIC, 0, 0, INVALID_PARTITIONS),
         ("cp/count-neg", TOPIC, -1, 0, INVALID_PARTITIONS),
-        ("cp/order-assign-before-count", TOPIC, 0, 1, INVALID_REPLICA_ASSIGNMENT),
+        (
+            "cp/order-assign-before-count",
+            TOPIC,
+            0,
+            1,
+            INVALID_REPLICA_ASSIGNMENT,
+        ),
         ("cp/grow-3", TOPIC, 3, 0, 0),
         ("cp/validate-only-5", TOPIC, 5, 0, 0),
         ("cp/shrink-2", TOPIC, 2, 0, INVALID_PARTITIONS),
         ("cp/same-3", TOPIC, 3, 0, 0),
         ("cp/assign", TOPIC, 5, 1, INVALID_REPLICA_ASSIGNMENT),
     ] {
-        let (code, msg) = create_partitions_raw(&mut sock, corr, topic, count, assign, probe.ends_with("5")).await;
+        let (code, msg) =
+            create_partitions_raw(&mut sock, corr, topic, count, assign, probe.ends_with("5"))
+                .await;
         corr += 1;
         assert_eq!(code, want, "{probe}: {msg}");
         audit.push((probe, "CreatePartitions", code));
@@ -308,11 +377,46 @@ async fn topic_admin_validation_ladder() {
     corr += 1;
     let grown = vec![0, 1, 2];
     for (probe, rtype, name, keys, want, entries) in [
-        ("dc/broker-type", RESOURCE_TYPE_BROKER, "1", NO_KEYS, INVALID_REQUEST, 4usize),
-        ("dc/unknown", RESOURCE_TYPE_TOPIC, MISSING, NO_KEYS, UNKNOWN_TOPIC_OR_PARTITION, 4),
-        ("dc/bad-name", RESOURCE_TYPE_TOPIC, BAD_NAME, NO_KEYS, INVALID_TOPIC_EXCEPTION, 4),
-        ("dc/unknown-key", RESOURCE_TYPE_TOPIC, TOPIC, &["nope.cfg"], 0, 0),
-        ("dc/one-key", RESOURCE_TYPE_TOPIC, TOPIC, &["retention.ms"], 0, 1),
+        (
+            "dc/broker-type",
+            RESOURCE_TYPE_BROKER,
+            "1",
+            NO_KEYS,
+            INVALID_REQUEST,
+            4usize,
+        ),
+        (
+            "dc/unknown",
+            RESOURCE_TYPE_TOPIC,
+            MISSING,
+            NO_KEYS,
+            UNKNOWN_TOPIC_OR_PARTITION,
+            4,
+        ),
+        (
+            "dc/bad-name",
+            RESOURCE_TYPE_TOPIC,
+            BAD_NAME,
+            NO_KEYS,
+            INVALID_TOPIC_EXCEPTION,
+            4,
+        ),
+        (
+            "dc/unknown-key",
+            RESOURCE_TYPE_TOPIC,
+            TOPIC,
+            &["nope.cfg"],
+            0,
+            0,
+        ),
+        (
+            "dc/one-key",
+            RESOURCE_TYPE_TOPIC,
+            TOPIC,
+            &["retention.ms"],
+            0,
+            1,
+        ),
         ("dc/all", RESOURCE_TYPE_TOPIC, TOPIC, NO_KEYS, 0, 4),
     ] {
         let (code, msg, cfg) = describe_configs(&mut sock, corr, rtype, name, keys).await;
@@ -321,7 +425,16 @@ async fn topic_admin_validation_ladder() {
         audit.push((probe, "DescribeConfigs", code));
         msgs.push((probe, msg));
         if probe == "dc/all" {
-            assert_eq!(cfg, vec![("cleanup.policy".to_string(), "delete".to_string()), ("retention.ms".to_string(), "604800000".to_string()), ("retention.bytes".to_string(), "-1".to_string()), ("min.insync.replicas".to_string(), "1".to_string())], "the TOPIC default set");
+            assert_eq!(
+                cfg,
+                vec![
+                    ("cleanup.policy".to_string(), "delete".to_string()),
+                    ("retention.ms".to_string(), "604800000".to_string()),
+                    ("retention.bytes".to_string(), "-1".to_string()),
+                    ("min.insync.replicas".to_string(), "1".to_string())
+                ],
+                "the TOPIC default set"
+            );
         }
     }
     let (ferr, fhwm, _) = fetch_v0(&mut sock, corr, MISSING, 0).await;
@@ -329,10 +442,30 @@ async fn topic_admin_validation_ladder() {
     audit.push(("fetch/unknown", "Fetch", ferr));
     // Two fields on the bare topic: positionally (key, value) on Fetch
     // (src/kafka/fetch_records.rs:158-165).
-    let reply = drain(&a, &[b"XADD", TOPIC.as_bytes(), b"*", b"kind", b"meter-9", b"site", b"west-1"]).await;
+    let reply = drain(
+        &a,
+        &[
+            b"XADD",
+            TOPIC.as_bytes(),
+            b"*",
+            b"kind",
+            b"meter-9",
+            b"site",
+            b"west-1",
+        ],
+    )
+    .await;
     let stream = bulk_at(reply.as_bytes(), 0);
-    assert!(reply.starts_with("*2\r\n") && stream.starts_with(&format!("{TOPIC}/p")), "{reply}");
-    let part: i32 = stream.rsplit_once("/p").unwrap().1.parse().expect("partition index");
+    assert!(
+        reply.starts_with("*2\r\n") && stream.starts_with(&format!("{TOPIC}/p")),
+        "{reply}"
+    );
+    let part: i32 = stream
+        .rsplit_once("/p")
+        .unwrap()
+        .1
+        .parse()
+        .expect("partition index");
     let xlen = int_of(&r(&a, &[b"XLEN", stream.as_bytes()]).await);
     let (xerr, xhwm, records) = fetch_v0(&mut sock, corr, TOPIC, part).await;
     audit.push(("fetch/xadd", "Fetch", xerr));
@@ -342,34 +475,90 @@ async fn topic_admin_validation_ladder() {
     for (probe, want) in [
         ("ct/bad-name", "invalid topic name"),
         ("ct/parts-0", "partition count must only grow (1..=10000)"),
-        ("ct/rf-0", "single-node broker: replication factor must be 1 or unset (-1)"),
-        ("ct/assign", "replica assignments are not supported on a single-node broker"),
+        (
+            "ct/rf-0",
+            "single-node broker: replication factor must be 1 or unset (-1)",
+        ),
+        (
+            "ct/assign",
+            "replica assignments are not supported on a single-node broker",
+        ),
         ("ct/duplicate", "topic already exists"),
-        ("ct/validate-only", ""), ("ct/default-1", ""), ("cp/unknown", ""), ("cp/grow-3", ""),
+        ("ct/validate-only", ""),
+        ("ct/default-1", ""),
+        ("cp/unknown", ""),
+        ("cp/grow-3", ""),
         ("cp/count-0", "partition count must only grow (1..=10000)"),
-        ("cp/assign", "replica assignments are not supported on a single-node broker"),
+        (
+            "cp/assign",
+            "replica assignments are not supported on a single-node broker",
+        ),
         ("dc/broker-type", "only TOPIC resources are supported"),
-        ("dc/unknown", "no such topic"), ("dc/bad-name", "no such topic"),
+        ("dc/unknown", "no such topic"),
+        ("dc/bad-name", "no such topic"),
     ] {
         assert_eq!(ladder_msg(&msgs, probe), want, "{probe}");
     }
     assert_eq!(verr, 0, "ApiVersions v1 bootstrap");
-    for key_range in [(API_CREATE_TOPICS, 0, 4), (API_CREATE_PARTITIONS, 0, 1), (API_DESCRIBE_CONFIGS, 0, 3), (API_METADATA, 0, 8)] {
-        assert!(apis.contains(&key_range), "advertised {key_range:?}: {apis:?}");
+    for key_range in [
+        (API_CREATE_TOPICS, 0, 4),
+        (API_CREATE_PARTITIONS, 0, 1),
+        (API_DESCRIBE_CONFIGS, 0, 3),
+        (API_METADATA, 0, 8),
+    ] {
+        assert!(
+            apis.contains(&key_range),
+            "advertised {key_range:?}: {apis:?}"
+        );
     }
-    assert_eq!((brokers.len(), brokers[0].0, brokers[0].2, controller), (1, 1, kafka_port(&front.kafka), 1), "the single broker is its own controller: {brokers:?}");
-    assert_eq!((rows.len(), rows[0].0, rows[0].1.as_str()), (2, 0, TOPIC), "live topic row: {rows:?}");
-    assert_eq!(rows[0].2.iter().map(|p| p.1).collect::<Vec<_>>(), grown, "3 partitions after the ladder: {rows:?}");
+    assert_eq!(
+        (brokers.len(), brokers[0].0, brokers[0].2, controller),
+        (1, 1, kafka_port(&front.kafka), 1),
+        "the single broker is its own controller: {brokers:?}"
+    );
+    assert_eq!(
+        (rows.len(), rows[0].0, rows[0].1.as_str()),
+        (2, 0, TOPIC),
+        "live topic row: {rows:?}"
+    );
+    assert_eq!(
+        rows[0].2.iter().map(|p| p.1).collect::<Vec<_>>(),
+        grown,
+        "3 partitions after the ladder: {rows:?}"
+    );
     for (perr, _, leader, reps, isr) in &rows[0].2 {
-        assert_eq!((*perr, *leader, reps.clone(), isr.clone()), (0, 1, vec![1], vec![1]), "partition row");
+        assert_eq!(
+            (*perr, *leader, reps.clone(), isr.clone()),
+            (0, 1, vec![1], vec![1]),
+            "partition row"
+        );
     }
-    assert_eq!((rows[1].0, rows[1].1.as_str(), rows[1].2.len()), (UNKNOWN_TOPIC_OR_PARTITION, MISSING, 0), "unknown topic row");
-    assert_eq!((ferr, fhwm), (UNKNOWN_TOPIC_OR_PARTITION, -1), "Fetch never parks on an unknown topic");
+    assert_eq!(
+        (rows[1].0, rows[1].1.as_str(), rows[1].2.len()),
+        (UNKNOWN_TOPIC_OR_PARTITION, MISSING, 0),
+        "unknown topic row"
+    );
+    assert_eq!(
+        (ferr, fhwm),
+        (UNKNOWN_TOPIC_OR_PARTITION, -1),
+        "Fetch never parks on an unknown topic"
+    );
     assert!(part < 3, "the XADD landed in a created partition: {stream}");
     assert_eq!((xlen, xerr, xhwm), (1, 0, 1), "stream depth == hwm");
     let batch = parse_batch(&records).expect("one batch");
-    assert_eq!((batch.base_offset, batch.records.len()), (0, 1), "the XADD is ordinal 0 of {stream}");
-    assert_eq!((batch.records[0].key.as_deref(), batch.records[0].value.as_deref()), (Some(b"meter-9".as_slice()), Some(b"west-1".as_slice())), "2-field XADD fetches back positionally");
+    assert_eq!(
+        (batch.base_offset, batch.records.len()),
+        (0, 1),
+        "the XADD is ordinal 0 of {stream}"
+    );
+    assert_eq!(
+        (
+            batch.records[0].key.as_deref(),
+            batch.records[0].value.as_deref()
+        ),
+        (Some(b"meter-9".as_slice()), Some(b"west-1".as_slice())),
+        "2-field XADD fetches back positionally"
+    );
 
     // c) The audit ledger: one row per probe; the ok/err counts, the
     //    CreateTopics code sum and the rejected-probe list are recomputed
@@ -377,17 +566,63 @@ async fn topic_admin_validation_ladder() {
     ddl(&mut c, "CREATE TABLE topic_admin_audit (probe VARCHAR(48) NOT NULL, api VARCHAR(24) NOT NULL, code INT NOT NULL, outcome VARCHAR(8) NOT NULL, PRIMARY KEY (probe))").await;
     for (probe, api, code) in &audit {
         let outcome = if *code == 0 { "ok" } else { "err" };
-        run(&mut c, &format!("INSERT INTO topic_admin_audit VALUES ('{probe}', '{api}', {code}, '{outcome}')")).await;
+        run(
+            &mut c,
+            &format!(
+                "INSERT INTO topic_admin_audit VALUES ('{probe}', '{api}', {code}, '{outcome}')"
+            ),
+        )
+        .await;
     }
     let ok_n = audit.iter().filter(|(_, _, code)| *code == 0).count() as i64;
     let err_n = audit.len() as i64 - ok_n;
-    let ct_sum: i64 = audit.iter().filter(|(_, api, _)| *api == "CreateTopics").map(|(_, _, code)| i64::from(*code)).sum();
-    let mut rejected: Vec<&str> = audit.iter().filter(|(_, _, code)| *code != 0).map(|(p, _, _)| *p).collect();
+    let ct_sum: i64 = audit
+        .iter()
+        .filter(|(_, api, _)| *api == "CreateTopics")
+        .map(|(_, _, code)| i64::from(*code))
+        .sum();
+    let mut rejected: Vec<&str> = audit
+        .iter()
+        .filter(|(_, _, code)| *code != 0)
+        .map(|(p, _, _)| *p)
+        .collect();
     rejected.sort_unstable();
-    assert_eq!(ints(&mut c, "SELECT COUNT(*) FROM topic_admin_audit WHERE outcome = 'ok'").await, vec![ok_n], "ok rows");
-    assert_eq!(ints(&mut c, "SELECT COUNT(*) FROM topic_admin_audit WHERE outcome = 'err'").await, vec![err_n], "err rows");
-    assert_eq!(ints(&mut c, "SELECT SUM(code) FROM topic_admin_audit WHERE api = 'CreateTopics'").await, vec![ct_sum], "CreateTopics code sum");
-    assert_eq!(col(&mut c, "SELECT probe FROM topic_admin_audit WHERE outcome = 'err' ORDER BY probe").await, rejected.iter().map(|p| s(p)).collect::<Vec<_>>(), "rejected probes");
+    assert_eq!(
+        ints(
+            &mut c,
+            "SELECT COUNT(*) FROM topic_admin_audit WHERE outcome = 'ok'"
+        )
+        .await,
+        vec![ok_n],
+        "ok rows"
+    );
+    assert_eq!(
+        ints(
+            &mut c,
+            "SELECT COUNT(*) FROM topic_admin_audit WHERE outcome = 'err'"
+        )
+        .await,
+        vec![err_n],
+        "err rows"
+    );
+    assert_eq!(
+        ints(
+            &mut c,
+            "SELECT SUM(code) FROM topic_admin_audit WHERE api = 'CreateTopics'"
+        )
+        .await,
+        vec![ct_sum],
+        "CreateTopics code sum"
+    );
+    assert_eq!(
+        col(
+            &mut c,
+            "SELECT probe FROM topic_admin_audit WHERE outcome = 'err' ORDER BY probe"
+        )
+        .await,
+        rejected.iter().map(|p| s(p)).collect::<Vec<_>>(),
+        "rejected probes"
+    );
     assert_eq!(ints(&mut c, "SELECT COUNT(*) FROM topic_admin_audit WHERE api = 'CreatePartitions' AND outcome = 'ok'").await, vec![3], "grow / validate_only / same count");
     assert_eq!(audit.len(), 28, "every probe ledgered: {audit:?}");
     scenario_common::perf::scenario(TAG, t0);

@@ -21,7 +21,12 @@ fn parent(name: &[u8]) -> Vec<u8> {
     crate::lite::model::stream_key_target(name).expect("valid stream name")
 }
 
-fn call(shared: &Shared, handler: crate::command::Handler, prefix: Vec<u8>, args: &[&[u8]]) -> Vec<u8> {
+fn call(
+    shared: &Shared,
+    handler: crate::command::Handler,
+    prefix: Vec<u8>,
+    args: &[&[u8]],
+) -> Vec<u8> {
     let mut out = Vec::new();
     let argv: Vec<Vec<u8>> = args.iter().map(|a| a.to_vec()).collect();
     let mut ctx = crate::command::test_ctx(shared, prefix, argv, &mut out);

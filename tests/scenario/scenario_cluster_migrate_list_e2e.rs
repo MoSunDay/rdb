@@ -14,9 +14,9 @@
 use crate::common;
 use crate::scenario_common;
 use common::mysql::{connect_root, ddl, int, ints, pairs, rows as sql_rows, run, wait_table};
-use common::{TOKEN, cluster_init, wait_cluster_nodes_list_all, wait_leader};
+use common::{cluster_init, wait_cluster_nodes_list_all, wait_leader, TOKEN};
 use scenario_common::{
-    FrontSpec, front_world, json_of, ok, r, rb, rt, spawn_front_node, wait_fronts, world_dir,
+    front_world, json_of, ok, r, rb, rt, spawn_front_node, wait_fronts, world_dir, FrontSpec,
 };
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};

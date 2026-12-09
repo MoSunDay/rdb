@@ -103,7 +103,10 @@ async fn exchange(
         buf.drain(..CONTINUE.len());
         interim += 1;
     }
-    let cut = buf.windows(4).position(|w| w == b"\r\n\r\n").unwrap_or(buf.len());
+    let cut = buf
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .unwrap_or(buf.len());
     let text = String::from_utf8_lossy(&buf[..cut]).into_owned();
     let status = text
         .lines()
@@ -111,7 +114,11 @@ async fn exchange(
         .and_then(|l| l.split(' ').nth(1))
         .and_then(|t| t.parse().ok())
         .unwrap_or(0);
-    let body = if cut + 4 <= buf.len() { buf[cut + 4..].to_vec() } else { Vec::new() };
+    let body = if cut + 4 <= buf.len() {
+        buf[cut + 4..].to_vec()
+    } else {
+        Vec::new()
+    };
     (status, text, body, interim)
 }
 
@@ -148,11 +155,17 @@ fn xml_unescape(text: &str) -> String {
     while let Some(i) = rest.find('&') {
         out.push_str(&rest[..i]);
         rest = &rest[i..];
-        let (ch, len) = [("&lt;", "<"), ("&gt;", ">"), ("&amp;", "&"), ("&quot;", "\""), ("&apos;", "'")]
-            .into_iter()
-            .find(|(e, _)| rest.starts_with(e))
-            .map(|(e, c)| (c, e.len()))
-            .unwrap_or(("&", 1));
+        let (ch, len) = [
+            ("&lt;", "<"),
+            ("&gt;", ">"),
+            ("&amp;", "&"),
+            ("&quot;", "\""),
+            ("&apos;", "'"),
+        ]
+        .into_iter()
+        .find(|(e, _)| rest.starts_with(e))
+        .map(|(e, c)| (c, e.len()))
+        .unwrap_or(("&", 1));
         out.push_str(ch);
         rest = &rest[len..];
     }
@@ -183,75 +196,156 @@ fn register(stored: &mut Vec<(String, Vec<u8>, String)>, name: &str, payload: &[
 async fn s3_expect_continue_incomplete() {
     let _serial = scenario_common::serial_guard().await;
     let t0 = scenario_common::perf::now();
-    let spec = FrontSpec { s3: true, mysql: true, ..Default::default() };
+    let spec = FrontSpec {
+        s3: true,
+        mysql: true,
+        ..Default::default()
+    };
     let (front, a) = front_world(TAG, &spec).await;
-    let (s3, bearer) = (front.s3.clone(), format!("Bearer {}", scenario_common::S3_TOKEN));
+    let (s3, bearer) = (
+        front.s3.clone(),
+        format!("Bearer {}", scenario_common::S3_TOKEN),
+    );
     // front_world nests: <world>/node0/<node0 = ProcNode.dir>, while the s3
     // root (`s3_store_path`) is a SIBLING of ProcNode.dir (<node.dir>/../s3data).
-    let export_dir: PathBuf = front.node.dir.join("..").join("s3data/rdb").join(PREFIX.trim_end_matches('/'));
+    let export_dir: PathBuf = front
+        .node
+        .dir
+        .join("..")
+        .join("s3data/rdb")
+        .join(PREFIX.trim_end_matches('/'));
     let mut stored: Vec<(String, Vec<u8>, String)> = Vec::new();
     let target = format!("/rdb/{}", key("a"));
 
     // a) The interim precedes auth: a bearer-less PUT with Expect still gets
     //    `100 Continue` FIRST, then the 401 envelope (http.rs:266-283).
-    let req = head("PUT", &target, &[("Content-Length", "5"), ("Expect", "100-continue")]);
+    let req = head(
+        "PUT",
+        &target,
+        &[("Content-Length", "5"), ("Expect", "100-continue")],
+    );
     let (status, hd, body, interim) = exchange(&s3, &req, b"hello", false, false).await;
     assert_eq!(interim, 1, "exactly one interim block: {hd}");
-    assert_eq!((status, xml_tag(&body, "Code"), xml_tag(&body, "Message")), (401, "AccessDenied".to_string(), NO_BEARER.to_string()), "{hd}");
-    assert_eq!(header_value(&hd, "Content-Type"), Some("application/xml"), "{hd}");
+    assert_eq!(
+        (status, xml_tag(&body, "Code"), xml_tag(&body, "Message")),
+        (401, "AccessDenied".to_string(), NO_BEARER.to_string()),
+        "{hd}"
+    );
+    assert_eq!(
+        header_value(&hd, "Content-Type"),
+        Some("application/xml"),
+        "{hd}"
+    );
 
     // b) The authorized handshake PUT lands the object: the client only sends
     //    the body after the interim; 200, quoted md5 ETag, empty body.
     let req = head(
         "PUT",
         &target,
-        &[("Content-Length", "5"), ("Expect", "100-continue"), ("Authorization", bearer.as_str())],
+        &[
+            ("Content-Length", "5"),
+            ("Expect", "100-continue"),
+            ("Authorization", bearer.as_str()),
+        ],
     );
     let (status, hd, body, interim) = exchange(&s3, &req, b"hello", true, false).await;
     assert_eq!((status, interim, body.len()), (200, 1, 0), "{hd}");
-    assert_eq!(header_value(&hd, "ETag"), Some(quoted(&md5_hex(b"hello")).as_str()), "{hd}");
+    assert_eq!(
+        header_value(&hd, "ETag"),
+        Some(quoted(&md5_hex(b"hello")).as_str()),
+        "{hd}"
+    );
     register(&mut stored, "a", b"hello");
 
     // c) No interim without a body to continue: a zero-length PUT with Expect
     //    goes straight to 200 (http.rs:266: method PUT AND Content-Length > 0),
     //    and a GET with Expect answers the object with no interim either.
     let target0 = format!("/rdb/{}", key("empty0"));
-    let req = head("PUT", &target0, &[("Content-Length", "0"), ("Expect", "100-continue"), ("Authorization", bearer.as_str())]);
+    let req = head(
+        "PUT",
+        &target0,
+        &[
+            ("Content-Length", "0"),
+            ("Expect", "100-continue"),
+            ("Authorization", bearer.as_str()),
+        ],
+    );
     let (status, hd, _, interim) = exchange(&s3, &req, b"", false, false).await;
     assert_eq!((status, interim), (200, 0), "{hd}");
-    assert_eq!(header_value(&hd, "ETag"), Some(quoted(EMPTY_MD5).as_str()), "{hd}");
+    assert_eq!(
+        header_value(&hd, "ETag"),
+        Some(quoted(EMPTY_MD5).as_str()),
+        "{hd}"
+    );
     register(&mut stored, "empty0", b"");
-    let (status, _, got) = s3_call_headers(&s3, "GET", &target, &[("Expect", "100-continue")], b"").await;
-    assert_eq!((status, got), (200, b"hello".to_vec()), "GET with Expect: no interim, body intact");
+    let (status, _, got) =
+        s3_call_headers(&s3, "GET", &target, &[("Expect", "100-continue")], b"").await;
+    assert_eq!(
+        (status, got),
+        (200, b"hello".to_vec()),
+        "GET with Expect: no interim, body intact"
+    );
 
     // d) IncompleteBody: Content-Length 10, 4 bytes, half-close -> 400 well
     //    inside the read budget (never the 60s body-timeout path), no object,
     //    no staging file left under the export dir (router.rs:298-320).
     let short = format!("/rdb/{}", key("short"));
-    let req = head("PUT", &short, &[("Content-Length", "10"), ("Authorization", bearer.as_str())]);
+    let req = head(
+        "PUT",
+        &short,
+        &[("Content-Length", "10"), ("Authorization", bearer.as_str())],
+    );
     let t = scenario_common::perf::now();
     let (status, hd, body, interim) = exchange(&s3, &req, b"four", false, true).await;
     scenario_common::perf::within("s3cont/incomplete-body", t, Duration::from_secs(2));
     assert_eq!((status, interim), (400, 0), "{hd}");
-    assert_eq!((xml_tag(&body, "Code"), xml_tag(&body, "Message")), ("IncompleteBody".to_string(), PEER_CLOSED.to_string()), "{body:?}");
+    assert_eq!(
+        (xml_tag(&body, "Code"), xml_tag(&body, "Message")),
+        ("IncompleteBody".to_string(), PEER_CLOSED.to_string()),
+        "{body:?}"
+    );
     let (status, _, got) = s3_call(&s3, "GET", &short, b"").await;
-    assert_eq!((status, xml_tag(&got, "Code"), xml_tag(&got, "Message")), (404, "NoSuchKey".to_string(), NO_SUCH_KEY.to_string()), "{got:?}");
+    assert_eq!(
+        (status, xml_tag(&got, "Code"), xml_tag(&got, "Message")),
+        (404, "NoSuchKey".to_string(), NO_SUCH_KEY.to_string()),
+        "{got:?}"
+    );
     let leftovers: Vec<String> = std::fs::read_dir(&export_dir)
         .expect("export dir")
         .filter_map(|e| e.ok())
         .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
         .map(|e| e.file_name().to_string_lossy().into_owned())
         .collect();
-    assert!(leftovers.is_empty(), "staging files left behind: {leftovers:?}");
+    assert!(
+        leftovers.is_empty(),
+        "staging files left behind: {leftovers:?}"
+    );
 
     // e) Malformed Content-Length is a request error BEFORE auth (one probe
     //    carries no bearer at all): 400 BadRequest, exact message.
     let bare = head("PUT", &target, &[("Content-Length", "abc")]);
     let (status, _, body, interim) = exchange(&s3, &bare, b"", false, false).await;
-    assert_eq!((status, interim, xml_tag(&body, "Code"), xml_tag(&body, "Message")), (400, 0, "BadRequest".to_string(), MALFORMED_LEN.to_string()), "{body:?}");
-    let neg = head("PUT", &target, &[("Content-Length", "-1"), ("Authorization", bearer.as_str())]);
+    assert_eq!(
+        (
+            status,
+            interim,
+            xml_tag(&body, "Code"),
+            xml_tag(&body, "Message")
+        ),
+        (400, 0, "BadRequest".to_string(), MALFORMED_LEN.to_string()),
+        "{body:?}"
+    );
+    let neg = head(
+        "PUT",
+        &target,
+        &[("Content-Length", "-1"), ("Authorization", bearer.as_str())],
+    );
     let (status, _, body, _) = exchange(&s3, &neg, b"", false, false).await;
-    assert_eq!((status, xml_tag(&body, "Code"), xml_tag(&body, "Message")), (400, "BadRequest".to_string(), MALFORMED_LEN.to_string()), "{body:?}");
+    assert_eq!(
+        (status, xml_tag(&body, "Code"), xml_tag(&body, "Message")),
+        (400, "BadRequest".to_string(), MALFORMED_LEN.to_string()),
+        "{body:?}"
+    );
 
     // f) Hot block: PUT/GET/HEAD over three sizes -- ETag == quoted md5
     //    computed in Rust, GET body == payload, HEAD Content-Length == size,
@@ -264,15 +358,35 @@ async fn s3_expect_continue_incomplete() {
         let (status, hd, _) = s3_call(&s3, "PUT", &target, payload).await;
         assert_eq!(status, 200, "{hd}");
         let want = quoted(&md5_hex(payload));
-        assert_eq!(header_value(&hd, "ETag"), Some(want.as_str()), "{name}: {hd}");
-        assert_eq!(header_value(&hd, "Content-Type"), Some("application/xml"), "{name}: {hd}");
+        assert_eq!(
+            header_value(&hd, "ETag"),
+            Some(want.as_str()),
+            "{name}: {hd}"
+        );
+        assert_eq!(
+            header_value(&hd, "Content-Type"),
+            Some("application/xml"),
+            "{name}: {hd}"
+        );
         let (status, _, got) = s3_call(&s3, "GET", &target, b"").await;
         assert_eq!((status, got), (200, payload.to_vec()), "{name}");
         let (status, hd, _) = s3_call(&s3, "HEAD", &target, b"").await;
         assert_eq!(status, 200, "{hd}");
-        assert_eq!(header_value(&hd, "ETag"), Some(want.as_str()), "{name}: {hd}");
-        assert_eq!(header_value(&hd, "Content-Length"), Some(payload.len().to_string().as_str()), "{name}: {hd}");
-        assert_eq!(header_value(&hd, "Content-Type"), Some(OCTET), "{name}: {hd}");
+        assert_eq!(
+            header_value(&hd, "ETag"),
+            Some(want.as_str()),
+            "{name}: {hd}"
+        );
+        assert_eq!(
+            header_value(&hd, "Content-Length"),
+            Some(payload.len().to_string().as_str()),
+            "{name}: {hd}"
+        );
+        assert_eq!(
+            header_value(&hd, "Content-Type"),
+            Some(OCTET),
+            "{name}: {hd}"
+        );
         register(&mut stored, name, payload);
     }
     scenario_common::perf::within("s3cont/put-get-etag", t, Duration::from_secs(2));
@@ -281,7 +395,14 @@ async fn s3_expect_continue_incomplete() {
     //    degrades to `"<size>-<mtime_secs>"` + application/octet-stream
     //    (object.rs:242-247) whatever Content-Type the PUT carried; bytes intact.
     let bare_obj = format!("/rdb/{}", key("bare"));
-    let (status, _, _) = s3_call_headers(&s3, "PUT", &bare_obj, &[("Content-Type", "text/plain")], b"0123456789").await;
+    let (status, _, _) = s3_call_headers(
+        &s3,
+        "PUT",
+        &bare_obj,
+        &[("Content-Type", "text/plain")],
+        b"0123456789",
+    )
+    .await;
     assert_eq!(status, 200, "PUT bare");
     let obj = export_dir.join("bare");
     std::fs::remove_file(obj.with_file_name("bare.s3meta.json")).expect("remove sidecar");
@@ -297,68 +418,202 @@ async fn s3_expect_continue_incomplete() {
     assert_eq!(header_value(&hd, "ETag"), Some(degraded.as_str()), "{hd}");
     assert_eq!(header_value(&hd, "Content-Type"), Some(OCTET), "{hd}");
     let (status, _, got) = s3_call(&s3, "GET", &bare_obj, b"").await;
-    assert_eq!((status, got), (200, b"0123456789".to_vec()), "bare bytes intact");
+    assert_eq!(
+        (status, got),
+        (200, b"0123456789".to_vec()),
+        "bare bytes intact"
+    );
     stored.push((key("bare"), b"0123456789".to_vec(), degraded));
 
     // h) Only content-type is stored: a custom type echoes back, x-amz-meta-*
     //    never does (deviation, router.rs:283-285).
     let ndjson = format!("/rdb/{}", key("ndjson"));
-    let (status, _, _) = s3_call_headers(&s3, "PUT", &ndjson, &[("Content-Type", "application/x-ndjson"), ("x-amz-meta-owner", "crew-7")], b"{}\n").await;
+    let (status, _, _) = s3_call_headers(
+        &s3,
+        "PUT",
+        &ndjson,
+        &[
+            ("Content-Type", "application/x-ndjson"),
+            ("x-amz-meta-owner", "crew-7"),
+        ],
+        b"{}\n",
+    )
+    .await;
     assert_eq!(status, 200, "PUT ndjson");
     let (status, hd, _) = s3_call(&s3, "HEAD", &ndjson, b"").await;
     assert_eq!(status, 200, "{hd}");
-    assert_eq!(header_value(&hd, "Content-Type"), Some("application/x-ndjson"), "{hd}");
-    assert!(!hd.to_ascii_lowercase().contains("x-amz-meta"), "meta echoed: {hd}");
+    assert_eq!(
+        header_value(&hd, "Content-Type"),
+        Some("application/x-ndjson"),
+        "{hd}"
+    );
+    assert!(
+        !hd.to_ascii_lowercase().contains("x-amz-meta"),
+        "meta echoed: {hd}"
+    );
     register(&mut stored, "ndjson", b"{}\n");
 
     // i) XML listing under the export prefix: `<>&'"` ride as entities, the
     //    space verbatim, keys byte-sorted, ETags as derived (xml.rs:14-28).
     let odd: [(&str, &[u8]); 2] = [("q<u>&'\".txt", b"markup"), ("with space.txt", b"spaced")];
     for (name, payload) in odd {
-        let (status, hd, _) = s3_call(&s3, "PUT", &format!("/rdb/{}", encode_key(&key(name))), payload).await;
+        let (status, hd, _) = s3_call(
+            &s3,
+            "PUT",
+            &format!("/rdb/{}", encode_key(&key(name))),
+            payload,
+        )
+        .await;
         assert_eq!(status, 200, "{hd}");
         register(&mut stored, name, payload);
     }
     let mut want = stored.clone();
     want.sort_by(|x, y| x.0.cmp(&y.0));
-    let (status, _, listed) = s3_call(&s3, "GET", &format!("/rdb?list-type=2&prefix={}", encode_key(PREFIX)), b"").await;
+    let (status, _, listed) = s3_call(
+        &s3,
+        "GET",
+        &format!("/rdb?list-type=2&prefix={}", encode_key(PREFIX)),
+        b"",
+    )
+    .await;
     assert_eq!(status, 200, "list");
-    assert_eq!(xml_tag(&listed, "KeyCount"), want.len().to_string(), "{listed:?}");
+    assert_eq!(
+        xml_tag(&listed, "KeyCount"),
+        want.len().to_string(),
+        "{listed:?}"
+    );
     assert_eq!(xml_tag(&listed, "IsTruncated"), "false", "{listed:?}");
     let text = String::from_utf8_lossy(&listed).into_owned();
-    assert!(text.contains("<Key>exp173/q&lt;u&gt;&amp;&apos;&quot;.txt</Key>"), "entities on the wire: {text}");
-    assert!(text.contains("<Key>exp173/with space.txt</Key>"), "space verbatim: {text}");
+    assert!(
+        text.contains("<Key>exp173/q&lt;u&gt;&amp;&apos;&quot;.txt</Key>"),
+        "entities on the wire: {text}"
+    );
+    assert!(
+        text.contains("<Key>exp173/with space.txt</Key>"),
+        "space verbatim: {text}"
+    );
     // The ETag's quotes ride as `&quot;` entities too (xml::escape applies to every text node).
     let first_md5 = quoted(&md5_hex(b"hello"));
-    assert!(text.contains(&format!("<ETag>{}</ETag>", first_md5.replace('"', "&quot;"))), "escaped ETag on the wire: {text}");
-    let got: Vec<(String, String)> = contents(&listed).into_iter().map(|(k, e, _)| (xml_unescape(&k), xml_unescape(&e))).collect();
-    let want_ke: Vec<(String, String)> = want.iter().map(|(k, _, e)| (k.clone(), e.clone())).collect();
+    assert!(
+        text.contains(&format!(
+            "<ETag>{}</ETag>",
+            first_md5.replace('"', "&quot;")
+        )),
+        "escaped ETag on the wire: {text}"
+    );
+    let got: Vec<(String, String)> = contents(&listed)
+        .into_iter()
+        .map(|(k, e, _)| (xml_unescape(&k), xml_unescape(&e)))
+        .collect();
+    let want_ke: Vec<(String, String)> = want
+        .iter()
+        .map(|(k, _, e)| (k.clone(), e.clone()))
+        .collect();
     assert_eq!(got, want_ke, "listing keys (unescaped) + ETags");
 
     // j) Cross-face reconciliation: a RESP hash catalog (one HSET per object)
     //    and a MySQL manifest (one multi-row INSERT) both equal the Rust md5
     //    of the body S3 actually serves for each key.
     for (k, p, _) in &stored {
-        assert_eq!(rt(&a, &[b"HSET", b"s3cat:173", k.as_bytes(), md5_hex(p).as_bytes()]).await, ":1", "{k}");
+        assert_eq!(
+            rt(
+                &a,
+                &[b"HSET", b"s3cat:173", k.as_bytes(), md5_hex(p).as_bytes()]
+            )
+            .await,
+            ":1",
+            "{k}"
+        );
     }
-    assert_eq!(rt(&a, &[b"HLEN", b"s3cat:173"]).await, format!(":{}", stored.len()), "catalog size");
+    assert_eq!(
+        rt(&a, &[b"HLEN", b"s3cat:173"]).await,
+        format!(":{}", stored.len()),
+        "catalog size"
+    );
     let mut c = connect_root(&front.node).await;
-    ddl(&mut c, "CREATE TABLE s3_catalog (obj_key VARCHAR(128) PRIMARY KEY, md5 CHAR(32) NOT NULL)").await;
-    let rows_sql = stored.iter().take(3).map(|(k, p, _)| format!("('{}', '{}')", k, md5_hex(p))).collect::<Vec<_>>().join(", ");
-    assert_eq!(aff(&mut c, &format!("INSERT INTO s3_catalog (obj_key, md5) VALUES {rows_sql}")).await, 3, "multi-row INSERT affects 3 rows");
-    assert_eq!(ints(&mut c, "SELECT COUNT(*) FROM s3_catalog").await, vec![3], "manifest rows");
-    assert_eq!(ints(&mut c, "SELECT COUNT(*) FROM s3_catalog WHERE LENGTH(md5) = 32").await, vec![3], "every md5 is 32 hex chars");
+    ddl(
+        &mut c,
+        "CREATE TABLE s3_catalog (obj_key VARCHAR(128) PRIMARY KEY, md5 CHAR(32) NOT NULL)",
+    )
+    .await;
+    let rows_sql = stored
+        .iter()
+        .take(3)
+        .map(|(k, p, _)| format!("('{}', '{}')", k, md5_hex(p)))
+        .collect::<Vec<_>>()
+        .join(", ");
+    assert_eq!(
+        aff(
+            &mut c,
+            &format!("INSERT INTO s3_catalog (obj_key, md5) VALUES {rows_sql}")
+        )
+        .await,
+        3,
+        "multi-row INSERT affects 3 rows"
+    );
+    assert_eq!(
+        ints(&mut c, "SELECT COUNT(*) FROM s3_catalog").await,
+        vec![3],
+        "manifest rows"
+    );
+    assert_eq!(
+        ints(
+            &mut c,
+            "SELECT COUNT(*) FROM s3_catalog WHERE LENGTH(md5) = 32"
+        )
+        .await,
+        vec![3],
+        "every md5 is 32 hex chars"
+    );
     for (k, _, _) in stored.iter().take(3) {
         let (_, _, served) = s3_call(&s3, "GET", &format!("/rdb/{}", encode_key(k)), b"").await;
         let digest = md5_hex(&served);
-        assert_eq!(rb(&a, &[b"HGET", b"s3cat:173", k.as_bytes()]).await, digest, "{k}: RESP catalog == md5(S3 body)");
-        assert_eq!(col(&mut c, &format!("SELECT md5 FROM s3_catalog WHERE obj_key = '{k}'")).await, vec![s(&digest)], "{k}: SQL manifest == md5(S3 body)");
+        assert_eq!(
+            rb(&a, &[b"HGET", b"s3cat:173", k.as_bytes()]).await,
+            digest,
+            "{k}: RESP catalog == md5(S3 body)"
+        );
+        assert_eq!(
+            col(
+                &mut c,
+                &format!("SELECT md5 FROM s3_catalog WHERE obj_key = '{k}'")
+            )
+            .await,
+            vec![s(&digest)],
+            "{k}: SQL manifest == md5(S3 body)"
+        );
     }
     //    Re-running the export re-registers the same rows: a plain INSERT on an
     //    existing PRIMARY KEY silently overwrites (deviation, write.rs:182-190).
     let (k0, p0, _) = &stored[0];
-    assert_eq!(aff(&mut c, &format!("INSERT INTO s3_catalog (obj_key, md5) VALUES ('{k0}', '{}')", md5_hex(p0))).await, 1, "re-register overwrites, no 1062");
-    assert_eq!(ints(&mut c, "SELECT COUNT(*) FROM s3_catalog").await, vec![3], "still 3 rows");
-    assert_eq!(ints(&mut c, &format!("SELECT COUNT(*) FROM s3_catalog WHERE md5 = '{}'", md5_hex(p0))).await, vec![1], "the overwritten row carries the re-registered md5");
+    assert_eq!(
+        aff(
+            &mut c,
+            &format!(
+                "INSERT INTO s3_catalog (obj_key, md5) VALUES ('{k0}', '{}')",
+                md5_hex(p0)
+            )
+        )
+        .await,
+        1,
+        "re-register overwrites, no 1062"
+    );
+    assert_eq!(
+        ints(&mut c, "SELECT COUNT(*) FROM s3_catalog").await,
+        vec![3],
+        "still 3 rows"
+    );
+    assert_eq!(
+        ints(
+            &mut c,
+            &format!(
+                "SELECT COUNT(*) FROM s3_catalog WHERE md5 = '{}'",
+                md5_hex(p0)
+            )
+        )
+        .await,
+        vec![1],
+        "the overwritten row carries the re-registered md5"
+    );
     scenario_common::perf::scenario("s3cont", t0);
 }

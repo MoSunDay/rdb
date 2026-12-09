@@ -18,9 +18,9 @@ use crate::scenario_common;
 use crate::scenario_common::kafka::kafka_produce_v3;
 use common::mysql::{col, connect_root, ddl, rows, run, s};
 use mysql_async::Value as MVal;
-use rdb::kafka::frame::{Reader, put_array_len, put_i32, put_i64, put_i8, put_string};
-use rdb::kafka::record::{BatchRecord, RecordBatch, parse_batch};
-use scenario_common::{FrontSpec, front_world, int_of, r, rb, rf, stream_ids};
+use rdb::kafka::frame::{put_array_len, put_i32, put_i64, put_i8, put_string, Reader};
+use rdb::kafka::record::{parse_batch, BatchRecord, RecordBatch};
+use scenario_common::{front_world, int_of, r, rb, rf, stream_ids, FrontSpec};
 use std::collections::BTreeMap;
 use std::time::Duration;
 use tokio::net::TcpStream;
@@ -77,7 +77,11 @@ fn parse_api_versions(body: &[u8], version: i16) -> (i16, Vec<(i16, i16, i16)>) 
     if version >= 3 {
         r.skip_tagged_fields().expect("body tagged fields");
     }
-    assert_eq!(r.remaining(), 0, "ApiVersions v{version} reply fully drained");
+    assert_eq!(
+        r.remaining(),
+        0,
+        "ApiVersions v{version} reply fully drained"
+    );
     (err, apis)
 }
 
@@ -100,7 +104,11 @@ async fn api_versions_round(
     if flexible {
         body.extend_from_slice(&[4, b'e', b'2', b'e', 2, b'1', 0]);
     }
-    let payload = kafka_round(sock, &kafka_req(api_key, req_version, corr, flexible, &body)).await;
+    let payload = kafka_round(
+        sock,
+        &kafka_req(api_key, req_version, corr, flexible, &body),
+    )
+    .await;
     let mut r = Reader::new(&payload);
     assert_eq!(r.i32(), Some(corr), "correlation echo (classic header)");
     parse_api_versions(&payload[r.pos()..], body_version)
@@ -138,7 +146,11 @@ async fn find_coordinator(
     if version >= 1 {
         put_i8(&mut b, ctype);
     }
-    let payload = kafka_round(sock, &kafka_req(API_FIND_COORDINATOR, version, corr, false, &b)).await;
+    let payload = kafka_round(
+        sock,
+        &kafka_req(API_FIND_COORDINATOR, version, corr, false, &b),
+    )
+    .await;
     let mut r = Reader::new(&payload);
     assert_eq!(r.i32(), Some(corr), "correlation echo");
     if version >= 1 {
@@ -158,7 +170,12 @@ async fn find_coordinator(
 }
 
 /// Fetch v0 from `offset` on (topic, p0): (error, hwm, record-set bytes).
-async fn fetch_v0(sock: &mut TcpStream, corr: i32, topic: &str, offset: i64) -> (i16, i64, Vec<u8>) {
+async fn fetch_v0(
+    sock: &mut TcpStream,
+    corr: i32,
+    topic: &str,
+    offset: i64,
+) -> (i16, i64, Vec<u8>) {
     let mut b = Vec::new();
     put_i32(&mut b, -1); // replica_id
     put_i32(&mut b, 0); // max_wait_ms
@@ -225,7 +242,9 @@ async fn coordinator_versions_and_tombstones_line_up() {
 
     // a) The hot block: onboarding (ApiVersions v0-v3 + the 35 fallback +
     //    an unknown api, FindCoordinator v0/v1) and the six produces.
-    let mut sock = TcpStream::connect(&front.kafka).await.expect("connect kafka front");
+    let mut sock = TcpStream::connect(&front.kafka)
+        .await
+        .expect("connect kafka front");
     let t = scenario_common::perf::now();
     let mut corr = 1;
     for v in 0..=3 {
@@ -264,7 +283,13 @@ async fn coordinator_versions_and_tombstones_line_up() {
     );
     corr += 1;
     for (i, v) in VEHICLES.iter().enumerate() {
-        let base = produce(&front.kafka, corr, v.as_bytes(), Some(status_json(i).as_bytes())).await;
+        let base = produce(
+            &front.kafka,
+            corr,
+            v.as_bytes(),
+            Some(status_json(i).as_bytes()),
+        )
+        .await;
         assert_eq!(base, i as i32, "status record {v} lands at its own offset");
         corr += 1;
         run(
@@ -318,13 +343,24 @@ async fn coordinator_versions_and_tombstones_line_up() {
         .map(|(i, v)| (v.to_string(), Some(status_json(i)), i as i64))
         .collect();
     expected[3] = ("v3".to_string(), None, 5);
-    assert_eq!(latest, expected, "latest record per vehicle, in offset order");
-    assert_eq!(fetch_v0(&mut sock, corr, TOPIC, 6).await.0, 0, "EOF poll at the log end");
+    assert_eq!(
+        latest, expected,
+        "latest record per vehicle, in offset order"
+    );
+    assert_eq!(
+        fetch_v0(&mut sock, corr, TOPIC, 6).await.0,
+        0,
+        "EOF poll at the log end"
+    );
 
     // c) The RESP stream view: the same six entries, the tombstone as
     //    `k`=v3 + `__null__`="" with NO `v` field; no string-key view.
     let stream = format!("{TOPIC}/p0");
-    assert_eq!(int_of(&r(&a, &[b"XLEN", stream.as_bytes()]).await), 6, "XLEN = log end");
+    assert_eq!(
+        int_of(&r(&a, &[b"XLEN", stream.as_bytes()]).await),
+        6,
+        "XLEN = log end"
+    );
     let xrange = rf(&a, &[b"XRANGE", stream.as_bytes(), b"-", b"+"]).await;
     assert_eq!(stream_ids(&xrange).len(), 6, "six entries by id: {xrange}");
     assert_eq!(
@@ -367,13 +403,21 @@ async fn coordinator_versions_and_tombstones_line_up() {
         .map(|(k, v, off)| {
             vec![
                 s(k),
-                s(if v.is_some() { "alive" } else { "decommissioned" }),
+                s(if v.is_some() {
+                    "alive"
+                } else {
+                    "decommissioned"
+                }),
                 common::mysql::int(*off),
             ]
         })
         .collect();
     assert_eq!(
-        rows(&mut c, "SELECT vehicle, state, offset FROM fleet ORDER BY vehicle").await,
+        rows(
+            &mut c,
+            "SELECT vehicle, state, offset FROM fleet ORDER BY vehicle"
+        )
+        .await,
         want_rows,
         "table state/offset == the batch's latest records"
     );

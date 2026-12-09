@@ -61,14 +61,18 @@ async fn es(es_addr: &str, method: &str, path: &str, body: Option<&str>) -> (u16
 async fn search_hits(es_addr: &str, body: &str) -> i64 {
     let (status, v) = es(es_addr, "POST", &format!("/{INDEX}/_search"), Some(body)).await;
     assert_eq!(status, 200, "{body}: {v}");
-    v["hits"]["total"]["value"].as_i64().unwrap_or_else(|| panic!("no total in {v}"))
+    v["hits"]["total"]["value"]
+        .as_i64()
+        .unwrap_or_else(|| panic!("no total in {v}"))
 }
 
 /// `_count` of a body (POST form).
 async fn count(es_addr: &str, body: &str) -> i64 {
     let (status, v) = es(es_addr, "POST", &format!("/{INDEX}/_count"), Some(body)).await;
     assert_eq!(status, 200, "{body}: {v}");
-    v["count"].as_i64().unwrap_or_else(|| panic!("no count in {v}"))
+    v["count"]
+        .as_i64()
+        .unwrap_or_else(|| panic!("no count in {v}"))
 }
 
 #[tokio::test]
@@ -89,13 +93,20 @@ async fn es_rest_lifecycle_and_errors_mirror_sql() {
         "service":{"type":"keyword"},"msg":{"type":"text"},"ts":{"type":"long"}}}}"#;
     let (status, v) = es(&es_addr, "PUT", &format!("/{INDEX}"), Some(mappings)).await;
     assert_eq!(status, 200, "{v}");
-    assert_eq!((v["acknowledged"].as_bool(), v["index"].as_str()), (Some(true), Some(INDEX)), "{v}");
+    assert_eq!(
+        (v["acknowledged"].as_bool(), v["index"].as_str()),
+        (Some(true), Some(INDEX)),
+        "{v}"
+    );
     let (status, root) = es(&es_addr, "GET", "/", None).await;
     assert_eq!(status, 200, "{root}");
     assert_eq!(root["cluster_name"], "rdb", "{root}");
     assert_eq!(root["tagline"], "You Know, for Search", "{root}");
     assert_eq!(root["version"]["number"], "8.11.0-rdb", "{root}");
-    assert!(!root["name"].as_str().unwrap_or_default().is_empty(), "{root}");
+    assert!(
+        !root["name"].as_str().unwrap_or_default().is_empty(),
+        "{root}"
+    );
     let (status, health) = es(&es_addr, "GET", "/_cluster/health", None).await;
     assert_eq!(status, 200, "{health}");
     assert_eq!(health["cluster_name"], "rdb", "{health}");
@@ -109,9 +120,22 @@ async fn es_rest_lifecycle_and_errors_mirror_sql() {
     let (status, got) = es(&es_addr, "GET", &format!("/{INDEX}"), None).await;
     assert_eq!(status, 200, "{got}");
     let props = &got[INDEX]["mappings"]["properties"];
-    assert_eq!((props["level"]["type"].as_str(), props["msg"]["type"].as_str()), (Some("keyword"), Some("text")), "{got}");
-    assert_eq!(props["ts"]["type"], "long", "numeric types read back as long: {got}");
-    assert_eq!(got[INDEX]["settings"]["index"]["number_of_shards"], "1", "{got}");
+    assert_eq!(
+        (
+            props["level"]["type"].as_str(),
+            props["msg"]["type"].as_str()
+        ),
+        (Some("keyword"), Some("text")),
+        "{got}"
+    );
+    assert_eq!(
+        props["ts"]["type"], "long",
+        "numeric types read back as long: {got}"
+    );
+    assert_eq!(
+        got[INDEX]["settings"]["index"]["number_of_shards"], "1",
+        "{got}"
+    );
     assert_eq!(got[INDEX]["aliases"], serde_json::json!({}), "{got}");
 
     // b) Hot block: the write + read lifecycle of the day's documents.
@@ -129,8 +153,16 @@ async fn es_rest_lifecycle_and_errors_mirror_sql() {
     let (status, v) = es(&es_addr, "GET", &format!("/{INDEX}/_doc/{auto_id}"), None).await;
     assert_eq!(status, 200, "{v}");
     assert_eq!(v["found"], true, "{v}");
-    assert_eq!((v["_index"].as_str(), v["_id"].as_str()), (Some(INDEX), Some(auto_id.as_str())), "{v}");
-    assert_eq!(v["_source"], json_of(&first), "GET echoes the stored source");
+    assert_eq!(
+        (v["_index"].as_str(), v["_id"].as_str()),
+        (Some(INDEX), Some(auto_id.as_str())),
+        "{v}"
+    );
+    assert_eq!(
+        v["_source"],
+        json_of(&first),
+        "GET echoes the stored source"
+    );
     let (status, head) = es(&es_addr, "HEAD", &format!("/{INDEX}/_doc/{auto_id}"), None).await;
     assert_eq!(status, 200, "HEAD hit");
     assert!(head.is_null(), "HEAD carries no body: {head}");
@@ -138,14 +170,24 @@ async fn es_rest_lifecycle_and_errors_mirror_sql() {
     assert_eq!(status, 404, "HEAD miss");
     assert!(head.is_null(), "HEAD miss carries no body: {head}");
     let second = doc("error", "api", "boom in checkout (retry)", 2);
-    let (status, v) = es(&es_addr, "PUT", &format!("/{INDEX}/_doc/{auto_id}"), Some(&second)).await;
+    let (status, v) = es(
+        &es_addr,
+        "PUT",
+        &format!("/{INDEX}/_doc/{auto_id}"),
+        Some(&second),
+    )
+    .await;
     assert_eq!(status, 200, "{v}");
     assert_eq!(v["result"], "updated", "{v}");
     let manual = doc("info", "web", "rollover finished", 3);
     let path = format!("/{INDEX}/_doc/manual-1");
     let (status, v) = es(&es_addr, "POST", &path, Some(&manual)).await;
     assert_eq!(status, 201, "{v}");
-    assert_eq!((v["result"].as_str(), v["_id"].as_str()), (Some("created"), Some("manual-1")), "{v}");
+    assert_eq!(
+        (v["result"].as_str(), v["_id"].as_str()),
+        (Some("created"), Some("manual-1")),
+        "{v}"
+    );
     let (status, v) = es(&es_addr, "PUT", &path, Some(&manual)).await;
     assert_eq!(status, 200, "{v}");
     assert_eq!(v["result"], "updated", "same id again is an update: {v}");
@@ -163,24 +205,51 @@ async fn es_rest_lifecycle_and_errors_mirror_sql() {
     assert_eq!(items.len(), BULK_DOCS.len(), "{v}");
     for (i, item) in items.iter().enumerate() {
         let it = &item["index"];
-        assert_eq!((it["status"].as_i64(), it["result"].as_str()), (Some(201), Some("created")), "{v}");
+        assert_eq!(
+            (it["status"].as_i64(), it["result"].as_str()),
+            (Some(201), Some("created")),
+            "{v}"
+        );
         assert_eq!(it["_index"], INDEX, "scoped bulk stamps the URL index: {v}");
         assert_eq!(it["_id"], BULK_DOCS[i].0, "{v}");
     }
     let term_error = r#"{"query":{"term":{"level":"error"}},"size":100}"#;
     let error_hits = search_hits(&es_addr, term_error).await;
     let total = count(&es_addr, "{}").await;
-    assert_eq!(error_hits, 3, "auto-id (updated to error), manual-1 is info, e1, e2");
-    assert_eq!(count(&es_addr, term_error).await, error_hits, "_count agrees with the search");
+    assert_eq!(
+        error_hits, 3,
+        "auto-id (updated to error), manual-1 is info, e1, e2"
+    );
+    assert_eq!(
+        count(&es_addr, term_error).await,
+        error_hits,
+        "_count agrees with the search"
+    );
     assert_eq!(total, 6, "1 auto-id + 1 manual + 4 bulk docs");
     let (status, v) = es(&es_addr, "GET", &format!("/{INDEX}/_search"), None).await;
     assert_eq!(status, 200, "GET-verb search: {v}");
-    assert_eq!(v["hits"]["total"]["value"], total, "GET search without a body is match_all: {v}");
-    let (status, v) = es(&es_addr, "GET", &format!("/{INDEX}/_search?q=level:error"), None).await;
+    assert_eq!(
+        v["hits"]["total"]["value"], total,
+        "GET search without a body is match_all: {v}"
+    );
+    let (status, v) = es(
+        &es_addr,
+        "GET",
+        &format!("/{INDEX}/_search?q=level:error"),
+        None,
+    )
+    .await;
     assert_eq!(status, 200, "{v}");
-    assert_eq!(v["hits"]["total"]["value"], total, "the q= param is not read (deviation): {v}");
+    assert_eq!(
+        v["hits"]["total"]["value"], total,
+        "the q= param is not read (deviation): {v}"
+    );
     let (status, v) = es(&es_addr, "GET", &format!("/{INDEX}/_count"), None).await;
-    assert_eq!((status, v["count"].as_i64()), (200, Some(total)), "GET-verb count: {v}");
+    assert_eq!(
+        (status, v["count"].as_i64()),
+        (200, Some(total)),
+        "GET-verb count: {v}"
+    );
     let (status, v) = es(&es_addr, "GET", &format!("/{INDEX}/_refresh"), None).await;
     assert_eq!(status, 200, "refresh ack: {v}");
     assert_eq!(v["_shards"]["successful"], 1, "{v}");
@@ -204,18 +273,38 @@ async fn es_rest_lifecycle_and_errors_mirror_sql() {
     assert_eq!(v["error"]["reason"], "no such index [missing_index]", "{v}");
     let (status, v) = es(&es_addr, "GET", &format!("/{INDEX}/_doc/nope"), None).await;
     assert_eq!(status, 404, "{v}");
-    assert_eq!((v["found"].as_bool(), v["_id"].as_str()), (Some(false), Some("nope")), "{v}");
+    assert_eq!(
+        (v["found"].as_bool(), v["_id"].as_str()),
+        (Some(false), Some("nope")),
+        "{v}"
+    );
     let (status, v) = es(&es_addr, "GET", "/missing_index/_doc/1", None).await;
     assert_eq!((status, v["found"].as_bool()), (404, Some(false)), "{v}");
     let (status, v) = es(&es_addr, "GET", "/missing_index/_search", None).await;
-    assert_eq!((status, v["error"]["type"].as_str()), (404, Some("index_not_found_exception")), "{v}");
-    let (status, v) = es(&es_addr, "POST", "/missing_index/_doc", Some(&doc("info", "x", "y", 1))).await;
+    assert_eq!(
+        (status, v["error"]["type"].as_str()),
+        (404, Some("index_not_found_exception")),
+        "{v}"
+    );
+    let (status, v) = es(
+        &es_addr,
+        "POST",
+        "/missing_index/_doc",
+        Some(&doc("info", "x", "y", 1)),
+    )
+    .await;
     assert_eq!(status, 404, "no auto-create: {v}");
     assert_eq!(v["error"]["type"], "index_not_found_exception", "{v}");
     let (status, cat) = http(&es_addr, "GET", "/_cat/indices", None).await;
     assert_eq!(status, 200, "{cat}");
-    let row = cat.lines().find(|l| l.contains(INDEX)).expect("cat row for the index");
-    assert!(row.contains(&format!(" 1 0 {total} 0b")), "cat docs.count == _count: {row}");
+    let row = cat
+        .lines()
+        .find(|l| l.contains(INDEX))
+        .expect("cat row for the index");
+    assert!(
+        row.contains(&format!(" 1 0 {total} 0b")),
+        "cat docs.count == _count: {row}"
+    );
 
     // d) MySQL keeps the rollover record; its sums equal the ES facts.
     ddl(
@@ -240,7 +329,9 @@ async fn es_rest_lifecycle_and_errors_mirror_sql() {
     );
     let names = rows(
         &mut c,
-        &format!("SELECT index_name FROM rollover_log WHERE docs = {total} AND errors = {error_hits}"),
+        &format!(
+            "SELECT index_name FROM rollover_log WHERE docs = {total} AND errors = {error_hits}"
+        ),
     )
     .await;
     assert_eq!(names.len(), 1, "{names:?}");

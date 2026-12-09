@@ -220,7 +220,10 @@ mod tests {
         // Two streams of one parent share the PARENT slot window even
         // though the full names hash apart (batch-14 closure, form A).
         let parent = crate::lite::model::stream_key_target(b"orders/q0").unwrap();
-        assert_eq!(rename_slot(b"orders/q0", b"orders/q9"), RenameSlot::Stream(parent));
+        assert_eq!(
+            rename_slot(b"orders/q0", b"orders/q9"),
+            RenameSlot::Stream(parent)
+        );
         assert_eq!(rename_slot(b"p1/q0", b"p2/q0"), RenameSlot::CrossSlot);
         assert_eq!(rename_slot(b"p1/q0", b"plain"), RenameSlot::Mixed);
         assert_eq!(rename_slot(b"plain", b"p1/q0"), RenameSlot::Mixed);

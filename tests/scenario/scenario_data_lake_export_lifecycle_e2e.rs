@@ -15,7 +15,7 @@
 use crate::common;
 use crate::scenario_common;
 use common::mysql::{col, connect_root, ddl, ints, pairs, run, s};
-use scenario_common::{FrontSpec, front_world, s3_call};
+use scenario_common::{front_world, s3_call, FrontSpec};
 use std::time::Duration;
 
 const BUCKET: &str = "lake125";

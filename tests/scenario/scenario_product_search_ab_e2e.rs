@@ -250,7 +250,10 @@ async fn product_catalog_three_engines_agree() {
             .iter()
             .map(|(k, v)| (k.clone(), spell(v).into()))
             .collect();
-        assert!(all.starts_with(&format!("*{}", 2 * want.len())), "HGETALL {id}: {all}");
+        assert!(
+            all.starts_with(&format!("*{}", 2 * want.len())),
+            "HGETALL {id}: {all}"
+        );
         let cell = |n: usize| bulk_at(all.as_bytes(), n);
         let got: serde_json::Map<String, serde_json::Value> = (0..want.len())
             .map(|f| (cell(f * 2), cell(f * 2 + 1).into()))

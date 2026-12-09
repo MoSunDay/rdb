@@ -68,7 +68,12 @@ fn distinct(list: &[i64]) -> usize {
 async fn col_names(c: &mut mysql_async::Conn, sql: &str) -> Vec<String> {
     let rs: Vec<mysql_async::Row> = c.query(sql).await.expect(sql);
     rs.first()
-        .map(|r| r.columns_ref().iter().map(|k| k.name_str().to_string()).collect())
+        .map(|r| {
+            r.columns_ref()
+                .iter()
+                .map(|k| k.name_str().to_string())
+                .collect()
+        })
         .unwrap_or_default()
 }
 
@@ -128,8 +133,15 @@ async fn sql_pk_lookup_plan() {
         ),
     )
     .await;
-    assert_eq!(inserted as usize, SELLERS.len(), "multi-row INSERT affected = rows");
-    assert_eq!(ints(&mut c, "SELECT COUNT(*) FROM sellers").await, vec![SELLERS.len() as i64]);
+    assert_eq!(
+        inserted as usize,
+        SELLERS.len(),
+        "multi-row INSERT affected = rows"
+    );
+    assert_eq!(
+        ints(&mut c, "SELECT COUNT(*) FROM sellers").await,
+        vec![SELLERS.len() as i64]
+    );
 
     // b) Hot block: the EXPLAIN ladder -- every headline, the full WHERE
     //    rendered as `Filter:`, the projection -- and the equality queries
@@ -139,26 +151,74 @@ async fn sql_pk_lookup_plan() {
     let wide = pick(|s| (100..=500).contains(&s.2)).len();
     let in_list = [3, 1, 3, 2];
     let ladder: Vec<Case> = vec![
-        ("id = 4 AND region = 'eu'", |s| s.0 == 4 && s.1 == "eu", "PkLookup sellers -> 1 pks".to_string()),
-        ("id IN (3, 1, 3, 2)", |s| s.0 == 1 || s.0 == 2 || s.0 == 3, format!("PkLookup sellers -> {} pks", distinct(&in_list))),
-        ("region = 'eu' AND amount > 100", |s| s.1 == "eu" && s.2 > 100, format!("IndexScan ix_region -> {eu} pks")),
-        ("amount > 100 AND region = 'eu'", |s| s.1 == "eu" && s.2 > 100, format!("IndexScan ix_region -> {eu} pks")),
-        ("region = 'eu' AND amount BETWEEN 100 AND 500", |s| s.1 == "eu" && (100..=500).contains(&s.2), format!("IndexScan ix_region -> {eu} pks")),
-        ("amount BETWEEN 100 AND 500 AND region = 'eu'", |s| s.1 == "eu" && (100..=500).contains(&s.2), format!("IndexScan ix_amount -> {wide} pks")),
-        ("id BETWEEN 1 AND 3", |s| (1..=3).contains(&s.0), "SeqScan sellers".to_string()),
-        ("id = 1 OR id = 2", |s| s.0 == 1 || s.0 == 2, "SeqScan sellers".to_string()),
-        ("id IN (1, 2, 3) AND amount > 70", |s| (1..=3).contains(&s.0) && s.2 > 70, "PkLookup sellers -> 3 pks".to_string()),
+        (
+            "id = 4 AND region = 'eu'",
+            |s| s.0 == 4 && s.1 == "eu",
+            "PkLookup sellers -> 1 pks".to_string(),
+        ),
+        (
+            "id IN (3, 1, 3, 2)",
+            |s| s.0 == 1 || s.0 == 2 || s.0 == 3,
+            format!("PkLookup sellers -> {} pks", distinct(&in_list)),
+        ),
+        (
+            "region = 'eu' AND amount > 100",
+            |s| s.1 == "eu" && s.2 > 100,
+            format!("IndexScan ix_region -> {eu} pks"),
+        ),
+        (
+            "amount > 100 AND region = 'eu'",
+            |s| s.1 == "eu" && s.2 > 100,
+            format!("IndexScan ix_region -> {eu} pks"),
+        ),
+        (
+            "region = 'eu' AND amount BETWEEN 100 AND 500",
+            |s| s.1 == "eu" && (100..=500).contains(&s.2),
+            format!("IndexScan ix_region -> {eu} pks"),
+        ),
+        (
+            "amount BETWEEN 100 AND 500 AND region = 'eu'",
+            |s| s.1 == "eu" && (100..=500).contains(&s.2),
+            format!("IndexScan ix_amount -> {wide} pks"),
+        ),
+        (
+            "id BETWEEN 1 AND 3",
+            |s| (1..=3).contains(&s.0),
+            "SeqScan sellers".to_string(),
+        ),
+        (
+            "id = 1 OR id = 2",
+            |s| s.0 == 1 || s.0 == 2,
+            "SeqScan sellers".to_string(),
+        ),
+        (
+            "id IN (1, 2, 3) AND amount > 70",
+            |s| (1..=3).contains(&s.0) && s.2 > 70,
+            "PkLookup sellers -> 3 pks".to_string(),
+        ),
     ];
     let shape = col_names(&mut c, "EXPLAIN SELECT id FROM sellers").await;
-    assert_eq!(shape, vec!["plan".to_string()], "EXPLAIN is ONE column named plan");
+    assert_eq!(
+        shape,
+        vec!["plan".to_string()],
+        "EXPLAIN is ONE column named plan"
+    );
     for (w, pred, head) in &ladder {
         let stmt = format!("SELECT id FROM sellers WHERE {w}");
         let lines = plan(&mut c, &stmt).await;
         assert_eq!(lines[0], *head, "headline of `{w}`: {lines:?}");
-        assert_eq!(lines[1], format!("Filter: {w}"), "full WHERE after the headline: {lines:?}");
+        assert_eq!(
+            lines[1],
+            format!("Filter: {w}"),
+            "full WHERE after the headline: {lines:?}"
+        );
         assert_eq!(lines[2], "Project: id", "{lines:?}");
         assert_eq!(lines.len(), 3, "{lines:?}");
-        assert_eq!(ints(&mut c, &format!("{stmt} ORDER BY id")).await, pick(*pred), "rows of `{w}`");
+        assert_eq!(
+            ints(&mut c, &format!("{stmt} ORDER BY id")).await,
+            pick(*pred),
+            "rows of `{w}`"
+        );
     }
     // The residual filter after the pk lookup really filtered: the IN list
     // resolved 3 pks, only the two amounts above 70 survived.
@@ -167,8 +227,15 @@ async fn sql_pk_lookup_plan() {
     // sargable recognizer) answers the same rows as the IndexScan plan.
     let scan_form = "SELECT id FROM sellers WHERE CAST(region AS CHAR) = 'eu' \
                      AND amount > 100 ORDER BY id";
-    assert_eq!(plan(&mut c, scan_form).await[0], "SeqScan sellers", "non-sargable -> SeqScan");
-    assert_eq!(ints(&mut c, scan_form).await, pick(|s| s.1 == "eu" && s.2 > 100));
+    assert_eq!(
+        plan(&mut c, scan_form).await[0],
+        "SeqScan sellers",
+        "non-sargable -> SeqScan"
+    );
+    assert_eq!(
+        ints(&mut c, scan_form).await,
+        pick(|s| s.1 == "eu" && s.2 > 100)
+    );
     // ORDER BY / LIMIT render exactly as written (offset 1, 2 rows of the
     // amount-descending ranking).
     let mut ranked: Vec<Seller> = SELLERS.to_vec();
@@ -177,7 +244,12 @@ async fn sql_pk_lookup_plan() {
     let top = "SELECT id FROM sellers ORDER BY amount DESC LIMIT 2 OFFSET 1";
     assert_eq!(
         plan(&mut c, top).await,
-        vec!["SeqScan sellers", "Project: id", "Order: amount DESC", "Limit: 2 Offset: 1"]
+        vec![
+            "SeqScan sellers",
+            "Project: id",
+            "Order: amount DESC",
+            "Limit: 2 Offset: 1"
+        ]
     );
     assert_eq!(ints(&mut c, top).await, window, "LIMIT 2 OFFSET 1 window");
     scenario_common::perf::within("pkplan/explain-ladder", t, Duration::from_secs(3));
@@ -187,10 +259,17 @@ async fn sql_pk_lookup_plan() {
     ddl(&mut c, "CREATE INDEX ix_id ON sellers(id)").await;
     let between = "SELECT id FROM sellers WHERE id BETWEEN 1 AND 3 ORDER BY id";
     let low3 = pick(|s| (1..=3).contains(&s.0));
-    assert_eq!(plan(&mut c, between).await[0], format!("IndexScan ix_id -> {} pks", low3.len()));
+    assert_eq!(
+        plan(&mut c, between).await[0],
+        format!("IndexScan ix_id -> {} pks", low3.len())
+    );
     assert_eq!(ints(&mut c, between).await, low3);
     let or = "SELECT id FROM sellers WHERE id = 1 OR id = 2 ORDER BY id";
-    assert_eq!(plan(&mut c, or).await[0], "SeqScan sellers", "OR is never sargable");
+    assert_eq!(
+        plan(&mut c, or).await[0],
+        "SeqScan sellers",
+        "OR is never sargable"
+    );
     assert_eq!(ints(&mut c, or).await, vec![1, 2]);
     scenario_common::perf::within("pkplan/after-ix-id", t, Duration::from_secs(2));
 
@@ -207,11 +286,23 @@ async fn sql_pk_lookup_plan() {
         ("DELETE FROM sellers WHERE id = 1", "delete"),
         ("CREATE INDEX ix_tmp ON sellers(status)", "ddl"),
     ] {
-        assert_eq!(plan(&mut c, stmt).await, vec![format!("Direct execution ({kind})")], "{stmt}");
+        assert_eq!(
+            plan(&mut c, stmt).await,
+            vec![format!("Direct execution ({kind})")],
+            "{stmt}"
+        );
     }
-    assert_eq!(one(&mut c, "SELECT COUNT(*) FROM sellers").await, count_before, "not executed");
     assert_eq!(
-        rows(&mut c, "SHOW INDEX FROM sellers").await.iter().map(|r| cell(&r[2])).collect::<Vec<_>>(),
+        one(&mut c, "SELECT COUNT(*) FROM sellers").await,
+        count_before,
+        "not executed"
+    );
+    assert_eq!(
+        rows(&mut c, "SHOW INDEX FROM sellers")
+            .await
+            .iter()
+            .map(|r| cell(&r[2]))
+            .collect::<Vec<_>>(),
         index_names,
         "no ix_tmp was created"
     );
@@ -222,14 +313,28 @@ async fn sql_pk_lookup_plan() {
     let idx_cols = col_names(&mut c, "SHOW INDEX FROM sellers").await;
     assert_eq!(
         idx_cols,
-        ["Table", "Non_unique", "Key_name", "Seq_in_index", "Column_name", "Index_type"]
-            .iter()
-            .map(|k| k.to_string())
-            .collect::<Vec<_>>(),
+        [
+            "Table",
+            "Non_unique",
+            "Key_name",
+            "Seq_in_index",
+            "Column_name",
+            "Index_type"
+        ]
+        .iter()
+        .map(|k| k.to_string())
+        .collect::<Vec<_>>(),
         "SHOW INDEX column names"
     );
     let row = |ix: &str, nu: &str, colname: &str| -> Vec<String> {
-        vec!["sellers".into(), nu.into(), ix.into(), "1".into(), colname.into(), "BTREE".into()]
+        vec![
+            "sellers".into(),
+            nu.into(),
+            ix.into(),
+            "1".into(),
+            colname.into(),
+            "BTREE".into(),
+        ]
     };
     assert_eq!(
         grid(&rows(&mut c, "SHOW INDEX FROM sellers").await),
@@ -250,18 +355,32 @@ async fn sql_pk_lookup_plan() {
     // e) The RESP quarantine list drives the lookup: ZADD order is
     //    unsorted text, ZRANGE answers by score (1, 2, 3), and the IN list
     //    built from that order plans as a deduped PkLookup.
-    let zadd = r(&resp, &[b"ZADD", b"quarantine", b"3", b"3", b"1", b"1", b"2", b"2"]).await;
+    let zadd = r(
+        &resp,
+        &[b"ZADD", b"quarantine", b"3", b"3", b"1", b"1", b"2", b"2"],
+    )
+    .await;
     assert_eq!(int_of(&zadd), 3, "three new members: {zadd:?}");
     let members = zrange(&resp, "quarantine").await;
     assert_eq!(members, vec!["1", "2", "3"], "ZRANGE order = priority");
-    let lookup = format!("SELECT id, region, amount FROM sellers WHERE id IN ({}) ORDER BY id", members.join(", "));
+    let lookup = format!(
+        "SELECT id, region, amount FROM sellers WHERE id IN ({}) ORDER BY id",
+        members.join(", ")
+    );
     let want: Vec<Vec<String>> = SELLERS
         .iter()
         .filter(|s| members.contains(&s.0.to_string()))
         .map(|s| vec![s.0.to_string(), s.1.to_string(), s.2.to_string()])
         .collect();
-    assert_eq!(grid(&rows(&mut c, &lookup).await), want, "quarantined sellers");
-    assert_eq!(plan(&mut c, &lookup).await[0], format!("PkLookup sellers -> {} pks", members.len()));
+    assert_eq!(
+        grid(&rows(&mut c, &lookup).await),
+        want,
+        "quarantined sellers"
+    );
+    assert_eq!(
+        plan(&mut c, &lookup).await[0],
+        format!("PkLookup sellers -> {} pks", members.len())
+    );
 
     scenario_common::perf::scenario("pkplan", t0);
 }

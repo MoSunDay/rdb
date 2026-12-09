@@ -123,8 +123,16 @@ fn is_http_date(v: &str) -> bool {
 /// Server, Date, x-amz-request-id `s3-<16 hex>`, Connection: close.
 fn assert_identity(head: &str, what: &str) {
     assert!(head.starts_with("HTTP/1.1 "), "{what}: {head}");
-    assert_eq!(header_value(head, "Server"), Some("rdb-s3"), "{what}: {head}");
-    assert_eq!(header_value(head, "Connection"), Some("close"), "{what}: {head}");
+    assert_eq!(
+        header_value(head, "Server"),
+        Some("rdb-s3"),
+        "{what}: {head}"
+    );
+    assert_eq!(
+        header_value(head, "Connection"),
+        Some("close"),
+        "{what}: {head}"
+    );
     let date = header_value(head, "Date").unwrap_or_default();
     assert!(is_http_date(date), "{what}: Date {date:?} in {head}");
     let id = header_value(head, "x-amz-request-id").unwrap_or_default();
@@ -181,7 +189,11 @@ async fn object_store_hardening_contract() {
     let bearer = format!("Bearer {}", scenario_common::S3_TOKEN);
     // The export plan: (key, Content-Type sent, body); `""` = no header.
     let objects: [(&str, &str, &[u8]); 3] = [
-        ("hard158/a.json", "application/json", br#"{"hard158":"alpha","n":1}"#),
+        (
+            "hard158/a.json",
+            "application/json",
+            br#"{"hard158":"alpha","n":1}"#,
+        ),
         ("hard158/b.txt", "text/plain", b"hard158 beta line\n"),
         ("hard158/c.bin", "", &[0u8, 1, 2, 3, 250, 255]),
     ];
@@ -204,15 +216,30 @@ async fn object_store_hardening_contract() {
         )
         .await;
     }
-    assert_eq!(ints(&mut c, "SELECT COUNT(*) FROM object_manifest").await, vec![3]);
+    assert_eq!(
+        ints(&mut c, "SELECT COUNT(*) FROM object_manifest").await,
+        vec![3]
+    );
 
     // b) The hardening block: every protocol refusal is the documented
     //    status + code, and nothing it announces is ever stored.
     let t = scenario_common::perf::now();
-    refused("GET without bearer", http_raw(&s3, "GET", "/rdb/k", &[], b"").await, 401, "AccessDenied");
+    refused(
+        "GET without bearer",
+        http_raw(&s3, "GET", "/rdb/k", &[], b"").await,
+        401,
+        "AccessDenied",
+    );
     refused(
         "GET with a wrong bearer",
-        http_raw(&s3, "GET", "/rdb/k", &[("Authorization", "Bearer wrong-token")], b"").await,
+        http_raw(
+            &s3,
+            "GET",
+            "/rdb/k",
+            &[("Authorization", "Bearer wrong-token")],
+            b"",
+        )
+        .await,
         401,
         "AccessDenied",
     );
@@ -229,15 +256,33 @@ async fn object_store_hardening_contract() {
         405,
         "MethodNotAllowed",
     );
-    assert!(header_value(&head, "Allow").is_none(), "no Allow header: {head}");
-    refused("PUT without Content-Length", http_raw(&s3, "PUT", "/rdb/hard158/nolen.json", &[("Authorization", bearer.as_str())], b"").await, 411, "MissingContentLength");
+    assert!(
+        header_value(&head, "Allow").is_none(),
+        "no Allow header: {head}"
+    );
+    refused(
+        "PUT without Content-Length",
+        http_raw(
+            &s3,
+            "PUT",
+            "/rdb/hard158/nolen.json",
+            &[("Authorization", bearer.as_str())],
+            b"",
+        )
+        .await,
+        411,
+        "MissingContentLength",
+    );
     refused(
         "chunked transfer",
         http_raw(
             &s3,
             "PUT",
             "/rdb/hard158/chunked",
-            &[("Authorization", bearer.as_str()), ("Transfer-Encoding", "chunked")],
+            &[
+                ("Authorization", bearer.as_str()),
+                ("Transfer-Encoding", "chunked"),
+            ],
             b"",
         )
         .await,
@@ -250,7 +295,10 @@ async fn object_store_hardening_contract() {
             &s3,
             "PUT",
             "/rdb/hard158/huge",
-            &[("Authorization", bearer.as_str()), ("Content-Length", OVER_CAP)],
+            &[
+                ("Authorization", bearer.as_str()),
+                ("Content-Length", OVER_CAP),
+            ],
             b"",
         )
         .await,
@@ -264,27 +312,81 @@ async fn object_store_hardening_contract() {
     let open_head = format!(
         "GET /rdb/hard158/a.json HTTP/1.1\r\nHost: s3-e2e\r\nAuthorization: {bearer}\r\nX-Pad: {pad}"
     );
-    refused("head over the 64 KiB cap", roundtrip(&s3, open_head.as_bytes()).await, 431, "BadRequest");
+    refused(
+        "head over the 64 KiB cap",
+        roundtrip(&s3, open_head.as_bytes()).await,
+        431,
+        "BadRequest",
+    );
     // Key-path rules (object.rs:67-75 -> router.rs:245) and buckets.
     let long = format!("/rdb/{PREFIX}/{}", "k".repeat(1025));
     for (what, target, code) in [
-        ("empty key component", format!("/rdb/{PREFIX}//double"), "InvalidArgument"),
-        ("dot-dot key", format!("/rdb/{PREFIX}/../secret"), "InvalidArgument"),
-        ("dot component", format!("/rdb/{PREFIX}/./here"), "InvalidArgument"),
-        ("trailing slash key", format!("/rdb/{PREFIX}/dir/"), "InvalidArgument"),
-        ("NUL key", format!("/rdb/{PREFIX}/bad%00key"), "InvalidArgument"),
+        (
+            "empty key component",
+            format!("/rdb/{PREFIX}//double"),
+            "InvalidArgument",
+        ),
+        (
+            "dot-dot key",
+            format!("/rdb/{PREFIX}/../secret"),
+            "InvalidArgument",
+        ),
+        (
+            "dot component",
+            format!("/rdb/{PREFIX}/./here"),
+            "InvalidArgument",
+        ),
+        (
+            "trailing slash key",
+            format!("/rdb/{PREFIX}/dir/"),
+            "InvalidArgument",
+        ),
+        (
+            "NUL key",
+            format!("/rdb/{PREFIX}/bad%00key"),
+            "InvalidArgument",
+        ),
         ("1025-byte key", long, "InvalidArgument"),
-        ("bad percent-escape", format!("/rdb/{PREFIX}/bad%ZZkey"), "BadRequest"),
+        (
+            "bad percent-escape",
+            format!("/rdb/{PREFIX}/bad%ZZkey"),
+            "BadRequest",
+        ),
     ] {
         refused(what, authed_get(&s3, &bearer, &target).await, 400, code);
     }
-    refused("invalid bucket name", authed_put(&s3, &bearer, "/UPPER").await, 400, "InvalidBucketName");
-    refused("uppercase bucket on an object", authed_get(&s3, &bearer, "/UPPER/x").await, 400, "InvalidArgument");
-    refused("missing bucket", authed_get(&s3, &bearer, "/s3hard158-nobucket").await, 404, "NoSuchBucket");
+    refused(
+        "invalid bucket name",
+        authed_put(&s3, &bearer, "/UPPER").await,
+        400,
+        "InvalidBucketName",
+    );
+    refused(
+        "uppercase bucket on an object",
+        authed_get(&s3, &bearer, "/UPPER/x").await,
+        400,
+        "InvalidArgument",
+    );
+    refused(
+        "missing bucket",
+        authed_get(&s3, &bearer, "/s3hard158-nobucket").await,
+        404,
+        "NoSuchBucket",
+    );
     // HEAD keeps the status but never carries the XML body (http.rs:287).
-    let (status, head, body) =
-        http_raw(&s3, "HEAD", "/s3hard158-nobucket", &[("Authorization", bearer.as_str())], b"").await;
-    assert_eq!((status, body.as_str()), (404, ""), "HEAD a missing bucket: {head}");
+    let (status, head, body) = http_raw(
+        &s3,
+        "HEAD",
+        "/s3hard158-nobucket",
+        &[("Authorization", bearer.as_str())],
+        b"",
+    )
+    .await;
+    assert_eq!(
+        (status, body.as_str()),
+        (404, ""),
+        "HEAD a missing bucket: {head}"
+    );
     assert_identity(&head, "HEAD a missing bucket");
     scenario_common::perf::within("s3hard158/hardening-probes", t, Duration::from_secs(2));
 
@@ -293,8 +395,13 @@ async fn object_store_hardening_contract() {
     //    announced was stored.
     let t = scenario_common::perf::now();
     for (key, ct, body) in objects {
-        let headers: &[(&str, &str)] = if ct.is_empty() { &[] } else { &[("Content-Type", ct)] };
-        let (status, head, _) = s3_call_headers(&s3, "PUT", &format!("/rdb/{key}"), headers, body).await;
+        let headers: &[(&str, &str)] = if ct.is_empty() {
+            &[]
+        } else {
+            &[("Content-Type", ct)]
+        };
+        let (status, head, _) =
+            s3_call_headers(&s3, "PUT", &format!("/rdb/{key}"), headers, body).await;
         assert_eq!(status, 200, "PUT {key}: {head}");
         assert_identity(&head, "PUT");
         let etag = header_value(&head, "ETag").unwrap_or_default().to_string();
@@ -308,15 +415,39 @@ async fn object_store_hardening_contract() {
         let (status, head, got) = s3_call(&s3, "GET", &format!("/rdb/{key}"), b"").await;
         assert_eq!((status, got.as_slice()), (200, body), "GET {key}");
         assert_identity(&head, "GET");
-        assert_eq!(header_value(&head, "Content-Type"), Some(stored_ct(ct)), "GET {key}");
+        assert_eq!(
+            header_value(&head, "Content-Type"),
+            Some(stored_ct(ct)),
+            "GET {key}"
+        );
         let len = body.len().to_string();
-        assert_eq!(header_value(&head, "Content-Length"), Some(len.as_str()), "GET {key}");
+        assert_eq!(
+            header_value(&head, "Content-Length"),
+            Some(len.as_str()),
+            "GET {key}"
+        );
         assert_eq!(header_value(&head, "Accept-Ranges"), Some("bytes"));
-        assert_eq!(header_value(&head, "ETag"), Some(etag.as_str()), "GET {key}");
+        assert_eq!(
+            header_value(&head, "ETag"),
+            Some(etag.as_str()),
+            "GET {key}"
+        );
         let (status, head, got) = s3_call(&s3, "HEAD", &format!("/rdb/{key}"), b"").await;
-        assert_eq!((status, got.len()), (200, 0), "HEAD {key} carries no body: {head}");
-        assert_eq!(header_value(&head, "Content-Type"), Some(stored_ct(ct)), "HEAD {key}");
-        assert_eq!(header_value(&head, "Content-Length"), Some(len.as_str()), "HEAD {key}");
+        assert_eq!(
+            (status, got.len()),
+            (200, 0),
+            "HEAD {key} carries no body: {head}"
+        );
+        assert_eq!(
+            header_value(&head, "Content-Type"),
+            Some(stored_ct(ct)),
+            "HEAD {key}"
+        );
+        assert_eq!(
+            header_value(&head, "Content-Length"),
+            Some(len.as_str()),
+            "HEAD {key}"
+        );
     }
     for ghost in ["hard158/nolen.json", "hard158/huge", "hard158/chunked"] {
         let (status, _, body) = s3_call(&s3, "HEAD", &format!("/rdb/{ghost}"), b"").await;
@@ -326,9 +457,13 @@ async fn object_store_hardening_contract() {
     // d) DELETE is idempotent: a missing key answers 204 twice (204
     //    carries no entity headers, http.rs:313-321).
     for _ in 0..2 {
-        let (status, head, body) = s3_call(&s3, "DELETE", &format!("/rdb/{PREFIX}/never"), b"").await;
+        let (status, head, body) =
+            s3_call(&s3, "DELETE", &format!("/rdb/{PREFIX}/never"), b"").await;
         assert_eq!((status, body.len()), (204, 0), "DELETE missing key: {head}");
-        assert!(header_value(&head, "Content-Type").is_none(), "no Content-Type on 204: {head}");
+        assert!(
+            header_value(&head, "Content-Type").is_none(),
+            "no Content-Type on 204: {head}"
+        );
         assert_identity(&head, "DELETE");
     }
 
@@ -336,21 +471,39 @@ async fn object_store_hardening_contract() {
     //    and specs that degrade to the full 200 body.
     let (key, _, body) = objects[0];
     let (size, target) = (body.len(), format!("/rdb/{key}"));
-    let (status, head, got) = s3_call_headers(&s3, "GET", &target, &[("Range", "bytes=0-3")], b"").await;
+    let (status, head, got) =
+        s3_call_headers(&s3, "GET", &target, &[("Range", "bytes=0-3")], b"").await;
     assert_eq!((status, got.as_slice()), (206, &body[..4]), "bytes=0-3");
     let span = format!("bytes 0-3/{size}");
     assert_eq!(header_value(&head, "Content-Range"), Some(span.as_str()));
-    let (status, head, got) = s3_call_headers(&s3, "GET", &target, &[("Range", "bytes=-3")], b"").await;
-    assert_eq!((status, got.as_slice()), (206, &body[size - 3..]), "bytes=-3");
+    let (status, head, got) =
+        s3_call_headers(&s3, "GET", &target, &[("Range", "bytes=-3")], b"").await;
+    assert_eq!(
+        (status, got.as_slice()),
+        (206, &body[size - 3..]),
+        "bytes=-3"
+    );
     let span = format!("bytes {}-{}/{}", size - 3, size - 1, size);
     assert_eq!(header_value(&head, "Content-Range"), Some(span.as_str()));
-    let (status, _, got) = s3_call_headers(&s3, "GET", &target, &[("Range", "bytes=100-200")], b"").await;
+    let (status, _, got) =
+        s3_call_headers(&s3, "GET", &target, &[("Range", "bytes=100-200")], b"").await;
     assert_eq!(status, 416, "start past EOF");
-    assert_eq!(xml_tag(&String::from_utf8_lossy(&got), "Code"), "InvalidRange");
+    assert_eq!(
+        xml_tag(&String::from_utf8_lossy(&got), "Code"),
+        "InvalidRange"
+    );
     for spec in ["bytes=abc-def", "bytes=5-2", "bytes=0-1,3-4", "items=0-2"] {
-        let (status, head, got) = s3_call_headers(&s3, "GET", &target, &[("Range", spec)], b"").await;
-        assert_eq!((status, got.as_slice()), (200, body), "ignored range {spec}");
-        assert!(header_value(&head, "Content-Range").is_none(), "{spec}: {head}");
+        let (status, head, got) =
+            s3_call_headers(&s3, "GET", &target, &[("Range", spec)], b"").await;
+        assert_eq!(
+            (status, got.as_slice()),
+            (200, body),
+            "ignored range {spec}"
+        );
+        assert!(
+            header_value(&head, "Content-Range").is_none(),
+            "{spec}: {head}"
+        );
     }
     scenario_common::perf::within("s3hard158/put-get-head-range", t, Duration::from_secs(2));
 
@@ -361,22 +514,38 @@ async fn object_store_hardening_contract() {
         .map(|(k, ct, b)| (k.to_string(), b.len() as i64, stored_ct(ct)))
         .collect();
     plan.sort_by(|a, b| a.0.cmp(&b.0));
-    let (status, _, listed) = s3_call(&s3, "GET", &format!("/rdb?list-type=2&prefix={PREFIX}/"), b"").await;
+    let (status, _, listed) = s3_call(
+        &s3,
+        "GET",
+        &format!("/rdb?list-type=2&prefix={PREFIX}/"),
+        b"",
+    )
+    .await;
     assert_eq!(status, 200);
     assert_eq!(
         contents(&String::from_utf8_lossy(&listed)),
-        plan.iter().map(|(k, sz, _)| (k.clone(), *sz)).collect::<Vec<_>>(),
+        plan.iter()
+            .map(|(k, sz, _)| (k.clone(), *sz))
+            .collect::<Vec<_>>(),
         "prefix listing == manifest keys/sizes"
     );
     assert_eq!(
-        rows(&mut c, "SELECT obj_key, size_bytes, content_type FROM object_manifest ORDER BY obj_key").await,
+        rows(
+            &mut c,
+            "SELECT obj_key, size_bytes, content_type FROM object_manifest ORDER BY obj_key"
+        )
+        .await,
         plan.iter()
             .map(|(k, sz, ct)| vec![s(k), int(*sz), s(ct)])
             .collect::<Vec<_>>(),
         "manifest (key, size, content_type) == the PUT plan"
     );
     assert_eq!(
-        ints(&mut c, "SELECT size_bytes FROM object_manifest WHERE obj_key LIKE '%a.json'").await,
+        ints(
+            &mut c,
+            "SELECT size_bytes FROM object_manifest WHERE obj_key LIKE '%a.json'"
+        )
+        .await,
         vec![objects[0].2.len() as i64],
         "manifest size == GET body size"
     );

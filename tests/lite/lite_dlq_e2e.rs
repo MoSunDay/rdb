@@ -89,8 +89,14 @@ async fn xrange_has(a: &str, s: &[u8], needles: &[&str]) {
 /// (id, consumer, deliveries) of `XPENDING <s> <g> - + 10` range rows
 /// (the >5 filter drops a `*4\r\n` reply-header artifact at 4 rows).
 async fn pending(a: &str, s: &[u8], g: &[u8]) -> Vec<(String, String, u64)> {
-    let reply =
-        cmd_full_reply_wait(a, TOKEN, &[b"xpending", s, g, b"-", b"+", b"10"], 200, 10_000).await;
+    let reply = cmd_full_reply_wait(
+        a,
+        TOKEN,
+        &[b"xpending", s, g, b"-", b"+", b"10"],
+        200,
+        10_000,
+    )
+    .await;
     pel_rows(&reply)
         .into_iter()
         .filter(|r| r.len() > 5)

@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use crate::common;
 use crate::scenario_common;
-use common::mysql::{aff, col, connect_root, ddl, ints, one, server_error, s};
+use common::mysql::{aff, col, connect_root, ddl, ints, one, s, server_error};
 use mysql_async::Value as MVal;
 use scenario_common::{front_world, int_of, r, FrontSpec};
 
@@ -110,7 +110,11 @@ async fn sql_multirow_insert() {
          units INT NOT NULL, shipped_at DATE, UNIQUE KEY uq_ref (ref_code))",
     )
     .await;
-    ddl(&mut c, "CREATE TABLE carriers (id INT PRIMARY KEY, name VARCHAR(32))").await;
+    ddl(
+        &mut c,
+        "CREATE TABLE carriers (id INT PRIMARY KEY, name VARCHAR(32))",
+    )
+    .await;
 
     // 1) The first manifest: three rows in ONE statement -> affected 3,
     //    LAST_INSERT_ID = the FIRST auto id, consecutive ids from the
@@ -124,7 +128,11 @@ async fn sql_multirow_insert() {
     .await;
     assert_eq!(n, 3, "affected = rows");
     assert_eq!(last, ids1[0], "LAST_INSERT_ID = first auto id");
-    assert_eq!(ints(&mut c, "SELECT id FROM shipments ORDER BY id").await, ids1, "consecutive ids");
+    assert_eq!(
+        ints(&mut c, "SELECT id FROM shipments ORDER BY id").await,
+        ids1,
+        "consecutive ids"
+    );
 
     // 2) Counter persistence: every auto-allocating statement reserves a
     //    batch above its floor, so the next single-row inserts land on
@@ -135,7 +143,11 @@ async fn sql_multirow_insert() {
         "INSERT INTO shipments (ref_code, units, shipped_at) VALUES ('p',7,'2026-01-05')",
     )
     .await;
-    assert_eq!((n, last), (1, ids2[0]), "first single-row insert after the batch");
+    assert_eq!(
+        (n, last),
+        (1, ids2[0]),
+        "first single-row insert after the batch"
+    );
     let (ids3, counter3) = seq_step(counter2, 1);
     let (n, last) = insert_ids(
         &mut c,
@@ -143,12 +155,24 @@ async fn sql_multirow_insert() {
     )
     .await;
     assert_eq!((n, last), (1, ids3[0]), "second single-row insert");
-    assert_eq!(ints(&mut c, "SELECT MAX(id) FROM shipments").await, vec![ids3[0]], "MAX(id)");
+    assert_eq!(
+        ints(&mut c, "SELECT MAX(id) FROM shipments").await,
+        vec![ids3[0]],
+        "MAX(id)"
+    );
 
     // 3) PK duplicate SILENTLY overwrites (deviation, exec/write.rs
     //    plain_insert): affected 1 and the last writer's row is the row.
-    assert_eq!(aff(&mut c, "INSERT INTO carriers VALUES (1,'x')").await, 1, "first carrier");
-    assert_eq!(aff(&mut c, "INSERT INTO carriers VALUES (1,'y')").await, 1, "pk duplicate affected");
+    assert_eq!(
+        aff(&mut c, "INSERT INTO carriers VALUES (1,'x')").await,
+        1,
+        "first carrier"
+    );
+    assert_eq!(
+        aff(&mut c, "INSERT INTO carriers VALUES (1,'y')").await,
+        1,
+        "pk duplicate affected"
+    );
     assert_eq!(
         col(&mut c, "SELECT name FROM carriers WHERE id = 1").await,
         vec![s("y")],
@@ -171,15 +195,28 @@ async fn sql_multirow_insert() {
         (ER_DUP_ENTRY, "Duplicate entry 'a' for key 'uq_ref'"),
         "{e:?}"
     );
-    assert_eq!(count(&mut c, "shipments").await, before, "no 'd' or 'e' landed");
-    assert!(col(&mut c, "SELECT id FROM shipments WHERE ref_code IN ('d','e')").await.is_empty());
+    assert_eq!(
+        count(&mut c, "shipments").await,
+        before,
+        "no 'd' or 'e' landed"
+    );
+    assert!(col(
+        &mut c,
+        "SELECT id FROM shipments WHERE ref_code IN ('d','e')"
+    )
+    .await
+    .is_empty());
     let (ids5, counter5) = seq_step(counter4, 1);
     let (n, last) = insert_ids(
         &mut c,
         "INSERT INTO shipments (ref_code, units, shipped_at) VALUES ('r',9,'2026-01-08')",
     )
     .await;
-    assert_eq!((n, last), (1, ids5[0]), "the failed statement's reservation is burned");
+    assert_eq!(
+        (n, last),
+        (1, ids5[0]),
+        "the failed statement's reservation is burned"
+    );
 
     // 5) Hot block: the error ladder -- each rejection atomic, and none of
     //    them reaches the allocator (the next id is the one predicted
@@ -193,7 +230,10 @@ async fn sql_multirow_insert() {
     .await;
     assert_eq!(
         (e.code, e.message.as_str()),
-        (ER_WRONG_VALUE_COUNT_ON_ROW, "INSERT row arity does not match column list"),
+        (
+            ER_WRONG_VALUE_COUNT_ON_ROW,
+            "INSERT row arity does not match column list"
+        ),
         "{e:?}"
     );
     let e = server_error(
@@ -203,7 +243,10 @@ async fn sql_multirow_insert() {
     .await;
     assert_eq!(
         (e.code, e.message.as_str()),
-        (ER_WRONG_VALUE_COUNT_ON_ROW, "cannot store Str(\"12abc\") into Int column"),
+        (
+            ER_WRONG_VALUE_COUNT_ON_ROW,
+            "cannot store Str(\"12abc\") into Int column"
+        ),
         "{e:?}"
     );
     let e = server_error(
@@ -223,10 +266,17 @@ async fn sql_multirow_insert() {
     .await;
     assert_eq!(
         (e.code, e.message.as_str()),
-        (ER_TRUNCATED_WRONG_VALUE, "Incorrect DATE value: '2026-13-40'"),
+        (
+            ER_TRUNCATED_WRONG_VALUE,
+            "Incorrect DATE value: '2026-13-40'"
+        ),
         "{e:?}"
     );
-    assert_eq!(count(&mut c, "shipments").await, before, "every rejection is atomic");
+    assert_eq!(
+        count(&mut c, "shipments").await,
+        before,
+        "every rejection is atomic"
+    );
     let (ids6, counter6) = seq_step(counter5, 1);
     let (n, last) = insert_ids(
         &mut c,
@@ -258,7 +308,11 @@ async fn sql_multirow_insert() {
     }
     let borrowed: Vec<&[u8]> = args.iter().map(|v| v.as_slice()).collect();
     let added = r(&resp, &borrowed).await;
-    assert_eq!(int_of(&added), rejected.len() as i64, "rejected refs parked: {added:?}");
+    assert_eq!(
+        int_of(&added),
+        rejected.len() as i64,
+        "rejected refs parked: {added:?}"
+    );
     let (ids7, _counter7) = seq_step(counter6, accepted.len());
     let values: Vec<String> = accepted
         .iter()
@@ -272,28 +326,51 @@ async fn sql_multirow_insert() {
         ),
     )
     .await;
-    assert_eq!((n, last), (accepted.len() as u64, ids7[0]), "accepted manifest loaded");
-    assert_eq!(count(&mut c, "shipments").await, prior + accepted.len() as i64, "count = prior + accepted");
+    assert_eq!(
+        (n, last),
+        (accepted.len() as u64, ids7[0]),
+        "accepted manifest loaded"
+    );
+    assert_eq!(
+        count(&mut c, "shipments").await,
+        prior + accepted.len() as i64,
+        "count = prior + accepted"
+    );
     let parked: Vec<String> = rejected.iter().map(|(_, code)| code.to_string()).collect();
-    assert_eq!(zrange(&resp, "manifest").await, parked, "ZRANGE = rejected refs by index");
+    assert_eq!(
+        zrange(&resp, "manifest").await,
+        parked,
+        "ZRANGE = rejected refs by index"
+    );
     let stored: Vec<String> = col(&mut c, "SELECT ref_code FROM shipments ORDER BY ref_code")
         .await
         .iter()
         .map(cell)
         .collect();
     for (_, code) in &rejected {
-        assert!(!stored.contains(&code.to_string()), "rejected {code} must not load");
+        assert!(
+            !stored.contains(&code.to_string()),
+            "rejected {code} must not load"
+        );
     }
     for (code, _) in &accepted {
         assert!(stored.contains(&code.to_string()), "accepted {code} loaded");
     }
     let units_sum: i64 = accepted.iter().map(|(_, units)| units).sum();
     assert_eq!(
-        ints(&mut c, "SELECT SUM(units) FROM shipments WHERE ref_code LIKE 'k%'").await,
+        ints(
+            &mut c,
+            "SELECT SUM(units) FROM shipments WHERE ref_code LIKE 'k%'"
+        )
+        .await,
         vec![units_sum],
         "loaded units agree with the validated numbers"
     );
-    assert_eq!(one(&mut c, "SELECT ref_code FROM shipments WHERE id = 1").await, s("a"), "first manifest row intact");
+    assert_eq!(
+        one(&mut c, "SELECT ref_code FROM shipments WHERE id = 1").await,
+        s("a"),
+        "first manifest row intact"
+    );
 
     scenario_common::perf::scenario("multirow", t0);
 }

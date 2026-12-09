@@ -72,8 +72,16 @@ async fn index_pairs(c: &mut mysql_async::Conn, table: &str) -> Vec<(String, Str
 /// run number the RESP counter handed out.
 async fn run_script(c: &mut mysql_async::Conn, a: &str) -> i64 {
     ddl(c, USERS_DDL).await;
-    ddl(c, "CREATE INDEX IF NOT EXISTS idx_email ON mig_users (email)").await;
-    ddl(c, "CREATE TABLE IF NOT EXISTS mig_log (run_no INT PRIMARY KEY)").await;
+    ddl(
+        c,
+        "CREATE INDEX IF NOT EXISTS idx_email ON mig_users (email)",
+    )
+    .await;
+    ddl(
+        c,
+        "CREATE TABLE IF NOT EXISTS mig_log (run_no INT PRIMARY KEY)",
+    )
+    .await;
     // Data step: one row per user, inserted only while it is absent.
     for (id, name, email) in USERS {
         ddl(
@@ -180,7 +188,11 @@ async fn idempotent_migration_script_runs_twice() {
     .await;
     assert_eq!(e.code, ER_TABLE_EXISTS, "plain create: {e:?}");
     assert!(e.message.contains("already exists"), "{e:?}");
-    ddl(&mut c, "CREATE INDEX IF NOT EXISTS idx_email ON mig_users (email)").await;
+    ddl(
+        &mut c,
+        "CREATE INDEX IF NOT EXISTS idx_email ON mig_users (email)",
+    )
+    .await;
     let e = server_error(&mut c, "CREATE INDEX idx_email ON mig_users (email)").await;
     assert_eq!(e.code, ER_DUP_ENTRY, "plain create index: {e:?}");
     assert!(
@@ -199,7 +211,11 @@ async fn idempotent_migration_script_runs_twice() {
     ] {
         assert!(pairs.contains(&want), "index {want:?} missing: {pairs:?}");
     }
-    let plan = col(&mut c, "EXPLAIN SELECT id FROM mig_users WHERE name = 'alice'").await;
+    let plan = col(
+        &mut c,
+        "EXPLAIN SELECT id FROM mig_users WHERE name = 'alice'",
+    )
+    .await;
     assert_eq!(
         plan.iter().map(cell).collect::<Vec<_>>(),
         vec![
@@ -214,7 +230,11 @@ async fn idempotent_migration_script_runs_twice() {
     assert!(e.message.contains("SHOW variables"), "{e:?}");
 
     // e) The ALTER family refuses the impossible migrations loudly.
-    let e = server_error(&mut c, "ALTER TABLE mig_users ADD UNIQUE INDEX uq_email (email)").await;
+    let e = server_error(
+        &mut c,
+        "ALTER TABLE mig_users ADD UNIQUE INDEX uq_email (email)",
+    )
+    .await;
     assert_eq!(e.code, ER_DUP_ENTRY, "unique over duplicate data: {e:?}");
     assert!(e.message.contains("a@x"), "{e:?}");
     let e = server_error(&mut c, "ALTER TABLE mig_users ADD INDEX bad (nope)").await;
@@ -251,7 +271,11 @@ async fn idempotent_migration_script_runs_twice() {
     // g) `SHOW TABLES LIKE 'mig%'` (deviation): the pattern is ignored,
     //    so the non-matching audit table is listed as well -- the answer
     //    equals the unfiltered SHOW TABLES.
-    ddl(&mut c, "CREATE TABLE IF NOT EXISTS zz_audit (id INT PRIMARY KEY)").await;
+    ddl(
+        &mut c,
+        "CREATE TABLE IF NOT EXISTS zz_audit (id INT PRIMARY KEY)",
+    )
+    .await;
     let mut filtered = col(&mut c, "SHOW TABLES LIKE 'mig%'").await;
     let mut every = col(&mut c, "SHOW TABLES").await;
     filtered.sort_by(|x, y| format!("{x:?}").cmp(&format!("{y:?}")));

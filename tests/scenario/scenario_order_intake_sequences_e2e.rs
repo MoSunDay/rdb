@@ -108,7 +108,10 @@ async fn order_intake_sequences_and_savepoints() {
         .iter()
         .map(|(customer, amount)| format!("('{customer}', {amount})"))
         .collect();
-    let batch_sql = format!("INSERT INTO orders (customer, amount) VALUES {}", intake.join(", "));
+    let batch_sql = format!(
+        "INSERT INTO orders (customer, amount) VALUES {}",
+        intake.join(", ")
+    );
     run(&mut c, &batch_sql).await;
     let ids = ints(&mut c, "SELECT id FROM orders ORDER BY id").await;
     assert_eq!(ids, vec![1, 2, 3], "consecutive ids inside one batch");
@@ -142,28 +145,28 @@ async fn order_intake_sequences_and_savepoints() {
     );
     run(&mut c, "ROLLBACK TO bad_row").await;
     assert_eq!(
-        cell(&one(
-            &mut c,
-            "SELECT COUNT(*) FROM orders WHERE customer = 'cyberdyne'"
-        )
-        .await),
+        cell(
+            &one(
+                &mut c,
+                "SELECT COUNT(*) FROM orders WHERE customer = 'cyberdyne'"
+            )
+            .await
+        ),
         "0",
         "ROLLBACK TO dropped only the bad row"
     );
     run(&mut c, "RELEASE SAVEPOINT bad_row").await;
     run(&mut c, "COMMIT").await;
-    let imported = ints(
-        &mut c,
-        "SELECT id FROM orders WHERE customer = 'umbrella'",
-    )
-    .await;
+    let imported = ints(&mut c, "SELECT id FROM orders WHERE customer = 'umbrella'").await;
     assert_eq!(imported.len(), 1, "the good import row committed");
     assert_eq!(
-        cell(&one(
-            &mut c,
-            "SELECT COUNT(*) FROM orders WHERE customer = 'cyberdyne'"
-        )
-        .await),
+        cell(
+            &one(
+                &mut c,
+                "SELECT COUNT(*) FROM orders WHERE customer = 'cyberdyne'"
+            )
+            .await
+        ),
         "0",
         "the rolled-back row never landed"
     );
@@ -179,15 +182,19 @@ async fn order_intake_sequences_and_savepoints() {
     ddl(&mut c, "TRUNCATE TABLE orders").await;
     assert_eq!(ints(&mut c, "SELECT COUNT(*) FROM orders").await, vec![0]);
     run(&mut c, &batch_sql).await;
-    let e = server_error(
+    let e = server_error(&mut c, "INSERT INTO orders (customer) VALUES ('no-amount')").await;
+    assert_eq!(e.code, ER_BAD_NULL, "not null: {e:?}");
+    run(
         &mut c,
-        "INSERT INTO orders (customer) VALUES ('no-amount')",
+        "INSERT INTO orders (customer, amount) VALUES ('after-null', 7)",
     )
     .await;
-    assert_eq!(e.code, ER_BAD_NULL, "not null: {e:?}");
-    run(&mut c, "INSERT INTO orders (customer, amount) VALUES ('after-null', 7)").await;
     assert_eq!(
-        ints(&mut c, "SELECT id FROM orders WHERE customer = 'after-null'").await,
+        ints(
+            &mut c,
+            "SELECT id FROM orders WHERE customer = 'after-null'"
+        )
+        .await,
         vec![1 + RESERVE],
         "a pre-allocation rejection burns no id"
     );
@@ -195,12 +202,19 @@ async fn order_intake_sequences_and_savepoints() {
     run(&mut c, &batch_sql).await;
     let e = server_error(
         &mut c,
-        &format!("INSERT INTO orders (customer, amount) VALUES ('{}', 99)", BATCH[0].0),
+        &format!(
+            "INSERT INTO orders (customer, amount) VALUES ('{}', 99)",
+            BATCH[0].0
+        ),
     )
     .await;
     assert_eq!(e.code, ER_DUP_ENTRY, "duplicate order: {e:?}");
     assert!(e.message.contains("uq_customer"), "{e:?}");
-    run(&mut c, "INSERT INTO orders (customer, amount) VALUES ('after-dup', 7)").await;
+    run(
+        &mut c,
+        "INSERT INTO orders (customer, amount) VALUES ('after-dup', 7)",
+    )
+    .await;
     assert_eq!(
         ints(&mut c, "SELECT id FROM orders WHERE customer = 'after-dup'").await,
         vec![1 + 2 * RESERVE],
@@ -211,8 +225,16 @@ async fn order_intake_sequences_and_savepoints() {
     // d) TRUNCATE resets the counter -- and is refused inside a
     //    transaction like every other DDL.
     ddl(&mut c, "TRUNCATE TABLE orders").await;
-    run(&mut c, "INSERT INTO orders (customer, amount) VALUES ('fresh', 1)").await;
-    assert_eq!(ints(&mut c, "SELECT id FROM orders").await, vec![1], "truncate reset");
+    run(
+        &mut c,
+        "INSERT INTO orders (customer, amount) VALUES ('fresh', 1)",
+    )
+    .await;
+    assert_eq!(
+        ints(&mut c, "SELECT id FROM orders").await,
+        vec![1],
+        "truncate reset"
+    );
     sync_mirror(&mut c, &a, "mirror after the truncate reset").await;
     run(&mut c, "START TRANSACTION").await;
     let e = server_error(&mut c, "TRUNCATE TABLE orders").await;
@@ -229,7 +251,10 @@ async fn order_intake_sequences_and_savepoints() {
         "CREATE TABLE bad_seq (id INT PRIMARY KEY, v INT AUTO_INCREMENT)",
     )
     .await;
-    assert_eq!(e.code, ER_WRONG_AUTO_KEY, "auto column outside the pk: {e:?}");
+    assert_eq!(
+        e.code, ER_WRONG_AUTO_KEY,
+        "auto column outside the pk: {e:?}"
+    );
 
     // f) SQL-level PREPARE/EXECUTE are not implemented: the text form is a
     //    parse error and EXECUTE .. USING is unsupported, so the prepared
@@ -266,7 +291,11 @@ async fn order_intake_sequences_and_savepoints() {
         Err(other) => panic!("expected a server error, got {other:?}"),
     }
     assert_eq!(
-        ints(&mut c, "SELECT COUNT(*) FROM orders WHERE customer = 'bad-type'").await,
+        ints(
+            &mut c,
+            "SELECT COUNT(*) FROM orders WHERE customer = 'bad-type'"
+        )
+        .await,
         vec![0],
         "the rejected import stored nothing"
     );
@@ -275,11 +304,19 @@ async fn order_intake_sequences_and_savepoints() {
     //    (MySQL semantics), ROLLBACK AND CHAIN is 1235 and an unknown
     //    table answers 1146.
     run(&mut c, "START TRANSACTION").await;
-    run(&mut c, "INSERT INTO orders (customer, amount) VALUES ('committed', 5)").await;
+    run(
+        &mut c,
+        "INSERT INTO orders (customer, amount) VALUES ('committed', 5)",
+    )
+    .await;
     run(&mut c, "BEGIN").await;
     run(&mut c, "ROLLBACK").await;
     assert_eq!(
-        ints(&mut c, "SELECT COUNT(*) FROM orders WHERE customer = 'committed'").await,
+        ints(
+            &mut c,
+            "SELECT COUNT(*) FROM orders WHERE customer = 'committed'"
+        )
+        .await,
         vec![1],
         "BEGIN committed the open transaction"
     );

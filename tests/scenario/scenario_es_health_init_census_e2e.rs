@@ -47,7 +47,11 @@ fn crc16(key: &[u8]) -> u16 {
     for &b in key {
         crc ^= u16::from(b) << 8;
         for _ in 0..8 {
-            crc = if crc & 0x8000 != 0 { (crc << 1) ^ 0x1021 } else { crc << 1 };
+            crc = if crc & 0x8000 != 0 {
+                (crc << 1) ^ 0x1021
+            } else {
+                crc << 1
+            };
         }
     }
     crc
@@ -94,7 +98,10 @@ fn census(rows: &[(&str, u64)]) -> String {
     rows.sort_by(|a, b| a.0.cmp(b.0));
     let mut out = String::from(CAT_HEAD);
     for (name, docs) in rows {
-        out.push_str(&format!("green open {name} {} 1 0 {docs} 0b\n", uuid_of(name)));
+        out.push_str(&format!(
+            "green open {name} {} 1 0 {docs} 0b\n",
+            uuid_of(name)
+        ));
     }
     out
 }
@@ -106,8 +113,14 @@ fn error_is(reply: &str, status: u16, kind: &str, reason: &str) {
     assert_eq!(v["status"], status, "envelope status: {reply}");
     assert_eq!(v["error"]["type"], kind, "envelope type: {reply}");
     assert_eq!(v["error"]["reason"], reason, "envelope reason: {reply}");
-    assert_eq!(v["error"]["root_cause"][0]["type"], kind, "root_cause type: {reply}");
-    assert_eq!(v["error"]["root_cause"][0]["reason"], reason, "root_cause reason: {reply}");
+    assert_eq!(
+        v["error"]["root_cause"][0]["type"], kind,
+        "root_cause type: {reply}"
+    );
+    assert_eq!(
+        v["error"]["root_cause"][0]["reason"], reason,
+        "root_cause reason: {reply}"
+    );
 }
 
 // ---- ES shims ----------------------------------------------------------
@@ -121,7 +134,10 @@ async fn get(addr: &str, target: &str) -> (u16, String) {
 /// index, the predicted slot and the owner's RESP bind.
 async fn refused(addr: &str, method: &str, target: &str, index: &str, owner: &str) {
     let (st, reply) = http(addr, method, target, None).await;
-    let reason = format!("index '{index}' maps to slot {} owned by '{owner}'; {HINT}", slot_of(index));
+    let reason = format!(
+        "index '{index}' maps to slot {} owned by '{owner}'; {HINT}",
+        slot_of(index)
+    );
     assert_eq!(st, 400, "{method} {target} on {addr}: {reply}");
     error_is(&reply, 400, ROUTING, &reason);
 }
@@ -130,7 +146,11 @@ async fn refused(addr: &str, method: &str, target: &str, index: &str, owner: &st
 async fn write(addr: &str, method: &str, target: &str, body: &str, status: u16, result: &str) {
     let (st, reply) = http(addr, method, target, Some(body)).await;
     assert_eq!(st, status, "{method} {target}: {reply}");
-    assert_eq!(json_of(&reply)["result"], result, "{method} {target}: {reply}");
+    assert_eq!(
+        json_of(&reply)["result"],
+        result,
+        "{method} {target}: {reply}"
+    );
 }
 
 /// `PUT /{index}` with the shared mappings: 200 + acknowledged.
@@ -147,7 +167,11 @@ async fn census_is(addr: &str, rows: &[(&str, u64)]) {
     let want = census(rows);
     for target in ["/_cat/indices", "/_cat/indices?v=true"] {
         let (st, body) = get(addr, target).await;
-        assert_eq!((st, body.as_str()), (200, want.as_str()), "{target} on {addr}");
+        assert_eq!(
+            (st, body.as_str()),
+            (200, want.as_str()),
+            "{target} on {addr}"
+        );
     }
 }
 
@@ -192,13 +216,25 @@ async fn es_health_init_census() {
     //    only) and `GET /` naming the node's own RESP bind.
     for i in 0..2 {
         let (st, body) = get(&es[i], "/_cluster/health").await;
-        assert_eq!((st, body.as_str()), (200, YELLOW), "pre-INIT health on node{i}");
+        assert_eq!(
+            (st, body.as_str()),
+            (200, YELLOW),
+            "pre-INIT health on node{i}"
+        );
         let (st, body) = get(&es[i], "/_cat/indices").await;
-        assert_eq!((st, body.as_str()), (200, CAT_HEAD), "pre-INIT census on node{i}");
+        assert_eq!(
+            (st, body.as_str()),
+            (200, CAT_HEAD),
+            "pre-INIT census on node{i}"
+        );
         let (st, body) = get(&es[i], "/").await;
         assert_eq!(st, 200, "GET / on node{i}: {body}");
         let v = json_of(&body);
-        assert_eq!(v["name"], nodes[i].resp.as_str(), "GET / name on node{i}: {body}");
+        assert_eq!(
+            v["name"],
+            nodes[i].resp.as_str(),
+            "GET / name on node{i}: {body}"
+        );
         assert_eq!(v["cluster_name"], "rdb", "{body}");
     }
 
@@ -221,12 +257,22 @@ async fn es_health_init_census() {
     let band1 = |s: u16| owner_of(s, 2) == 1;
     let (a1, a2, lo) = (pick(band0, 0), pick(band0, 1), pick(|s| s == EDGE, 0));
     let (b1, hi) = (pick(band1, 0), pick(|s| s == EDGE + 1, 0));
-    assert_eq!((slot_of(&lo), slot_of(&hi)), (EDGE, EDGE + 1), "model edge slots");
+    assert_eq!(
+        (slot_of(&lo), slot_of(&hi)),
+        (EDGE, EDGE + 1),
+        "model edge slots"
+    );
     for name in [&a1, &a2, &lo, &b1, &hi] {
         let got = int_of(&r(&lead, &[b"cluster", b"keyslot", name.as_bytes()]).await);
         assert_eq!(got, i64::from(slot_of(name)), "CLUSTER KEYSLOT {name}");
     }
-    let (a1, a2, lo, b1, hi) = (a1.as_str(), a2.as_str(), lo.as_str(), b1.as_str(), hi.as_str());
+    let (a1, a2, lo, b1, hi) = (
+        a1.as_str(),
+        a2.as_str(),
+        lo.as_str(),
+        b1.as_str(),
+        hi.as_str(),
+    );
 
     // e) Create on the owners; a foreign create is a routing refusal both ways.
     refused(ea, "PUT", &format!("/{b1}"), b1, addr_b).await;
@@ -262,15 +308,33 @@ async fn es_health_init_census() {
     let (st, body) = get(ea, &format!("/{a1}/_doc/1")).await;
     assert_eq!(st, 200, "{body}");
     let v = json_of(&body);
-    assert_eq!((v["found"].clone(), v["_id"].clone()), (true.into(), "1".into()), "{body}");
-    assert_eq!((v["_index"].clone(), v["_source"]["qty"].clone()), (a1.into(), 9.into()), "{body}");
+    assert_eq!(
+        (v["found"].clone(), v["_id"].clone()),
+        (true.into(), "1".into()),
+        "{body}"
+    );
+    assert_eq!(
+        (v["_index"].clone(), v["_source"]["qty"].clone()),
+        (a1.into(), 9.into()),
+        "{body}"
+    );
     let (st, body) = get(ea, &format!("/{a1}/_doc/2")).await;
-    assert_eq!((st, json_of(&body)["found"].clone()), (404, false.into()), "{body}");
+    assert_eq!(
+        (st, json_of(&body)["found"].clone()),
+        (404, false.into()),
+        "{body}"
+    );
     let (st, body) = http(eb, "POST", &format!("/{b1}/_search"), Some(MATCH_ALL)).await;
     assert_eq!(st, 200, "{body}");
     let v = json_of(&body);
-    assert_eq!((v["hits"]["total"]["value"].clone(), v["hits"]["hits"].as_array().map(Vec::len)),
-               (2.into(), Some(2)), "{body}");
+    assert_eq!(
+        (
+            v["hits"]["total"]["value"].clone(),
+            v["hits"]["hits"].as_array().map(Vec::len)
+        ),
+        (2.into(), Some(2)),
+        "{body}"
+    );
 
     // g) Hot block: both censuses (x2 forms) + four counts + four routing refusals.
     let t = scenario_common::perf::now();
@@ -278,7 +342,11 @@ async fn es_health_init_census() {
     census_is(eb, &[(b1, 2), (hi, 1)]).await;
     for (addr, name, want) in [(ea, a1, 1), (ea, a2, 1), (eb, b1, 2), (eb, hi, 1)] {
         let (st, body) = get(addr, &format!("/{name}/_count")).await;
-        assert_eq!((st, body), (200, format!("{{\"count\":{want}}}")), "_count {name} on {addr}");
+        assert_eq!(
+            (st, body),
+            (200, format!("{{\"count\":{want}}}")),
+            "_count {name} on {addr}"
+        );
     }
     refused(ea, "PUT", &format!("/{b1}/_doc/9"), b1, addr_b).await;
     refused(ea, "GET", &format!("/{b1}/_doc/1"), b1, addr_b).await;
@@ -290,8 +358,11 @@ async fn es_health_init_census() {
     //    `/_cat/indices/x` fall to `/{index}` -- the slot owner of index '_cat'
     //    answers 404 no_handler_found_exception, the other node a routing refusal.
     let cat_owner = owner_of(slot_of("_cat"), 2);
-    let (es_owner, es_other, addr_owner) =
-        (es[cat_owner].as_str(), es[1 - cat_owner].as_str(), nodes[cat_owner].resp.as_str());
+    let (es_owner, es_other, addr_owner) = (
+        es[cat_owner].as_str(),
+        es[1 - cat_owner].as_str(),
+        nodes[cat_owner].resp.as_str(),
+    );
     for target in ["/_cat/health", "/_cat/indices/x"] {
         let (st, body) = get(es_owner, target).await;
         let want = format!("no handler found for [GET {target}]");

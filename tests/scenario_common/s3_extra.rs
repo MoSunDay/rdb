@@ -27,7 +27,9 @@ pub async fn s3_call_headers(
     }
     head.push_str("\r\n");
     let mut sock = TcpStream::connect(addr).await.expect("connect s3");
-    sock.write_all(head.as_bytes()).await.expect("write s3 head");
+    sock.write_all(head.as_bytes())
+        .await
+        .expect("write s3 head");
     sock.write_all(body).await.expect("write s3 body");
     let mut buf = Vec::new();
     sock.read_to_end(&mut buf).await.expect("read s3 reply");
@@ -50,8 +52,6 @@ pub async fn s3_call_headers(
 pub fn header_value<'a>(head: &'a str, name: &str) -> Option<&'a str> {
     head.lines().find_map(|l| {
         let (k, v) = l.split_once(':')?;
-        k.trim()
-            .eq_ignore_ascii_case(name)
-            .then(|| v.trim())
+        k.trim().eq_ignore_ascii_case(name).then(|| v.trim())
     })
 }
