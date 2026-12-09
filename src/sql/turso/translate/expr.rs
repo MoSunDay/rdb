@@ -28,7 +28,9 @@ pub fn render_expr(e: &Expr) -> SqlResult<String> {
             Some(t) => Ok(format!("{}.{}", quote_ident(t), quote_ident(name))),
             None => Ok(quote_ident(name)),
         },
-        Expr::Neg(inner) => Ok(format!("(-{})", render_expr(inner)?)),
+        // Parenthesize the operand with a separating space so negating a
+        // negative literal (`-(-1)`) never emits `--1` (a SQLite comment).
+        Expr::Neg(inner) => Ok(format!("(- ({}))", render_expr(inner)?)),
         Expr::Not(inner) => Ok(format!("(NOT {})", render_expr(inner)?)),
         // `IS [NOT] NULL` is a postfix predicate: the parentheses wrap
         // the WHOLE test (`x IS NULL`), not the operand -- the earlier
@@ -44,16 +46,18 @@ pub fn render_expr(e: &Expr) -> SqlResult<String> {
             list,
             negated,
         } => {
+            let lhs = render_expr(expr)?;
+            if list.is_empty() {
+                return Ok(if *negated { "(1)" } else { "(0)" }.to_string());
+            }
             let items = list
                 .iter()
                 .map(render_expr)
                 .collect::<SqlResult<Vec<_>>>()?
                 .join(", ");
             Ok(format!(
-                "({} {}IN ({}))",
-                render_expr(expr)?,
+                "({lhs} {}IN ({items}))",
                 if *negated { "NOT " } else { "" },
-                items
             ))
         }
         Expr::Between {
@@ -248,7 +252,7 @@ mod tests {
         // Negation inside the predicate.
         assert_eq!(
             is_null(Expr::Neg(Box::new(bare("w"))), false).unwrap(),
-            "((-\"w\") IS NULL)"
+            "((- (\"w\")) IS NULL)"
         );
         // A binary tree (fully parenthesized) inside the predicate.
         assert_eq!(
@@ -283,5 +287,29 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn neg_and_empty_in_list_render_valid_sqlite() {
+        let neg_neg = Expr::Neg(Box::new(Expr::Lit(Value::Int(-1))));
+        let sql = render_expr(&neg_neg).unwrap();
+        assert!(
+            !sql.contains("--"),
+            "must not emit SQLite line comment: {sql}"
+        );
+        assert_eq!(sql, "(- (-1))");
+
+        let empty_in = Expr::InList {
+            expr: Box::new(bare("id")),
+            list: vec![],
+            negated: false,
+        };
+        assert_eq!(render_expr(&empty_in).unwrap(), "(0)");
+        let empty_not_in = Expr::InList {
+            expr: Box::new(bare("id")),
+            list: vec![],
+            negated: true,
+        };
+        assert_eq!(render_expr(&empty_not_in).unwrap(), "(1)");
     }
 }

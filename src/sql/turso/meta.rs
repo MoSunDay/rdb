@@ -171,6 +171,10 @@ impl TableColumns {
 /// Per-(db, table) column cache shared across statements.
 type ColumnsCache = std::sync::Mutex<HashMap<(String, String), Arc<TableColumns>>>;
 
+/// Cap on cached (db, table) metadata entries to bound memory under
+/// arbitrary table-name traffic.
+const MAX_CACHED_TABLES: usize = 4096;
+
 fn table_columns_cache() -> &'static ColumnsCache {
     static CACHE: OnceLock<ColumnsCache> = OnceLock::new();
     CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
@@ -211,10 +215,15 @@ pub async fn table_columns(conn: &ConnHandle, table: &str) -> SqlResult<Arc<Tabl
         }
     }
     let cols = Arc::new(TableColumns { names, vector_dims });
-    table_columns_cache()
-        .lock()
-        .unwrap()
-        .insert(key, Arc::clone(&cols));
+    // Never cache missing tables (empty PRAGMA result) and bound cache size
+    // so probing arbitrary table names cannot exhaust memory.
+    if !cols.names.is_empty() {
+        let mut cache = table_columns_cache().lock().unwrap();
+        if cache.len() >= MAX_CACHED_TABLES && !cache.contains_key(&key) {
+            cache.clear();
+        }
+        cache.insert(key, Arc::clone(&cols));
+    }
     Ok(cols)
 }
 

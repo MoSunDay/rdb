@@ -24,7 +24,9 @@ pub fn list_dbs(conf: &crate::conf::Config) -> Vec<String> {
         for e in entries.flatten() {
             let name = e.file_name().to_string_lossy().into_owned();
             if let Some(stem) = name.strip_suffix(".db") {
-                names.push(stem.to_string());
+                if engine::is_turso_db(stem) && validate_db_chars(stem).is_ok() {
+                    names.push(stem.to_string());
+                }
             }
         }
     }
@@ -37,7 +39,9 @@ pub fn list_dbs(conf: &crate::conf::Config) -> Vec<String> {
 /// of a never-created name answers the frontend's unknown-database
 /// error instead of fabricating an empty library.
 pub fn db_file_exists(conf: &crate::conf::Config, name: &str) -> bool {
-    engine::db_path(conf, name).is_file()
+    validate_db_chars(name).is_ok()
+        && crate::utils::safe_single_filename(&format!("{name}.db"))
+        && engine::db_path(conf, name).is_file()
 }
 
 /// A creatable/droppable database name: `turso_` prefix (the engine

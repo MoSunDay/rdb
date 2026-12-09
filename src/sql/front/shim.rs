@@ -152,15 +152,7 @@ impl<W> SqlShim<W> {
 /// only via CREATE DATABASE, so USE of a never-created name keeps the
 /// unknown-database error.
 fn is_known_db(conf: &crate::conf::Config, db: &str) -> bool {
-    if db.eq_ignore_ascii_case(exec::DEFAULT_DB) {
-        return true;
-    }
-    #[cfg(feature = "turso-engine")]
-    return crate::sql::turso::is_turso_db(db)
-        && crate::sql::turso::enabled(conf)
-        && crate::sql::turso::catalog::db_file_exists(conf, db);
-    #[cfg(not(feature = "turso-engine"))]
-    false
+    exec::is_known_db(conf, db)
 }
 
 /// Intermediary options: `USE` is routed to `on_init` (not parsed as a

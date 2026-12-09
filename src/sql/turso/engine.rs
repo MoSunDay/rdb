@@ -55,6 +55,10 @@ impl std::fmt::Debug for ConnHandle {
     }
 }
 
+/// Upper bound on distinct turso database handles kept open in the process
+/// cache to prevent unbounded file-descriptor and memory growth.
+pub const MAX_TURSO_DBS: usize = 256;
+
 /// Process-level cache of open library handles. `Database` is a cheap
 /// Clone around an Arc core; one handle per library file. A tokio mutex
 /// (not std) on purpose: the guard spans the async build below, so two
@@ -72,9 +76,23 @@ fn databases() -> &'static Mutex<HashMap<String, turso::Database>> {
 /// process (root, as in the e2e harness) bypasses permission checks
 /// and would otherwise keep writing a 0444 library.
 pub async fn open_database(conf: &Config, name: &str) -> Result<turso::Database, turso::Error> {
+    if super::catalog::validate_db_name(name).is_err()
+        || !crate::utils::safe_single_filename(&format!("{name}.db"))
+    {
+        return Err(turso::Error::IoError(
+            std::io::ErrorKind::InvalidInput,
+            "invalid turso database name",
+        ));
+    }
     let mut cache = databases().lock().await;
     if let Some(db) = cache.get(name) {
         return Ok(db.clone());
+    }
+    if cache.len() >= MAX_TURSO_DBS {
+        return Err(turso::Error::IoError(
+            std::io::ErrorKind::Other,
+            "turso open database cache limit reached",
+        ));
     }
     let path = db_path(conf, name);
     if let Err(e) = std::fs::create_dir_all(&conf.turso_db_dir) {
@@ -321,4 +339,76 @@ pub fn map_error(e: turso::Error) -> SqlError {
 /// errno 1235 with the COMPAT.sql.md pointer.
 pub fn turso_unsupported(what: impl std::fmt::Display) -> SqlError {
     SqlError::unsupported(format!("{what} on turso engine (see COMPAT.sql.md)"))
+}
+
+#[cfg(test)]
+mod wp6_security_tests {
+    use super::*;
+    use crate::sql::exec;
+    use crate::sql::parse::translate::parse_statement;
+    use crate::state::testutil;
+
+    #[tokio::test]
+    async fn use_path_traversal_and_open_database_reject_invalid_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut conf = testutil::test_config();
+        conf.turso_engine = true;
+        conf.turso_db_dir = dir.path().to_string_lossy().into_owned();
+        let shared = testutil::shared_with(conf.clone());
+
+        // Direct SQL-text `/*x*/ USE` bypass must be rejected with 1049 UnknownDb.
+        let mut sess = SqlSession::default();
+        let stmt = parse_statement("/*x*/ USE `turso_../../evil`").unwrap();
+        let err = exec::execute(&shared, &mut sess, stmt).await.unwrap_err();
+        assert_eq!(err.code, ErrorCode::UnknownDb, "{err}");
+        assert!(
+            sess.db.is_empty(),
+            "session db must not change on rejected USE"
+        );
+
+        // Direct open_database must also reject path-traversal names.
+        assert!(open_database(&conf, "turso_../../evil").await.is_err());
+        assert!(!super::super::catalog::db_file_exists(
+            &conf,
+            "turso_../../evil"
+        ));
+    }
+
+    #[tokio::test]
+    async fn savepoint_rejected_loudly_on_turso_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut conf = testutil::test_config();
+        conf.turso_engine = true;
+        conf.turso_db_dir = dir.path().to_string_lossy().into_owned();
+        let shared = testutil::shared_with(conf);
+
+        let mut sess = SqlSession::default();
+        exec::execute(
+            &shared,
+            &mut sess,
+            parse_statement("CREATE DATABASE turso_sp").unwrap(),
+        )
+        .await
+        .unwrap();
+        exec::execute(&shared, &mut sess, parse_statement("USE turso_sp").unwrap())
+            .await
+            .unwrap();
+
+        for sql in [
+            "SAVEPOINT s1",
+            "ROLLBACK TO SAVEPOINT s1",
+            "RELEASE SAVEPOINT s1",
+        ] {
+            let err = exec::execute(&shared, &mut sess, parse_statement(sql).unwrap())
+                .await
+                .unwrap_err();
+            assert_eq!(err.code, ErrorCode::NotSupported, "{sql}: {err}");
+            assert!(
+                sess.txn.is_none(),
+                "turso SAVEPOINT must never open a host RocksDB txn"
+            );
+        }
+        // Clean up cached handle for this temp db.
+        evict_database("turso_sp").await;
+    }
 }

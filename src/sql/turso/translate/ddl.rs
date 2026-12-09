@@ -81,8 +81,8 @@ pub fn render_create_table(stmt: &Statement) -> SqlResult<Vec<String>> {
     }
     let mut out = vec![format!(
         "CREATE TABLE {}{} ({})",
+        if *if_not_exists { "IF NOT EXISTS " } else { "" },
         quote_ident(name),
-        if *if_not_exists { " IF NOT EXISTS" } else { "" },
         defs.join(", ")
     )];
     for idx in indexes {
@@ -174,4 +174,24 @@ fn sqlite_type(t: &SqlType) -> SqlResult<String> {
         // engine's vector-serialized BLOBs either way.
         SqlType::Vector { dim } => format!("vector({dim})"),
     })
+}
+
+#[cfg(test)]
+mod wp6_ddl_tests {
+    use super::*;
+    use crate::sql::parse::translate::parse_statement;
+
+    #[test]
+    fn create_table_if_not_exists_puts_clause_before_table_name() {
+        let stmt = parse_statement(
+            "CREATE TABLE IF NOT EXISTS items (id BIGINT PRIMARY KEY, v VARCHAR(32))",
+        )
+        .unwrap();
+        let sqls = render_create_table(&stmt).unwrap();
+        assert!(
+            sqls[0].starts_with("CREATE TABLE IF NOT EXISTS \"items\" ("),
+            "unexpected DDL: {}",
+            sqls[0]
+        );
+    }
 }

@@ -153,6 +153,24 @@ impl Default for SessionInfo {
 /// single-database model: every unqualified table name lives here).
 pub const DEFAULT_DB: &str = "rdb";
 
+/// True iff `db` is an accessible database on this node: `DEFAULT_DB`
+/// (case-blind) or an existing, character-validated `turso_*` library
+/// when the embedded turso engine is enabled.
+pub fn is_known_db(conf: &crate::conf::Config, db: &str) -> bool {
+    if db.eq_ignore_ascii_case(DEFAULT_DB) {
+        return true;
+    }
+    #[cfg(feature = "turso-engine")]
+    return crate::sql::turso::is_turso_db(db)
+        && crate::sql::turso::enabled(conf)
+        && crate::sql::turso::catalog::db_file_exists(conf, db);
+    #[cfg(not(feature = "turso-engine"))]
+    {
+        let _ = conf;
+        false
+    }
+}
+
 /// Execute one statement against the shared engine state.
 pub async fn execute(
     shared: &Shared,
@@ -298,6 +316,12 @@ async fn dispatch(
         | Statement::ShowVariables { .. }
         | Statement::ShowStatus { .. } => show::run(shared, sess, &stmt),
         Statement::Use(db) => {
+            // Enforce the exact same 1049 database validation as the MySQL
+            // frontend's on_init hook so SQL-text `/*comment*/ USE ...`
+            // cannot bypass `is_known_db` or perform turso path traversal.
+            if !is_known_db(&shared.conf, &db) {
+                return Err(SqlError::unknown_db(&db));
+            }
             // Defensive in-process twin of the frontend's on_init
             // check: a turso session inside an open engine
             // transaction must not silently re-pin onto another

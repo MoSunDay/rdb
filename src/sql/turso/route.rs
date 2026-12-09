@@ -149,7 +149,11 @@ pub async fn route(
                  (exact KNN only; ANN is rocks-engine only; see COMPAT.sql.md)",
             ));
         }
-        Statement::RenameTable { .. } | Statement::ShowIndexes(_) => {
+        Statement::RenameTable { .. }
+        | Statement::ShowIndexes(_)
+        | Statement::Savepoint(_)
+        | Statement::RollbackTo { .. }
+        | Statement::ReleaseSavepoint { .. } => {
             return Err(engine::turso_unsupported(kind_of(stmt)));
         }
         // Explicit transactions ride the session's pinned connection
@@ -183,6 +187,9 @@ fn kind_of(stmt: &Statement) -> &'static str {
         Statement::TruncateTable { .. } => "TRUNCATE",
         Statement::RenameTable { .. } => "RENAME TABLE",
         Statement::ShowIndexes(_) => "SHOW INDEX",
+        Statement::Savepoint(_) => "SAVEPOINT",
+        Statement::RollbackTo { .. } => "ROLLBACK TO SAVEPOINT",
+        Statement::ReleaseSavepoint { .. } => "RELEASE SAVEPOINT",
         _ => "statement",
     }
 }
