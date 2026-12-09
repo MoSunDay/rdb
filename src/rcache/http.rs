@@ -25,6 +25,7 @@ use tokio::net::{TcpListener, TcpStream};
 use crate::rcache::fsm::KvMap;
 use crate::rcache::transport;
 use crate::rcache::{NodeId, RdbRaft};
+use crate::utils;
 
 /// Serializes membership mutations on ONE server instance: the whole
 /// `add_learner` -> read voters -> `change_membership` (or read voters ->
@@ -63,6 +64,8 @@ const HEAD_TIMEOUT: Duration = Duration::from_secs(10);
 /// every control-plane op on this server. No Go/config counterpart
 /// exists; 30s is a generous bound for a healthy catch-up.
 const MEMBERSHIP_TIMEOUT: Duration = Duration::from_secs(30);
+const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_HTTP_CONNS: usize = 512;
 
 /// Bind `addr` and serve the control API forever (Go `http.Serve`).
 pub async fn serve(
@@ -91,9 +94,33 @@ pub async fn serve_on(
     ts: Option<Arc<crate::sql::tx::ClusterTs>>,
     store: StoreSlot,
 ) -> io::Result<()> {
+    serve_on_filtered(listener, raft, kv, token, mux, ts, store, Vec::new()).await
+}
+
+/// Same as [`serve_on`], enforcing `allow_ips`, connection caps and accept backoff.
+#[allow(clippy::too_many_arguments)]
+pub async fn serve_on_filtered(
+    listener: TcpListener,
+    raft: Arc<RdbRaft>,
+    kv: KvMap,
+    token: String,
+    mux: MembershipMux,
+    ts: Option<Arc<crate::sql::tx::ClusterTs>>,
+    store: StoreSlot,
+    allow_ips: Vec<String>,
+) -> io::Result<()> {
+    let sem = Arc::new(tokio::sync::Semaphore::new(MAX_HTTP_CONNS));
+    let allow_ips = Arc::new(allow_ips);
     loop {
         match listener.accept().await {
-            Ok((stream, _)) => {
+            Ok((stream, peer)) => {
+                if !utils::ip_allowed(&allow_ips, peer) {
+                    continue;
+                }
+                let Ok(permit) = Arc::clone(&sem).try_acquire_owned() else {
+                    eprintln!("rcache http: connection limit ({MAX_HTTP_CONNS}) reached");
+                    continue;
+                };
                 let (raft, kv, token, mux, ts, store) = (
                     raft.clone(),
                     kv.clone(),
@@ -103,6 +130,7 @@ pub async fn serve_on(
                     store.clone(),
                 );
                 tokio::spawn(async move {
+                    let _permit = permit;
                     if let Err(e) = handle_conn(stream, &raft, &kv, &token, &mux, &ts, &store).await
                     {
                         if e.kind() != io::ErrorKind::UnexpectedEof {
@@ -111,7 +139,10 @@ pub async fn serve_on(
                     }
                 });
             }
-            Err(e) => eprintln!("rcache http: accept failed: {e}"),
+            Err(e) => {
+                eprintln!("rcache http: accept failed: {e}");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
         }
     }
 }
@@ -145,7 +176,10 @@ async fn handle_conn(
         "/sql/nodes" => crate::sql::tx::nodes::route_register(ts.as_ref(), token, &params).await,
         // M3: 2PC outcome inquiry (recovery + coordinator retry).
         "/sql2pc/status" => {
-            crate::sql::dist::recover::route_status(store.read().unwrap().as_ref(), token, &params)
+            let guard = store
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            crate::sql::dist::recover::route_status(guard.as_ref(), token, &params)
         }
         // Go http.ServeMux plain 404.
         _ => ("404 Not Found", "404 page not found\n".to_string()),
@@ -156,11 +190,19 @@ async fn handle_conn(
 /// Read the request head up to (and including) `\r\n\r\n`; returns the head
 /// plus any bytes already consumed past it (start of a pipelined body).
 pub(crate) async fn read_head(stream: &mut TcpStream) -> io::Result<(String, Vec<u8>)> {
+    read_head_with_timeout(stream, HEAD_TIMEOUT).await
+}
+
+pub(crate) async fn read_head_with_timeout(
+    stream: &mut TcpStream,
+    budget: Duration,
+) -> io::Result<(String, Vec<u8>)> {
+    let deadline = tokio::time::Instant::now() + budget;
     let mut buf: Vec<u8> = Vec::new();
     let mut scanned = 0usize;
     loop {
         let mut tmp = [0u8; 512];
-        let read = tokio::time::timeout(HEAD_TIMEOUT, stream.read(&mut tmp)).await;
+        let read = tokio::time::timeout_at(deadline, stream.read(&mut tmp)).await;
         let n = read.map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "head timeout"))??;
         if n == 0 {
             let err = io::Error::new(io::ErrorKind::UnexpectedEof, "head closed early");
@@ -276,8 +318,16 @@ fn do_get(kv: &KvMap, token: &str, params: &[(String, String)]) -> String {
         return String::new();
     }
     let mut ret = String::new();
-    if first_param(params, "raft-token") == token {
-        ret = kv.read().unwrap().get(key).cloned().unwrap_or_default();
+    if utils::ct_eq(
+        first_param(params, "raft-token").as_bytes(),
+        token.as_bytes(),
+    ) {
+        ret = kv
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(key)
+            .cloned()
+            .unwrap_or_default();
     }
     format!("{ret}\n")
 }
@@ -301,7 +351,10 @@ async fn do_join(
         eprintln!("invalid PeerAddress");
         return ("200 OK", "invalid peerAddress\n".to_string());
     }
-    if first_param(params, "raft-token") != token {
+    if !utils::ct_eq(
+        first_param(params, "raft-token").as_bytes(),
+        token.as_bytes(),
+    ) {
         eprintln!("join cluster failed");
         return ("401 Unauthorized", "unauthorized\n".to_string());
     }
@@ -346,7 +399,10 @@ async fn do_depart(
         eprintln!("invalid PeerAddress");
         return ("200 OK", "invalid peerAddress\n".to_string());
     }
-    if first_param(params, "raft-token") != token {
+    if !utils::ct_eq(
+        first_param(params, "raft-token").as_bytes(),
+        token.as_bytes(),
+    ) {
         eprintln!("join cluster failed");
         return ("401 Unauthorized", "unauthorized\n".to_string());
     }
@@ -430,10 +486,14 @@ async fn write_response(stream: &mut TcpStream, status: &str, body: &str) -> io:
          Connection: close\r\n\r\n",
         body.len()
     );
-    stream.write_all(head.as_bytes()).await?;
-    stream.write_all(body.as_bytes()).await?;
-    stream.flush().await?;
-    stream.shutdown().await
+    tokio::time::timeout(WRITE_TIMEOUT, async {
+        stream.write_all(head.as_bytes()).await?;
+        stream.write_all(body.as_bytes()).await?;
+        stream.flush().await?;
+        stream.shutdown().await
+    })
+    .await
+    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "http write timeout"))?
 }
 
 #[cfg(test)]

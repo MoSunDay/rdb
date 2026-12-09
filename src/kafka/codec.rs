@@ -60,24 +60,31 @@ pub fn decompress_records(kind: u8, blob: &[u8], count: usize) -> Result<Vec<Rec
     Ok(out)
 }
 
-fn gunzip(buf: &[u8]) -> Result<Vec<u8>, String> {
+/// Cap decompressed batch size to prevent compression-bomb OOM (64 MiB).
+const MAX_DECOMPRESSED_BYTES: usize = 64 * 1024 * 1024;
+
+fn read_capped<R: std::io::Read>(reader: R, label: &str) -> Result<Vec<u8>, String> {
     use std::io::Read;
+    let mut out = Vec::new();
+    reader
+        .take((MAX_DECOMPRESSED_BYTES + 1) as u64)
+        .read_to_end(&mut out)
+        .map_err(|e| format!("{label} decode failed: {e}"))?;
+    if out.len() > MAX_DECOMPRESSED_BYTES {
+        return Err(format!("{label} decompressed payload exceeds limit"));
+    }
+    Ok(out)
+}
+
+fn gunzip(buf: &[u8]) -> Result<Vec<u8>, String> {
     if buf.is_empty() {
         return Ok(Vec::new()); // degenerate empty records area
     }
-    let mut out = Vec::new();
-    if flate2::read::GzDecoder::new(buf)
-        .read_to_end(&mut out)
-        .is_ok()
-    {
+    if let Ok(out) = read_capped(flate2::read::GzDecoder::new(buf), "gzip") {
         return Ok(out);
     }
     // Bare deflate stream (no gzip header/footer): tolerated fallback.
-    let mut raw = Vec::new();
-    flate2::read::DeflateDecoder::new(buf)
-        .read_to_end(&mut raw)
-        .map_err(|e| format!("gzip decode failed: {e}"))?;
-    Ok(raw)
+    read_capped(flate2::read::DeflateDecoder::new(buf), "gzip")
 }
 
 /// xerial framing header: 8-byte magic + version i32 + compat i32.
@@ -86,7 +93,11 @@ const XERIAL_MAGIC: [u8; 8] = [0x82, b'S', b'N', b'A', b'P', b'P', b'Y', 0x00];
 fn unsnappy(buf: &[u8]) -> Result<Vec<u8>, String> {
     let mut dec = snap::raw::Decoder::new();
     if buf.len() < 16 || &buf[..8] != XERIAL_MAGIC {
-        // Raw single stream (the librdkafka shape).
+        let want =
+            snap::raw::decompress_len(buf).map_err(|e| format!("snappy decode failed: {e}"))?;
+        if want > MAX_DECOMPRESSED_BYTES {
+            return Err("snappy decompressed payload exceeds limit".into());
+        }
         return dec
             .decompress_vec(buf)
             .map_err(|e| format!("snappy decode failed: {e}"));
@@ -102,6 +113,11 @@ fn unsnappy(buf: &[u8]) -> Result<Vec<u8>, String> {
             .get(o..o.checked_add(len).ok_or("snappy xerial length overflow")?)
             .ok_or("snappy xerial block truncated")?;
         o += len;
+        let want = snap::raw::decompress_len(block)
+            .map_err(|e| format!("snappy block decode failed: {e}"))?;
+        if out.len().saturating_add(want) > MAX_DECOMPRESSED_BYTES {
+            return Err("snappy decompressed payload exceeds limit".into());
+        }
         let chunk = dec
             .decompress_vec(block)
             .map_err(|e| format!("snappy block decode failed: {e}"))?;
@@ -111,12 +127,7 @@ fn unsnappy(buf: &[u8]) -> Result<Vec<u8>, String> {
 }
 
 fn unlz4(buf: &[u8]) -> Result<Vec<u8>, String> {
-    use std::io::Read;
-    let mut out = Vec::new();
-    if lz4_flex::frame::FrameDecoder::new(buf)
-        .read_to_end(&mut out)
-        .is_ok()
-    {
+    if let Ok(out) = read_capped(lz4_flex::frame::FrameDecoder::new(buf), "lz4") {
         return Ok(out);
     }
     unlz4_blocks(buf)
@@ -181,10 +192,16 @@ fn unlz4_blocks(buf: &[u8]) -> Result<Vec<u8>, String> {
             .ok_or("lz4 block truncated")?;
         o += bsize;
         if raw_block {
+            if out.len().saturating_add(data.len()) > MAX_DECOMPRESSED_BYTES {
+                return Err("lz4 decompressed payload exceeds limit".into());
+            }
             out.extend_from_slice(data);
         } else {
             let chunk = lz4_flex::block::decompress(data, block_max)
                 .map_err(|e| format!("lz4 block decode failed: {e}"))?;
+            if out.len().saturating_add(chunk.len()) > MAX_DECOMPRESSED_BYTES {
+                return Err("lz4 decompressed payload exceeds limit".into());
+            }
             out.extend_from_slice(&chunk);
         }
         if block_checksums {

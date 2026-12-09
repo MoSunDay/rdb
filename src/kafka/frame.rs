@@ -117,8 +117,13 @@ impl<'a> Reader<'a> {
 
     /// Compact string (flexible): uvarint(len+1); 0 = null.
     pub fn compact_nullable_string(&mut self) -> Option<Option<String>> {
-        let n = self.uvarint()? as i64;
-        self.utf8(n - 1)
+        let n = self.uvarint()?;
+        if n == 0 {
+            return Some(None);
+        }
+        let len = usize::try_from(n - 1).ok()?;
+        let bytes = self.take(len)?;
+        std::str::from_utf8(bytes).ok().map(|s| Some(s.to_string()))
     }
 
     pub fn compact_string(&mut self) -> Option<String> {

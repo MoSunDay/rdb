@@ -59,13 +59,17 @@ pub fn parse_command(buf: &[u8]) -> ParseOutcome {
 }
 
 /// redcon `parseInt`: empty input -> 0/ok; ASCII digits with an optional
-/// leading '-'; overflow wraps (Go int semantics).
+/// leading '-'; overflow returns None so crafted huge lengths cannot wrap
+/// around into a small bulk/array length.
 fn parse_int(b: &[u8]) -> Option<i64> {
     if b.len() == 1 && b[0].is_ascii_digit() {
         return Some((b[0] - b'0') as i64);
     }
     let (mut n, mut sign, mut i) = (0i64, false, 0usize);
     if !b.is_empty() && b[0] == b'-' {
+        if b.len() == 1 {
+            return None;
+        }
         sign = true;
         i = 1;
     }
@@ -73,11 +77,11 @@ fn parse_int(b: &[u8]) -> Option<i64> {
         if !b[i].is_ascii_digit() {
             return None;
         }
-        n = n.wrapping_mul(10).wrapping_add((b[i] - b'0') as i64);
+        n = n.checked_mul(10)?.checked_add((b[i] - b'0') as i64)?;
         i += 1;
     }
     if sign {
-        n = n.wrapping_neg();
+        n = n.checked_neg()?;
     }
     Some(n)
 }
@@ -184,13 +188,17 @@ fn parse_telnet(buf: &[u8]) -> ParseOutcome {
     // Mirrors the Go `outer:` loop: each pass scans the remaining line
     // until a space or quote boundary restarts it with a shorter line.
     loop {
-        let mut nline: Vec<u8> = Vec::with_capacity(line.len());
+        // Avoid quadratic O(N^2) preallocation on space-heavy lines.
+        let mut nline: Vec<u8> = Vec::new();
         let (mut i, mut restart) = (0usize, false);
         while i < line.len() {
             let mut c = line[i];
             if !quote {
                 if c == b' ' {
                     if !nline.is_empty() {
+                        if args.len() >= MAX_MULTIBULK_COUNT as usize {
+                            return protocol_error("invalid multibulk length");
+                        }
                         args.push(std::mem::take(&mut nline));
                     }
                     line = &line[i + 1..];

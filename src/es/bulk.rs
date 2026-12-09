@@ -51,12 +51,24 @@ pub fn parse_ndjson(body: &[u8]) -> BulkParseResult {
                 let op =
                     parse_action_line(line.trim()).map_err(|e| format!("line {}: {e}", i + 1))?;
                 if op.action == "delete" {
+                    if out.len() >= MAX_BULK_OPS {
+                        return Err(format!(
+                            "bulk request exceeds maximum {MAX_BULK_OPS} operations"
+                        ));
+                    }
                     out.push((op, None));
                 } else {
                     pending = Some(op);
                 }
             }
-            Some(op) => out.push((op, Some(line.as_bytes().to_vec()))),
+            Some(op) => {
+                if out.len() >= MAX_BULK_OPS {
+                    return Err(format!(
+                        "bulk request exceeds maximum {MAX_BULK_OPS} operations"
+                    ));
+                }
+                out.push((op, Some(line.as_bytes().to_vec())));
+            }
         }
     }
     if let Some(op) = pending {

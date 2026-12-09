@@ -428,7 +428,20 @@ async fn mixed_case_token_authenticates() {
     )
     .await;
     assert_eq!(s, 200, "verbatim mixed-case token must authenticate");
-    // client lowercases the same credential: still fine
+    // lowercase scheme + verbatim mixed-case token authenticates
+    let (s, _, _) = s3(
+        &http,
+        "GET",
+        "/",
+        &[("Authorization", "bearer Sec-ABC-xyz-Mixed-Case")],
+        b"",
+    )
+    .await;
+    assert_eq!(
+        s, 200,
+        "case-insensitive scheme with exact token must authenticate"
+    );
+    // wrong-case token is rejected (constant-time exact comparison)
     let (s, _, _) = s3(
         &http,
         "GET",
@@ -437,7 +450,7 @@ async fn mixed_case_token_authenticates() {
         b"",
     )
     .await;
-    assert_eq!(s, 200, "lowercased token must authenticate");
+    assert_eq!(s, 401, "wrong-case token must be rejected");
     // near-miss token stays rejected
     let (s, _, _) = s3(
         &http,
@@ -542,9 +555,11 @@ async fn list_and_put_hardening() {
     let (s, _, _) = s3(&http, "GET", "/rdb/evil", &[], b"").await;
     assert_eq!(s, 404, "poisoned object must not exist");
     let mut sock = TcpStream::connect(&http).await.expect("connect");
-    sock.write_all(b"PUT /rdb/nolen HTTP/1.1\r\nHost: x\r\n\r\n")
-        .await
-        .expect("write");
+    let raw = format!(
+        "PUT /rdb/nolen HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {}\r\n\r\n",
+        fixture::TOKEN
+    );
+    sock.write_all(raw.as_bytes()).await.expect("write");
     let mut buf = Vec::new();
     let mut chunk = [0u8; 4096];
     while let Ok(n) = sock.read(&mut chunk).await {

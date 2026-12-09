@@ -44,17 +44,29 @@ pub fn effective_user(mysql_user: &str) -> String {
 /// `TCP_NODELAY`: every result-set packet is its own `write_all`, so with
 /// Nagle on, packet #2 waits for the client's delayed ACK of packet #1
 /// (~40ms per result set on loopback, measured in batch-14 R5).
+const MAX_MYSQL_CONNS: usize = 1024;
+
 pub async fn serve(listener: TcpListener, shared: Arc<Shared>) -> ! {
     let user = effective_user(&shared.conf.mysql_user);
     let password = shared.conf.mysql_password.clone();
+    let sem = Arc::new(tokio::sync::Semaphore::new(MAX_MYSQL_CONNS));
     loop {
         match listener.accept().await {
-            Ok((sock, _peer)) => {
+            Ok((sock, peer)) => {
+                if !crate::utils::ip_allowed(&shared.conf.ip_list, peer) {
+                    continue;
+                }
+                let Ok(permit) = sem.clone().try_acquire_owned() else {
+                    continue;
+                };
                 sock.set_nodelay(true).ok();
                 let shared = shared.clone();
                 let user = user.clone();
                 let password = password.clone();
-                tokio::spawn(handle_conn(sock, shared, user, password));
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    handle_conn(sock, shared, user, password).await;
+                });
             }
             Err(_) => {
                 tokio::time::sleep(Duration::from_millis(10)).await;

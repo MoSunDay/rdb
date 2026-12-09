@@ -38,6 +38,10 @@ use crate::state::Shared;
 /// the ~1 MiB librdkafka default batches, 6x tighter than Kafka's
 /// 100 MiB socket cap so one connection cannot pin 100 MiB).
 const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
+const PREAUTH_MAX_FRAME_BYTES: usize = 64 * 1024;
+const PREAUTH_TIMEOUT: Duration = Duration::from_secs(30);
+const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+const SHRINK_THRESHOLD: usize = 256 * 1024;
 /// Idle-read cutoff (Kafka's connections.max.idle.ms default 10min).
 const IDLE_TIMEOUT: Duration = Duration::from_secs(600);
 /// Built-in connection cap when `kafka_max_connections` is 0.
@@ -98,9 +102,16 @@ pub async fn handle_conn(sock: TcpStream, shared: Arc<Shared>, coord: Arc<CoordR
     // SaslAuthenticate; an empty token starts authenticated (zero
     // behavior change, all existing e2e run without a token).
     let mut auth = sasl::new_conn_auth(shared.conf.kafka_token.clone());
+    let preauth_deadline = tokio::time::Instant::now() + PREAUTH_TIMEOUT;
+    let mut chunk = vec![0u8; 64 * 1024];
     loop {
         let mut len_buf = [0u8; 4];
-        match tokio::time::timeout(IDLE_TIMEOUT, rd.read_exact(&mut len_buf)).await {
+        let hdr_res = if auth.authed {
+            tokio::time::timeout(IDLE_TIMEOUT, rd.read_exact(&mut len_buf)).await
+        } else {
+            tokio::time::timeout_at(preauth_deadline, rd.read_exact(&mut len_buf)).await
+        };
+        match hdr_res {
             Ok(Ok(_)) => {}
             Ok(Err(e)) => {
                 if e.kind() != std::io::ErrorKind::UnexpectedEof {
@@ -108,23 +119,37 @@ pub async fn handle_conn(sock: TcpStream, shared: Arc<Shared>, coord: Arc<CoordR
                 }
                 return;
             }
-            Err(_) => return, // idle cutoff
+            Err(_) => return, // idle / pre-auth cutoff
         }
         let len = i32::from_be_bytes(len_buf);
-        if len < 0 || len as usize > MAX_FRAME_BYTES {
+        let max_frame = if auth.authed {
+            MAX_FRAME_BYTES
+        } else {
+            PREAUTH_MAX_FRAME_BYTES
+        };
+        if len < 0 || len as usize > max_frame {
             eprintln!("[kafka] dropping connection: frame length {len}");
             return;
         }
-        // Reuse the buffer: resize keeps capacity, so steady-state
-        // frames never allocate.
-        payload.resize(len as usize, 0);
-        match tokio::time::timeout(IDLE_TIMEOUT, rd.read_exact(&mut payload)).await {
-            Ok(Ok(_)) => {}
-            Ok(Err(e)) => {
-                eprintln!("[kafka] read frame body failed: {e}");
-                return;
+        // Incremental chunked read: never eagerly allocate 16 MiB before bytes arrive.
+        let target = len as usize;
+        payload.clear();
+        let body_deadline = if auth.authed {
+            tokio::time::Instant::now() + IDLE_TIMEOUT
+        } else {
+            preauth_deadline
+        };
+        while payload.len() < target {
+            let want = (target - payload.len()).min(chunk.len());
+            match tokio::time::timeout_at(body_deadline, rd.read(&mut chunk[..want])).await {
+                Ok(Ok(0)) => return,
+                Ok(Ok(n)) => payload.extend_from_slice(&chunk[..n]),
+                Ok(Err(e)) => {
+                    eprintln!("[kafka] read frame body failed: {e}");
+                    return;
+                }
+                Err(_) => return,
             }
-            Err(_) => return, // idle cutoff mid-frame
         }
         let reply = match process(&payload, &shared, &ad, &coord, &peer_host, &mut auth).await {
             Ok(r) => r,
@@ -133,21 +158,34 @@ pub async fn handle_conn(sock: TcpStream, shared: Arc<Shared>, coord: Arc<CoordR
                 return;
             }
         };
-        // `None` = the api promised NO response bytes (Produce acks=0):
-        // skip the frame and keep reading requests.
+        if payload.capacity() > SHRINK_THRESHOLD {
+            payload = Vec::new();
+        }
         let Some(reply) = reply else {
             continue;
         };
+        let Ok(reply_len) = i32::try_from(reply.len()) else {
+            eprintln!("[kafka] reply exceeds i32::MAX bytes; closing connection");
+            return;
+        };
         let mut out = Vec::with_capacity(reply.len() + 4);
-        put_i32(&mut out, reply.len() as i32);
+        put_i32(&mut out, reply_len);
         out.extend_from_slice(&reply);
-        if let Err(e) = wr.write_all(&out).await {
-            eprintln!("[kafka] write reply failed: {e}");
-            return;
-        }
-        if let Err(e) = wr.flush().await {
-            eprintln!("[kafka] flush reply failed: {e}");
-            return;
+        match tokio::time::timeout(WRITE_TIMEOUT, async {
+            wr.write_all(&out).await?;
+            wr.flush().await
+        })
+        .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                eprintln!("[kafka] write reply failed: {e}");
+                return;
+            }
+            Err(_) => {
+                eprintln!("[kafka] write reply timed out");
+                return;
+            }
         }
         // A SASL failure answered its error frame and is done: close
         // after the flush (the broker behavior for a broken handshake).

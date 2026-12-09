@@ -58,6 +58,9 @@ const MAX_HEAD_BYTES: usize = 32 << 10;
 /// One read-step budget (head first byte included): an idle keep-alive
 /// connection is dropped silently after it.
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
+const BODY_TIMEOUT: Duration = Duration::from_secs(60);
+const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+const SHRINK_THRESHOLD: usize = 64 * 1024;
 
 /// Bind `addr` ("listen <addr> failed: <err>" on failure, like every
 /// other front) synchronously so the caller can inspect `local_addr`.
@@ -75,7 +78,10 @@ pub fn bind(addr: &str) -> Result<TcpListener, String> {
 pub async fn serve(listener: TcpListener, shared: Arc<Shared>) -> ! {
     loop {
         match listener.accept().await {
-            Ok((sock, _)) => {
+            Ok((sock, peer)) => {
+                if !crate::utils::ip_allowed(&shared.conf.ip_list, peer) {
+                    continue;
+                }
                 let shared = shared.clone();
                 tokio::spawn(handle_conn(sock, shared));
             }
@@ -98,7 +104,9 @@ async fn handle_conn(sock: TcpStream, shared: Arc<Shared>) {
     let (mut rd, mut wr) = sock.into_split();
     let mut buf: Vec<u8> = Vec::with_capacity(1024);
     loop {
-        // ---- head: buffer until CRLFCRLF ----
+        // ---- head: buffer until CRLFCRLF (cumulative deadline once bytes arrive) ----
+        let mut head_deadline: Option<tokio::time::Instant> =
+            (!buf.is_empty()).then(|| tokio::time::Instant::now() + READ_TIMEOUT);
         let head_end = loop {
             if let Some(i) = find_head_end(&buf) {
                 break i;
@@ -112,8 +120,13 @@ async fn handle_conn(sock: TcpStream, shared: Arc<Shared>) {
                 .await;
                 return;
             }
-            match read_some(&mut rd, &mut buf).await {
-                Some(()) => {}
+            let dl = head_deadline.unwrap_or_else(|| tokio::time::Instant::now() + READ_TIMEOUT);
+            match read_some_until(&mut rd, &mut buf, dl).await {
+                Some(()) => {
+                    if head_deadline.is_none() {
+                        head_deadline = Some(tokio::time::Instant::now() + READ_TIMEOUT);
+                    }
+                }
                 None => return, // EOF / error / idle timeout: just close
             }
         };
@@ -125,6 +138,12 @@ async fn handle_conn(sock: TcpStream, shared: Arc<Shared>) {
             }
         };
         buf.drain(..head_end + 4);
+        // ---- auth BEFORE 100-continue and body read ----
+        let (path, _) = split_target(&head.target);
+        if !auth::is_public(path) && !auth::authorized(&head.headers, &shared.conf.rocksmq_token) {
+            let _ = write_reply(&mut wr, &auth::deny(), false).await;
+            return;
+        }
         // ---- body ----
         if head.chunked() {
             let _ = write_reply(
@@ -145,22 +164,28 @@ async fn handle_conn(sock: TcpStream, shared: Arc<Shared>) {
             .await;
             return;
         }
-        if head.expects_continue()
-            && len > 0
-            && wr
-                .write_all(b"HTTP/1.1 100 Continue\r\n\r\n")
-                .await
-                .is_err()
-        {
-            return;
+        if head.expects_continue() && len > 0 {
+            let ok = tokio::time::timeout(
+                WRITE_TIMEOUT,
+                wr.write_all(b"HTTP/1.1 100 Continue\r\n\r\n"),
+            )
+            .await
+            .is_ok_and(|r| r.is_ok());
+            if !ok {
+                return;
+            }
         }
+        let body_deadline = tokio::time::Instant::now() + BODY_TIMEOUT;
         while buf.len() < len {
-            match read_some(&mut rd, &mut buf).await {
+            match read_some_until(&mut rd, &mut buf, body_deadline).await {
                 Some(()) => {}
                 None => return, // truncated body: close without a reply
             }
         }
         let body: Vec<u8> = buf.drain(..len).collect();
+        if buf.is_empty() && buf.capacity() > SHRINK_THRESHOLD {
+            buf.shrink_to(4096);
+        }
         // ---- route + reply ----
         let keep = head.keep_alive();
         let reply = route(&shared, &head, &body).await;
@@ -173,11 +198,14 @@ async fn handle_conn(sock: TcpStream, shared: Arc<Shared>) {
     }
 }
 
-/// One bounded read step; `None` = EOF, error or timeout (the caller
-/// drops the connection silently in all three cases).
-async fn read_some(rd: &mut tokio::net::tcp::OwnedReadHalf, buf: &mut Vec<u8>) -> Option<()> {
+/// One bounded read step up to `deadline`; `None` = EOF, error or timeout.
+async fn read_some_until(
+    rd: &mut tokio::net::tcp::OwnedReadHalf,
+    buf: &mut Vec<u8>,
+    deadline: tokio::time::Instant,
+) -> Option<()> {
     let mut chunk = [0u8; 4096];
-    match tokio::time::timeout(READ_TIMEOUT, rd.read(&mut chunk)).await {
+    match tokio::time::timeout_at(deadline, rd.read(&mut chunk)).await {
         Ok(Ok(0)) | Ok(Err(_)) | Err(_) => None,
         Ok(Ok(n)) => {
             buf.extend_from_slice(&chunk[..n]);
@@ -301,14 +329,20 @@ fn parse_head(bytes: &[u8]) -> Result<Head, String> {
         }
         headers.push((name.to_ascii_lowercase(), value.trim().to_string()));
     }
-    let content_length = headers
-        .iter()
-        .find(|(n, _)| n == "content-length")
-        .map(|(_, v)| {
-            v.parse::<u64>()
-                .map_err(|_| "malformed content-length".to_string())
-        })
-        .transpose()?;
+    let mut content_length: Option<u64> = None;
+    for (n, v) in &headers {
+        if n == "content-length" {
+            let parsed = v
+                .parse::<u64>()
+                .map_err(|_| "malformed content-length".to_string())?;
+            if let Some(prev) = content_length {
+                if prev != parsed {
+                    return Err("conflicting content-length".to_string());
+                }
+            }
+            content_length = Some(parsed);
+        }
+    }
     Ok(Head {
         method: method.to_string(),
         target: target.to_string(),
@@ -350,9 +384,13 @@ async fn write_reply(
             ""
         },
     );
-    wr.write_all(head.as_bytes()).await?;
-    wr.write_all(&reply.body).await?;
-    wr.flush().await
+    tokio::time::timeout(WRITE_TIMEOUT, async {
+        wr.write_all(head.as_bytes()).await?;
+        wr.write_all(&reply.body).await?;
+        wr.flush().await
+    })
+    .await
+    .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "write timed out"))?
 }
 
 fn reason(status: u16) -> &'static str {

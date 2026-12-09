@@ -192,7 +192,7 @@ pub(crate) fn persist_token(dir: &Path, choice: &TokenChoice) -> Result<(), Stri
         write_token(&path, t)?;
         if choice.generated {
             eprintln!(
-                "[standalone] generated auth token (saved to {}): {t}",
+                "[standalone] generated auth token (saved to {}, mode 0600)",
                 path.display()
             );
         }
@@ -202,14 +202,25 @@ pub(crate) fn persist_token(dir: &Path, choice: &TokenChoice) -> Result<(), Stri
 
 fn write_token(path: &Path, token: &str) -> Result<(), String> {
     use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    if let Ok(md) = std::fs::symlink_metadata(path) {
+        if md.file_type().is_symlink() {
+            return Err(format!(
+                "refusing to write token to symlink {}",
+                path.display()
+            ));
+        }
+    }
     std::fs::OpenOptions::new()
         .create(true)
         .write(true)
         .truncate(true)
         .mode(0o600)
         .open(path)
-        .and_then(|mut f| f.write_all(token.as_bytes()))
+        .and_then(|mut f| {
+            f.write_all(token.as_bytes())?;
+            f.set_permissions(std::fs::Permissions::from_mode(0o600))
+        })
         .map_err(|e| format!("write {}: {e}", path.display()))
 }
 

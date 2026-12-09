@@ -103,6 +103,9 @@ pub fn error_name(code: i16) -> &'static str {
     }
 }
 
+/// Kafka error 81: group or coordinator membership cap reached.
+pub const GROUP_MAX_SIZE_REACHED: i16 = 81;
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -139,7 +139,10 @@ pub fn handle_describe_groups(
 ) -> Result<Vec<u8>, String> {
     let bad = || "malformed describegroups request".to_string();
     let count = body.array_len().ok_or_else(bad)?.unwrap_or(0);
-    let mut names = Vec::with_capacity(count);
+    if count > 4096 {
+        return Err(bad());
+    }
+    let mut names = Vec::with_capacity(count.min(256));
     for _ in 0..count {
         names.push(body.string().ok_or_else(bad)?);
     }

@@ -35,13 +35,25 @@ pub fn bind(addr: &str) -> Result<tokio::net::TcpListener, String> {
 /// Accepted sockets get `TCP_NODELAY` like Redis (`acceptCommonHandler`)
 /// and `sql::dist`; replies here are already one write per batch, so this
 /// is parity with the other listeners, not a measured win (batch-14 R5).
+const MAX_RESP_CONNS: usize = 16_384;
+
 pub async fn serve(listener: tokio::net::TcpListener, shared: Arc<state::Shared>) -> ! {
+    let sem = Arc::new(tokio::sync::Semaphore::new(MAX_RESP_CONNS));
     loop {
         match listener.accept().await {
-            Ok((sock, _peer)) => {
+            Ok((sock, peer)) => {
+                if !crate::utils::ip_allowed(&shared.conf.ip_list, peer) {
+                    continue;
+                }
+                let Ok(permit) = sem.clone().try_acquire_owned() else {
+                    continue;
+                };
                 sock.set_nodelay(true).ok();
                 let shared = shared.clone();
-                tokio::spawn(conn::handle_conn(sock, shared));
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    conn::handle_conn(sock, shared).await;
+                });
             }
             Err(_) => {
                 tokio::time::sleep(Duration::from_millis(10)).await;

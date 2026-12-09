@@ -68,10 +68,11 @@ pub fn valid_key(key: &str) -> bool {
     !key.is_empty()
         && key.len() <= 1024
         && !key.contains('\0')
+        && !key.contains('\\')
         && !key.ends_with('/')
-        && !key
-            .split('/')
-            .any(|c| c.is_empty() || c == "." || c == "..")
+        && !key.split('/').any(|c| {
+            c.is_empty() || c.starts_with('.') || c.ends_with(".s3meta.json") || c.ends_with(".tmp")
+        })
 }
 
 /// Validated bucket directory, or `None` on an illegal name.
@@ -229,8 +230,8 @@ pub fn put_file(
 /// `"<size>-<mtime_secs>"` etag and `application/octet-stream`.
 pub fn head(store: &ObjectStore, bucket: &str, key: &str) -> Option<ObjectMeta> {
     let path = object_path(store, bucket, key)?;
-    let md = fs::metadata(&path).ok()?;
-    if !md.is_file() {
+    let md = fs::symlink_metadata(&path).ok()?;
+    if !md.file_type().is_file() {
         return None;
     }
     let size = md.len();
@@ -428,6 +429,11 @@ mod tests {
             "a/./b",
             "a/../b",
             "a\0b",
+            "a\\b",
+            ".hidden",
+            "dir/.hidden",
+            "foo.s3meta.json",
+            "dir/foo.1.tmp",
             &"k".repeat(1025),
         ] {
             assert!(!valid_key(bad), "{bad:?}");

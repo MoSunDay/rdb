@@ -272,26 +272,40 @@ pub fn encode(c: &Collector) -> Result<String, String> {
 /// Tiny HTTP/1.1 endpoint: GET /metrics -> 200 + text body, anything else 404.
 /// One request per connection (scrapers are fine with that).
 pub async fn serve(addr: &str, collector: Arc<Collector>) -> Result<(), String> {
+    serve_filtered(addr, collector, Vec::new()).await
+}
+
+pub async fn serve_filtered(
+    addr: &str,
+    collector: Arc<Collector>,
+    allow_ips: Vec<String>,
+) -> Result<(), String> {
     use tokio::io::AsyncWriteExt;
     use tokio::net::TcpListener;
 
+    const MAX_MONITOR_CONNS: usize = 256;
     let listener = TcpListener::bind(addr)
         .await
         .map_err(|e| format!("listen {} failed: {}", addr, e))?;
+    let sem = Arc::new(tokio::sync::Semaphore::new(MAX_MONITOR_CONNS));
+    let allow_ips = Arc::new(allow_ips);
     loop {
-        let (mut sock, _) = match listener.accept().await {
+        let (mut sock, peer) = match listener.accept().await {
             Ok(x) => x,
             Err(_) => {
-                // Transient accept failures (EMFILE &c) must not spin the
-                // loop hot: back off briefly before retrying.
                 tokio::time::sleep(Duration::from_millis(10)).await;
                 continue;
             }
         };
+        if !crate::utils::ip_allowed(&allow_ips, peer) {
+            continue;
+        }
+        let Ok(permit) = Arc::clone(&sem).try_acquire_owned() else {
+            continue;
+        };
         let collector = collector.clone();
         tokio::spawn(async move {
-            // A client that connects but never finishes its request head
-            // must not pin the task: bound the head read and just close.
+            let _permit = permit;
             let head =
                 match tokio::time::timeout(Duration::from_secs(5), read_head(&mut sock)).await {
                     Ok(Some(head)) => head,
@@ -319,27 +333,34 @@ pub async fn serve(addr: &str, collector: Arc<Collector>) -> Result<(), String> 
                 body.len(),
                 body
             );
-            let _ = sock.write_all(resp.as_bytes()).await;
-            let _ = sock.shutdown().await;
+            let _ = tokio::time::timeout(Duration::from_secs(10), async {
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            })
+            .await;
         });
     }
 }
 
-/// Accumulate the request head until `\r\n\r\n` (or the 8 KiB cap);
-/// `Ok(None)` when the peer hangs up or the socket errors first.
+/// Accumulate the request head until `\r\n\r\n` (up to 8 KiB);
+/// `None` when the peer hangs up, errors, or exceeds the cap without finishing.
 async fn read_head(sock: &mut tokio::net::TcpStream) -> Option<Vec<u8>> {
     use tokio::io::AsyncReadExt;
 
     let mut head = Vec::new();
     let mut chunk = [0u8; 1024];
-    // Read until end of request head (or give up on oversized input).
-    while !head.windows(4).any(|w| w == b"\r\n\r\n") && head.len() < 8192 {
+    loop {
+        if head.windows(4).any(|w| w == b"\r\n\r\n") {
+            return Some(head);
+        }
+        if head.len() >= 8192 {
+            return None;
+        }
         match sock.read(&mut chunk).await {
             Ok(0) | Err(_) => return None,
             Ok(n) => head.extend_from_slice(&chunk[..n]),
         }
     }
-    Some(head)
 }
 
 #[cfg(test)]

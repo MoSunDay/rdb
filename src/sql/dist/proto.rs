@@ -69,6 +69,9 @@ pub enum Outcome {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Req {
+    Auth {
+        token: String,
+    },
     Ping,
     Prepare {
         txn_id: String,

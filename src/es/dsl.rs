@@ -196,13 +196,19 @@ pub fn parse_search(body: &[u8]) -> Result<SearchPlan, DslError> {
     };
     let from = uint_of(&obj, "from", 0)? as u64;
     let size = uint_of(&obj, "size", 10)? as u64;
-    if from + size > WINDOW_LIMIT {
+    let total = from.checked_add(size).ok_or_else(|| {
+        err(
+            400,
+            "illegal_argument_exception",
+            "Result window is too large, from + size overflows.",
+        )
+    })?;
+    if total > WINDOW_LIMIT {
         return Err(err(
             400,
             "illegal_argument_exception",
             &format!(
-                "Result window is too large, from + size must be less than or equal to: [10000] but was [{}].",
-                from + size
+                "Result window is too large, from + size must be less than or equal to: [10000] but was [{total}]."
             ),
         ));
     }

@@ -28,6 +28,10 @@ use openraft::raft::{
 use openraft::RPCTypes;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+
+/// Frame prefix sent as the very first frame on a newly established Raft TCP
+/// connection when a non-empty `raft_token` is configured.
+pub(crate) const AUTH_FRAME_PREFIX: &[u8] = b"\0RDBAUTH\0";
 use tokio::net::TcpStream;
 use tokio::time::{timeout_at, Instant};
 
@@ -116,11 +120,10 @@ pub async fn read_frame<R: AsyncRead + Unpin>(r: &mut R) -> io::Result<Vec<u8>> 
     }
     let mut buf: Vec<u8> = Vec::new();
     let mut remaining = len as usize;
+    let mut chunk = vec![0u8; remaining.min(READ_CHUNK_BYTES)];
     while remaining > 0 {
-        buf.reserve(remaining.min(READ_CHUNK_BYTES));
-        // `Vec<u8>` doubles as its own read buffer here (bytes::BufMut):
-        // the vec's len advances with every read, no second copy.
-        let n = r.read_buf(&mut buf).await?;
+        let want = remaining.min(chunk.len());
+        let n = r.read(&mut chunk[..want]).await?;
         if n == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
@@ -130,6 +133,7 @@ pub async fn read_frame<R: AsyncRead + Unpin>(r: &mut R) -> io::Result<Vec<u8>> 
                 ),
             ));
         }
+        buf.extend_from_slice(&chunk[..n]);
         remaining -= n;
     }
     Ok(buf)
@@ -138,12 +142,17 @@ pub async fn read_frame<R: AsyncRead + Unpin>(r: &mut R) -> io::Result<Vec<u8>> 
 /// Network factory handing out one [`Connection`] per peer.
 pub struct Transport {
     local_id: NodeId,
+    token: String,
 }
 
-/// Build a transport factory; `local_id` is only used to fill the
-/// informational `Timeout` error when an RPC deadline expires.
+/// Build a transport factory (unauthenticated; kept for isolated unit tests).
 pub fn new(local_id: NodeId) -> Transport {
-    Transport { local_id }
+    new_with_token(local_id, String::new())
+}
+
+/// Build an authenticated transport factory using `raft_token`.
+pub fn new_with_token(local_id: NodeId, token: String) -> Transport {
+    Transport { local_id, token }
 }
 
 impl RaftNetworkFactory<TypeConfig> for Transport {
@@ -154,6 +163,7 @@ impl RaftNetworkFactory<TypeConfig> for Transport {
             addr: node.clone(),
             local_id: self.local_id,
             target,
+            token: self.token.clone(),
             stream: None,
         }
     }
@@ -167,6 +177,7 @@ pub struct Connection {
     addr: String,
     local_id: NodeId,
     target: NodeId,
+    token: String,
     stream: Option<TcpStream>,
 }
 
@@ -241,9 +252,15 @@ impl Connection {
     /// silently-dead peers (see [`apply_tcp_keepalive`]).
     async fn ensure_connected(&mut self) -> io::Result<()> {
         if self.stream.is_none() {
-            let stream = TcpStream::connect(&self.addr).await?;
+            let mut stream = TcpStream::connect(&self.addr).await?;
             stream.set_nodelay(true).ok();
             apply_tcp_keepalive(&stream);
+            if !self.token.is_empty() {
+                let mut auth = Vec::with_capacity(AUTH_FRAME_PREFIX.len() + self.token.len());
+                auth.extend_from_slice(AUTH_FRAME_PREFIX);
+                auth.extend_from_slice(self.token.as_bytes());
+                write_frame(&mut stream, &auth).await?;
+            }
             self.stream = Some(stream);
         }
         Ok(())
@@ -440,5 +457,22 @@ mod tests {
         let js = serde_json::to_string(&err).unwrap();
         let back: OutMsg = serde_json::from_str(&js).unwrap();
         assert_eq!(serde_json::to_string(&back).unwrap(), js);
+    }
+
+    #[tokio::test]
+    async fn read_frame_handles_coalesced_frames_without_underflow() {
+        let (mut client, mut server) = tokio::io::duplex(256);
+        let f1 = b"a";
+        let f2 = b"hello-raft";
+        let mut wire = Vec::new();
+        wire.extend_from_slice(&(f1.len() as u32).to_be_bytes());
+        wire.extend_from_slice(f1);
+        wire.extend_from_slice(&(f2.len() as u32).to_be_bytes());
+        wire.extend_from_slice(f2);
+        client.write_all(&wire).await.unwrap();
+        let got1 = read_frame(&mut server).await.unwrap();
+        let got2 = read_frame(&mut server).await.unwrap();
+        assert_eq!(got1, f1);
+        assert_eq!(got2, f2);
     }
 }

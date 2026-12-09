@@ -217,7 +217,10 @@ pub async fn serve(listener: TcpListener, shared: Arc<state::Shared>) -> ! {
     tokio::spawn(coordinator::session::run_sweep(Arc::clone(&coord)));
     loop {
         match listener.accept().await {
-            Ok((sock, _peer)) => {
+            Ok((sock, peer)) => {
+                if !crate::utils::ip_allowed(&shared.conf.ip_list, peer) {
+                    continue;
+                }
                 let shared = shared.clone();
                 let coord = Arc::clone(&coord);
                 tokio::spawn(conn::handle_conn(sock, shared, coord));

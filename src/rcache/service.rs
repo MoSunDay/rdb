@@ -1,46 +1,74 @@
-//! Raft RPC server for rcache (Rust port of the server side of the Go
-//! `internal/rcache` TCP transport): accepts connections on the node's
-//! RaftTCPAddress, reads length-prefixed JSON frames and dispatches them
-//! to the local openraft instance.
-//!
-//! Robustness follows the Go original: per-connection errors are logged
-//! and only that connection task exits; the accept loop keeps serving.
-//! Logging uses plain `eprintln!`, consistent with `src/main.rs` (the
-//! crate has no logging framework).
+//! Raft RPC server for rcache: accepts connections on the node's
+//! RaftTCPAddress, optionally authenticates via `raft_token`, reads
+//! length-prefixed JSON frames and dispatches them to openraft.
 
 use std::io;
 use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Semaphore;
 use tokio::time::timeout;
 
-use crate::rcache::transport::{apply_tcp_keepalive, read_frame, write_frame, InMsg, OutMsg};
+use crate::rcache::transport::{
+    apply_tcp_keepalive, read_frame, write_frame, InMsg, OutMsg, AUTH_FRAME_PREFIX,
+};
 use crate::rcache::RdbRaft;
+use crate::utils;
 
 /// How long an accepted connection may sit with no inbound frame before
-/// it is closed: raft peers heartbeat far more often, so silence past
-/// this means the peer is gone or wedged — closing lets it reconnect.
+/// it is closed.
 const IDLE_READ_TIMEOUT: Duration = Duration::from_secs(60);
+const AUTH_READ_TIMEOUT: Duration = Duration::from_secs(10);
+const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_CONNS: usize = 256;
 
-/// Bind `addr` (a RaftTCPAddress like `127.0.0.1:32681`) and serve raft
-/// RPCs forever; returns only when binding fails.
+/// Bind `addr` and serve raft RPCs forever (unauthenticated; test compat).
 pub async fn serve(addr: String, raft: Arc<RdbRaft>) -> io::Result<()> {
-    let listener = TcpListener::bind(&addr).await?;
-    serve_on(listener, raft).await
+    serve_with_auth(addr, raft, String::new(), Vec::new()).await
 }
 
-/// Serve on an already bound listener (tests use this with ephemeral
-/// ports). Runs the accept loop forever.
+/// Bind `addr` and serve raft RPCs with token authentication and IP filtering.
+pub async fn serve_with_auth(
+    addr: String,
+    raft: Arc<RdbRaft>,
+    token: String,
+    allow_ips: Vec<String>,
+) -> io::Result<()> {
+    let listener = TcpListener::bind(&addr).await?;
+    serve_on_with_auth(listener, raft, token, allow_ips).await
+}
+
+/// Serve on an already bound listener (unauthenticated; test compat).
 pub async fn serve_on(listener: TcpListener, raft: Arc<RdbRaft>) -> io::Result<()> {
+    serve_on_with_auth(listener, raft, String::new(), Vec::new()).await
+}
+
+/// Serve on an already bound listener with optional token auth and IP filter.
+pub async fn serve_on_with_auth(
+    listener: TcpListener,
+    raft: Arc<RdbRaft>,
+    token: String,
+    allow_ips: Vec<String>,
+) -> io::Result<()> {
+    let sem = Arc::new(Semaphore::new(MAX_CONNS));
+    let token = Arc::new(token);
+    let allow_ips = Arc::new(allow_ips);
     loop {
         match listener.accept().await {
             Ok((stream, peer)) => {
+                if !utils::ip_allowed(&allow_ips, peer) {
+                    continue;
+                }
+                let Ok(permit) = Arc::clone(&sem).try_acquire_owned() else {
+                    eprintln!("rcache raft rpc: connection limit ({MAX_CONNS}) reached");
+                    continue;
+                };
                 let raft = raft.clone();
+                let token = token.clone();
                 tokio::spawn(async move {
-                    if let Err(e) = handle_conn(stream, raft).await {
-                        // Peer closed the connection or went idle: both
-                        // routine, stay quiet.
+                    let _permit = permit;
+                    if let Err(e) = handle_conn(stream, raft, &token).await {
                         if e.kind() != io::ErrorKind::UnexpectedEof
                             && e.kind() != io::ErrorKind::TimedOut
                         {
@@ -49,17 +77,39 @@ pub async fn serve_on(listener: TcpListener, raft: Arc<RdbRaft>) -> io::Result<(
                     }
                 });
             }
-            Err(e) => eprintln!("rcache raft rpc: accept failed: {e}"),
+            Err(e) => {
+                eprintln!("rcache raft rpc: accept failed: {e}");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
         }
     }
 }
 
-/// One connection: frame in -> dispatch -> frame out, until the peer
-/// disconnects or the socket breaks. The socket gets TCP keepalive (dead
-/// peer detection by the OS) and every frame read an idle deadline: a
-/// silently-stuck peer holds no connection task forever.
-async fn handle_conn(mut stream: TcpStream, raft: Arc<RdbRaft>) -> io::Result<()> {
+async fn handle_conn(mut stream: TcpStream, raft: Arc<RdbRaft>, token: &str) -> io::Result<()> {
     apply_tcp_keepalive(&stream);
+    if !token.is_empty() {
+        let auth_frame = match timeout(AUTH_READ_TIMEOUT, read_frame(&mut stream)).await {
+            Ok(res) => res?,
+            Err(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "raft rpc auth timeout",
+                ))
+            }
+        };
+        let Some(got) = auth_frame.strip_prefix(AUTH_FRAME_PREFIX) else {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "raft rpc missing auth frame",
+            ));
+        };
+        if !utils::ct_eq(got, token.as_bytes()) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "raft rpc invalid token",
+            ));
+        }
+    }
     loop {
         let frame = match timeout(IDLE_READ_TIMEOUT, read_frame(&mut stream)).await {
             Ok(res) => res?,
@@ -77,11 +127,12 @@ async fn handle_conn(mut stream: TcpStream, raft: Arc<RdbRaft>) -> io::Result<()
         let out = dispatch(msg, &raft).await;
         let payload =
             serde_json::to_vec(&out).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        write_frame(&mut stream, &payload).await?;
+        timeout(WRITE_TIMEOUT, write_frame(&mut stream, &payload))
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "raft rpc write timeout"))??;
     }
 }
 
-/// Route a request frame to the matching openraft handler.
 async fn dispatch(msg: InMsg, raft: &RdbRaft) -> OutMsg {
     match msg {
         InMsg::AppendEntries(req) => OutMsg::AppendEntries(raft.append_entries(req).await),

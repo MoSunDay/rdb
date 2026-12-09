@@ -33,13 +33,7 @@ pub fn is_public(path: &str) -> bool {
 /// case-insensitive and a mixed-case configured token must still
 /// match); the token itself must match verbatim after that fold.
 pub fn authorized(headers: &[(String, String)], token: &str) -> bool {
-    if token.is_empty() {
-        return true;
-    }
-    let expected = format!("bearer {}", token.to_ascii_lowercase());
-    headers
-        .iter()
-        .any(|(n, v)| n == "authorization" && v.trim().to_ascii_lowercase() == expected)
+    crate::utils::bearer_authorized(headers, token)
 }
 
 /// The canned 401 reply every gated route answers with.
@@ -69,7 +63,8 @@ mod tests {
     fn non_empty_token_requires_exact_bearer() {
         assert!(authorized(&heads(Some("Bearer tok")), "tok"));
         assert!(authorized(&heads(Some("bearer tok")), "tok")); // scheme fold
-        assert!(authorized(&heads(Some("BEARER TOK")), "tok")); // token fold
+        assert!(authorized(&heads(Some("BEARER tok")), "tok")); // scheme fold
+        assert!(!authorized(&heads(Some("BEARER TOK")), "tok")); // token is case-sensitive
         assert!(authorized(&heads(Some("  Bearer tok  ")), "tok")); // trim
         assert!(!authorized(&heads(None), "tok"));
         assert!(!authorized(&heads(Some("Bearer nope")), "tok"));

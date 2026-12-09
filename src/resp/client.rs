@@ -20,6 +20,10 @@ pub enum Reply {
 /// Largest accepted single reply line (headers are tiny; guards a rogue
 /// peer from pinning memory).
 const MAX_LINE: usize = 64 * 1024;
+const MAX_BULK_REPLY: usize = 64 * 1024 * 1024;
+const MAX_ARRAY_REPLY: usize = 1_000_000;
+const MAX_REPLY_DEPTH: usize = 16;
+const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Open a connection to `addr`, authenticate with the raft token and
 /// expect `+OK`. `timeout_ms` bounds connect + auth (0 = no bound).
@@ -57,7 +61,10 @@ pub async fn send_command(stream: &mut TcpStream, args: &[&[u8]]) -> Result<(), 
         buf.extend_from_slice(a);
         buf.extend_from_slice(b"\r\n");
     }
-    stream.write_all(&buf).await.map_err(|e| e.to_string())
+    timeout(WRITE_TIMEOUT, stream.write_all(&buf))
+        .await
+        .map_err(|_| "timeout writing command".to_string())?
+        .map_err(|e| e.to_string())
 }
 
 /// Read one reply frame. `timeout_ms` bounds the whole read (0 = none).
@@ -75,6 +82,13 @@ pub async fn read_reply_timed(stream: &mut TcpStream, timeout_ms: u64) -> Result
 /// Read one reply frame (unbounded wait; callers on a deadline use
 /// [`read_reply_timed`]).
 pub async fn read_reply(stream: &mut TcpStream) -> Result<Reply, String> {
+    read_reply_depth(stream, 0).await
+}
+
+async fn read_reply_depth(stream: &mut TcpStream, depth: usize) -> Result<Reply, String> {
+    if depth > MAX_REPLY_DEPTH {
+        return Err("reply nesting too deep".to_string());
+    }
     let mut line = Vec::new();
     read_line(stream, &mut line).await?;
     match line.first() {
@@ -97,16 +111,33 @@ pub async fn read_reply(stream: &mut TcpStream) -> Result<Reply, String> {
             if n < 0 {
                 return Ok(Reply::Null);
             }
-            let mut data = vec![0u8; n as usize];
-            stream
-                .read_exact(&mut data)
-                .await
-                .map_err(|e| e.to_string())?;
+            let total = usize::try_from(n).map_err(|_| "bad reply length".to_string())?;
+            if total > MAX_BULK_REPLY {
+                return Err("bulk reply too large".to_string());
+            }
+            let mut data = Vec::with_capacity(total.min(64 * 1024));
+            let mut chunk = vec![0u8; total.min(64 * 1024)];
+            let mut rem = total;
+            while rem > 0 {
+                let want = rem.min(chunk.len());
+                let got = stream
+                    .read(&mut chunk[..want])
+                    .await
+                    .map_err(|e| e.to_string())?;
+                if got == 0 {
+                    return Err("early eof in bulk reply".to_string());
+                }
+                data.extend_from_slice(&chunk[..got]);
+                rem -= got;
+            }
             let mut crlf = [0u8; 2];
             stream
                 .read_exact(&mut crlf)
                 .await
                 .map_err(|e| e.to_string())?;
+            if crlf != *b"\r\n" {
+                return Err("malformed bulk terminator".to_string());
+            }
             Ok(Reply::Bulk(data))
         }
         Some(b'*') => {
@@ -114,9 +145,13 @@ pub async fn read_reply(stream: &mut TcpStream) -> Result<Reply, String> {
             if n < 0 {
                 return Ok(Reply::Null);
             }
-            let mut items = Vec::with_capacity(n as usize);
-            for _ in 0..n {
-                items.push(Box::pin(read_reply(stream)).await?);
+            let count = usize::try_from(n).map_err(|_| "bad reply length".to_string())?;
+            if count > MAX_ARRAY_REPLY {
+                return Err("array reply too large".to_string());
+            }
+            let mut items = Vec::with_capacity(count.min(1024));
+            for _ in 0..count {
+                items.push(Box::pin(read_reply_depth(stream, depth + 1)).await?);
             }
             Ok(Reply::Array(items))
         }

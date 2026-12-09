@@ -183,6 +183,41 @@ pub fn vote(
             EntryKind::UniqueDel => {}
         }
     }
+    // Validate coordinator against registered cluster nodes when the
+    // registry is populated (prevents SSRF token-exfiltration via forged
+    // coordinator addresses on recovery).
+    if !coordinator.is_empty() {
+        let reg = {
+            let guard = raft
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            crate::sql::tx::nodes::parse_registry(&crate::state::raft_get(
+                &guard,
+                crate::sql::tx::nodes::SQL_NODES_KEY,
+            ))
+        };
+        if !reg.is_empty() && !reg.values().any(|b| b.http == coordinator) {
+            return Ok(Vote::No(format!(
+                "error: unknown coordinator '{coordinator}'"
+            )));
+        }
+    }
+    // Validate physical key prefix & kind for every staged entry.
+    for e in entries {
+        let Some(plen) = crate::ds::expire::slot_prefix_len(&e.key) else {
+            return Ok(Vote::No("error: invalid physical key prefix".into()));
+        };
+        let kind = e.key.get(plen).copied();
+        let ok = match e.kind {
+            EntryKind::RowPrepared => kind == Some(crate::sql::storage::codec::KIND_SQL_ROW),
+            EntryKind::UniquePut | EntryKind::UniqueDel => {
+                kind == Some(crate::sql::storage::codec::KIND_SQL_UNIQUE_INDEX)
+            }
+        };
+        if !ok {
+            return Ok(Vote::No("error: invalid entry kind for key".into()));
+        }
+    }
     // Columnar segments: the local catalog must agree (same table id
     // and columns, columnar engine) before any file is written.
     for seg in segments {
@@ -335,6 +370,15 @@ pub fn decide(
             }
         }
         for (key, val) in index_ops {
+            let Some(plen) = crate::ds::expire::slot_prefix_len(key) else {
+                return Err("invalid index_op key prefix".to_string());
+            };
+            let kind = key.get(plen).copied();
+            if kind != Some(crate::sql::storage::codec::KIND_SQL_INDEX)
+                && kind != Some(crate::sql::storage::codec::KIND_SQL_UNIQUE_INDEX)
+            {
+                return Err("invalid index_op key kind".to_string());
+            }
             match val {
                 Some(v) => batch.put(key, v),
                 None => batch.delete(key),
@@ -349,7 +393,11 @@ pub fn decide(
                 if let Ok(Some(v)) = ops::get_physical(store, key) {
                     if let Ok(meta) = crate::sql::columnar::meta::decode_meta(&v) {
                         registry.remove(table_id, &[segment_id]);
-                        let _ = std::fs::remove_file(dir.join(meta.file));
+                        if crate::utils::safe_single_filename(&meta.file)
+                            && meta.file.ends_with(".col")
+                        {
+                            let _ = std::fs::remove_file(dir.join(&meta.file));
+                        }
                     }
                 }
             }

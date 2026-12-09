@@ -127,7 +127,7 @@ async fn prepare_one(
         read_ts: plan.read_ts,
         entries: pp.entries.clone(),
     };
-    match client::request(&sql_rpc, &req).await {
+    match client::request_authed(&sql_rpc, &shared.conf.raft_token, &req).await {
         Ok(Resp::Vote { yes: true, .. }) => Ok(()),
         Ok(Resp::Vote { yes: false, reason }) => Err(map_veto(reason)),
         Ok(other) => Err(unreachable_peer(
@@ -237,23 +237,25 @@ async fn broadcast_decides(shared: &Shared, plan: &CommitPlan, commit: bool, vot
             watermark: plan.watermark,
             index_ops: ops_for_addr,
         };
-        match client::request(&sql_rpc, &req).await {
-            Ok(Resp::Ack) | Ok(Resp::Vote { .. }) => {}
-            Ok(other) => retry_decide(sql_rpc, req, format!("unexpected reply {other:?}")),
-            Err(e) => retry_decide(sql_rpc, req, e),
+        let token = shared.conf.raft_token.clone();
+        match client::request_authed(&sql_rpc, &token, &req).await {
+            Ok(Resp::Ack) => {}
+            Ok(other) => retry_decide(sql_rpc, token, req, format!("unexpected reply {other:?}")),
+            Err(e) => retry_decide(sql_rpc, token, req, e),
         }
     }
 }
 
 /// Background retry of an unacked Decide (idempotent): once per second
 /// for ACK_RETRY_SECS, then the participant's recovery sweep owns it.
-fn retry_decide(sql_rpc: String, req: Req, why: String) {
+fn retry_decide(sql_rpc: String, token: String, req: Req, why: String) {
     eprintln!("sql2pc: decide unacked ({why}); retrying in background");
     tokio::spawn(async move {
         for _ in 0..ACK_RETRY_SECS {
             tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-            match client::request(&sql_rpc, &req).await {
-                Ok(_) => return,
+            match client::request_authed(&sql_rpc, &token, &req).await {
+                Ok(Resp::Ack) => return,
+                Ok(other) => eprintln!("sql2pc: decide retry unexpected: {other:?}"),
                 Err(e) => eprintln!("sql2pc: decide retry failed: {e}"),
             }
         }

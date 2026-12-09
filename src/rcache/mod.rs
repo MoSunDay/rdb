@@ -115,6 +115,16 @@ pub async fn new_raft_node(
     raft_tcp_addr: &str,
     force_bootstrap: bool,
 ) -> Result<RaftNode, String> {
+    new_raft_node_with_token(data_dir, raft_tcp_addr, force_bootstrap, String::new()).await
+}
+
+/// Same as [`new_raft_node`], wiring `raft_token` into the Raft TCP transport.
+pub async fn new_raft_node_with_token(
+    data_dir: &str,
+    raft_tcp_addr: &str,
+    force_bootstrap: bool,
+    token: String,
+) -> Result<RaftNode, String> {
     std::fs::create_dir_all(data_dir).map_err(|e| format!("mkdir {data_dir}: {e}"))?;
     let log_store = store::open(data_dir).map_err(|e| format!("open raft log store: {e}"))?;
     let state_machine =
@@ -125,7 +135,7 @@ pub async fn new_raft_node(
     let raft = RdbRaft::new(
         id,
         raft_config(),
-        transport::new(id),
+        transport::new_with_token(id, token),
         log_store,
         state_machine,
     )

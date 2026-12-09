@@ -17,6 +17,9 @@
 //!   latches and aborts (null array) on any change. Any write executed
 //!   on the same connection outside MULTI implicitly UNWATCHes.
 
+/// Cap on queued commands per MULTI transaction to prevent unbounded memory growth.
+pub const MAX_MULTI_QUEUE: usize = 100_000;
+
 /// One WATCHed key: the slot prefix it lives under plus a hash of the
 /// key's full physical family at WATCH time.
 pub struct WatchEntry {

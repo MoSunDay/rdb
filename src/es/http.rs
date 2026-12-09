@@ -44,7 +44,10 @@ pub fn bind(addr: &str) -> Result<TcpListener, String> {
 pub async fn serve(listener: TcpListener, shared: Arc<Shared>, token: String) {
     loop {
         match listener.accept().await {
-            Ok((sock, _)) => {
+            Ok((sock, peer)) => {
+                if !crate::utils::ip_allowed(&shared.conf.ip_list, peer) {
+                    continue;
+                }
                 let shared = shared.clone();
                 let token = token.clone();
                 tokio::spawn(handle_conn(sock, shared, token));
@@ -72,6 +75,7 @@ const BODY_TIMEOUT: Duration = Duration::from_secs(60);
 /// Bounds handler execution (full-materialization queries); the
 /// head/body read timeouts above only bound the socket.
 const QUERY_TIMEOUT: Duration = Duration::from_secs(30);
+const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 
 async fn handle_conn(mut sock: TcpStream, shared: Arc<Shared>, token: String) {
     let cap = guard::cap_of(shared.conf.es_max_connections);
@@ -79,7 +83,7 @@ async fn handle_conn(mut sock: TcpStream, shared: Arc<Shared>, token: String) {
         eprintln!("[es] connection refused: at cap {cap}");
         return;
     };
-    let rep = match read_request(&mut sock).await {
+    let rep = match read_request(&mut sock, &token).await {
         Ok(Some(req)) => {
             if !authorized(&req, &token) {
                 reply::error(
@@ -101,16 +105,17 @@ async fn handle_conn(mut sock: TcpStream, shared: Arc<Shared>, token: String) {
         Ok(None) => return, // peer closed before a full head
         Err(rep) => rep,
     };
-    let _ = write_reply(&mut sock, &rep).await;
+    let _ = tokio::time::timeout(WRITE_TIMEOUT, write_reply(&mut sock, &rep)).await;
     let _ = sock.shutdown().await;
 }
 
 /// Read one request (head + body) off the socket. `Ok(None)` = the
 /// peer vanished mid-head (just close); `Err(reply)` = protocol
 /// error, answer it and close.
-async fn read_request(sock: &mut TcpStream) -> Result<Option<Request>, Reply> {
+async fn read_request(sock: &mut TcpStream, token: &str) -> Result<Option<Request>, Reply> {
     let mut buf: Vec<u8> = Vec::with_capacity(2048);
     let mut chunk = [0u8; 8192];
+    let head_deadline = tokio::time::Instant::now() + HEAD_TIMEOUT;
     let head_end = loop {
         if let Some(pos) = find_head_end(&buf) {
             break pos;
@@ -122,7 +127,7 @@ async fn read_request(sock: &mut TcpStream) -> Result<Option<Request>, Reply> {
                 "request head exceeds the maximum allowed length",
             ));
         }
-        let n = match tokio::time::timeout(HEAD_TIMEOUT, sock.read(&mut chunk)).await {
+        let n = match tokio::time::timeout_at(head_deadline, sock.read(&mut chunk)).await {
             Ok(Ok(0)) => return Ok(None),
             Ok(Ok(n)) => n,
             Ok(Err(_)) | Err(_) => return Ok(None),
@@ -130,6 +135,13 @@ async fn read_request(sock: &mut TcpStream) -> Result<Option<Request>, Reply> {
         buf.extend_from_slice(&chunk[..n]);
     };
     let head = parse_head(&buf[..head_end]).map_err(|e| reply::error(400, "bad_request", e))?;
+    if !crate::utils::bearer_authorized(&head.headers, token) {
+        return Err(reply::error(
+            401,
+            "security_exception",
+            "missing or invalid bearer credentials",
+        ));
+    }
     if head.header("transfer-encoding").is_some() {
         return Err(reply::error(
             501,
@@ -137,9 +149,6 @@ async fn read_request(sock: &mut TcpStream) -> Result<Option<Request>, Reply> {
             "chunked transfer encoding is not supported",
         ));
     }
-    // body-less methods (GET/DELETE/HEAD/...) must not carry a body:
-    // v1 used to silently drop it (the handler saw an empty body and
-    // produced a confusing downstream error) -- reject visibly instead.
     if !head.body_semantics() && head.content_length.unwrap_or(0) > 0 {
         return Err(reply::error(
             400,
@@ -147,12 +156,6 @@ async fn read_request(sock: &mut TcpStream) -> Result<Option<Request>, Reply> {
             "request body is not allowed for this method; resend as POST or PUT",
         ));
     }
-    // curl waits for the interim response before sending >1 KiB bodies
-    if head.expects_continue() && head.content_length.unwrap_or(0) > 0 {
-        let _ = sock.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").await;
-    }
-    // POST/PUT without Content-Length read as body-less (GET-style);
-    // body-less methods ignore any body bytes entirely.
     let want: u64 = if head.body_semantics() {
         head.content_length.unwrap_or(0)
     } else {
@@ -165,20 +168,26 @@ async fn read_request(sock: &mut TcpStream) -> Result<Option<Request>, Reply> {
             "request body exceeds the maximum allowed content length",
         ));
     }
-    // the first read may already carry part (or all) of the body
-    let mut rest = buf[head_end + 4..].to_vec();
-    let remaining = want.saturating_sub(rest.len() as u64) as usize;
-    if rest.len() as u64 > want {
-        rest.truncate(want as usize); // pipelined bytes: v1 ignores them
+    // curl waits for the interim response before sending >1 KiB bodies
+    if head.expects_continue() && want > 0 {
+        let _ = tokio::time::timeout(
+            WRITE_TIMEOUT,
+            sock.write_all(b"HTTP/1.1 100 Continue\r\n\r\n"),
+        )
+        .await;
     }
-    let mut body = rest;
-    if remaining > 0 {
-        let at = body.len();
-        body.resize(at + remaining, 0);
-        let tail = &mut body[at..];
-        match tokio::time::timeout(BODY_TIMEOUT, sock.read_exact(tail)).await {
-            Ok(Ok(_)) => {}
-            Ok(Err(_)) | Err(_) => return Ok(None),
+    let mut body = buf[head_end + 4..].to_vec();
+    let want_usize = want as usize;
+    if body.len() > want_usize {
+        body.truncate(want_usize);
+    }
+    let body_deadline = tokio::time::Instant::now() + BODY_TIMEOUT;
+    let mut bchunk = vec![0u8; 64 * 1024];
+    while body.len() < want_usize {
+        let need = (want_usize - body.len()).min(bchunk.len());
+        match tokio::time::timeout_at(body_deadline, sock.read(&mut bchunk[..need])).await {
+            Ok(Ok(0)) | Ok(Err(_)) | Err(_) => return Ok(None),
+            Ok(Ok(n)) => body.extend_from_slice(&bchunk[..n]),
         }
     }
     build_request(head, body)
@@ -186,16 +195,9 @@ async fn read_request(sock: &mut TcpStream) -> Result<Option<Request>, Reply> {
         .map_err(|e| reply::error(400, "bad_request", e))
 }
 
-/// Bearer check; both sides are lowercased (scheme is
-/// case-insensitive), the token itself must match verbatim.
+/// Bearer check: case-insensitive scheme, constant-time exact token compare.
 fn authorized(req: &Request, token: &str) -> bool {
-    if token.is_empty() {
-        return true;
-    }
-    let expected = format!("bearer {}", token.to_ascii_lowercase());
-    req.headers
-        .iter()
-        .any(|(n, v)| n == "authorization" && v.trim().to_ascii_lowercase() == expected)
+    crate::utils::bearer_authorized(&req.headers, token)
 }
 
 async fn write_reply(sock: &mut TcpStream, rep: &Reply) -> std::io::Result<()> {
@@ -276,14 +278,18 @@ fn parse_head(bytes: &[u8]) -> Result<Head, &'static str> {
         }
         headers.push((name.to_ascii_lowercase(), value.trim().to_string()));
     }
-    let content_length = match headers
-        .iter()
-        .find(|(n, _)| n == "content-length")
-        .map(|(_, v)| v.as_str())
-    {
-        None => None,
-        Some(v) => Some(v.parse::<u64>().map_err(|_| "malformed content-length")?),
-    };
+    let mut content_length: Option<u64> = None;
+    for (n, v) in &headers {
+        if n == "content-length" {
+            let parsed = v.parse::<u64>().map_err(|_| "malformed content-length")?;
+            if let Some(prev) = content_length {
+                if prev != parsed {
+                    return Err("conflicting content-length");
+                }
+            }
+            content_length = Some(parsed);
+        }
+    }
     Ok(Head {
         method: method.to_string(),
         target: target.to_string(),
@@ -431,7 +437,8 @@ mod tests {
             .unwrap()
         };
         assert!(authorized(&req("Bearer tok"), "tok"));
-        assert!(authorized(&req("  bearer TOK "), "tok"));
+        assert!(authorized(&req("  bearer tok "), "tok"));
+        assert!(!authorized(&req("  bearer TOK "), "tok"));
         assert!(!authorized(&req("Bearer nope"), "tok"));
         assert!(!authorized(&req("Basic dXNlcg=="), "tok"));
         assert!(authorized(&req("Bearer anything"), "")); // no token configured

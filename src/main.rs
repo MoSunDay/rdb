@@ -302,9 +302,11 @@ async fn do_main() {
 
     let collector = Arc::new(monitor::new_collector());
     let monitor_addr = conf.monitor_addr.clone();
+    let monitor_allow = conf.ip_list.clone();
     let serve_collector = collector.clone();
     tokio::spawn(async move {
-        if let Err(e) = monitor::serve(&monitor_addr, serve_collector).await {
+        if let Err(e) = monitor::serve_filtered(&monitor_addr, serve_collector, monitor_allow).await
+        {
             eprintln!("monitor serve failed: {e}");
             std::process::exit(1);
         }
@@ -315,7 +317,13 @@ async fn do_main() {
 
     // Standalone boots force a single-member initialize (no env var).
     let force_bootstrap = standalone_opts.is_some();
-    let node = match rcache::new_raft_node(&data_dir, &conf.raft_tcp_address, force_bootstrap).await
+    let node = match rcache::new_raft_node_with_token(
+        &data_dir,
+        &conf.raft_tcp_address,
+        force_bootstrap,
+        conf.raft_token.clone(),
+    )
+    .await
     {
         Ok(n) => n,
         Err(e) => {
@@ -361,11 +369,30 @@ async fn do_main() {
         beacon::spawn_beacon(raft.clone());
     }
 
-    // Raft RPC listener (Go transport bind is part of NewRaftNode).
-    let serve_addr = conf.raft_tcp_address.clone();
+    // Raft RPC listener: bind BEFORE join_cluster so the leader can reach us
+    // immediately without racing ECONNREFUSED, and enforce raft_token + allow_ip_list.
+    let raft_rpc_listener = match tokio::net::TcpListener::bind(&conf.raft_tcp_address).await {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!(
+                "new raft node failed:listen {} failed: {e}",
+                conf.raft_tcp_address
+            );
+            std::process::exit(1);
+        }
+    };
     let serve_raft = raft.clone();
+    let serve_raft_token = conf.raft_token.clone();
+    let serve_raft_ips = conf.ip_list.clone();
     tokio::spawn(async move {
-        if let Err(e) = rcache::service::serve(serve_addr, serve_raft).await {
+        if let Err(e) = rcache::service::serve_on_with_auth(
+            raft_rpc_listener,
+            serve_raft,
+            serve_raft_token,
+            serve_raft_ips,
+        )
+        .await
+        {
             eprintln!("new raft node failed:{e}");
             std::process::exit(1);
         }
@@ -455,8 +482,9 @@ async fn do_main() {
     // the store is up (an empty slot keeps the route at the plain 404).
     let http_store = rcache::http::store_slot();
     let http_store_slot = Arc::clone(&http_store);
+    let http_allow_ips = conf.ip_list.clone();
     tokio::spawn(async move {
-        let _ = rcache::http::serve_on(
+        let _ = rcache::http::serve_on_filtered(
             http_listener,
             http_raft,
             http_kv,
@@ -464,6 +492,7 @@ async fn do_main() {
             http_mux,
             Some(http_ts),
             http_store,
+            http_allow_ips,
         )
         .await;
     });

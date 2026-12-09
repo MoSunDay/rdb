@@ -26,6 +26,8 @@ const MAX_HEAD_BYTES: usize = 64 * 1024;
 pub(crate) const MAX_BODY_BYTES: u64 = 1 << 30;
 const HEAD_TIMEOUT: Duration = Duration::from_secs(10);
 pub(crate) const BODY_TIMEOUT: Duration = Duration::from_secs(60);
+const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_S3_CONNS: usize = 4096;
 /// GET streaming chunk; also the PUT staging buffer.
 pub(crate) const CHUNK: usize = 64 * 1024;
 
@@ -68,11 +70,21 @@ pub async fn serve(listener: TcpListener, shared: Arc<Shared>) {
         "s3: front bound for bucket \"{bucket}\" under {}",
         root.display()
     );
+    let sem = Arc::new(tokio::sync::Semaphore::new(MAX_S3_CONNS));
     loop {
         match listener.accept().await {
-            Ok((sock, _)) => {
+            Ok((sock, peer)) => {
+                if !crate::utils::ip_allowed(&shared.conf.ip_list, peer) {
+                    continue;
+                }
+                let Ok(permit) = sem.clone().try_acquire_owned() else {
+                    continue;
+                };
                 let ctx = ctx.clone();
-                tokio::spawn(handle_conn(sock, ctx));
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    handle_conn(sock, ctx).await;
+                });
             }
             Err(_) => tokio::time::sleep(Duration::from_millis(10)).await,
         }
@@ -181,13 +193,7 @@ fn reason(status: u16) -> &'static str {
 /// case-insensitive and a mixed-case configured token must still
 /// match) -- same posture as `es/http.rs::authorized`.
 pub(crate) fn authorized(headers: &[(String, String)], token: &str) -> bool {
-    if token.is_empty() {
-        return true;
-    }
-    let expected = format!("bearer {}", token.to_ascii_lowercase());
-    headers
-        .iter()
-        .any(|(n, v)| n == "authorization" && v.trim().to_ascii_lowercase() == expected)
+    crate::utils::bearer_authorized(headers, token)
 }
 
 /// Header values we are willing to store and echo back: no control
@@ -211,6 +217,19 @@ async fn handle_conn(mut sock: TcpStream, ctx: Arc<Ctx>) {
         Ok(None) => return, // peer closed before a full head
         Err(rep) => return reply_and_close(&mut sock, rep).await,
     };
+    // ---- auth BEFORE 100-continue / body streaming ----
+    if !authorized(&head.headers, &ctx.token) {
+        return reply_and_close(
+            &mut sock,
+            error_reply(
+                401,
+                "AccessDenied",
+                "missing or invalid bearer credentials",
+                "/",
+            ),
+        )
+        .await;
+    }
     // ---- framing ----
     if head.headers.iter().any(|(n, _)| n == "transfer-encoding") {
         return reply_and_close(
@@ -224,9 +243,6 @@ async fn handle_conn(mut sock: TcpStream, ctx: Arc<Ctx>) {
         )
         .await;
     }
-    // PUT is the only method with a body here and MUST carry
-    // Content-Length (chunked is refused above) -- without it we
-    // would silently store an empty object.
     let len = if head.method == "PUT" {
         match head.content_length {
             Some(n) => n,
@@ -263,19 +279,9 @@ async fn handle_conn(mut sock: TcpStream, ctx: Arc<Ctx>) {
         .iter()
         .any(|(n, v)| n == "expect" && v.eq_ignore_ascii_case("100-continue"));
     if expects_continue && len > 0 {
-        let _ = sock.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").await;
-    }
-    // ---- auth: non-empty token requires `Bearer <token>` (see
-    // `authorized`; not timing-hardened, like the RESP AUTH path) ----
-    if !authorized(&head.headers, &ctx.token) {
-        return reply_and_close(
-            &mut sock,
-            error_reply(
-                401,
-                "AccessDenied",
-                "missing or invalid bearer credentials",
-                "/",
-            ),
+        let _ = tokio::time::timeout(
+            WRITE_TIMEOUT,
+            sock.write_all(b"HTTP/1.1 100 Continue\r\n\r\n"),
         )
         .await;
     }
@@ -323,14 +329,29 @@ async fn write_response(
         ));
     }
     head.push_str("Connection: close\r\n\r\n");
-    sock.write_all(head.as_bytes()).await?;
+    tokio::time::timeout(WRITE_TIMEOUT, sock.write_all(head.as_bytes()))
+        .await
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "write timed out"))??;
     if is_head {
         return Ok(());
     }
     match &rep.body {
         Body::Empty => {}
-        Body::Bytes(b) => sock.write_all(b).await?,
+        Body::Bytes(b) => {
+            tokio::time::timeout(WRITE_TIMEOUT, sock.write_all(b))
+                .await
+                .map_err(|_| {
+                    std::io::Error::new(std::io::ErrorKind::TimedOut, "write timed out")
+                })??;
+        }
         Body::File(path, offset, len) => {
+            let md = tokio::fs::symlink_metadata(path).await?;
+            if !md.file_type().is_file() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "refusing to serve non-regular file",
+                ));
+            }
             let mut file = tokio::fs::File::open(path).await?;
             file.seek(std::io::SeekFrom::Start(*offset)).await?;
             let mut buf = vec![0u8; CHUNK];
@@ -341,7 +362,11 @@ async fn write_response(
                 if n == 0 {
                     break; // truncated underneath us: stop, never panic
                 }
-                sock.write_all(&buf[..n]).await?;
+                tokio::time::timeout(WRITE_TIMEOUT, sock.write_all(&buf[..n]))
+                    .await
+                    .map_err(|_| {
+                        std::io::Error::new(std::io::ErrorKind::TimedOut, "write timed out")
+                    })??;
                 sent += n as u64;
             }
         }
@@ -353,6 +378,7 @@ async fn write_response(
 async fn read_head(sock: &mut TcpStream) -> Result<Option<(Head, Vec<u8>)>, Response> {
     let mut buf: Vec<u8> = Vec::with_capacity(2048);
     let mut chunk = [0u8; 8192];
+    let deadline = tokio::time::Instant::now() + HEAD_TIMEOUT;
     let end = loop {
         if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
             break pos;
@@ -365,7 +391,7 @@ async fn read_head(sock: &mut TcpStream) -> Result<Option<(Head, Vec<u8>)>, Resp
                 "/",
             ));
         }
-        let n = match tokio::time::timeout(HEAD_TIMEOUT, sock.read(&mut chunk)).await {
+        let n = match tokio::time::timeout_at(deadline, sock.read(&mut chunk)).await {
             Ok(Ok(0)) => return Ok(None),
             Ok(Ok(n)) => n,
             Ok(Err(_)) | Err(_) => return Ok(None),
@@ -419,14 +445,20 @@ fn parse_head(bytes: &[u8]) -> Result<Head, String> {
         }
         headers.push((name.to_ascii_lowercase(), value.trim().to_string()));
     }
-    let content_length = headers
-        .iter()
-        .find(|(n, _)| n == "content-length")
-        .map(|(_, v)| {
-            v.parse::<u64>()
-                .map_err(|_| "malformed content-length".to_string())
-        })
-        .transpose()?;
+    let mut content_length: Option<u64> = None;
+    for (n, v) in &headers {
+        if n == "content-length" {
+            let parsed = v
+                .parse::<u64>()
+                .map_err(|_| "malformed content-length".to_string())?;
+            if let Some(prev) = content_length {
+                if prev != parsed {
+                    return Err("conflicting content-length".to_string());
+                }
+            }
+            content_length = Some(parsed);
+        }
+    }
     Ok(Head {
         method: method.to_string(),
         target: target.to_string(),
@@ -541,9 +573,10 @@ mod tests {
         let hdrs = |v: &str| vec![("authorization".to_string(), v.to_string())];
         // mixed-case configured token, client sends it verbatim
         assert!(authorized(&hdrs("Bearer Sec-ABC-123"), "Sec-ABC-123"));
-        // client lowercases it, still fine: both sides compare lowercase
-        assert!(authorized(&hdrs("bearer sec-abc-123"), "Sec-ABC-123"));
-        assert!(authorized(&hdrs("  BEARER SEC-abc-123  "), "Sec-ABC-123"));
+        // scheme is case-insensitive, token itself is case-sensitive
+        assert!(authorized(&hdrs("bearer Sec-ABC-123"), "Sec-ABC-123"));
+        assert!(authorized(&hdrs("  BEARER Sec-ABC-123  "), "Sec-ABC-123"));
+        assert!(!authorized(&hdrs("bearer sec-abc-123"), "Sec-ABC-123"));
         assert!(!authorized(&hdrs("Bearer nope"), "Sec-ABC-123"));
         assert!(!authorized(&[], "Sec-ABC-123"));
         // empty configured token = front is open

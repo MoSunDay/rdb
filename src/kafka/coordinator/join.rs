@@ -26,6 +26,9 @@ use crate::kafka::ledger;
 /// the deadline on a 500ms cadence, so waiters outlive it a little
 /// before answering REBALANCE_IN_PROGRESS (clients retry the join).
 const DEADLINE_SLACK_MS: i64 = 2000;
+const MAX_TIMEOUT_MS: i64 = 600_000;
+const MAX_GROUPS: usize = 16_384;
+const MAX_GROUP_MEMBERS: usize = 4096;
 
 /// One JoinGroup request (member ids resolved by the caller; the
 /// candidate for an empty request id comes from `next_member_id`).
@@ -135,7 +138,11 @@ pub async fn join_group(
         r.generation = gen;
         return r;
     }
-    if req.session_timeout_ms <= 0 || req.rebalance_timeout_ms <= 0 {
+    if req.session_timeout_ms <= 0
+        || req.rebalance_timeout_ms <= 0
+        || req.session_timeout_ms > MAX_TIMEOUT_MS
+        || req.rebalance_timeout_ms > MAX_TIMEOUT_MS
+    {
         return err_reply(errors::INVALID_SESSION_TIMEOUT, &req.member_id);
     }
     if req.group.is_empty() {
@@ -148,8 +155,17 @@ pub async fn join_group(
             .groups
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !groups.contains_key(&req.group) && groups.len() >= MAX_GROUPS {
+            return err_reply(errors::GROUP_MAX_SIZE_REACHED, &req.member_id);
+        }
         let st = match groups.get_mut(&req.group) {
-            Some(st) => st,
+            Some(st) => {
+                if !st.members.contains_key(&req.member_id) && st.members.len() >= MAX_GROUP_MEMBERS
+                {
+                    return err_reply(errors::GROUP_MAX_SIZE_REACHED, &req.member_id);
+                }
+                st
+            }
             None => {
                 // First join of this process: seed the generation from
                 // the ledger (max(0, high-water row gen)). One bounded

@@ -103,6 +103,15 @@ fn bulk_length_is_capped() {
         err_msg(b"*2\r\n$3\r\nSET\r\n$-1\r\n"),
         "invalid bulk length"
     );
+    // Overflowing 64-bit integer must NOT wrap to a small valid length.
+    assert_eq!(
+        err_msg(b"*1\r\n$18446744073709551619\r\nabc\r\n"),
+        "invalid bulk length"
+    );
+    assert_eq!(
+        err_msg(b"*18446744073709551617\r\n$4\r\nPING\r\n"),
+        "invalid multibulk length"
+    );
 }
 
 #[test]

@@ -76,6 +76,9 @@ pub async fn handle_list_groups(
     let mut states_filter: Vec<String> = Vec::new();
     if version >= 1 {
         let n = body.array_len().ok_or_else(bad)?.unwrap_or(0);
+        if n > 256 {
+            return Err(bad());
+        }
         for _ in 0..n {
             states_filter.push(body.string().ok_or_else(bad)?);
         }
@@ -128,7 +131,10 @@ pub async fn handle_delete_groups(
 ) -> Result<Vec<u8>, String> {
     let bad = || "malformed deletegroups request".to_string();
     let n = body.array_len().ok_or_else(bad)?.unwrap_or(0);
-    let mut names = Vec::with_capacity(n);
+    if n > 4096 {
+        return Err(bad());
+    }
+    let mut names = Vec::with_capacity(n.min(256));
     for _ in 0..n {
         names.push(body.string().ok_or_else(bad)?);
     }

@@ -307,7 +307,7 @@ async fn scan_remote(
     };
     let res = match sql_rpc_of(shared, &owner) {
         None => Err("no sql_rpc registration".to_string()),
-        Some(addr) => request_band(&addr, &req).await,
+        Some(addr) => request_band(&addr, &shared.conf.raft_token, &req).await,
     };
     (owner, res)
 }
@@ -315,12 +315,16 @@ async fn scan_remote(
 /// One ScanBand exchange with a single immediate retry on transport
 /// errors (connection blips); participant-side scan failures are
 /// deterministic and never retried.
-async fn request_band(sql_rpc: &str, req: &Req) -> Result<Vec<(Vec<u8>, Vec<u8>)>, String> {
-    match client::request(sql_rpc, req).await {
+async fn request_band(
+    sql_rpc: &str,
+    token: &str,
+    req: &Req,
+) -> Result<Vec<(Vec<u8>, Vec<u8>)>, String> {
+    match client::request_authed(sql_rpc, token, req).await {
         Ok(Resp::BandRows { rows, error }) if error.is_empty() => Ok(rows),
         Ok(Resp::BandRows { error, .. }) => Err(format!("scan failed: {error}")),
         Ok(other) => Err(format!("unexpected reply {other:?}")),
-        Err(e) => match client::request(sql_rpc, req).await {
+        Err(e) => match client::request_authed(sql_rpc, token, req).await {
             Ok(Resp::BandRows { rows, error }) if error.is_empty() => Ok(rows),
             Ok(Resp::BandRows { error, .. }) => Err(format!("{e}; retry scan failed: {error}")),
             second => Err(format!("{e}; retry {second:?}")),
@@ -344,7 +348,7 @@ async fn scan_columnar_remote(
     };
     let res = match sql_rpc_of(shared, &owner) {
         None => Err("no sql_rpc registration".to_string()),
-        Some(addr) => request_columnar(&addr, &req).await,
+        Some(addr) => request_columnar(&addr, &shared.conf.raft_token, &req).await,
     };
     (owner, res)
 }
@@ -352,12 +356,16 @@ async fn scan_columnar_remote(
 /// One ScanColumnar exchange with a single immediate retry on transport
 /// errors (connection blips); participant-side scan failures are
 /// deterministic and never retried.
-async fn request_columnar(sql_rpc: &str, req: &Req) -> Result<Vec<Vec<Value>>, String> {
-    match client::request(sql_rpc, req).await {
+async fn request_columnar(
+    sql_rpc: &str,
+    token: &str,
+    req: &Req,
+) -> Result<Vec<Vec<Value>>, String> {
+    match client::request_authed(sql_rpc, token, req).await {
         Ok(Resp::ColumnarRows { rows, error }) if error.is_empty() => Ok(rows),
         Ok(Resp::ColumnarRows { error, .. }) => Err(format!("scan failed: {error}")),
         Ok(other) => Err(format!("unexpected reply {other:?}")),
-        Err(e) => match client::request(sql_rpc, req).await {
+        Err(e) => match client::request_authed(sql_rpc, token, req).await {
             Ok(Resp::ColumnarRows { rows, error }) if error.is_empty() => Ok(rows),
             Ok(Resp::ColumnarRows { error, .. }) => Err(format!("{e}; retry scan failed: {error}")),
             second => Err(format!("{e}; retry {second:?}")),

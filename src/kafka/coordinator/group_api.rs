@@ -59,14 +59,20 @@ pub async fn handle_join_group(
     };
     let protocol_type = body.string().ok_or_else(bad)?;
     let count = body.array_len().ok_or_else(bad)?.unwrap_or(0);
+    if count > 256 {
+        return Err(bad());
+    }
     let mut protocol_name = String::new();
     let mut metadata = Vec::new();
     for _ in 0..count {
         let name = body.string().ok_or_else(bad)?;
-        let md = body.bytes().ok_or_else(bad)?.unwrap_or(&[]).to_vec();
+        let raw_md = body.bytes().ok_or_else(bad)?.unwrap_or(&[]);
+        if raw_md.len() > 64 * 1024 {
+            return Err(bad());
+        }
         if protocol_name.is_empty() {
             protocol_name = name;
-            metadata = md;
+            metadata = raw_md.to_vec();
         }
     }
     let candidate = super::next_member_id(rt, &group);

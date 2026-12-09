@@ -28,14 +28,14 @@ pub(crate) async fn route(
     len: u64,
 ) -> Response {
     match req.key.as_deref() {
-        None | Some("") => bucket_route(ctx, &req),
+        None | Some("") => bucket_route(ctx, &req).await,
         Some(key) => object_route(ctx, &req, key, sock, leftover, len).await,
     }
 }
 
 // ---- bucket level --------------------------------------------------------
 
-fn bucket_route(ctx: &Ctx, req: &Req) -> Response {
+async fn bucket_route(ctx: &Ctx, req: &Req) -> Response {
     let resource = format!("/{}", req.bucket);
     if req.bucket.is_empty() {
         // "/" without a bucket: only ListAllMyBuckets exists.
@@ -58,7 +58,7 @@ fn bucket_route(ctx: &Ctx, req: &Req) -> Response {
         );
     }
     match req.method.as_str() {
-        "GET" => list_objects(ctx, req, &resource),
+        "GET" => list_objects(ctx, req, &resource).await,
         "PUT" => match object::create_bucket(&ctx.store, &req.bucket) {
             Ok(true) => empty_reply(200),
             Ok(false) => error_reply(
@@ -125,7 +125,7 @@ fn delete_bucket(ctx: &Ctx, req: &Req, resource: &str) -> Response {
 
 /// GET /{bucket}[?list-type=2]: ListObjectsV2 (and the v1 marker
 /// flavor, which rides the identical path).
-fn list_objects(ctx: &Ctx, req: &Req, resource: &str) -> Response {
+async fn list_objects(ctx: &Ctx, req: &Req, resource: &str) -> Response {
     if !object::bucket_exists(&ctx.store, &req.bucket) {
         return error_reply(
             404,
@@ -140,8 +140,6 @@ fn list_objects(ctx: &Ctx, req: &Req, resource: &str) -> Response {
         Ok(n) => n,
         Err(rep) => return rep,
     };
-    // continuation-token (v2) / start-after / marker (v1) all mean
-    // "first entry strictly after this key".
     let after = req
         .q("continuation-token")
         .or_else(|| req.q("start-after"))
@@ -149,14 +147,20 @@ fn list_objects(ctx: &Ctx, req: &Req, resource: &str) -> Response {
         .unwrap_or("")
         .to_string();
     let encoded = req.q("encoding-type").is_some_and(|v| v == "url");
-    // v1 flavor (no `list-type=2`) pages with `marker`/`NextMarker`.
     let v1 = req.q("list-type") != Some("2");
-    // object::list has no after-token, so page here over the FULL
-    // folded listing (fine at this store's scale; keys+prefixes are
-    // already byte-sorted by the walker).
-    let page = match object::list(&ctx.store, &req.bucket, &prefix, &delimiter, usize::MAX) {
-        Ok(p) => p,
-        Err(e) => return internal(&e, resource),
+    let root = ctx.store.root.clone();
+    let bucket = req.bucket.clone();
+    let pfx = prefix.clone();
+    let delim = delimiter.clone();
+    let page = match tokio::task::spawn_blocking(move || {
+        let store = object::ObjectStore { root };
+        object::list(&store, &bucket, &pfx, &delim, usize::MAX)
+    })
+    .await
+    {
+        Ok(Ok(p)) => p,
+        Ok(Err(e)) => return internal(&e, resource),
+        Err(e) => return internal(&std::io::Error::other(e.to_string()), resource),
     };
     let mut entries = merge_entries(page.objects, page.common_prefixes);
     entries.retain(|(k, _)| k.as_str() > after.as_str());
@@ -214,19 +218,28 @@ fn merge_entries(
     objects: Vec<ObjectMeta>,
     common_prefixes: Vec<String>,
 ) -> Vec<(String, Option<ObjectMeta>)> {
-    let mut objs = objects
+    let mut objs: std::collections::VecDeque<_> = objects
         .into_iter()
         .map(|m| (m.key.clone(), Some(m)))
-        .collect::<Vec<_>>();
-    let mut pfxs = common_prefixes
-        .into_iter()
-        .map(|p| (p, None))
-        .collect::<Vec<_>>();
+        .collect();
+    let mut pfxs: std::collections::VecDeque<_> =
+        common_prefixes.into_iter().map(|p| (p, None)).collect();
     let mut merged = Vec::with_capacity(objs.len() + pfxs.len());
     while !objs.is_empty() || !pfxs.is_empty() {
-        let from_obj = pfxs.is_empty() || (!objs.is_empty() && objs[0].0 <= pfxs[0].0);
-        let source = if from_obj { &mut objs } else { &mut pfxs };
-        merged.push(source.remove(0));
+        let from_obj = match (objs.front(), pfxs.front()) {
+            (Some(o), Some(p)) => o.0 <= p.0,
+            (Some(_), None) => true,
+            (None, Some(_)) => false,
+            (None, None) => break,
+        };
+        let next = if from_obj {
+            objs.pop_front()
+        } else {
+            pfxs.pop_front()
+        };
+        if let Some(item) = next {
+            merged.push(item);
+        }
     }
     merged
 }

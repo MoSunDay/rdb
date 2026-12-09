@@ -62,6 +62,15 @@ const OUT_FLUSH_THRESHOLD: usize = 64 * 1024;
 /// reset nothing here -- once AUTH succeeds the deadline (and the caps)
 /// lift for the rest of the connection.
 const PREAUTH_DEADLINE: Duration = Duration::from_secs(30);
+const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+const SHRINK_THRESHOLD: usize = 64 * 1024;
+
+async fn write_all_timed(wr: &mut tokio::net::tcp::OwnedWriteHalf, data: &[u8]) -> Result<(), ()> {
+    tokio::time::timeout(WRITE_TIMEOUT, wr.write_all(data))
+        .await
+        .map_err(|_| ())?
+        .map_err(|_| ())
+}
 
 /// Pure helper: has the cumulative buffer grown past the cap?
 fn exceeds_conn_cap(len: usize) -> bool {
@@ -83,12 +92,7 @@ fn preauth_expired(authed: bool, elapsed: Duration) -> bool {
 /// length of BOTH slices (double-walk) so the running time does not depend
 /// on how many leading bytes matched; differing lengths are false.
 fn ct_eq(a: &[u8], b: &[u8]) -> bool {
-    let (short, long) = if a.len() < b.len() { (a, b) } else { (b, a) };
-    let mut diff = 0u8;
-    long.iter().enumerate().for_each(|(i, byte)| {
-        diff |= byte ^ short.get(i).copied().unwrap_or(0);
-    });
-    a.len() == b.len() && diff == 0
+    crate::utils::ct_eq(a, b)
 }
 
 /// One connection: parse-loop with pipelining, write-after-drain.
@@ -136,7 +140,7 @@ async fn handle_conn_inner(sock: TcpStream, shared: Arc<state::Shared>) {
                 Ok(Ok(n)) => n,
                 Err(_) if preauth_expired(authed, preauth_started.elapsed()) => {
                     codec::append_error(&mut out, "ERR unauthenticated connection timeout");
-                    let _ = wr.write_all(&out).await;
+                    let _ = write_all_timed(&mut wr, &out).await;
                     return;
                 }
                 // Defensive only: timeout_at never fires before the full
@@ -182,7 +186,7 @@ async fn handle_conn_inner(sock: TcpStream, shared: Arc<state::Shared>) {
                         .is_some_and(|a| may_block(&String::from_utf8_lossy(a).to_lowercase()))
                         && !out.is_empty()
                     {
-                        if wr.write_all(&out).await.is_err() {
+                        if write_all_timed(&mut wr, &out).await.is_err() {
                             return;
                         }
                         out.clear();
@@ -205,7 +209,7 @@ async fn handle_conn_inner(sock: TcpStream, shared: Arc<state::Shared>) {
                     // close path breaks above and still gets its final
                     // flush (reply-then-close) below.
                     if out.len() >= OUT_FLUSH_THRESHOLD {
-                        if wr.write_all(&out).await.is_err() {
+                        if write_all_timed(&mut wr, &out).await.is_err() {
                             return;
                         }
                         out.clear();
@@ -215,10 +219,16 @@ async fn handle_conn_inner(sock: TcpStream, shared: Arc<state::Shared>) {
         }
 
         if !out.is_empty() {
-            if wr.write_all(&out).await.is_err() {
+            if write_all_timed(&mut wr, &out).await.is_err() {
                 return;
             }
             out.clear();
+        }
+        if buf.is_empty() && buf.capacity() > SHRINK_THRESHOLD {
+            buf.shrink_to(4096);
+        }
+        if out.is_empty() && out.capacity() > SHRINK_THRESHOLD {
+            out.shrink_to(4096);
         }
         if close {
             return;
@@ -331,11 +341,20 @@ fn queue_command(
         conn.mark_dirty();
         return;
     }
-    if keyspec::may_block(first) || first == "migrate" || first == "raft" {
+    if keyspec::may_block(first) || first == "migrate" || first == "raft" || first == "flushdb" {
         codec::append_error(
             out,
             &format!("ERR command '{first}' is not allowed in transactions"),
         );
+        conn.mark_dirty();
+        return;
+    }
+    if conn
+        .multi
+        .as_ref()
+        .is_some_and(|m| m.queued.len() >= crate::tx::session::MAX_MULTI_QUEUE)
+    {
+        codec::append_error(out, "ERR MULTI queue limit exceeded");
         conn.mark_dirty();
         return;
     }

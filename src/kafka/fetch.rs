@@ -45,6 +45,8 @@ use crate::{ds::wait, park};
 
 /// One park slice cap (24h): renewable, mirrors `lite::park_wait`.
 const MAX_SLICE_MS: u64 = 86_400_000;
+const MAX_FETCH_WAIT_MS: i32 = 60_000;
+const MAX_FETCH_BYTES: i64 = 16 * 1024 * 1024;
 /// Default when the wire omits a budget (schema always sends one, but a
 /// hostile 0 must not mean "unbounded").
 const MIN_PARTITION_BUDGET: i32 = 1;
@@ -102,12 +104,16 @@ pub async fn handle_fetch(
     shared: &Shared,
 ) -> Result<(Vec<u8>, u64), String> {
     let req = parse_fetch(body, version)?;
-    let mut global_left: Option<i64> = req.max_bytes.map(|m| m.max(0) as i64);
+    let mut global_left: Option<i64> = Some(
+        req.max_bytes
+            .map(|m| (m.max(0) as i64).min(MAX_FETCH_BYTES))
+            .unwrap_or(MAX_FETCH_BYTES),
+    );
     let topics = resolve_targets(shared, &req, &mut global_left);
     let min = req.min_bytes.max(1) as usize;
     let deadline = if req.max_wait_time > 0 {
         Instant::now().checked_add(Duration::from_millis(
-            req.max_wait_time.min(MAX_SLICE_MS as i32) as u64,
+            req.max_wait_time.min(MAX_FETCH_WAIT_MS) as u64,
         ))
     } else {
         None
@@ -198,10 +204,16 @@ fn parse_fetch(body: &mut Reader<'_>, version: i16) -> Result<FetchReq, String> 
         let _session_epoch = body.i32().ok_or_else(bad)?;
     }
     let n_topics = body.array_len().ok_or_else(bad)?.unwrap_or(0);
+    if n_topics > 4096 {
+        return Err(bad());
+    }
     let mut topics = Vec::with_capacity(n_topics.min(1024));
     for _ in 0..n_topics {
         let name = body.string().ok_or_else(bad)?;
         let n_parts = body.array_len().ok_or_else(bad)?.unwrap_or(0);
+        if n_parts > 4096 {
+            return Err(bad());
+        }
         let mut parts = Vec::with_capacity(n_parts.min(1024));
         for _ in 0..n_parts {
             let partition = body.i32().ok_or_else(bad)?;
@@ -225,9 +237,15 @@ fn parse_fetch(body: &mut Reader<'_>, version: i16) -> Result<FetchReq, String> 
         // forgotten_topics_data: parsed (shape-validated) and ignored --
         // there are no incremental fetch sessions to forget from.
         let n = body.array_len().ok_or_else(bad)?.unwrap_or(0);
+        if n > 4096 {
+            return Err(bad());
+        }
         for _ in 0..n {
             let _topic = body.string().ok_or_else(bad)?;
             let n_parts = body.array_len().ok_or_else(bad)?.unwrap_or(0);
+            if n_parts > 4096 {
+                return Err(bad());
+            }
             for _ in 0..n_parts {
                 let _partition = body.i32().ok_or_else(bad)?;
             }

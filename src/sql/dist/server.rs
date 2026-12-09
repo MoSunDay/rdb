@@ -8,13 +8,24 @@
 
 use std::io;
 use std::sync::Arc;
+use std::time::Duration;
 
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Semaphore;
 
 use super::client;
 use super::participant;
 use super::proto::{self, Outcome, Req, Resp};
 use crate::state::Shared;
+use crate::utils;
+
+const MAX_CONNS: usize = 512;
+const AUTH_TIMEOUT: Duration = Duration::from_secs(10);
+const READ_TIMEOUT: Duration = Duration::from_secs(60);
+const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Cap a single Decide watermark jump to prevent clock-poisoning DoS
+/// while leaving ample headroom above multi-node degraded fallback gaps.
+const MAX_WATERMARK_JUMP: u64 = 1 << 30;
 
 /// Bind `addr` for the 2PC transport (fatal-error style of the other
 /// listeners: returns the failure text, never a socket on error).
@@ -36,17 +47,27 @@ pub async fn serve(addr: &str, shared: Arc<Shared>) -> io::Result<()> {
 /// Serve on an already-bound listener.
 pub async fn serve_on(listener: TcpListener, shared: Arc<Shared>) -> io::Result<()> {
     let mux = Arc::new(tokio::sync::Mutex::new(()));
+    let sem = Arc::new(Semaphore::new(MAX_CONNS));
     loop {
-        let (stream, _peer) = match listener.accept().await {
+        let (stream, peer) = match listener.accept().await {
             Ok(x) => x,
             Err(e) => {
                 eprintln!("sql rpc: accept failed: {e}");
+                tokio::time::sleep(Duration::from_millis(10)).await;
                 continue;
             }
+        };
+        if !utils::ip_allowed(&shared.conf.ip_list, peer) {
+            continue;
+        }
+        let Ok(permit) = Arc::clone(&sem).try_acquire_owned() else {
+            eprintln!("sql rpc: connection limit ({MAX_CONNS}) reached");
+            continue;
         };
         let shared = Arc::clone(&shared);
         let mux = Arc::clone(&mux);
         tokio::spawn(async move {
+            let _permit = permit;
             if let Err(e) = handle(stream, shared, mux).await {
                 eprintln!("sql rpc: connection ended: {e}");
             }
@@ -54,7 +75,7 @@ pub async fn serve_on(listener: TcpListener, shared: Arc<Shared>) -> io::Result<
     }
 }
 
-/// One connection: request -> reply until EOF or a bad frame.
+/// One connection: optional auth handshake, then request -> reply until EOF.
 async fn handle(
     stream: TcpStream,
     shared: Arc<Shared>,
@@ -62,13 +83,31 @@ async fn handle(
 ) -> io::Result<()> {
     stream.set_nodelay(true).ok();
     let (mut r, mut w) = stream.into_split();
+    let mut authed = shared.conf.raft_token.is_empty();
     loop {
-        let req: Req = match proto::recv(&mut r).await {
-            Ok(req) => req,
-            Err(_) => return Ok(()), // EOF or garbage: close quietly
+        let timeout_dur = if authed { READ_TIMEOUT } else { AUTH_TIMEOUT };
+        let req: Req = match tokio::time::timeout(timeout_dur, proto::recv(&mut r)).await {
+            Ok(Ok(req)) => req,
+            _ => return Ok(()), // EOF, timeout, or garbage: close quietly
         };
+        if !authed {
+            match req {
+                Req::Auth { ref token }
+                    if utils::ct_eq(token.as_bytes(), shared.conf.raft_token.as_bytes()) =>
+                {
+                    authed = true;
+                    tokio::time::timeout(WRITE_TIMEOUT, proto::send(&mut w, &Resp::Ack))
+                        .await
+                        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "write timeout"))??;
+                    continue;
+                }
+                _ => return Ok(()), // unauthenticated request: close immediately
+            }
+        }
         let resp = dispatch(&req, &shared, &mux).await;
-        proto::send(&mut w, &resp).await?;
+        tokio::time::timeout(WRITE_TIMEOUT, proto::send(&mut w, &resp))
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "write timeout"))??;
     }
 }
 
@@ -76,6 +115,7 @@ async fn handle(
 /// node-wide 2PC mutex (see module doc).
 async fn dispatch(req: &Req, shared: &Shared, mux: &tokio::sync::Mutex<()>) -> Resp {
     match req {
+        Req::Auth { .. } => Resp::Ack,
         Req::Ping => Resp::Pong,
         Req::Prepare {
             txn_id,
@@ -131,7 +171,9 @@ async fn dispatch(req: &Req, shared: &Shared, mux: &tokio::sync::Mutex<()>) -> R
                     // landed on OTHER participants of the same txn (a
                     // later scatter-gather read here must see them).
                     if *commit {
-                        shared.sql_ts.advance_to((*watermark).max(commit_ts));
+                        let cur = shared.sql_ts.now();
+                        let safe_wm = (*watermark).min(cur.saturating_add(MAX_WATERMARK_JUMP));
+                        shared.sql_ts.advance_to(safe_wm.max(commit_ts));
                     }
                     Resp::Ack
                 }
