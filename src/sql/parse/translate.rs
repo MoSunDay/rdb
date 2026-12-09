@@ -604,13 +604,20 @@ fn translate_create_table(
     let name = object_name(&c.name)?;
     let mut columns = Vec::new();
     let mut inline_pk: Option<String> = None;
+    let mut indexes = Vec::new();
     for col in &c.columns {
-        let (spec, pk) = translate_type::translate_column(col)?;
+        let (spec, pk, unique) = translate_type::translate_column(col)?;
         if pk {
             if inline_pk.is_some() {
                 return Err(SqlError::unsupported("multiple inline PRIMARY KEY columns"));
             }
             inline_pk = Some(spec.name.clone());
+        } else if unique {
+            indexes.push(InlineIndex {
+                name: spec.name.clone(),
+                column: spec.name.clone(),
+                unique: true,
+            });
         }
         columns.push(spec);
     }
@@ -620,7 +627,6 @@ fn translate_create_table(
     // Mixing the two forms, or two constraints, still rejects. `KEY` /
     // `UNIQUE KEY` constraints are inline secondary indexes (M4).
     let mut pk: Vec<String> = inline_pk.into_iter().collect();
-    let mut indexes = Vec::new();
     for constraint in &c.constraints {
         match constraint {
             TableConstraint::PrimaryKey(cons) => {

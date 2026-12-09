@@ -179,3 +179,16 @@ fn session_function_arity_is_checked_at_translate() {
         assert_eq!(e.code, ErrorCode::WrongParamCount, "{sql}: {e}");
     }
 }
+
+#[test]
+fn inline_column_unique_emits_unique_index() {
+    let stmt = parse_statement("CREATE TABLE uq (id BIGINT PRIMARY KEY, email VARCHAR(64) UNIQUE)")
+        .unwrap();
+    let Statement::CreateTable { indexes, .. } = stmt else {
+        panic!("expected CreateTable");
+    };
+    assert_eq!(indexes.len(), 1);
+    assert_eq!(indexes[0].name, "email");
+    assert_eq!(indexes[0].column, "email");
+    assert!(indexes[0].unique);
+}

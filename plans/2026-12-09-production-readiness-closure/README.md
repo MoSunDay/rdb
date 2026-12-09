@@ -47,4 +47,4 @@
 | `RUSTFLAGS='' cargo build --release`（`build_guard` 负向） | 按预期编译失败（拦截缺少 `--cfg tokio_unstable`） |
 | `RUSTFLAGS='' cargo build --release --no-default-features --features store`（`build_guard` 正向） | 通过（`release` profile） |
 | `cargo build --release --workspace` | 通过（`rdb` + `rdb-bench` 全量 release 编译零告警） |
-| `cargo test --workspace --no-fail-fast` | **2,224 passed, 0 failed, 0 ignored**（17 个测试二进制全绿，含 1,470 lib 单测 + 175 scenario + 139 sql + 161 kv + 110 lite + 31 kafka + 25 cluster + 14 rocksmq + 12 es + 12 s3 + 10 turso + 10 search + 10 bin + 3 ha + 2 raft_e2e + 2 sql_oracle + 38 rdb-bench） |
+| `cargo test --workspace --no-fail-fast` | **2,240 passed, 0 failed, 0 ignored**（17 个测试二进制全绿，含 1,472 lib 单测 + 175 scenario + 144 sql + 163 kv + 112 lite + 31 kafka + 28 cluster + 14 rocksmq + 12 es + 13 s3 + 11 turso + 10 search + 10 bin + 3 ha + 2 raft_e2e + 2 sql_oracle + 38 rdb-bench；含 14 项上线加固专项真实进程 E2E 与 2 项补齐期发现缺陷回归） |

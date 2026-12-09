@@ -9,6 +9,7 @@ mod blocking_concurrency_e2e;
 mod ds_e2e;
 mod expire_e2e;
 mod gaps_e2e;
+mod hardening_e2e;
 mod hash_read_e2e;
 mod hash_set_e2e;
 mod json_e2e;

@@ -574,6 +574,11 @@ never used one; (z1)/(z2) keep the suffix inside the turso block's letter space)
   `features/changelog/2026-11-27/batch14-defect-closure.md`). Both now render
   `({expr} IS NULL)` / `({expr} IS NOT NULL)` and are e2e'd on both engines with
   identical assertions; `<=>` keeps the uniform 1235 on turso.
+- Fixed protocol/DDL note (2026-12-10, E2E closure): column-level `UNIQUE` in
+  `CREATE TABLE (... col UNIQUE)` now emits a real inline unique index instead of being
+  silently ignored, and the MySQL listener wraps reads in `SinglePacketReader`
+  (`src/sql/front/serve.rs`) to neutralize `opensrv-mysql 0.7.0`'s multi-frame UAF on
+  pipelined `COM_STMT_CLOSE` + `COM_STMT_PREPARE` traffic.
 - Fixed security/rendering note (2026-12-09, WP6 `85284a3`): `Statement::Use` now shares
   `exec::is_known_db` + `validate_db_chars` with `on_init` (blocking `/*comment*/ USE`
   path traversal), `CREATE TABLE IF NOT EXISTS` places `IF NOT EXISTS` before the table

@@ -678,6 +678,14 @@ CI 入口：push 跑 `cargo test --workspace --no-fail-fast`（含全部 Rust e2
     f32 向量布局）；反向 stock CLI 预建 `.db` 经 `CREATE DATABASE IF NOT
     EXISTS` 收养、MySQL 侧 `VECTOR_TO_STRING`/`VECTOR_DIM` 读回（偏差 (z3)；
     宿主 sqlite3 3.37.2 为 e2e 依赖，缺失则跳过）。
+- **上线前全栈加固真实进程 E2E（2026-12-09，新增 14 项进程级 E2E + 2 项单测，全工作区 2,240 passed / 0 failed）**：
+  - `tests/cluster/security_hardening_e2e.rs`（2）：`allow_ip_list` 跨 RESP/Raft HTTP/MySQL 白名单拦截与放行；Raft TCP 零长/超长帧、SQL 2PC RPC 未认证与错误 token、Raft HTTP `/get`/`/join`/`/depart`/`/sql/ts`/`/sql/nodes`/`/sql2pc/status` 常量时间鉴权与 RESP 预认证超长行防 OOM。
+  - `tests/cluster/quorum_durability_e2e.rs`（1）：不可达 `/join` 15s learner 追平超时回滚不毒化 leader quorum（后续 `RAFT SET` 立即提交）、SIGTERM 退出码 0 与重启持久化验证。
+  - `tests/s3/main.rs`（+1，`s3_security_sidecar_hidden_symlink_and_expect_auth`）：S3 sidecar/`.tmp`/隐藏段/路径遍历/非法桶名 400、桶内符号链接逃逸拒绝、未认证 `Expect: 100-continue` 直接 401（无 `100 Continue`）。
+  - `tests/kv/hardening_e2e.rs`（2）：同槽重复键 `MSET`/`MGET`/`DEL` 锁去重无死锁、`SMOVE` 同源、`SETRANGE` 空值、负 `COUNT`、深层 `JSON.SET`、`ZRANGE BYLEX REV`；双面节点 SQL（`0x20..0x26`）与 Lite offset（`0x1E`）键空间严格隔离。
+  - `tests/lite/lite_hardening_e2e.rs`（2）：异步 `WaitHub` 阻塞 `XREAD` 客户端断连即时取消与后续秒级唤醒；`XGROUP DESTROY` 长度定界前缀隔离（`grp` 不影响 `grp2` PEL）；`XINFO STREAM ... FULL` `*8` 管线 `PING` 无帧错位。
+  - `tests/sql/sql_production_hardening_e2e.rs`（5）：H2-1 12 并发 `UNIQUE` INSERT 严格 1 胜 11×1062（含列级内联 `UNIQUE` 修复）；H2-2 同列二级/唯一索引隔离与回填失败 catalog 回滚；双连接 `LAST_INSERT_ID()` 会话隔离与 `FOR UPDATE` 阻塞并发 UPDATE/DELETE（1205）；3 表 Hash Join `side.offset` + 多类型键、`DateTime` vs `Date`、`NULL LIKE`、预编译 `JOIN ON`/`InSubquery` 参数序、Vector ANN 最近邻与 WHERE 回退、算术/字符串/深度 DoS 护栏、单连接 1024 prepared 上限（1461）+ `COM_STMT_CLOSE` 回收 + 默认 LRU 驱逐管线帧安全（修复 `opensrv-mysql 0.7.0` `next_async` UAF）；3 节点集群 2PC `UniqueDel` Abort 保留存活唯一键。
+  - `tests/turso/turso_hardening_e2e.rs`（1）：`/*bypass*/ USE turso_../../evil` 路径遍历 1049 拦截、`CREATE TABLE IF NOT EXISTS` 幂等建表、`-(-1)` 无 `--1` 注释注入、`SAVEPOINT` 家族 1235 拒绝不泄漏宿主事务、SIGTERM WAL checkpoint 退出 0 与重启持久化。
 - **Shell 场景**：新增 `scenario_ha_failover.sh`（首次启用 `e2e_kill_node`，kill→MOVED-backup ~4-5s、
   回切 ~5s）、`scenario_lite_mq.sh`（XADD/XREADGROUP/XPENDING/XACK/XAUTOCLAIM + ORDERED/INFLIGHT，
   2026-10-06 增 (g) DLQ/MAXDELIVERY 死信+DLQ 独立消费、(h) XTRIM MINID/LIMIT/时间窗

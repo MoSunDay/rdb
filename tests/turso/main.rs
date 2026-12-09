@@ -6,6 +6,7 @@ mod common;
 
 mod turso_catalog_e2e;
 mod turso_crud_e2e;
+mod turso_hardening_e2e;
 mod turso_parity_e2e;
 mod turso_setops_e2e;
 mod turso_smoke_e2e;

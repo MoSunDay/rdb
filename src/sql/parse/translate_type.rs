@@ -15,12 +15,13 @@ use crate::sql::parse::error::{SqlError, SqlResult};
 use crate::sql::storage::schema::SqlType;
 use crate::sql::storage::vector::MAX_VECTOR_DIM;
 
-/// One column of a CREATE TABLE: the typed spec plus whether the body
-/// declared it the (inline) primary key.
-pub fn translate_column(col: &SqlColumnDef) -> SqlResult<(ColumnSpec, bool)> {
+/// One column of a CREATE TABLE: the typed spec plus `(is_pk, is_unique)`
+/// flags for inline `PRIMARY KEY` / `UNIQUE` column constraints.
+pub fn translate_column(col: &SqlColumnDef) -> SqlResult<(ColumnSpec, bool, bool)> {
     let sql_type = translate_type(&col.data_type)?;
     let mut nullable = true;
     let mut pk = false;
+    let mut unique = false;
     let mut auto_increment = false;
     for opt in &col.options {
         match &opt.option {
@@ -30,7 +31,9 @@ pub fn translate_column(col: &SqlColumnDef) -> SqlResult<(ColumnSpec, bool)> {
                 pk = true;
                 nullable = false;
             }
-            ColumnOption::Unique(_) => {} // use CREATE UNIQUE INDEX instead
+            ColumnOption::Unique(_) => {
+                unique = true;
+            }
             ColumnOption::Default(_) => {} // defaults are client-evaluated in v1
             ColumnOption::Comment(_) => {}
             ColumnOption::DialectSpecific(_)
@@ -54,6 +57,7 @@ pub fn translate_column(col: &SqlColumnDef) -> SqlResult<(ColumnSpec, bool)> {
             auto_increment,
         },
         pk,
+        unique,
     ))
 }
 

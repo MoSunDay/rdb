@@ -573,3 +573,56 @@ async fn list_and_put_hardening() {
     let (s, _, _) = s3(&http, "GET", "/rdb/nolen", &[], b"").await;
     assert_eq!(s, 404, "no silent empty object without Content-Length");
 }
+
+#[tokio::test]
+async fn s3_security_sidecar_hidden_symlink_and_expect_auth() {
+    let mut node = spawn_s3_node(&dir_for("wp1sec"));
+    let http = node.http.clone();
+    wait_accepting(&mut node, &http, "s3 http").await;
+
+    // 1. Sidecar spoofing, .tmp staging names, hidden segments, traversal,
+    //    and invalid bucket names are all rejected with 400.
+    for path in [
+        "/rdb/evil.s3meta.json",
+        "/rdb/foo.1.tmp",
+        "/rdb/.hidden",
+        "/rdb/dir/.secret",
+        "/rdb/../escape",
+        "/Bad_Bucket/k",
+    ] {
+        let (s, _, body) = s3(&http, "PUT", path, &[], b"{}").await;
+        assert_eq!(s, 400, "{path}: {}", String::from_utf8_lossy(&body));
+    }
+
+    // 2. Symlink escape inside bucket root is blocked on GET.
+    #[cfg(unix)]
+    {
+        let bucket_dir = node.s3root.join("rdb");
+        std::fs::create_dir_all(&bucket_dir).expect("mkdir bucket");
+        let link = bucket_dir.join("escape");
+        std::os::unix::fs::symlink("/etc/hostname", &link).expect("create symlink");
+        let (s, _, body) = s3(&http, "GET", "/rdb/escape", &[], b"").await;
+        assert!(
+            s == 400 || s == 403 || s == 404,
+            "symlink read must be denied, got {s}: {}",
+            String::from_utf8_lossy(&body)
+        );
+    }
+
+    // 3. Unauthenticated PUT with `Expect: 100-continue` must return 401
+    //    immediately without sending an interim `100 Continue`.
+    let mut sock = TcpStream::connect(&http).await.expect("connect");
+    sock.write_all(
+        b"PUT /rdb/unauth HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\nExpect: 100-continue\r\n\r\n",
+    )
+    .await
+    .expect("write");
+    let mut raw = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(3), sock.read_to_end(&mut raw)).await;
+    let text = String::from_utf8_lossy(&raw);
+    assert!(
+        !text.contains("100 Continue"),
+        "unauth PUT must never receive 100 Continue: {text}"
+    );
+    assert!(text.starts_with("HTTP/1.1 401"), "{text}");
+}

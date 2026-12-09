@@ -44,7 +44,10 @@
   - `RUSTFLAGS='' cargo build --release`：按预期编译失败
   - `RUSTFLAGS='' cargo build --release --no-default-features --features store`：通过
 - `cargo build --release --workspace`：通过
-- `cargo test --workspace --no-fail-fast`：**2,224 passed, 0 failed, 0 ignored**（17 个测试目标全绿，含全部 175 项 scenario E2E、139 项 SQL E2E、10 项 Turso E2E）
+- `cargo test --workspace --no-fail-fast`：**2,240 passed, 0 failed, 0 ignored**（17 个测试目标全绿，含新增 14 项跨全栈真实进程 E2E + 2 项单测；全套含 1,472 lib 单测、175 项 scenario E2E、144 项 SQL E2E、28 项 cluster E2E、163 项 kv E2E、112 项 lite E2E、13 项 s3 E2E、11 项 turso E2E）。
+- **E2E 补齐阶段额外发现并修复的 2 项生产级缺陷**：
+  1. `src/sql/parse/translate_type.rs` + `translate.rs`：列级 `CREATE TABLE (... col UNIQUE)` 曾静默丢弃 `UNIQUE` 约束，改为生成内联唯一索引（经 12 并发 H2-1 压测与 3 节点 2PC 集群 E2E 验证）。
+  2. `src/sql/front/serve.rs`：`opensrv-mysql 0.7.0` `PacketReader::next_async` 在单次 TCP `read()` 读入多帧（如驱动 statement-cache 驱逐时的管线 `COM_STMT_CLOSE` + `COM_STMT_PREPARE`）时会释放仍在被借用的 `self.bytes` 触发 UAF 并回写多余 OK 包导致协议错位；新增零 `unsafe` 的 `SinglePacketReader` 按 MySQL 帧边界投递彻底根治（经 30 次连续默认 LRU 驱逐 + 1024 上限关闭再预编译 E2E 验证）。
 
 ## 显式延后项与上线部署建议
 

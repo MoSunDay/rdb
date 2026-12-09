@@ -10,7 +10,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use std::io;
+use std::pin::Pin;
+use std::task::{Context, Poll};
+
 use opensrv_mysql::AsyncMysqlIntermediary;
+use tokio::io::{AsyncRead, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 
 use crate::state::Shared;
@@ -88,6 +93,7 @@ async fn handle_conn(sock: TcpStream, shared: Arc<Shared>, user: String, passwor
         .map(|a| a.ip().to_string())
         .unwrap_or_else(|_| "unknown".to_string());
     let (read_half, write_half) = sock.into_split();
+    let framed_read = SinglePacketReader::new(read_half);
     let shim = new_shim::<tokio::net::tcp::OwnedWriteHalf>(
         Arc::clone(&shared),
         user,
@@ -98,7 +104,7 @@ async fn handle_conn(sock: TcpStream, shared: Arc<Shared>, user: String, passwor
     let sess = shim.session_handle();
     let opts = intermediary_options();
     if let Err(e) =
-        AsyncMysqlIntermediary::run_with_options(shim, read_half, write_half, &opts).await
+        AsyncMysqlIntermediary::run_with_options(shim, framed_read, write_half, &opts).await
     {
         eprintln!("[mysql] connection ended with error: {e}");
     }
@@ -172,5 +178,135 @@ mod tests {
         let a = conn_seed();
         let b = conn_seed();
         assert_ne!(a, b);
+    }
+}
+
+/// Frame-bounded `AsyncRead` wrapper around the MySQL TCP read half.
+///
+/// Workaround for a use-after-free in `opensrv-mysql 0.7.0`
+/// (`PacketReader::next_async`, `packet_reader.rs:132-141`): when a single
+/// `read()` returns bytes belonging to more than one MySQL wire frame
+/// (e.g. pipelined `COM_STMT_CLOSE` + `COM_STMT_PREPARE` during driver
+/// statement-cache eviction), `opensrv-mysql` replaces `self.bytes` with
+/// `rest.to_vec()` while the returned `Packet<'_>` still borrows the old
+/// buffer via `slice::from_raw_parts`, corrupting the parsed command.
+///
+/// By buffering reads internally and never delivering bytes past the end of
+/// the current MySQL wire frame (`4 + payload_len`), `opensrv-mysql` always
+/// sees `rest.len() == 0` and never triggers the UAF branch.
+struct SinglePacketReader<R> {
+    inner: R,
+    buf: Vec<u8>,
+    pos: usize,
+    filled: usize,
+    frame_remaining: Option<usize>,
+}
+
+impl<R> SinglePacketReader<R> {
+    fn new(inner: R) -> Self {
+        Self {
+            inner,
+            buf: vec![0u8; 8192],
+            pos: 0,
+            filled: 0,
+            frame_remaining: None,
+        }
+    }
+}
+
+impl<R: AsyncRead + Unpin> AsyncRead for SinglePacketReader<R> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        out: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        if out.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
+
+        loop {
+            let avail = this.filled - this.pos;
+
+            // Mid-frame: deliver up to the end of the current MySQL wire frame.
+            if let Some(rem) = this.frame_remaining {
+                if avail > 0 {
+                    let take = out.remaining().min(avail).min(rem);
+                    out.put_slice(&this.buf[this.pos..this.pos + take]);
+                    this.pos += take;
+                    this.frame_remaining = if take == rem { None } else { Some(rem - take) };
+                    return Poll::Ready(Ok(()));
+                }
+            } else if avail >= 4 {
+                // Start of a new MySQL wire frame: 3-byte LE payload length + 1-byte seq.
+                let payload_len = u32::from_le_bytes([
+                    this.buf[this.pos],
+                    this.buf[this.pos + 1],
+                    this.buf[this.pos + 2],
+                    0,
+                ]) as usize;
+                let total_frame = 4 + payload_len;
+                let take = out.remaining().min(avail).min(total_frame);
+                out.put_slice(&this.buf[this.pos..this.pos + take]);
+                this.pos += take;
+                this.frame_remaining = if take == total_frame {
+                    None
+                } else {
+                    Some(total_frame - take)
+                };
+                return Poll::Ready(Ok(()));
+            }
+
+            // Need more bytes from the underlying TCP stream.
+            if this.pos > 0 {
+                if avail > 0 {
+                    this.buf.copy_within(this.pos..this.filled, 0);
+                }
+                this.pos = 0;
+                this.filled = avail;
+            }
+            let mut rb = ReadBuf::new(&mut this.buf[this.filled..]);
+            match Pin::new(&mut this.inner).poll_read(cx, &mut rb) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Ready(Ok(())) => {
+                    let n = rb.filled().len();
+                    if n == 0 {
+                        // EOF: flush any trailing partial (<4B) bytes so opensrv reports UnexpectedEof.
+                        if this.filled > this.pos {
+                            let take = out.remaining().min(this.filled - this.pos);
+                            out.put_slice(&this.buf[this.pos..this.pos + take]);
+                            this.pos += take;
+                        }
+                        return Poll::Ready(Ok(()));
+                    }
+                    this.filled += n;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod frame_reader_tests {
+    use super::SinglePacketReader;
+    use tokio::io::AsyncReadExt;
+
+    #[tokio::test]
+    async fn single_packet_reader_never_crosses_mysql_frame_boundary() {
+        // Two MySQL frames concatenated in one slice:
+        // frame 1 = 5-byte payload (e.g. COM_STMT_CLOSE), frame 2 = 3-byte payload.
+        let mut wire = Vec::new();
+        wire.extend_from_slice(&[5, 0, 0, 0, 0x19, 1, 0, 0, 0]);
+        wire.extend_from_slice(&[3, 0, 0, 0, 0x16, b'S', b'1']);
+
+        let mut reader = SinglePacketReader::new(&wire[..]);
+        let mut buf = [0u8; 64];
+        let n1 = reader.read(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n1], &[5, 0, 0, 0, 0x19, 1, 0, 0, 0]);
+        let n2 = reader.read(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n2], &[3, 0, 0, 0, 0x16, b'S', b'1']);
+        let n3 = reader.read(&mut buf).await.unwrap();
+        assert_eq!(n3, 0);
     }
 }

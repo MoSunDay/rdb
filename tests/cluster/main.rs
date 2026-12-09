@@ -18,6 +18,8 @@ mod process_cluster_e2e;
 mod process_failover_e2e;
 mod process_metrics_e2e;
 mod process_sigterm_e2e;
+mod quorum_durability_e2e;
 mod raft_transport;
 mod routing_newcmds_e2e;
+mod security_hardening_e2e;
 mod standalone_e2e;

@@ -731,9 +731,9 @@ such frontend. Spec: [features/s3-object-storage.md](../features/s3-object-stora
 - HA: leader kill -9 → new leader in ~6s → writes commit → node restart rejoins as follower
   and catches up (verified both pre- and post-failover keys).
 - `cargo fmt --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test
-  --workspace --no-fail-fast` green (2,224 tests, 0 failed, 0 ignored; 2026-12-09
-  production-readiness closure WP0–WP7), plus `kafka-codecs`, two-way `build_guard`, and
-  `cargo build --release --workspace` green.
+  --workspace --no-fail-fast` green (2,240 tests, 0 failed, 0 ignored; 2026-12-09
+  production-readiness closure WP0–WP7 + E2E hardening closure), plus `kafka-codecs`,
+  two-way `build_guard`, and `cargo build --release --workspace` green.
 - **Network / protocol hardening (2026-12-09, WP1/WP2/WP4)**: `allow_ip_list` is enforced
   across RESP, Raft/control HTTP, MySQL, Kafka, ES, S3, RocksMQ, and SQL RPC listeners;
   S3 rejects unauthenticated `Expect: 100-continue` immediately with 401 before sending

@@ -25,6 +25,7 @@ mod sql_index_e2e;
 mod sql_insert_select_e2e;
 mod sql_join_cluster_e2e;
 mod sql_outer_join_e2e;
+mod sql_production_hardening_e2e;
 mod sql_query_semantics_e2e;
 mod sql_rename_gc_e2e;
 mod sql_restart_e2e;

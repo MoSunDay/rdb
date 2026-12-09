@@ -16,6 +16,7 @@ mod lite_dlq_triggers_e2e;
 mod lite_e2e;
 mod lite_group_dlq_e2e;
 mod lite_group_e2e;
+mod lite_hardening_e2e;
 mod lite_multistream_e2e;
 mod lite_ordered_e2e;
 mod lite_pel_e2e;
