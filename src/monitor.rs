@@ -41,6 +41,7 @@ pub struct Collector {
     pub tx_commit_latency: Histogram,
     /// Kafka wire front: per-api request latency (labels: api).
     pub kafka_api_latency: HistogramVec,
+    pub sql_storage: crate::monitor_sql::SqlStorageMetrics,
     registry: Registry,
 }
 
@@ -169,6 +170,7 @@ pub fn new_collector() -> Collector {
     // /metrics output before the background loop first refreshes them.
     lite_streams.with_label_values(&["live"]).set(0.0);
     lite_streams.with_label_values(&["reaped"]).set(0.0);
+    let sql_storage = crate::monitor_sql::register(&registry);
     Collector {
         latency,
         raft_status,
@@ -183,6 +185,7 @@ pub fn new_collector() -> Collector {
         sql_tx_active,
         sql_tx_total,
         kafka_api_latency,
+        sql_storage,
         registry,
     }
 }

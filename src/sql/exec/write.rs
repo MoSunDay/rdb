@@ -751,7 +751,12 @@ pub(crate) async fn apply_writes(
     }
     // H2-1: serialize local unique-index validation + batch write under
     // `write_mu` so concurrent autocommit writers cannot race `check_unique`.
+    let commit_t0 = std::time::Instant::now();
     let _write_guard = shared.sql_ts.write_mu().lock().await;
+    crate::monitor_sql::observe_lock_wait(
+        &shared.monitor.sql_storage,
+        commit_t0.elapsed().as_secs_f64(),
+    );
     let idx = index_ops(shared, schema, &trans)?;
     let mut batch = WriteBatch::default();
     if versions > 0 {
@@ -777,9 +782,15 @@ pub(crate) async fn apply_writes(
         tx::floor::stamp(&mut batch, ts.end - 1);
     }
     maintain::apply_ops(&mut batch, idx);
+    let batch_bytes = batch.size_in_bytes();
     ops::batch_write_async(Arc::clone(&shared.store), batch)
         .await
         .map_err(SqlError::from)?;
+    crate::monitor_sql::observe_group_commit(&shared.monitor.sql_storage, 1, batch_bytes);
+    crate::monitor_sql::observe_commit(
+        &shared.monitor.sql_storage,
+        commit_t0.elapsed().as_secs_f64(),
+    );
     Ok(ExecOutcome::Affected(affected))
 }
 

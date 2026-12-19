@@ -29,6 +29,8 @@ pub mod lite;
 #[cfg(feature = "full")]
 pub mod monitor;
 #[cfg(feature = "full")]
+pub mod monitor_sql;
+#[cfg(feature = "full")]
 pub mod park;
 #[cfg(feature = "full")]
 pub mod rcache;

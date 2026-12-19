@@ -447,12 +447,20 @@ pub async fn materialize(
             } else {
                 let rows = match plan::plan(&shared.store, &schema, alias.as_deref(), filter) {
                     plan::Path::IndexLookup { pks, .. } => {
+                        crate::monitor_sql::inc_scan_path(
+                            &shared.monitor.sql_storage,
+                            "index_lookup",
+                        );
                         rows_by_pks(&shared.store, &schema, &pks, read_ts)?
                     }
                     plan::Path::PkLookup { pks } => {
+                        crate::monitor_sql::inc_scan_path(&shared.monitor.sql_storage, "pk_lookup");
                         rows_by_pks(&shared.store, &schema, &pks, read_ts)?
                     }
-                    plan::Path::SeqScan => visible_rows(&shared.store, &schema, read_ts)?,
+                    plan::Path::SeqScan => {
+                        crate::monitor_sql::inc_scan_path(&shared.monitor.sql_storage, "seq_scan");
+                        visible_rows(&shared.store, &schema, read_ts)?
+                    }
                 };
                 // The pk-keyed merge would reorder/collapse append-only
                 // rows, so it stays on the row-engine side; a columnar

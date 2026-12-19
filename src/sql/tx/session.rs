@@ -445,7 +445,12 @@ async fn commit_inner(shared: &Shared, txn: &Txn) -> SqlResult<()> {
     }
     // H2-1: serialize local FCW conflict check + unique index validation +
     // RocksDB batch write under `write_mu` so concurrent commits cannot race.
+    let commit_t0 = std::time::Instant::now();
     let _write_guard = shared.sql_ts.write_mu().lock().await;
+    crate::monitor_sql::observe_lock_wait(
+        &shared.monitor.sql_storage,
+        commit_t0.elapsed().as_secs_f64(),
+    );
     crate::sql::tx::latch::check_write_conflict(txn.id, &latch_keys)?;
     conflict_check(&shared.store, txn)?;
     let idx = commit_index_ops(shared, txn, &schemas)?;
@@ -472,9 +477,15 @@ async fn commit_inner(shared: &Shared, txn: &Txn) -> SqlResult<()> {
     // Segment metas took the range's tail timestamps: re-stamp the floor
     // with the WHOLE txn's max (last stamp in the batch wins).
     floor::stamp(&mut batch, ts.end - 1);
+    let batch_bytes = batch.size_in_bytes();
     ops::batch_write_async(Arc::clone(&shared.store), batch)
         .await
         .map_err(SqlError::from)?;
+    crate::monitor_sql::observe_group_commit(&shared.monitor.sql_storage, 1, batch_bytes);
+    crate::monitor_sql::observe_commit(
+        &shared.monitor.sql_storage,
+        commit_t0.elapsed().as_secs_f64(),
+    );
     for m in &metas {
         crate::sql::columnar::registry_of(shared).insert(m);
     }
