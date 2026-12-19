@@ -1,0 +1,47 @@
+//! Multi-protocol frontend listener binding and spawning (MySQL, ES, Kafka,
+//! RocksMQ, S3, SQL 2PC RPC, plus upcoming Hrana/PGWire/UnixSocket/Repl).
+
+use std::sync::Arc;
+
+use rdb::{conf, es, kafka, rocksmq, s3, sql, state};
+
+fn bind_or_exit<T>(res: Result<T, String>) -> T {
+    match res {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("{e}");
+            std::process::exit(1);
+        }
+    }
+}
+
+/// Bind and spawn every configured data-plane protocol front on `shared`.
+pub fn spawn_protocol_fronts(conf: &conf::Config, shared: &Arc<state::Shared>) {
+    if !conf.mysql_bind.is_empty() {
+        let listener = bind_or_exit(sql::front::bind(&conf.mysql_bind));
+        tokio::spawn(sql::front::serve(listener, Arc::clone(shared)));
+    }
+    if !conf.es_bind.is_empty() {
+        let listener = bind_or_exit(es::http::bind(&conf.es_bind));
+        let token = conf.es_token.clone();
+        tokio::spawn(es::http::serve(listener, Arc::clone(shared), token));
+    }
+    if !conf.kafka_bind.is_empty() {
+        let listener = bind_or_exit(kafka::bind(&conf.kafka_bind));
+        tokio::spawn(kafka::serve(listener, Arc::clone(shared)));
+    }
+    if !conf.rocksmq_bind.is_empty() {
+        let listener = bind_or_exit(rocksmq::bind(&conf.rocksmq_bind));
+        tokio::spawn(rocksmq::serve(listener, Arc::clone(shared)));
+    }
+    if !conf.s3_bind.is_empty() {
+        let listener = bind_or_exit(s3::http::bind(&conf.s3_bind));
+        tokio::spawn(s3::http::serve(listener, Arc::clone(shared)));
+    }
+    s3::checkpoint::spawn_publisher(Arc::clone(shared));
+    if !conf.sql_rpc_bind.is_empty() {
+        let listener = bind_or_exit(sql::dist::server::bind(&conf.sql_rpc_bind));
+        tokio::spawn(sql::dist::server::serve_on(listener, Arc::clone(shared)));
+    }
+    sql::dist::recover::spawn_recover(Arc::clone(shared));
+}
