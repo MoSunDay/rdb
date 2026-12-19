@@ -47,6 +47,11 @@ pub fn report(cfg: &Config, wall_secs: f64, all: &[ClientStats]) -> i32 {
             cfg.addr.as_str(),
             format!("rows={} span={}", cfg.rows, cfg.span),
         )
+    } else if cfg.workload.is_turso() {
+        (
+            cfg.turso_path.as_str(),
+            format!("rows={} op={}", cfg.rows, cfg.turso_op),
+        )
     } else {
         (cfg.addr.as_str(), format!("pipeline={}", cfg.pipeline))
     };

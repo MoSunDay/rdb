@@ -51,10 +51,11 @@ async fn write_packet(sock: &mut TcpStream, seq: u8, payload: &[u8]) -> Result<(
     loop {
         let end = (start + mysql_wire::MAX_PAYLOAD).min(payload.len());
         let chunk = &payload[start..end];
-        sock.write_all(&mysql_wire::frame_header(chunk.len(), seq))
-            .await
-            .map_err(io)?;
-        sock.write_all(chunk).await.map_err(io)?;
+        let header = mysql_wire::frame_header(chunk.len(), seq);
+        let mut frame = Vec::with_capacity(4 + chunk.len());
+        frame.extend_from_slice(&header);
+        frame.extend_from_slice(chunk);
+        sock.write_all(&frame).await.map_err(io)?;
         seq = seq.wrapping_add(1);
         start = end;
         if chunk.len() < mysql_wire::MAX_PAYLOAD {
@@ -74,6 +75,7 @@ pub async fn connect(addr: &str, user: &str, pass: &str) -> Result<TcpStream, St
     let mut sock = TcpStream::connect(addr)
         .await
         .map_err(|e| format!("io: connect {addr}: {e}"))?;
+    sock.set_nodelay(true).ok();
     let greeting = read_packet(&mut sock).await?;
     let hello = mysql_reply::parse_greeting(&greeting)?;
     if hello.plugin != mysql_wire::AUTH_PLUGIN {
@@ -193,6 +195,15 @@ fn rand_pk(cfg: &Config, client_id: usize, op: u64) -> u64 {
     op_rand(client_id, op) % cfg.key_range.max(1) as u64 + 1
 }
 
+/// Per-client disjoint pk in 1..=key_range so concurrent writers target distinct rows.
+fn disjoint_pk(cfg: &Config, client_id: usize, op: u64) -> u64 {
+    let total = cfg.key_range.max(1) as u64;
+    let stride = cfg.clients.max(1) as u64;
+    let slot_count = (total / stride).max(1);
+    let idx = (op_rand(client_id, op) % slot_count) * stride + (client_id as u64 % stride);
+    idx % total + 1
+}
+
 /// Random range start so that [lo, lo+span) stays inside the key range.
 fn rand_lo(cfg: &Config, client_id: usize, op: u64) -> u64 {
     let span = cfg.span.max(1) as u64;
@@ -230,6 +241,31 @@ pub fn workload_sql(cfg: &Config, client_id: usize, op: u64) -> String {
                 rand_pk(cfg, client_id, op)
             )
         }
+        Workload::MysqlWrite => {
+            format!(
+                "UPDATE bench_write SET c2 = c2 + 1 WHERE pk = {}",
+                disjoint_pk(cfg, client_id, op)
+            )
+        }
+        Workload::MysqlMixed => {
+            if (op as usize % 100) < cfg.write_ratio {
+                format!(
+                    "UPDATE bench_mixed SET c2 = c2 + 1 WHERE pk = {}",
+                    disjoint_pk(cfg, client_id, op)
+                )
+            } else {
+                format!(
+                    "SELECT * FROM bench_mixed WHERE pk = {}",
+                    rand_pk(cfg, client_id, op)
+                )
+            }
+        }
+        Workload::MysqlTxContention => {
+            format!(
+                "UPDATE bench_tx SET c2 = c2 + 1 WHERE pk = {}",
+                disjoint_pk(cfg, client_id, op)
+            )
+        }
         _ => unreachable!("non-mysql workload in mysql client"),
     }
 }
@@ -244,6 +280,11 @@ pub async fn run_mysql_client(
     deadline: Instant,
 ) -> Result<ClientStats, String> {
     let mut sock = connect(&cfg.addr, &cfg.mysql_user, &cfg.mysql_pass).await?;
+    if !cfg.mysql_db.is_empty() {
+        query(&mut sock, &format!("USE {}", cfg.mysql_db))
+            .await
+            .map_err(|e| format!("USE {} failed: {e}", cfg.mysql_db))?;
+    }
     let mut stats = ClientStats {
         samples: Vec::new(),
         ops: 0,
@@ -259,10 +300,15 @@ pub async fn run_mysql_client(
     let mut seq = 0u64;
     let mut op = WARMUP_QUERIES;
     while Instant::now() < deadline {
-        let sql = workload_sql(cfg, client_id, op);
         let sent = Instant::now();
-        match query(&mut sock, &sql).await {
-            Ok((_, result_bytes)) => {
+        let res = if cfg.workload == Workload::MysqlTxContention {
+            run_tx_roundtrip(&mut sock, disjoint_pk(cfg, client_id, op)).await
+        } else {
+            let sql = workload_sql(cfg, client_id, op);
+            query(&mut sock, &sql).await.map(|(_, b)| b)
+        };
+        match res {
+            Ok(result_bytes) => {
                 stats.ops += 1;
                 stats.bytes += result_bytes;
                 push_sample(
@@ -281,6 +327,31 @@ pub async fn run_mysql_client(
         op += 1;
     }
     Ok(stats)
+}
+
+async fn run_tx_roundtrip(sock: &mut TcpStream, pk: u64) -> Result<u64, String> {
+    query(sock, "BEGIN").await?;
+    let (_, b) = match query(sock, &format!("SELECT c2 FROM bench_tx WHERE pk = {pk}")).await {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = query(sock, "ROLLBACK").await;
+            return Err(e);
+        }
+    };
+    if let Err(e) = query(
+        sock,
+        &format!("UPDATE bench_tx SET c2 = c2 + 1 WHERE pk = {pk}"),
+    )
+    .await
+    {
+        let _ = query(sock, "ROLLBACK").await;
+        return Err(e);
+    }
+    if let Err(e) = query(sock, "COMMIT").await {
+        let _ = query(sock, "ROLLBACK").await;
+        return Err(e);
+    }
+    Ok(b)
 }
 
 #[cfg(test)]
@@ -303,6 +374,10 @@ mod tests {
             span: 100,
             mysql_user: "root".to_string(),
             mysql_pass: String::new(),
+            write_ratio: 20,
+            mysql_db: String::new(),
+            turso_path: String::new(),
+            turso_op: "mixed".to_string(),
         }
     }
 

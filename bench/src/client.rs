@@ -91,7 +91,12 @@ fn append_op(
         Workload::MysqlPoint
         | Workload::MysqlRange
         | Workload::MysqlJoin
-        | Workload::MysqlKnnScan => {
+        | Workload::MysqlKnnScan
+        | Workload::MysqlWrite
+        | Workload::MysqlMixed
+        | Workload::MysqlTxContention
+        | Workload::TursoWal
+        | Workload::TursoMvcc => {
             unreachable!("mysql workloads use the mysql client")
         }
         Workload::Mixed => unreachable!("op_kind never returns Mixed"),

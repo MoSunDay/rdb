@@ -25,6 +25,7 @@ mod mysql_setup;
 mod mysql_wire;
 mod resp;
 mod stats;
+mod turso_cmp;
 
 use std::time::Duration;
 use std::time::Instant;
@@ -50,6 +51,19 @@ async fn main() {
         if let Err(msg) = kafka::ensure_topic(&cfg).await {
             eprintln!("error: {msg}");
             std::process::exit(1);
+        }
+    }
+
+    if cfg.workload.is_turso() {
+        match turso_cmp::run_all(&cfg).await {
+            Ok((wall, all)) => {
+                let code = stats::report(&cfg, wall, &all);
+                std::process::exit(code);
+            }
+            Err(msg) => {
+                eprintln!("error: {msg}");
+                std::process::exit(1);
+            }
         }
     }
 

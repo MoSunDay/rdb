@@ -23,6 +23,11 @@ pub enum Workload {
     MysqlRange,
     MysqlJoin,
     MysqlKnnScan,
+    MysqlWrite,
+    MysqlMixed,
+    MysqlTxContention,
+    TursoWal,
+    TursoMvcc,
 }
 
 impl Workload {
@@ -42,6 +47,11 @@ impl Workload {
             "mysql-range" => Some(Workload::MysqlRange),
             "mysql-join" => Some(Workload::MysqlJoin),
             "mysql-knn-scan" => Some(Workload::MysqlKnnScan),
+            "mysql-write" => Some(Workload::MysqlWrite),
+            "mysql-mixed" => Some(Workload::MysqlMixed),
+            "mysql-tx-contention" => Some(Workload::MysqlTxContention),
+            "turso-wal" => Some(Workload::TursoWal),
+            "turso-mvcc" => Some(Workload::TursoMvcc),
             _ => None,
         }
     }
@@ -61,6 +71,11 @@ impl Workload {
             Workload::MysqlRange => "mysql-range",
             Workload::MysqlJoin => "mysql-join",
             Workload::MysqlKnnScan => "mysql-knn-scan",
+            Workload::MysqlWrite => "mysql-write",
+            Workload::MysqlMixed => "mysql-mixed",
+            Workload::MysqlTxContention => "mysql-tx-contention",
+            Workload::TursoWal => "turso-wal",
+            Workload::TursoMvcc => "turso-mvcc",
         }
     }
 
@@ -78,7 +93,15 @@ impl Workload {
                 | Workload::MysqlRange
                 | Workload::MysqlJoin
                 | Workload::MysqlKnnScan
+                | Workload::MysqlWrite
+                | Workload::MysqlMixed
+                | Workload::MysqlTxContention
         )
+    }
+
+    /// Whether the workload drives embedded turso directly (no server needed).
+    pub fn is_turso(self) -> bool {
+        matches!(self, Workload::TursoWal | Workload::TursoMvcc)
     }
 }
 
@@ -107,6 +130,14 @@ pub struct Config {
     pub mysql_user: String,
     /// MySQL login password (mysql-*; empty = no password).
     pub mysql_pass: String,
+    /// Write percentage (0..=100) for `mysql-mixed` / `turso-*` (default 20).
+    pub write_ratio: usize,
+    /// Optional target database name (`USE <db>`) for `mysql-*` (e.g. `turso_bench`).
+    pub mysql_db: String,
+    /// Local SQLite/Turso file path for `turso-wal` / `turso-mvcc`.
+    pub turso_path: String,
+    /// Operation profile for `turso-*`: point | write | mixed | tx.
+    pub turso_op: String,
 }
 
 /// Help text; latency semantics (per batch, not per command) spelled out.
@@ -221,6 +252,10 @@ pub fn parse_args(args: &[String]) -> Result<Config, String> {
     let mut span: Option<usize> = None;
     let mut mysql_user: Option<String> = None;
     let mut mysql_pass: Option<String> = None;
+    let mut write_ratio: Option<usize> = None;
+    let mut mysql_db: Option<String> = None;
+    let mut turso_path: Option<String> = None;
+    let mut turso_op: Option<String> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -251,6 +286,19 @@ pub fn parse_args(args: &[String]) -> Result<Config, String> {
             "--span" => span = Some(parse_count(&flag_value(args, &mut i, name, inline)?, name)?),
             "--mysql-user" => mysql_user = Some(flag_value(args, &mut i, name, inline)?),
             "--mysql-pass" => mysql_pass = Some(flag_value(args, &mut i, name, inline)?),
+            "--write-ratio" => {
+                let raw = flag_value(args, &mut i, name, inline)?;
+                let v: usize = raw
+                    .parse()
+                    .map_err(|_| format!("bad value for --write-ratio: '{raw}'"))?;
+                if v > 100 {
+                    return Err("--write-ratio must be in 0..=100".to_string());
+                }
+                write_ratio = Some(v);
+            }
+            "--mysql-db" => mysql_db = Some(flag_value(args, &mut i, name, inline)?),
+            "--turso-path" => turso_path = Some(flag_value(args, &mut i, name, inline)?),
+            "--turso-op" => turso_op = Some(flag_value(args, &mut i, name, inline)?),
             "--workload" => {
                 let raw = flag_value(args, &mut i, name, inline)?;
                 workload = Some(Workload::parse(&raw).ok_or_else(|| {
@@ -264,9 +312,14 @@ pub fn parse_args(args: &[String]) -> Result<Config, String> {
         i += 1;
     }
 
-    let addr = addr.ok_or("missing required --addr")?;
-    validate_hostport(&addr, "--addr")?;
     let workload = workload.unwrap_or(Workload::Mixed);
+    let addr = if workload.is_turso() {
+        addr.unwrap_or_else(|| "local:0".to_string())
+    } else {
+        let a = addr.ok_or("missing required --addr")?;
+        validate_hostport(&a, "--addr")?;
+        a
+    };
     // Kafka flags exist only for the kafka-* workloads; the workload
     // itself exists only with --host (the kafka front address).
     let host = if workload.is_kafka() {
@@ -281,7 +334,7 @@ pub fn parse_args(args: &[String]) -> Result<Config, String> {
     };
     // mysql-* talks to the MySQL wire front on --addr with its own
     // user/password login, so the RESP AUTH token is not wanted there.
-    let token = if workload.is_mysql() {
+    let token = if workload.is_mysql() || workload.is_turso() {
         String::new()
     } else {
         let token = token.ok_or("missing required --token")?;
@@ -293,7 +346,9 @@ pub fn parse_args(args: &[String]) -> Result<Config, String> {
     // Mysql dataset flags exist only for the mysql-* workloads.
     let mysql_flags_used =
         rows.is_some() || key_range.is_some() || span.is_some() || mysql_user.is_some();
-    let (rows, key_range, span, mysql_user, mysql_pass) = if workload.is_mysql() {
+    let (rows, key_range, span, mysql_user, mysql_pass) = if workload.is_mysql()
+        || workload.is_turso()
+    {
         let rows = rows.unwrap_or(10_000);
         let key_range = key_range.unwrap_or(rows);
         let span = span.unwrap_or(100);
@@ -339,6 +394,10 @@ pub fn parse_args(args: &[String]) -> Result<Config, String> {
         span,
         mysql_user,
         mysql_pass,
+        write_ratio: write_ratio.unwrap_or(20),
+        mysql_db: mysql_db.unwrap_or_default(),
+        turso_path: turso_path.unwrap_or_else(|| "/tmp/rdb-bench-turso.db".to_string()),
+        turso_op: turso_op.unwrap_or_else(|| "mixed".to_string()),
     })
 }
 

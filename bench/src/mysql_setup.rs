@@ -30,6 +30,9 @@ fn tables(cfg: &Config) -> Vec<(&'static str, u64)> {
             ("bench_join_b", cfg.rows as u64),
         ],
         Workload::MysqlKnnScan => vec![("bench_knn", cfg.rows as u64)],
+        Workload::MysqlWrite => vec![("bench_write", cfg.rows as u64)],
+        Workload::MysqlMixed => vec![("bench_mixed", cfg.rows as u64)],
+        Workload::MysqlTxContention => vec![("bench_tx", cfg.rows as u64)],
         _ => Vec::new(),
     }
 }
@@ -41,7 +44,9 @@ fn ddl_statements(cfg: &Config) -> Vec<String> {
         out.push(format!("DROP TABLE IF EXISTS {table}"));
         let columns = match table {
             "bench_point" => "(pk BIGINT PRIMARY KEY, c1 VARCHAR(64), c2 BIGINT, c3 DOUBLE)",
-            "bench_range" => "(pk BIGINT PRIMARY KEY, c1 VARCHAR(64), c2 BIGINT)",
+            "bench_range" | "bench_write" | "bench_mixed" | "bench_tx" => {
+                "(pk BIGINT PRIMARY KEY, c1 VARCHAR(64), c2 BIGINT)"
+            }
             "bench_join_a" | "bench_join_b" => "(pk BIGINT PRIMARY KEY, k BIGINT)",
             _ => "(pk BIGINT PRIMARY KEY)",
         };
@@ -60,7 +65,9 @@ fn text_value(pk: u64) -> String {
 fn values_tuple(table: &str, k_card: u64, pk: u64) -> String {
     match table {
         "bench_point" => format!("({pk}, '{}', {}, {}.5)", text_value(pk), pk % 997, pk % 97),
-        "bench_range" => format!("({pk}, '{}', {})", text_value(pk), pk % 997),
+        "bench_range" | "bench_write" | "bench_mixed" | "bench_tx" => {
+            format!("({pk}, '{}', {})", text_value(pk), pk % 997)
+        }
         "bench_join_a" | "bench_join_b" => {
             let k = if k_card <= 1 { 1 } else { pk % k_card + 1 };
             format!("({pk}, {k})")
@@ -83,7 +90,10 @@ fn insert_statements(cfg: &Config) -> Vec<String> {
                 "(pk, k)"
             } else if table == "bench_point" {
                 "(pk, c1, c2, c3)"
-            } else if table == "bench_range" {
+            } else if matches!(
+                table,
+                "bench_range" | "bench_write" | "bench_mixed" | "bench_tx"
+            ) {
                 "(pk, c1, c2)"
             } else {
                 "(pk)"
@@ -129,6 +139,16 @@ async fn exec_retry(sock: &mut TcpStream, sql: &str) -> Result<(), String> {
 /// Create and populate the workload tables, then verify the row counts.
 pub async fn ensure_dataset(cfg: &Config) -> Result<(), String> {
     let mut sock = connect_retry(cfg).await?;
+    if !cfg.mysql_db.is_empty() {
+        if cfg.mysql_db.starts_with("turso_") {
+            exec_retry(
+                &mut sock,
+                &format!("CREATE DATABASE IF NOT EXISTS {}", cfg.mysql_db),
+            )
+            .await?;
+        }
+        exec_retry(&mut sock, &format!("USE {}", cfg.mysql_db)).await?;
+    }
     for sql in ddl_statements(cfg) {
         exec_retry(&mut sock, &sql).await?;
     }
@@ -168,6 +188,10 @@ mod tests {
             span: 100,
             mysql_user: "root".to_string(),
             mysql_pass: String::new(),
+            write_ratio: 20,
+            mysql_db: String::new(),
+            turso_path: String::new(),
+            turso_op: "mixed".to_string(),
         }
     }
 
@@ -215,5 +239,22 @@ mod tests {
             ]
         );
         assert_eq!(insert_statements(&c).len(), 1);
+    }
+    #[test]
+    fn write_mixed_tx_tables_have_three_columns() {
+        for wl in [
+            Workload::MysqlWrite,
+            Workload::MysqlMixed,
+            Workload::MysqlTxContention,
+        ] {
+            let c = cfg(wl, 50);
+            let inserts = insert_statements(&c);
+            assert_eq!(inserts.len(), 1);
+            assert!(
+                inserts[0].contains("(pk, c1, c2) VALUES"),
+                "got {}",
+                inserts[0]
+            );
+        }
     }
 }
