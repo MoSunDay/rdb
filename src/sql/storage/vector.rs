@@ -83,10 +83,28 @@ pub fn bits_equal(a: &[f32], b: &[f32]) -> bool {
 /// `'[e,e,...]'` literal spelling parses, an existing Vector value
 /// re-checks the column dimension. Errors name the offender (MySQL
 /// 1292 style, surfaced as WrongValue by the callers).
+/// Decode raw little-endian IEEE-754 f32 bytes (`F32_BLOB` wire format) into
+/// a finite f32 vector.
+pub fn parse_vector_bytes(raw: &[u8]) -> Result<Vec<f32>, String> {
+    if raw.is_empty() || !raw.len().is_multiple_of(4) {
+        return Err(format!("invalid F32_BLOB byte length: {}", raw.len()));
+    }
+    let mut out = Vec::with_capacity(raw.len() / 4);
+    for &chunk in raw.as_chunks::<4>().0 {
+        let f = f32::from_le_bytes(chunk);
+        if !f.is_finite() {
+            return Err("non-finite float in F32_BLOB vector".to_string());
+        }
+        out.push(f);
+    }
+    Ok(out)
+}
+
 pub fn coerce_value(v: Value, dim: u32) -> Result<Vec<f32>, String> {
     let vec = match v {
         Value::Str(s) => parse_vector_literal(&s)?,
         Value::Vector(vals) => vals,
+        Value::Bytes(raw) => parse_vector_bytes(&raw)?,
         other => return Err(format!("cannot store {other:?} into vector({dim}) column")),
     };
     validate_vector_dim(&vec, dim)?;

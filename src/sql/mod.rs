@@ -10,6 +10,7 @@ pub mod columnar;
 pub mod dist;
 pub mod exec;
 pub mod front;
+pub mod hrana;
 pub mod index;
 pub mod parse;
 pub mod plan;

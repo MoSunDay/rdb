@@ -21,6 +21,11 @@ pub fn spawn_protocol_fronts(conf: &conf::Config, shared: &Arc<state::Shared>) {
         let listener = bind_or_exit(sql::front::bind(&conf.mysql_bind));
         tokio::spawn(sql::front::serve(listener, Arc::clone(shared)));
     }
+    if !conf.hrana_bind.is_empty() {
+        let listener = bind_or_exit(sql::hrana::bind(&conf.hrana_bind));
+        eprintln!("[hrana] listening on {}", conf.hrana_bind);
+        tokio::spawn(sql::hrana::serve(listener, Arc::clone(shared)));
+    }
     if !conf.es_bind.is_empty() {
         let listener = bind_or_exit(es::http::bind(&conf.es_bind));
         let token = conf.es_token.clone();

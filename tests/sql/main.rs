@@ -7,6 +7,7 @@ mod common;
 
 mod auto_increment_e2e;
 mod columnar_e2e;
+mod hrana_e2e;
 mod mysql_compat_e2e;
 mod sql_2pc_e2e;
 mod sql_composite_pk_e2e;

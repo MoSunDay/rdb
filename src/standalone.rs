@@ -112,6 +112,7 @@ pub(crate) struct DerivedBinds {
     pub rocksmq: String,
     pub es: String,
     pub s3: String,
+    pub hrana: String,
     pub amqp: String,
 }
 
@@ -128,6 +129,7 @@ pub(crate) fn derived_binds(host: &str, port: u16) -> DerivedBinds {
         rocksmq: at(8),
         es: at(9),
         s3: at(10),
+        hrana: at(11),
         amqp: at(13),
     }
 }
@@ -251,6 +253,8 @@ pub(crate) fn build_conf(opts: &StandaloneOpts, token: &str) -> conf::Config {
         mysql_bind: b.mysql,
         mysql_user: "root".to_string(),
         mysql_password: token.to_string(),
+        hrana_bind: b.hrana,
+        hrana_token: token.to_string(),
         sql_rpc_bind: b.sql_rpc,
         kafka_bind: b.kafka,
         kafka_token: token.to_string(),
@@ -283,7 +287,7 @@ pub(crate) fn endpoints(c: &conf::Config) -> String {
     };
     format!(
         "endpoints: resp={} monitor={} raft-http={} raft-tcp={} mysql={} sql-rpc={} \
-         kafka={} rocksmq={} es={} s3={} amqp={} turso={}",
+         kafka={} rocksmq={} es={} s3={} hrana={} amqp={} turso={}",
         c.bind,
         c.monitor_addr,
         c.http_address,
@@ -294,6 +298,7 @@ pub(crate) fn endpoints(c: &conf::Config) -> String {
         c.rocksmq_bind,
         c.es_bind,
         c.s3_bind,
+        c.hrana_bind,
         c.amqp_bind,
         turso
     )

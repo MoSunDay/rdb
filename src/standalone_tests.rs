@@ -59,6 +59,7 @@ fn derived_binds_follow_e2e_offsets() {
     assert_eq!(b.rocksmq, "127.0.0.1:32708");
     assert_eq!(b.es, "127.0.0.1:32709");
     assert_eq!(b.s3, "127.0.0.1:32710");
+    assert_eq!(b.hrana, "127.0.0.1:32711");
     assert_eq!(b.amqp, "127.0.0.1:32713");
 }
 
@@ -131,13 +132,16 @@ fn build_conf_wires_every_plane_and_one_credential() {
     assert_eq!(c.raft_tcp_address, "127.0.0.1:6383");
     assert_eq!(c.http_address, "127.0.0.1:6382");
     assert_eq!(c.mysql_bind, "127.0.0.1:6384");
+    assert_eq!(c.hrana_bind, "127.0.0.1:6390");
     for field in [
         &c.raft_token,
         &c.mysql_password,
+        &c.hrana_token,
         &c.kafka_token,
         &c.rocksmq_token,
         &c.es_token,
         &c.s3_token,
+        &c.amqp_token,
     ] {
         assert_eq!(field, "tok123");
     }

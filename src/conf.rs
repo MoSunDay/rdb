@@ -47,6 +47,12 @@ pub struct Config {
     pub mysql_user: String,
     #[serde(default, rename = "mysql_password")]
     pub mysql_password: String,
+    /// Turso / libSQL Hrana HTTP v2/v3 listener (empty = disabled).
+    #[serde(default, rename = "hrana_bind")]
+    pub hrana_bind: String,
+    /// Bearer token for Hrana HTTP (empty = fall back to `raft_token`).
+    #[serde(default, rename = "hrana_token")]
+    pub hrana_token: String,
     /// Kafka wire front (P0: ApiVersions/Metadata; empty = disabled).
     #[serde(default, rename = "kafka_bind")]
     pub kafka_bind: String,
