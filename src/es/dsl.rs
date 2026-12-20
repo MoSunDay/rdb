@@ -123,6 +123,7 @@ pub struct KnnPlan {
     pub k: usize,
     pub num_candidates: usize,
     pub filter: Option<Box<Plan>>,
+    pub boost: f64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -158,6 +159,8 @@ pub struct SearchPlan {
     /// Default 10; from+size capped at 10000 (error beyond).
     pub size: usize,
     pub source: SourceFilter,
+    pub aggs: Vec<super::aggs::AggSpec>,
+    pub highlight: Option<super::highlight::HighlightSpec>,
 }
 
 const WINDOW_LIMIT: u64 = 10_000;
@@ -212,6 +215,8 @@ pub fn parse_search(body: &[u8]) -> Result<SearchPlan, DslError> {
             ),
         ));
     }
+    let aggs = super::aggs::parse_aggs(&obj)?;
+    let highlight = super::highlight::parse_highlight(obj.get("highlight"))?;
     Ok(SearchPlan {
         query,
         knn,
@@ -219,6 +224,8 @@ pub fn parse_search(body: &[u8]) -> Result<SearchPlan, DslError> {
         from: from as usize,
         size: size as usize,
         source: parse_source(obj.get("_source"))?,
+        aggs,
+        highlight,
     })
 }
 

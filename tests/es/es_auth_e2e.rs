@@ -66,7 +66,7 @@ async fn http_auth(
         None => String::new(),
     };
     let req = format!(
-        "{method} {path} HTTP/1.1\r\nHost: e2e\r\n{auth_line}Content-Length: {}\r\n\r\n{body}",
+        "{method} {path} HTTP/1.1\r\nHost: e2e\r\nConnection: close\r\n{auth_line}Content-Length: {}\r\n\r\n{body}",
         body.len()
     );
     let mut sock = match TcpStream::connect(addr).await {

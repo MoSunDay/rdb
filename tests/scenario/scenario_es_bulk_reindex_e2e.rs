@@ -90,11 +90,11 @@ async fn catalog_bulk_reindex_errors_flag_and_delete_lifecycle() {
     assert_eq!(json_of(&body)["hits"]["total"]["value"], 1, "{body}");
     assert_eq!(json_of(&body)["hits"]["hits"][0]["_id"], "1", "{body}");
 
-    // e) A shipment carrying an unsupported `update` action: the batch
-    //    still answers 200 but the per-item error flips `errors:true`
-    //    (bulk error semantics are per item, never all-or-nothing).
+    // e) A shipment carrying an `update` targeting a missing doc without
+    //    `doc_as_upsert`: the batch still answers 200 but the per-item 404
+    //    error flips `errors:true` (bulk error semantics are per item).
     let up_bulk = concat!(
-        r#"{"update":{"_index":"catalog","_id":"1"}}"#,
+        r#"{"update":{"_index":"catalog","_id":"missing_id"}}"#,
         "\n",
         r#"{"doc":{"price":9900}}"#,
         "\n",

@@ -38,6 +38,7 @@ full = [
     "legacy-slot-cluster",
     "turso-engine",
     "dep:tracing-subscriber",
+    "dep:flate2",
 ]
 # Stage-1 quarantine feature for legacy Redis 16,384-slot routing/migration.
 # Stage 2 (06-2) removes this from default/full after switching to orkv-cluster.

@@ -13,6 +13,7 @@ use serde_json::{json, Map, Value};
 use super::exec::ExecResult;
 
 /// One HTTP reply: status code, content type, serialized body.
+#[derive(Debug)]
 pub struct Reply {
     pub status: u16,
     pub content_type: &'static str,
@@ -157,22 +158,31 @@ pub fn search(index: &str, result: &ExecResult, took_ms: u128) -> Reply {
                 h.score.map(|f| json!(f)).unwrap_or(Value::Null),
             );
             o.insert("_source".into(), h.source.clone());
+            if let Some(hl) = &h.highlight {
+                o.insert("highlight".into(), hl.clone());
+            }
             Value::Object(o)
         })
         .collect();
-    json(
-        200,
+    let mut root = Map::new();
+    root.insert("took".into(), json!(took_ms));
+    root.insert("timed_out".into(), json!(false));
+    root.insert(
+        "_shards".into(),
+        json!({"total": 1, "successful": 1, "skipped": 0, "failed": 0}),
+    );
+    root.insert(
+        "hits".into(),
         json!({
-            "took": took_ms,
-            "timed_out": false,
-            "_shards": {"total": 1, "successful": 1, "skipped": 0, "failed": 0},
-            "hits": {
-                "total": {"value": result.total, "relation": "eq"},
-                "max_score": result.max_score.map(|f| json!(f)).unwrap_or(Value::Null),
-                "hits": hits,
-            },
+            "total": {"value": result.total, "relation": "eq"},
+            "max_score": result.max_score.map(|f| json!(f)).unwrap_or(Value::Null),
+            "hits": hits,
         }),
-    )
+    );
+    if let Some(aggs) = &result.aggregations {
+        root.insert("aggregations".into(), aggs.clone());
+    }
+    json(200, Value::Object(root))
 }
 
 /// `_count` reply.

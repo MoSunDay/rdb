@@ -59,12 +59,26 @@ pub(super) fn parse_knn(v: &Value) -> Result<KnnPlan, DslError> {
         None | Some(Value::Null) => None,
         Some(q) => Some(Box::new(parse_query(q)?)),
     };
+    let boost = match obj.get("boost") {
+        None | Some(Value::Null) => 1.0,
+        Some(v) => v
+            .as_f64()
+            .filter(|x| x.is_finite() && *x >= 0.0)
+            .ok_or_else(|| {
+                err(
+                    400,
+                    "illegal_argument_exception",
+                    "[knn] boost must be >= 0",
+                )
+            })?,
+    };
     Ok(KnnPlan {
         field,
         vector,
         k,
         num_candidates,
         filter,
+        boost,
     })
 }
 

@@ -76,6 +76,8 @@ const BODY_TIMEOUT: Duration = Duration::from_secs(60);
 /// head/body read timeouts above only bound the socket.
 const QUERY_TIMEOUT: Duration = Duration::from_secs(30);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+const KEEPALIVE_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_KEEPALIVE_REQS: usize = 1_000;
 
 async fn handle_conn(mut sock: TcpStream, shared: Arc<Shared>, token: String) {
     let cap = guard::cap_of(shared.conf.es_max_connections);
@@ -83,41 +85,64 @@ async fn handle_conn(mut sock: TcpStream, shared: Arc<Shared>, token: String) {
         eprintln!("[es] connection refused: at cap {cap}");
         return;
     };
-    let rep = match read_request(&mut sock, &token).await {
-        Ok(Some(req)) => {
-            if !authorized(&req, &token) {
-                reply::error(
-                    401,
-                    "security_exception",
-                    "missing or invalid bearer credentials",
-                )
-            } else {
-                match tokio::time::timeout(QUERY_TIMEOUT, router::route(&shared, &req)).await {
-                    Ok(rep) => rep,
-                    Err(_) => reply::error(
-                        408,
-                        "timeout_exception",
-                        "request processing exceeded the query timeout",
-                    ),
-                }
+    let mut buf: Vec<u8> = Vec::with_capacity(4096);
+    for req_idx in 0..MAX_KEEPALIVE_REQS {
+        let head_timeout = if req_idx == 0 {
+            HEAD_TIMEOUT
+        } else {
+            KEEPALIVE_IDLE_TIMEOUT
+        };
+        let (rep, keep_alive) = match read_request(&mut sock, &mut buf, &token, head_timeout).await
+        {
+            Ok(Some((req, ka))) => {
+                let rep = if !authorized(&req, &token) {
+                    reply::error(
+                        401,
+                        "security_exception",
+                        "missing or invalid bearer credentials",
+                    )
+                } else {
+                    match tokio::time::timeout(QUERY_TIMEOUT, router::route(&shared, &req)).await {
+                        Ok(rep) => rep,
+                        Err(_) => reply::error(
+                            408,
+                            "timeout_exception",
+                            "request processing exceeded the query timeout",
+                        ),
+                    }
+                };
+                (rep, ka && req_idx + 1 < MAX_KEEPALIVE_REQS)
             }
+            Ok(None) => break,
+            Err(rep) => (rep, false),
+        };
+        if tokio::time::timeout(WRITE_TIMEOUT, write_reply(&mut sock, &rep, keep_alive))
+            .await
+            .map_err(|_| ())
+            .and_then(|r| r.map_err(|_| ()))
+            .is_err()
+        {
+            break;
         }
-        Ok(None) => return, // peer closed before a full head
-        Err(rep) => rep,
-    };
-    let _ = tokio::time::timeout(WRITE_TIMEOUT, write_reply(&mut sock, &rep)).await;
+        if !keep_alive {
+            break;
+        }
+    }
     let _ = sock.shutdown().await;
 }
 
-/// Read one request (head + body) off the socket. `Ok(None)` = the
-/// peer vanished mid-head (just close); `Err(reply)` = protocol
-/// error, answer it and close.
-async fn read_request(sock: &mut TcpStream, token: &str) -> Result<Option<Request>, Reply> {
-    let mut buf: Vec<u8> = Vec::with_capacity(2048);
+/// Read one HTTP/1.1 request (head + Content-Length or chunked body + optional
+/// gzip decompression), leaving any pipelined/keep-alive tail intact in `buf`.
+async fn read_request(
+    sock: &mut TcpStream,
+    buf: &mut Vec<u8>,
+    token: &str,
+    head_timeout: Duration,
+) -> Result<Option<(Request, bool)>, Reply> {
     let mut chunk = [0u8; 8192];
-    let head_deadline = tokio::time::Instant::now() + HEAD_TIMEOUT;
+    let head_deadline = tokio::time::Instant::now() + head_timeout;
     let head_end = loop {
-        if let Some(pos) = find_head_end(&buf) {
+        if let Some(pos) = find_head_end(buf) {
             break pos;
         }
         if buf.len() > MAX_HEAD_BYTES {
@@ -135,6 +160,7 @@ async fn read_request(sock: &mut TcpStream, token: &str) -> Result<Option<Reques
         buf.extend_from_slice(&chunk[..n]);
     };
     let head = parse_head(&buf[..head_end]).map_err(|e| reply::error(400, "bad_request", e))?;
+    buf.drain(..head_end + 4);
     if !crate::utils::bearer_authorized(&head.headers, token) {
         return Err(reply::error(
             401,
@@ -142,56 +168,64 @@ async fn read_request(sock: &mut TcpStream, token: &str) -> Result<Option<Reques
             "missing or invalid bearer credentials",
         ));
     }
-    if head.header("transfer-encoding").is_some() {
-        return Err(reply::error(
-            501,
-            "not_implemented",
-            "chunked transfer encoding is not supported",
-        ));
-    }
-    if !head.body_semantics() && head.content_length.unwrap_or(0) > 0 {
+    let is_chunked = super::http_chunked::parse_transfer_encoding(&head.headers)?;
+    if !head.body_semantics() && (head.content_length.unwrap_or(0) > 0 || is_chunked) {
         return Err(reply::error(
             400,
             "illegal_argument_exception",
             "request body is not allowed for this method; resend as POST or PUT",
         ));
     }
-    let want: u64 = if head.body_semantics() {
-        head.content_length.unwrap_or(0)
-    } else {
-        0
-    };
-    if want > MAX_BODY_BYTES as u64 {
-        return Err(reply::error(
-            413,
-            "i_o_exception",
-            "request body exceeds the maximum allowed content length",
-        ));
-    }
-    // curl waits for the interim response before sending >1 KiB bodies
-    if head.expects_continue() && want > 0 {
-        let _ = tokio::time::timeout(
-            WRITE_TIMEOUT,
-            sock.write_all(b"HTTP/1.1 100 Continue\r\n\r\n"),
-        )
-        .await;
-    }
-    let mut body = buf[head_end + 4..].to_vec();
-    let want_usize = want as usize;
-    if body.len() > want_usize {
-        body.truncate(want_usize);
-    }
+    let keep_alive = super::http_chunked::keep_alive_for(&head.version, &head.headers);
     let body_deadline = tokio::time::Instant::now() + BODY_TIMEOUT;
-    let mut bchunk = vec![0u8; 64 * 1024];
-    while body.len() < want_usize {
-        let need = (want_usize - body.len()).min(bchunk.len());
-        match tokio::time::timeout_at(body_deadline, sock.read(&mut bchunk[..need])).await {
-            Ok(Ok(0)) | Ok(Err(_)) | Err(_) => return Ok(None),
-            Ok(Ok(n)) => body.extend_from_slice(&bchunk[..n]),
+    let raw_body = if is_chunked {
+        if head.expects_continue() {
+            let _ = tokio::time::timeout(
+                WRITE_TIMEOUT,
+                sock.write_all(b"HTTP/1.1 100 Continue\r\n\r\n"),
+            )
+            .await;
         }
-    }
+        match super::http_chunked::read_chunked_body(sock, buf, MAX_BODY_BYTES, body_deadline)
+            .await?
+        {
+            Some(b) => b,
+            None => return Ok(None),
+        }
+    } else {
+        let want: u64 = if head.body_semantics() {
+            head.content_length.unwrap_or(0)
+        } else {
+            0
+        };
+        if want > MAX_BODY_BYTES as u64 {
+            return Err(reply::error(
+                413,
+                "i_o_exception",
+                "request body exceeds the maximum allowed content length",
+            ));
+        }
+        if head.expects_continue() && want > 0 {
+            let _ = tokio::time::timeout(
+                WRITE_TIMEOUT,
+                sock.write_all(b"HTTP/1.1 100 Continue\r\n\r\n"),
+            )
+            .await;
+        }
+        let want_usize = want as usize;
+        let mut bchunk = vec![0u8; 64 * 1024];
+        while buf.len() < want_usize {
+            let need = (want_usize - buf.len()).min(bchunk.len());
+            match tokio::time::timeout_at(body_deadline, sock.read(&mut bchunk[..need])).await {
+                Ok(Ok(0)) | Ok(Err(_)) | Err(_) => return Ok(None),
+                Ok(Ok(n)) => buf.extend_from_slice(&bchunk[..n]),
+            }
+        }
+        buf.drain(..want_usize).collect()
+    };
+    let body = super::http_chunked::maybe_decompress_gzip(&head.headers, raw_body, MAX_BODY_BYTES)?;
     build_request(head, body)
-        .map(Some)
+        .map(|req| Some((req, keep_alive)))
         .map_err(|e| reply::error(400, "bad_request", e))
 }
 
@@ -200,13 +234,15 @@ fn authorized(req: &Request, token: &str) -> bool {
     crate::utils::bearer_authorized(&req.headers, token)
 }
 
-async fn write_reply(sock: &mut TcpStream, rep: &Reply) -> std::io::Result<()> {
+async fn write_reply(sock: &mut TcpStream, rep: &Reply, keep_alive: bool) -> std::io::Result<()> {
+    let conn = if keep_alive { "keep-alive" } else { "close" };
     let head = format!(
-        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {} {}\r\nX-Elastic-Product: Elasticsearch\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: {}\r\n\r\n",
         rep.status,
         reply::reason(rep.status),
         rep.content_type,
-        rep.body.len()
+        rep.body.len(),
+        conn
     );
     sock.write_all(head.as_bytes()).await?;
     sock.write_all(&rep.body).await?;
@@ -224,6 +260,7 @@ fn find_head_end(buf: &[u8]) -> Option<usize> {
 struct Head {
     method: String,
     target: String,
+    version: String,
     headers: Vec<(String, String)>,
     content_length: Option<u64>,
 }
@@ -293,6 +330,7 @@ fn parse_head(bytes: &[u8]) -> Result<Head, &'static str> {
     Ok(Head {
         method: method.to_string(),
         target: target.to_string(),
+        version: version.to_string(),
         headers,
         content_length,
     })

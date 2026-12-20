@@ -234,10 +234,16 @@ async fn protocol_errors() {
     )
     .await;
     assert_eq!(status, "413");
-    // chunked -> 501
+    // chunked -> decoded (empty 0-chunk bulk -> 200), unsupported coding -> 501
     let (status, _) = roundtrip(
         &addr,
-        b"POST /_bulk HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n",
+        b"POST /_bulk HTTP/1.1\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+    )
+    .await;
+    assert_eq!(status, "200");
+    let (status, _) = roundtrip(
+        &addr,
+        b"POST /_bulk HTTP/1.1\r\nConnection: close\r\nTransfer-Encoding: compress\r\n\r\n",
     )
     .await;
     assert_eq!(status, "501");

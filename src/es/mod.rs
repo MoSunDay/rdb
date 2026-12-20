@@ -12,14 +12,20 @@
 //!   JSON envelopes, NDJSON `_bulk`, meta endpoints, dispatch and the
 //!   hand-rolled HTTP transport.
 
+pub mod aggs;
+pub mod aggs_eval;
+pub mod aliases;
 pub mod bulk;
 pub mod dsl;
 pub mod eval;
 pub mod exec;
 pub mod guard;
+pub mod highlight;
 pub mod http;
+pub mod http_chunked;
 pub mod mapping;
 pub mod misc;
+pub mod ops_ext;
 pub mod opts;
 pub mod reply;
 pub mod router;

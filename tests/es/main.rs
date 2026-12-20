@@ -11,3 +11,5 @@ mod es_auth_e2e;
 mod es_bulk_interop_e2e;
 mod es_e2e;
 mod es_search_e2e;
+
+mod es_protocol_conformance_e2e;

@@ -50,6 +50,25 @@ pub async fn route(shared: &Shared, req: &Request) -> Reply {
                 _ => method_not_allowed(),
             };
         }
+        ["_aliases"] => {
+            return match method {
+                "POST" => super::aliases::post_aliases(shared, &req.body),
+                "GET" => super::aliases::get_aliases(shared, None),
+                _ => method_not_allowed(),
+            };
+        }
+        ["_alias"] => {
+            return match method {
+                "GET" => super::aliases::get_aliases(shared, None),
+                _ => method_not_allowed(),
+            };
+        }
+        ["_mget"] => {
+            return match method {
+                "POST" | "GET" => super::ops_ext::mget_endpoint(shared, None, &req.body),
+                _ => method_not_allowed(),
+            };
+        }
         ["_bulk"] => {
             return match method {
                 "POST" => bulk::run_bulk(shared, "", &req.body).await,
@@ -70,11 +89,17 @@ pub async fn route(shared: &Shared, req: &Request) -> Reply {
         _ => {}
     }
 
-    // -- /{index} forms: reject remote slots before any store access --
-    let index = segs[0];
-    if let Some(rep) = check_index(index) {
+    // -- /{index} forms: resolve alias (except PUT/DELETE index root) & check slot --
+    let raw_index = segs[0];
+    if let Some(rep) = check_index(raw_index) {
         return rep;
     }
+    let resolved = if segs.len() == 1 && (method == "PUT" || method == "DELETE") {
+        raw_index.to_string()
+    } else {
+        super::aliases::resolve_one(shared, raw_index)
+    };
+    let index = resolved.as_str();
     if let Err(e) = write::slot_check(shared, index) {
         return e.reply();
     }
@@ -87,6 +112,30 @@ pub async fn route(shared: &Shared, req: &Request) -> Reply {
                 return rep;
             }
             route_doc(shared, method, index, id, req).await
+        }
+        3 if segs[1] == "_update" => {
+            let id = segs[2];
+            if let Some(rep) = check_id(id) {
+                return rep;
+            }
+            match method {
+                "POST" => match super::ops_ext::update_doc(shared, index, id, &req.body).await {
+                    Ok(created) => reply::doc_write(index, id, created),
+                    Err(e) => e.reply(),
+                },
+                _ => method_not_allowed(),
+            }
+        }
+        3 if segs[1] == "_alias" => {
+            let alias = segs[2];
+            if let Some(rep) = check_index(alias) {
+                return rep;
+            }
+            match method {
+                "PUT" | "POST" => super::aliases::put_alias(shared, index, alias),
+                "DELETE" => super::aliases::delete_alias(shared, index, alias),
+                _ => method_not_allowed(),
+            }
         }
         _ => no_handler(method, &segs),
     }
@@ -151,6 +200,20 @@ async fn route_index_action(
         },
         "_refresh" => match method {
             "POST" | "GET" => misc::refresh(shared, index),
+            _ => method_not_allowed(),
+        },
+        "_mget" => match method {
+            "POST" | "GET" => super::ops_ext::mget_endpoint(shared, Some(index), &req.body),
+            _ => method_not_allowed(),
+        },
+        "_alias" | "_aliases" => match method {
+            "GET" => super::aliases::get_aliases(shared, Some(index)),
+            _ => method_not_allowed(),
+        },
+        "_delete_by_query" => match method {
+            "POST" => {
+                super::ops_ext::delete_by_query(shared, index, &req.body, Instant::now()).await
+            }
             _ => method_not_allowed(),
         },
         _ => no_handler(method, &[index, action]),

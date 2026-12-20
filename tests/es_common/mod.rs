@@ -24,7 +24,7 @@ use crate::common::{spawn_node_es, wait_resp_ready, ProcNode};
 pub async fn http(addr: &str, method: &str, path: &str, body: Option<&str>) -> (u16, String) {
     let body = body.unwrap_or("");
     let req = format!(
-        "{method} {path} HTTP/1.1\r\nHost: e2e\r\nContent-Length: {}\r\n\r\n{body}",
+        "{method} {path} HTTP/1.1\r\nHost: e2e\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
         body.len()
     );
     let mut sock = match TcpStream::connect(addr).await {

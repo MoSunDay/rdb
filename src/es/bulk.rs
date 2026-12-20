@@ -146,14 +146,49 @@ pub async fn run_bulk(shared: &Shared, default_index: &str, body: &[u8]) -> Repl
         }
         match op.action.as_str() {
             "update" => {
-                errors = true;
-                items.push(item_err(
-                    &op.action,
-                    &index,
-                    &op.id,
-                    "action_request_validation_exception",
-                    "update actions are not supported in this ES subset",
-                ));
+                let Some(src) = source else {
+                    continue;
+                };
+                if !valid_name(&op.id, MAX_ID_LEN) {
+                    errors = true;
+                    items.push(item_err(
+                        &op.action,
+                        &index,
+                        &op.id,
+                        "illegal_argument_exception",
+                        "invalid document id",
+                    ));
+                    continue;
+                }
+                match super::ops_ext::update_doc(shared, &index, &op.id, &src).await {
+                    Ok(true) => items.push(reply::bulk_item(
+                        &op.action,
+                        &index,
+                        &op.id,
+                        201,
+                        Some("created"),
+                        None,
+                    )),
+                    Ok(false) => items.push(reply::bulk_item(
+                        &op.action,
+                        &index,
+                        &op.id,
+                        200,
+                        Some("updated"),
+                        None,
+                    )),
+                    Err(e) => {
+                        errors = true;
+                        items.push(reply::bulk_item(
+                            &op.action,
+                            &index,
+                            &op.id,
+                            e.status,
+                            None,
+                            Some(json!({"type": e.es_type, "reason": e.reason})),
+                        ));
+                    }
+                }
             }
             "delete" => match write::del_doc(shared, &index, &op.id).await {
                 Ok(Some(())) => items.push(reply::bulk_item(

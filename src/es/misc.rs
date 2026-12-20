@@ -7,10 +7,10 @@ use std::time::Instant;
 
 use serde_json::json;
 
+use crate::cluster_port::legacy_guard;
 use crate::ds::codec::{
     classify, decode_data_key, decode_envelope, Classification, KIND_SEARCH_META,
 };
-use crate::hash;
 use crate::search::ft_index;
 use crate::state::Shared;
 use crate::store::ops;
@@ -138,7 +138,7 @@ pub fn count_endpoint(shared: &Shared, index: &str, body: &[u8]) -> Reply {
         Ok(p) => p,
         Err(e) => return reply::error(e.status, &e.es_type, &e.reason),
     };
-    let (_slot, prefix) = hash::slot_with_prefix(index.as_bytes());
+    let prefix = legacy_guard::key_prefix_for(shared, index.as_bytes());
     match exec::count(&shared.store, &prefix, index.as_bytes(), &meta, &plan) {
         Ok(n) => reply::count(n),
         Err(e) => reply::error(
@@ -161,7 +161,7 @@ pub fn search_endpoint(shared: &Shared, index: &str, body: &[u8], took_start: In
         Ok(p) => p,
         Err(e) => return reply::error(e.status, &e.es_type, &e.reason),
     };
-    let (_slot, prefix) = hash::slot_with_prefix(index.as_bytes());
+    let prefix = legacy_guard::key_prefix_for(shared, index.as_bytes());
     match exec::execute(&shared.store, &prefix, index.as_bytes(), &meta, &plan) {
         Ok(result) => reply::search(index, &result, took_start.elapsed().as_millis()),
         Err(e) => reply::error(

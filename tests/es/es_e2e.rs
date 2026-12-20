@@ -191,7 +191,7 @@ async fn docs_crud_and_bulk_wire() {
     assert_eq!(v["items"][0]["index"]["result"], "created");
     assert_eq!(v["items"][1]["delete"]["result"], "not_found");
 
-    // _bulk carrying an `update` action: per-item error, errors:true.
+    // _bulk carrying an `update` action (04-2): partial merge succeeds (status 200).
     let up_bulk = concat!(
         r#"{"update":{"_index":"books","_id":"b1"}}"#,
         "\n",
@@ -201,11 +201,8 @@ async fn docs_crud_and_bulk_wire() {
     let (status, body) = http(&es, "POST", "/_bulk", Some(up_bulk)).await;
     assert_eq!(status, 200, "{body}");
     let v = json_body(&body);
-    assert_eq!(v["errors"], true, "{v}");
-    assert!(
-        v["items"][0]["update"]["error"]["type"].is_string(),
-        "update item error: {v}"
-    );
+    assert_eq!(v["errors"], false, "{v}");
+    assert_eq!(v["items"][0]["update"]["result"], "updated", "{v}");
 
     // Index-scoped POST /{index}/_bulk (no _index in the action lines).
     let scoped = concat!(

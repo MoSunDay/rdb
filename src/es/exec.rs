@@ -32,6 +32,8 @@ pub struct ExecHit {
     pub score: Option<f64>,
     /// Parsed `DocRecord.doc` source; Null when `_source` is off.
     pub source: Value,
+    /// Optional ES `"highlight"` field snippets.
+    pub highlight: Option<Value>,
 }
 
 pub struct ExecResult {
@@ -39,6 +41,8 @@ pub struct ExecResult {
     pub total: usize,
     pub max_score: Option<f64>,
     pub hits: Vec<ExecHit>,
+    /// Optional ES `"aggregations"` response object.
+    pub aggregations: Option<Value>,
 }
 
 /// One hit's sort inputs: the doc's extracted sort keys (aligned with
@@ -89,12 +93,15 @@ pub fn execute(
     let mut ctx = new_ctx(store, prefix, index, meta);
     let trivial_query = matches!(plan.query, Plan::MatchAll);
     let scored: Vec<(Vec<u8>, f64)> = if let Some(knn) = &plan.knn {
-        let filter = knn.filter.as_deref().or(if trivial_query {
-            None
+        if trivial_query {
+            run_knn(&mut ctx, knn, knn.filter.as_deref())?
         } else {
-            Some(&plan.query)
-        });
-        run_knn(&mut ctx, knn, filter)?
+            let mut combined: HashMap<Vec<u8>, f64> = eval(&mut ctx, &plan.query)?.docs;
+            for (d, kscore) in run_knn(&mut ctx, knn, knn.filter.as_deref())? {
+                *combined.entry(d).or_insert(0.0) += kscore * knn.boost;
+            }
+            combined.into_iter().collect()
+        }
     } else {
         eval(&mut ctx, &plan.query)?.docs.into_iter().collect()
     };
@@ -122,9 +129,10 @@ pub fn execute(
             _ => None,
         })
         .collect();
+    let need_all_sources = by_field || !plan.aggs.is_empty();
     let mut rows: Vec<Row> = Vec::with_capacity(scored.len());
     for (docid, score) in scored {
-        let source = if by_field {
+        let source = if need_all_sources {
             load_source(&ctx, &docid)
         } else {
             None
@@ -171,25 +179,42 @@ pub fn execute(
     } else {
         None
     };
+    let aggregations = if plan.aggs.is_empty() {
+        None
+    } else {
+        let all_docs: Vec<Value> = rows
+            .iter()
+            .map(|r| r.source.clone().unwrap_or(Value::Null))
+            .collect();
+        Some(super::aggs_eval::eval_aggs(&plan.aggs, &all_docs))
+    };
+    let hl_terms = plan
+        .highlight
+        .as_ref()
+        .map(|_| super::highlight::extract_query_terms(&plan.query))
+        .unwrap_or_default();
     let mut hits = Vec::new();
     for row in rows.into_iter().skip(plan.from).take(plan.size) {
-        let source = match row.source {
-            Some(v) => filter_source(&v, &plan.source),
-            None => filter_source(
-                &load_source(&ctx, &row.docid).unwrap_or(Value::Null),
-                &plan.source,
-            ),
-        };
+        let raw_source = row
+            .source
+            .unwrap_or_else(|| load_source(&ctx, &row.docid).unwrap_or(Value::Null));
+        let highlight = plan
+            .highlight
+            .as_ref()
+            .and_then(|spec| super::highlight::build_hit_highlight(spec, &raw_source, &hl_terms));
+        let source = filter_source(&raw_source, &plan.source);
         hits.push(ExecHit {
             docid: row.docid,
             score: if scored_reply { Some(row.score) } else { None },
             source,
+            highlight,
         });
     }
     Ok(ExecResult {
         total,
         max_score,
         hits,
+        aggregations,
     })
 }
 
