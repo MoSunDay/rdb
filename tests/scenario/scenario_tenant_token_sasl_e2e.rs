@@ -94,7 +94,7 @@ async fn tenant_gateway_sasl_token_gates_the_kafka_front() {
         r.i16();
         r.i16();
     }
-    assert_eq!(keys.len(), 22, "20 + the SASL pair");
+    assert_eq!(keys.len(), 24, "22 + the SASL pair");
     assert!(keys.contains(&17) && keys.contains(&36), "{keys:?}");
 
     // (2) Unauthenticated Produce v3 is dropped without any reply.

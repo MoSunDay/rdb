@@ -12,8 +12,8 @@
 //! discovery is one bounded ordered scan (reuses `lite::select`).
 
 use crate::ds::codec::KIND_STREAM_META;
-use crate::hash;
 use crate::lite::select;
+use crate::storage_port::keyspace::KeyspaceLayout;
 use crate::store::{ops, Store};
 
 /// Physical keys examined by the all-topics scan (bounds the walk).
@@ -65,10 +65,19 @@ fn parent_of(user: &[u8]) -> Option<Vec<u8>> {
 /// Partition 0 is always reported for an existing topic (Kafka clients
 /// cannot handle a zero-partition topic).
 pub fn partitions_of(store: &Store, parent: &[u8]) -> Result<Vec<i32>, String> {
+    partitions_of_layout(store, KeyspaceLayout::LegacySlotted, parent)
+}
+
+/// Partition indexes of `parent` under explicit `KeyspaceLayout` (slot-free in `OrderedNative`).
+pub fn partitions_of_layout(
+    store: &Store,
+    layout: KeyspaceLayout,
+    parent: &[u8],
+) -> Result<Vec<i32>, String> {
     if parent.is_empty() {
         return Ok(Vec::new());
     }
-    let prefix = hash::slot_with_prefix(parent).1;
+    let prefix = crate::lite::model::parent_prefix_for(layout, parent);
     let children = select::discover_children(store, &prefix, parent, QUEUE_LIMIT)?;
     let mut idx: Vec<i32> = children.iter().filter_map(|c| partition_index(c)).collect();
     idx.sort_unstable();

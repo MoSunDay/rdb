@@ -18,9 +18,10 @@ use crate::kafka::errors;
 use crate::kafka::frame::{
     put_array_len, put_i16, put_i32, put_nullable_string, put_string, Reader,
 };
+use crate::kafka::log_adapter;
 use crate::kafka::mapping;
 use crate::kafka::topic_store;
-use crate::state::Shared;
+use crate::state::{self, Shared};
 
 /// Partition-count cap per create/grow call: Kafka itself rejects
 /// counts over 10_000 with INVALID_PARTITIONS, so this mirrors the
@@ -33,6 +34,7 @@ struct CreatableTopic {
     num_partitions: i32,
     replication_factor: i16,
     assignments: usize,
+    compression: Option<log_adapter::TopicCompression>,
 }
 
 /// Skip one [broker_ids] array of a replica assignment.
@@ -64,17 +66,23 @@ pub async fn handle_create_topics(
             body.i32().ok_or_else(bad)?; // partition_index
             skip_broker_ids(body)?;
         }
-        // Configs: [name, value] -- accepted and ignored (no
-        // topic-config store; DescribeConfigs answers defaults).
+        // Configs: [name, nullable_value] -- capture compression.type.
+        let mut compression = None;
         for _ in 0..body.array_len().ok_or_else(bad)?.unwrap_or(0) {
-            body.string().ok_or_else(bad)?;
-            body.string().ok_or_else(bad)?;
+            let ck = body.string().ok_or_else(bad)?;
+            let cv = body.nullable_string().ok_or_else(bad)?;
+            if ck == "compression.type" {
+                if let Some(val) = cv.as_deref() {
+                    compression = log_adapter::parse_compression_name(val);
+                }
+            }
         }
         topics.push(CreatableTopic {
             name,
             num_partitions,
             replication_factor,
             assignments,
+            compression,
         });
     }
     body.i32().ok_or_else(bad)?; // timeout_ms
@@ -125,7 +133,12 @@ async fn create_topic(shared: &Shared, t: &CreatableTopic, validate_only: bool) 
         return errors::NONE;
     }
     match topic_store::create_partitions(shared, &parent, 0, parts).await {
-        Ok(()) => errors::NONE,
+        Ok(()) => {
+            if let Some(mode) = t.compression {
+                log_adapter::set_topic_compression(&state::storage_port(shared), &t.name, mode);
+            }
+            errors::NONE
+        }
         Err(_) => errors::UNKNOWN_SERVER_ERROR,
     }
 }
@@ -223,10 +236,11 @@ async fn grow_topic(
         );
     }
     let parent = name.as_bytes().to_vec();
-    let current = match catalog::partitions_of(&shared.store, &parent) {
-        Ok(p) => p,
-        Err(_) => return (errors::UNKNOWN_SERVER_ERROR, None),
-    };
+    let current =
+        match catalog::partitions_of_layout(&shared.store, shared.conf.keyspace_layout, &parent) {
+            Ok(p) => p,
+            Err(_) => return (errors::UNKNOWN_SERVER_ERROR, None),
+        };
     if current.is_empty() {
         return (errors::UNKNOWN_TOPIC_OR_PARTITION, None);
     }

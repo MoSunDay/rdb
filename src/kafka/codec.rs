@@ -36,6 +36,31 @@ use crate::kafka::record::{parse_record, Record};
 /// attributes bits 0-2 -> decompressed records area. `Err` text is
 /// classify_parse_err input: "compressed ..." -> 76, anything else
 /// (stream decode failure) -> CORRUPT_MESSAGE.
+/// Pure-Rust RecordBatch v2 records-area compression (`0=none, 1=gzip, 2=snappy, 3=lz4`).
+pub fn compress_batch(kind: u8, raw: &[u8]) -> Result<Vec<u8>, String> {
+    use std::io::Write;
+    match kind {
+        0 => Ok(raw.to_vec()),
+        1 => {
+            let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+            enc.write_all(raw)
+                .map_err(|e| format!("gzip encode failed: {e}"))?;
+            enc.finish().map_err(|e| format!("gzip finish failed: {e}"))
+        }
+        2 => snap::raw::Encoder::new()
+            .compress_vec(raw)
+            .map_err(|e| format!("snappy encode failed: {e}")),
+        3 => {
+            let mut enc = lz4_flex::frame::FrameEncoder::new(Vec::new());
+            enc.write_all(raw)
+                .map_err(|e| format!("lz4 encode failed: {e}"))?;
+            enc.finish().map_err(|e| format!("lz4 finish failed: {e}"))
+        }
+        4 => Err("compressed batches unsupported (zstd not built)".into()),
+        other => Err(format!("compressed batches unsupported (codec {other})")),
+    }
+}
+
 pub fn decompress_batch(kind: u8, buf: &[u8]) -> Result<Vec<u8>, String> {
     match kind {
         1 => gunzip(buf),
@@ -92,7 +117,7 @@ const XERIAL_MAGIC: [u8; 8] = [0x82, b'S', b'N', b'A', b'P', b'P', b'Y', 0x00];
 
 fn unsnappy(buf: &[u8]) -> Result<Vec<u8>, String> {
     let mut dec = snap::raw::Decoder::new();
-    if buf.len() < 16 || &buf[..8] != XERIAL_MAGIC {
+    if buf.len() < 16 || buf[..8] != XERIAL_MAGIC {
         let want =
             snap::raw::decompress_len(buf).map_err(|e| format!("snappy decode failed: {e}"))?;
         if want > MAX_DECOMPRESSED_BYTES {

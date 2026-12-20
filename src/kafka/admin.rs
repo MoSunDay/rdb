@@ -25,7 +25,7 @@ use crate::kafka::errors;
 use crate::kafka::frame::{put_array_len, put_i16, put_i32, put_string, Reader};
 use crate::kafka::ledger;
 use crate::lite;
-use crate::state::Shared;
+use crate::state::{self, Shared};
 use crate::tx::session::ConnState;
 
 /// protocol_type reported for groups the coordinator has never seen
@@ -172,7 +172,9 @@ async fn delete_one(shared: &Shared, coord: &CoordRuntime, group: &str) -> i16 {
             return errors::UNKNOWN_SERVER_ERROR;
         }
     };
-    if rows.is_empty() && !runtime_has(coord, group) {
+    let port = state::storage_port(shared);
+    let persisted = coordinator::persist::load_group(&port, group).is_some();
+    if rows.is_empty() && !runtime_has(coord, group) && !persisted {
         return errors::GROUP_ID_NOT_FOUND;
     }
     // One teardown per DISTINCT stream the group committed to (rows
@@ -197,6 +199,7 @@ async fn delete_one(shared: &Shared, coord: &CoordRuntime, group: &str) -> i16 {
         }
     }
     coordinator::remove_group(coord, group);
+    coordinator::persist::delete_group(&port, group);
     errors::NONE
 }
 

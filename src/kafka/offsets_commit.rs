@@ -23,11 +23,10 @@
 
 use std::sync::Arc;
 
-use crate::hash;
 use crate::kafka::errors;
 use crate::kafka::frame::{put_array_len, put_i16, put_i32, put_string, Reader};
-use crate::kafka::mapping;
 use crate::kafka::{ledger, ledger::LedgerRow};
+use crate::kafka::{log_adapter, mapping};
 use crate::state::Shared;
 use crate::store::ops;
 
@@ -83,7 +82,7 @@ pub async fn handle_offset_commit(
             let _metadata = body.nullable_string().ok_or_else(bad)?;
             if fence.is_none() && mapping::validate_topic(name.as_bytes()).is_ok() {
                 let parent = name.as_bytes();
-                let prefix = hash::slot_with_prefix(parent).1;
+                let prefix = log_adapter::parent_prefix(shared, parent);
                 if let Ok(Some(child)) =
                     mapping::partition_queue(&shared.store, &prefix, parent, partition)
                 {
@@ -164,7 +163,7 @@ fn commit_one(
         return errors::OFFSET_OUT_OF_RANGE;
     }
     let parent = topic.as_bytes();
-    let prefix = hash::slot_with_prefix(parent).1;
+    let prefix = log_adapter::parent_prefix(shared, parent);
     let Some(child) =
         mapping::partition_queue(&shared.store, &prefix, parent, t.partition).unwrap_or(None)
     else {

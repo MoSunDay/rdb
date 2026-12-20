@@ -241,17 +241,31 @@ pub struct BatchRecord<'a> {
 /// filled over `attributes..end`, ids -1/-1/-1 (no idempotence). An
 /// empty `records` list is allowed (clients probe with empty batches).
 pub fn build_batch(base_offset: i64, first_timestamp: i64, records: &[BatchRecord<'_>]) -> Vec<u8> {
+    build_batch_with_codec(base_offset, first_timestamp, records, 0)
+}
+
+/// Encode a RecordBatch v2 with optional pure-Rust compression (`0=none, 1=gzip, 2=snappy, 3=lz4`).
+pub fn build_batch_with_codec(
+    base_offset: i64,
+    first_timestamp: i64,
+    records: &[BatchRecord<'_>],
+    codec: u8,
+) -> Vec<u8> {
+    build_idempotent_batch(base_offset, first_timestamp, -1, -1, -1, codec, records)
+}
+
+/// Encode a RecordBatch v2 with explicit producer idempotency fields and compression codec.
+pub fn build_idempotent_batch(
+    base_offset: i64,
+    first_timestamp: i64,
+    producer_id: i64,
+    producer_epoch: i16,
+    base_sequence: i32,
+    codec: u8,
+    records: &[BatchRecord<'_>],
+) -> Vec<u8> {
     use crate::kafka::frame::{put_i16, put_i32, put_i64, put_i8, put_varint};
-    let mut body = Vec::new();
-    put_i16(&mut body, 0); // attributes: no compression
-    put_i32(&mut body, records.len().saturating_sub(1) as i32); // last_offset_delta
-    put_i64(&mut body, first_timestamp);
-    let max_ts = first_timestamp + records.iter().map(|r| r.timestamp_delta).max().unwrap_or(0);
-    put_i64(&mut body, max_ts);
-    put_i64(&mut body, -1); // producer_id
-    put_i16(&mut body, -1); // producer_epoch
-    put_i32(&mut body, -1); // base_sequence
-    put_i32(&mut body, records.len() as i32);
+    let mut rec_bytes = Vec::new();
     for (delta, r) in records.iter().enumerate() {
         let mut rec = Vec::new();
         put_i8(&mut rec, 0); // record attributes
@@ -265,9 +279,33 @@ pub fn build_batch(base_offset: i64, first_timestamp: i64, records: &[BatchRecor
             rec.extend_from_slice(name);
             put_varint_bytes(&mut rec, val.as_deref());
         }
-        put_varint(&mut body, rec.len() as i64);
-        body.extend_from_slice(&rec);
+        put_varint(&mut rec_bytes, rec.len() as i64);
+        rec_bytes.extend_from_slice(&rec);
     }
+    let (eff_codec, payload) = if codec != 0 && !records.is_empty() {
+        #[cfg(feature = "kafka-codecs")]
+        match crate::kafka::codec::compress_batch(codec, &rec_bytes) {
+            Ok(compressed) => (codec, compressed),
+            Err(_) => (0, rec_bytes),
+        }
+        #[cfg(not(feature = "kafka-codecs"))]
+        {
+            (0, rec_bytes)
+        }
+    } else {
+        (0, rec_bytes)
+    };
+    let mut body = Vec::with_capacity(40 + payload.len());
+    put_i16(&mut body, (eff_codec & 0x7) as i16);
+    put_i32(&mut body, records.len().saturating_sub(1) as i32); // last_offset_delta
+    put_i64(&mut body, first_timestamp);
+    let max_ts = first_timestamp + records.iter().map(|r| r.timestamp_delta).max().unwrap_or(0);
+    put_i64(&mut body, max_ts);
+    put_i64(&mut body, producer_id);
+    put_i16(&mut body, producer_epoch);
+    put_i32(&mut body, base_sequence);
+    put_i32(&mut body, records.len() as i32);
+    body.extend_from_slice(&payload);
     let crc = crc32c(&body);
     let mut out = Vec::with_capacity(12 + 4 + 1 + 4 + body.len());
     put_i64(&mut out, base_offset);

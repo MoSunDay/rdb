@@ -16,6 +16,7 @@ mod kafka_headers_fidelity_e2e;
 mod kafka_headers_roundtrip_e2e;
 mod kafka_offsets_e2e;
 mod kafka_produce_e2e;
+mod kafka_protocol_conformance_e2e;
 mod kafka_rename_ledger_e2e;
 mod kafka_topics_e2e;
 mod kafka_wire_e2e;

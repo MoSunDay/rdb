@@ -25,10 +25,12 @@
 use std::sync::Arc;
 
 use super::join::{self, JoinReq};
-use super::CoordRuntime;
+use super::{persist, session, CoordRuntime};
+use crate::kafka::errors;
 use crate::kafka::frame::{
     put_array_len, put_bytes, put_i16, put_i32, put_nullable_string, put_string, Reader,
 };
+use crate::state::Shared;
 
 /// Handle JoinGroup v0-v4. `shared` reaches the durable offset ledger
 /// so a group's first join of this process can seed its generation
@@ -120,6 +122,73 @@ pub async fn handle_join_group(
         put_bytes(&mut out, &m.metadata);
     }
     Ok(out)
+}
+
+/// Handle SyncGroup v0-v4 and persist updated group metadata in `CF_MQ_META`.
+pub async fn handle_sync_group_in(
+    body: &mut Reader<'_>,
+    version: i16,
+    rt: &Arc<CoordRuntime>,
+    shared: &Shared,
+) -> Result<Vec<u8>, String> {
+    let bad = || "malformed syncgroup request".to_string();
+    let (group, generation, member, list) = parse_sync_req(body, version).map_err(|_| bad())?;
+    let is_leader_commit = !list.is_empty();
+    let r = join::sync_group(rt, &group, &member, generation, list).await;
+    if r.error == errors::NONE && is_leader_commit {
+        let port = crate::state::storage_port(shared);
+        let rt_c = Arc::clone(rt);
+        let grp = group.clone();
+        let now = session::now_ms();
+        let _ = tokio::task::spawn_blocking(move || {
+            persist::persist_runtime_group(&port, &rt_c, &grp, now);
+        })
+        .await;
+    }
+    Ok(encode_sync_reply(version, &r))
+}
+
+type SyncReqParts = (String, i32, String, Vec<(String, Vec<u8>)>);
+
+fn parse_sync_req(body: &mut Reader<'_>, version: i16) -> Result<SyncReqParts, String> {
+    let bad = || "malformed syncgroup request".to_string();
+    if version >= 4 {
+        let group = body.compact_string().ok_or_else(bad)?;
+        let generation = body.i32().ok_or_else(bad)?;
+        let member = body.compact_string().ok_or_else(bad)?;
+        let _instance = body.compact_nullable_string().ok_or_else(bad)?;
+        let list = parse_assignments_compact(body)?;
+        body.skip_tagged_fields().ok_or_else(bad)?;
+        Ok((group, generation, member, list))
+    } else {
+        let group = body.string().ok_or_else(bad)?;
+        let generation = body.i32().ok_or_else(bad)?;
+        let member = body.string().ok_or_else(bad)?;
+        if version >= 3 {
+            body.nullable_string().ok_or_else(bad)?;
+        }
+        let count = body.array_len().ok_or_else(bad)?.unwrap_or(0);
+        let mut list = Vec::new();
+        for _ in 0..count {
+            let id = body.string().ok_or_else(bad)?;
+            let a = body.bytes().ok_or_else(bad)?.unwrap_or(&[]).to_vec();
+            list.push((id, a));
+        }
+        Ok((group, generation, member, list))
+    }
+}
+
+fn encode_sync_reply(version: i16, r: &join::SyncReply) -> Vec<u8> {
+    let mut out = Vec::new();
+    if version >= 1 {
+        put_i32(&mut out, 0);
+    }
+    put_i16(&mut out, r.error);
+    put_bytes(&mut out, &r.assignment);
+    if version >= 4 {
+        crate::kafka::frame::put_empty_tagged_fields(&mut out);
+    }
+    out
 }
 
 /// Handle SyncGroup v0-v4.

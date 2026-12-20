@@ -308,19 +308,47 @@ async fn put_object(
             resource,
         );
     }
-    match read_body_to_file(sock, leftover, len, &tmp).await {
-        Ok(etag) => match object::commit(&final_path, &tmp, &etag, &content_type) {
-            Ok(()) => Response {
-                status: 200,
-                content_type: "application/xml".into(),
-                headers: vec![("ETag".into(), etag)],
-                body: Body::Empty,
-            },
-            Err(e) => {
+    let expected_md5 = match req.header("content-md5") {
+        Some(raw) => match decode_base64_md5(raw) {
+            Some(digest) => Some(digest),
+            None => {
                 let _ = std::fs::remove_file(&tmp);
-                internal(&e, resource)
+                return error_reply(
+                    400,
+                    "InvalidDigest",
+                    "The Content-MD5 you specified was invalid.",
+                    resource,
+                );
             }
         },
+        None => None,
+    };
+    match read_body_to_file(sock, leftover, len, &tmp).await {
+        Ok((etag, digest)) => {
+            if let Some(want) = expected_md5 {
+                if want != digest {
+                    let _ = std::fs::remove_file(&tmp);
+                    return error_reply(
+                        400,
+                        "BadDigest",
+                        "The Content-MD5 you specified did not match what we received.",
+                        resource,
+                    );
+                }
+            }
+            match object::commit(&final_path, &tmp, &etag, &content_type) {
+                Ok(()) => Response {
+                    status: 200,
+                    content_type: "application/xml".into(),
+                    headers: vec![("ETag".into(), etag)],
+                    body: Body::Empty,
+                },
+                Err(e) => {
+                    let _ = std::fs::remove_file(&tmp);
+                    internal(&e, resource)
+                }
+            }
+        }
         Err(e) => {
             let _ = std::fs::remove_file(&tmp); // never leave staging behind
             error_reply(
@@ -340,7 +368,7 @@ async fn read_body_to_file(
     leftover: &mut Vec<u8>,
     len: u64,
     tmp: &Path,
-) -> std::io::Result<String> {
+) -> std::io::Result<(String, [u8; 16])> {
     let mut file = tokio::fs::File::create(tmp).await?;
     let mut hasher = Md5::new();
     let mut buf = vec![0u8; CHUNK];
@@ -365,7 +393,8 @@ async fn read_body_to_file(
         written += n as u64;
     }
     file.sync_all().await?;
-    Ok(format!("\"{}\"", hex::encode(hasher.finalize())))
+    let digest: [u8; 16] = hasher.finalize().into();
+    Ok((format!("\"{}\"", hex::encode(digest)), digest))
 }
 
 /// GET /{bucket}/{key}: 200 full body, or 206 + Content-Range for a
@@ -380,6 +409,9 @@ fn get_object(ctx: &Ctx, req: &Req, key: &str, resource: &str) -> Response {
             resource,
         );
     };
+    if let Some(cond) = check_etag_preconditions(req, &meta, resource) {
+        return cond;
+    }
     let path: PathBuf = object::object_path(&ctx.store, &req.bucket, key).expect("validated key");
     let mut headers = base_object_headers(&meta);
     if let Some(spec) = req.header("range") {
@@ -400,12 +432,17 @@ fn get_object(ctx: &Ctx, req: &Req, key: &str, resource: &str) -> Response {
                 );
             }
             Range::Unsatisfiable => {
-                return error_reply(
+                let mut rep = error_reply(
                     416,
                     "InvalidRange",
                     "the requested range is not satisfiable",
                     resource,
-                )
+                );
+                rep.headers.push((
+                    "Content-Range".to_string(),
+                    format!("bytes */{}", meta.size),
+                ));
+                return rep;
             }
         }
     }
@@ -484,6 +521,77 @@ fn internal(e: &std::io::Error, resource: &str) -> Response {
 
 fn eof(msg: &str) -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::UnexpectedEof, msg)
+}
+
+fn check_etag_preconditions(req: &Req, meta: &ObjectMeta, resource: &str) -> Option<Response> {
+    if let Some(im) = req.header("if-match") {
+        if !etag_matches(im, &meta.etag) {
+            return Some(error_reply(
+                412,
+                "PreconditionFailed",
+                "At least one of the pre-conditions you specified did not hold",
+                resource,
+            ));
+        }
+    }
+    if let Some(inm) = req.header("if-none-match") {
+        if etag_matches(inm, &meta.etag) {
+            return Some(Response {
+                status: 304,
+                content_type: "application/xml".into(),
+                headers: vec![("ETag".into(), meta.etag.clone())],
+                body: Body::Empty,
+            });
+        }
+    }
+    None
+}
+
+fn etag_matches(header: &str, etag: &str) -> bool {
+    let bare = etag.trim().trim_matches('"');
+    header.split(',').any(|cand| {
+        let c = cand.trim().trim_start_matches("W/").trim();
+        c == "*" || c.trim_matches('"') == bare
+    })
+}
+
+fn decode_base64_md5(raw: &str) -> Option<[u8; 16]> {
+    let bytes = raw.trim().as_bytes();
+    if bytes.len() != 24 || bytes[22] != b'=' || bytes[23] != b'=' {
+        return None;
+    }
+    let mut out = [0u8; 16];
+    let mut pos = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let a = b64_val(bytes[i])?;
+        let b = b64_val(bytes[i + 1])?;
+        out[pos] = (a << 2) | (b >> 4);
+        pos += 1;
+        if bytes[i + 2] != b'=' {
+            let c = b64_val(bytes[i + 2])?;
+            out[pos] = (b << 4) | (c >> 2);
+            pos += 1;
+            if bytes[i + 3] != b'=' {
+                let d = b64_val(bytes[i + 3])?;
+                out[pos] = (c << 6) | d;
+                pos += 1;
+            }
+        }
+        i += 4;
+    }
+    (pos == 16).then_some(out)
+}
+
+fn b64_val(b: u8) -> Option<u8> {
+    match b {
+        b'A'..=b'Z' => Some(b - b'A'),
+        b'a'..=b'z' => Some(b - b'a' + 26),
+        b'0'..=b'9' => Some(b - b'0' + 52),
+        b'+' => Some(62),
+        b'/' => Some(63),
+        _ => None,
+    }
 }
 
 #[cfg(test)]

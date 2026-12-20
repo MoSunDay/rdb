@@ -9,6 +9,7 @@
 // a different subset, so dead_code fires per-crate (same as common/mod.rs).
 #![allow(dead_code)]
 
+pub mod conformance;
 pub mod groups;
 pub mod topics;
 

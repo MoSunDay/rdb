@@ -3,14 +3,13 @@
 //! module there and re-exported, so `offsets_commit::` paths are
 //! unchanged). Schema/behavior notes live in `offsets_commit`'s header.
 
-use crate::hash;
 use crate::kafka::errors;
 use crate::kafka::frame::{
     put_array_len, put_empty_tagged_fields, put_i16, put_i32, put_i64, put_nullable_string,
     put_string, Reader,
 };
-use crate::kafka::mapping;
 use crate::kafka::{catalog, ledger};
+use crate::kafka::{log_adapter, mapping};
 use crate::state::Shared;
 
 /// One partition of an OffsetFetch request.
@@ -170,7 +169,7 @@ fn fetch_one(
         return Ok((-1, errors::INVALID_TOPIC_EXCEPTION));
     }
     let parent = topic.as_bytes();
-    let prefix = hash::slot_with_prefix(parent).1;
+    let prefix = log_adapter::parent_prefix(shared, parent);
     let Some(child) = mapping::partition_queue(&shared.store, &prefix, parent, t.partition)? else {
         return Ok((-1, errors::UNKNOWN_TOPIC_OR_PARTITION));
     };

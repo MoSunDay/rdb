@@ -16,15 +16,14 @@
 //!   end_offset = the current log end offset (the same meta-`len`
 //!   source Fetch uses for the high watermark).
 
-use crate::hash;
 use crate::kafka::catalog;
 use crate::kafka::errors;
 use crate::kafka::frame::{
     put_array_len, put_bool, put_i16, put_i32, put_i64, put_i8, put_nullable_string, put_string,
     Reader,
 };
-use crate::kafka::mapping;
-use crate::state::Shared;
+use crate::kafka::{log_adapter, mapping};
+use crate::state::{self, Shared};
 
 /// ConfigResource type: TOPIC.
 const RESOURCE_TYPE_TOPIC: i8 = 2;
@@ -88,10 +87,16 @@ pub fn handle_describe_configs(
         put_nullable_string(&mut out, msg);
         put_i8(&mut out, *rtype);
         put_string(&mut out, name);
-        let entries: Vec<&(&str, &str)> = TOPIC_DEFAULT_CONFIGS
+        let mut entries: Vec<(&str, &str)> = TOPIC_DEFAULT_CONFIGS
             .iter()
+            .copied()
             .filter(|(k, _)| keys.is_empty() || keys.iter().any(|want| want == k))
             .collect();
+        let comp = log_adapter::load_topic_compression(&state::storage_port(shared), name);
+        let wants_comp = keys.iter().any(|want| want == "compression.type");
+        if (comp != log_adapter::TopicCompression::None && keys.is_empty()) || wants_comp {
+            entries.push(("compression.type", log_adapter::compression_label(comp)));
+        }
         put_array_len(&mut out, entries.len());
         for (k, v) in entries {
             put_string(&mut out, k);
@@ -119,7 +124,8 @@ pub fn handle_describe_configs(
 /// `Err(INVALID_TOPIC_EXCEPTION | UNKNOWN_TOPIC_OR_PARTITION)`.
 fn describe_topic(shared: &Shared, name: &str) -> Result<(), i16> {
     mapping::validate_topic(name.as_bytes())?;
-    match catalog::partitions_of(&shared.store, name.as_bytes()) {
+    match catalog::partitions_of_layout(&shared.store, shared.conf.keyspace_layout, name.as_bytes())
+    {
         Ok(p) if !p.is_empty() => Ok(()),
         Ok(_) => Err(errors::UNKNOWN_TOPIC_OR_PARTITION),
         Err(_) => Err(errors::UNKNOWN_SERVER_ERROR),
@@ -176,13 +182,15 @@ fn epoch_answer(shared: &Shared, topic: &str, partition: i32) -> Result<(i16, i6
         return Ok((code, -1));
     }
     let parent = topic.as_bytes();
-    let prefix = hash::slot_with_prefix(parent).1;
+    let prefix = log_adapter::parent_prefix(shared, parent);
     let Some(child) = mapping::partition_queue(&shared.store, &prefix, parent, partition)? else {
         return Ok((errors::UNKNOWN_TOPIC_OR_PARTITION, -1));
     };
     let mut stream = parent.to_vec();
     stream.push(b'/');
     stream.extend_from_slice(&child);
-    let end = mapping::latest_ordinal(&shared.store, &prefix, &stream)?.unwrap_or(0) as i64;
-    Ok((errors::NONE, end))
+    let len = mapping::latest_ordinal(&shared.store, &prefix, &stream)?.unwrap_or(0);
+    let (_, hwm) =
+        log_adapter::effective_bounds(&state::storage_port(shared), topic, partition, len);
+    Ok((errors::NONE, hwm as i64))
 }

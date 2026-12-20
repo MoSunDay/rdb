@@ -16,11 +16,13 @@ use std::time::Duration;
 
 use tokio::time::Instant;
 
+use super::persist;
 use super::session;
 use super::state::{self, GroupStage, GroupState};
 use super::CoordRuntime;
 use crate::kafka::errors;
 use crate::kafka::ledger;
+use crate::storage_port;
 
 /// Grace beyond the rebalance deadline: the sweep force-completes at
 /// the deadline on a 500ms cadence, so waiters outlive it a little
@@ -122,7 +124,7 @@ fn barrier_reply(st: &GroupState, member_id: &str) -> JoinReply {
 pub async fn join_group(
     rt: &Arc<CoordRuntime>,
     req: JoinReq,
-    store: &crate::store::Store,
+    store: &Arc<crate::store::Store>,
 ) -> JoinReply {
     if req.member_id.is_empty() {
         // Two-phase handshake (KIP-394): MEMBER_ID_REQUIRED carries the
@@ -170,11 +172,18 @@ pub async fn join_group(
                 // First join of this process: seed the generation from
                 // the ledger (max(0, high-water row gen)). One bounded
                 // scan per group per process -- see ledger::scan_group.
-                let seed = ledger::scan_group(store, req.group.as_bytes())
+                let ledger_seed = ledger::scan_group(store, req.group.as_bytes())
                     .ok()
                     .and_then(|rows| rows.iter().map(|r| r.generation).max())
                     .unwrap_or(0)
                     .max(0);
+                let persisted_seed = persist::load_group(
+                    &storage_port::from_legacy_store(Arc::clone(store)),
+                    &req.group,
+                )
+                .map(|m| m.generation)
+                .unwrap_or(0);
+                let seed = ledger_seed.max(persisted_seed);
                 groups
                     .entry(req.group.clone())
                     .or_insert_with(|| state::new_group_seeded(&req.protocol_type, seed))
@@ -212,7 +221,7 @@ pub async fn join_group(
             // Barrier already carried this member (or completed in
             // somebody else's call): the resolver returns immediately.
             let deadline = session::now_ms() + req.rebalance_timeout_ms + DEADLINE_SLACK_MS;
-            wait_state(rt, &req.group, deadline, |st| {
+            let reply = wait_state(rt, &req.group, deadline, |st| {
                 let Some(st) = st else {
                     // Group entry gone under the parked waiter
                     // (DeleteGroups / FLUSHDB runtime eviction): the
@@ -233,7 +242,18 @@ pub async fn join_group(
                 }
             })
             .await
-            .unwrap_or_else(|| err_reply(errors::REBALANCE_IN_PROGRESS, &req.member_id))
+            .unwrap_or_else(|| err_reply(errors::REBALANCE_IN_PROGRESS, &req.member_id));
+            if reply.error == errors::NONE && reply.leader == req.member_id {
+                let port = storage_port::from_legacy_store(Arc::clone(store));
+                let rt_c = Arc::clone(rt);
+                let grp = req.group.clone();
+                let now = session::now_ms();
+                let _ = tokio::task::spawn_blocking(move || {
+                    persist::persist_runtime_group(&port, &rt_c, &grp, now);
+                })
+                .await;
+            }
+            reply
         }
     }
 }

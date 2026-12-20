@@ -22,13 +22,12 @@ use rocksdb::WriteBatch;
 
 use crate::command::keys_core;
 use crate::ds::{expire, latch, wait};
-use crate::hash;
 use crate::kafka::catalog;
 use crate::kafka::errors;
-use crate::kafka::mapping;
+use crate::kafka::{idempotent, log_adapter, mapping};
 use crate::lite::select;
 use crate::lite::{model, offset};
-use crate::state::Shared;
+use crate::state::{self, Shared};
 use crate::store::ops;
 
 /// Broker default when a create request sends num_partitions = -1
@@ -37,7 +36,10 @@ pub const DEFAULT_NUM_PARTITIONS: i32 = 1;
 
 /// Does the topic own at least one partition stream (i.e. exists)?
 pub fn topic_exists(shared: &Shared, parent: &[u8]) -> Result<bool, String> {
-    Ok(!catalog::partitions_of(&shared.store, parent)?.is_empty())
+    Ok(
+        !catalog::partitions_of_layout(&shared.store, shared.conf.keyspace_layout, parent)?
+            .is_empty(),
+    )
 }
 
 /// Create the topic if missing (one default partition): the produce
@@ -65,7 +67,7 @@ pub async fn create_partitions(
     lo: i32,
     hi: i32,
 ) -> Result<(), String> {
-    let prefix = hash::slot_with_prefix(parent).1;
+    let prefix = log_adapter::parent_prefix(shared, parent);
     let mut streams = Vec::new();
     for idx in lo..hi {
         streams.push(mapping::stream_name(parent, idx));
@@ -124,7 +126,7 @@ pub async fn delete_topic(shared: &Shared, name: &[u8]) -> Result<i16, String> {
         return Ok(code);
     }
     let parent = name.to_vec();
-    let prefix = hash::slot_with_prefix(&parent).1;
+    let prefix = log_adapter::parent_prefix(shared, &parent);
     let children =
         select::discover_children(&shared.store, &prefix, &parent, catalog::QUEUE_LIMIT)?;
     if children.is_empty() {
@@ -153,6 +155,14 @@ pub async fn delete_topic(shared: &Shared, name: &[u8]) -> Result<i16, String> {
     for stream in &targets {
         delete_stream(shared, &prefix, stream).await?;
     }
+    let port = state::storage_port(shared);
+    let topic_str = String::from_utf8_lossy(&parent);
+    let part_ids: Vec<i32> = children
+        .iter()
+        .filter_map(|c| catalog::partition_index(c))
+        .collect();
+    log_adapter::cleanup_topic(&port, &topic_str, &part_ids);
+    idempotent::cleanup_topic(&port, &topic_str);
     // Wake anyone parked on the topic name (fetch long-polls park on
     // child metas, which woke on their own delete notify above).
     wait::notify(&shared.wait_hub, &model::meta_key(&prefix, &parent));

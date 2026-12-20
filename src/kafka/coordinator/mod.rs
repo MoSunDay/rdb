@@ -23,6 +23,7 @@ pub mod group_api;
 #[path = "group_api_tests.rs"]
 mod group_api_tests;
 pub mod join;
+pub mod persist;
 pub mod session;
 pub mod state;
 #[cfg(test)]

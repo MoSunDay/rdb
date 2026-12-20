@@ -174,12 +174,14 @@ fn reason(status: u16) -> &'static str {
         200 => "OK",
         204 => "No Content",
         206 => "Partial Content",
+        304 => "Not Modified",
         400 => "Bad Request",
         401 => "Unauthorized",
         404 => "Not Found",
         405 => "Method Not Allowed",
         409 => "Conflict",
         411 => "Length Required",
+        412 => "Precondition Failed",
         413 => "Payload Too Large",
         416 => "Range Not Satisfiable",
         431 => "Request Header Fields Too Large",
@@ -314,7 +316,7 @@ async fn write_response(
         http_date(now_ms() / 1000),
         request_id()
     );
-    if rep.status != 204 {
+    if rep.status != 204 && rep.status != 304 {
         head.push_str(&format!(
             "Content-Type: {}\r\nContent-Length: {}\r\n",
             sanitize_header_value(&rep.content_type),

@@ -24,12 +24,14 @@ use crate::kafka::{admin, sasl};
 use crate::kafka::{admin_configs, admin_topics};
 use crate::kafka::{
     api_flexible, api_name, api_supported, API_KEY_API_VERSIONS, API_KEY_CREATE_PARTITIONS,
-    API_KEY_CREATE_TOPICS, API_KEY_DELETE_GROUPS, API_KEY_DELETE_TOPICS, API_KEY_DESCRIBE_CONFIGS,
-    API_KEY_DESCRIBE_GROUPS, API_KEY_FETCH, API_KEY_FIND_COORDINATOR, API_KEY_HEARTBEAT,
-    API_KEY_JOIN_GROUP, API_KEY_LEAVE_GROUP, API_KEY_LIST_GROUPS, API_KEY_LIST_OFFSETS,
-    API_KEY_METADATA, API_KEY_OFFSET_COMMIT, API_KEY_OFFSET_FETCH, API_KEY_OFFSET_FOR_LEADER_EPOCH,
-    API_KEY_PRODUCE, API_KEY_SASL_AUTHENTICATE, API_KEY_SASL_HANDSHAKE, API_KEY_SYNC_GROUP,
+    API_KEY_CREATE_TOPICS, API_KEY_DELETE_GROUPS, API_KEY_DELETE_RECORDS, API_KEY_DELETE_TOPICS,
+    API_KEY_DESCRIBE_CONFIGS, API_KEY_DESCRIBE_GROUPS, API_KEY_FETCH, API_KEY_FIND_COORDINATOR,
+    API_KEY_HEARTBEAT, API_KEY_INIT_PRODUCER_ID, API_KEY_JOIN_GROUP, API_KEY_LEAVE_GROUP,
+    API_KEY_LIST_GROUPS, API_KEY_LIST_OFFSETS, API_KEY_METADATA, API_KEY_OFFSET_COMMIT,
+    API_KEY_OFFSET_FETCH, API_KEY_OFFSET_FOR_LEADER_EPOCH, API_KEY_PRODUCE,
+    API_KEY_SASL_AUTHENTICATE, API_KEY_SASL_HANDSHAKE, API_KEY_SYNC_GROUP,
 };
+use crate::kafka::{idempotent, log_adapter};
 use crate::kafka::{offsets_commit, offsets_query, produce};
 use crate::monitor;
 use crate::state::Shared;
@@ -321,9 +323,10 @@ async fn process(
             if !api_supported(api_key, api_version) {
                 return Err(format!("{} v{} unsupported", api_label, api_version));
             }
-            Some(coordinator::api::handle_find_coordinator(
+            Some(coordinator::api::handle_find_coordinator_in(
                 &mut body,
                 api_version,
+                shared,
                 ad,
             )?)
         }
@@ -353,17 +356,21 @@ async fn process(
             if !api_supported(api_key, api_version) {
                 return Err(format!("{} v{} unsupported", api_label, api_version));
             }
-            Some(coordinator::api::handle_leave_group(
+            Some(coordinator::api::handle_leave_group_in(
                 &mut body,
                 api_version,
                 coord,
+                shared,
             )?)
         }
         API_KEY_SYNC_GROUP => {
             if !api_supported(api_key, api_version) {
                 return Err(format!("{} v{} unsupported", api_label, api_version));
             }
-            Some(coordinator::group_api::handle_sync_group(&mut body, api_version, coord).await?)
+            Some(
+                coordinator::group_api::handle_sync_group_in(&mut body, api_version, coord, shared)
+                    .await?,
+            )
         }
         API_KEY_DESCRIBE_GROUPS => {
             if !api_supported(api_key, api_version) {
@@ -392,6 +399,22 @@ async fn process(
                 return Err(format!("{} v{} unsupported", api_label, api_version));
             }
             Some(admin_topics::handle_delete_topics(&mut body, api_version, shared).await?)
+        }
+        API_KEY_DELETE_RECORDS => {
+            if !api_supported(api_key, api_version) {
+                return Err(format!("{} v{} unsupported", api_label, api_version));
+            }
+            Some(log_adapter::handle_delete_records(&mut body, api_version, shared).await?)
+        }
+        API_KEY_INIT_PRODUCER_ID => {
+            if !api_supported(api_key, api_version) {
+                return Err(format!("{} v{} unsupported", api_label, api_version));
+            }
+            Some(idempotent::handle_init_producer_id(
+                &mut body,
+                api_version,
+                shared,
+            )?)
         }
         API_KEY_CREATE_PARTITIONS => {
             if !api_supported(api_key, api_version) {

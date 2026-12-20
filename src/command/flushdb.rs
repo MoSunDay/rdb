@@ -93,6 +93,10 @@ pub async fn flushdb(ctx: &mut Ctx<'_>) {
     // argument above: any group RECORD still lands-before-wipe via the
     // latches held since the top. No-op when the kafka front is off.
     crate::kafka::coordinator::evict_all_groups();
+    let port = crate::state::storage_port(ctx.shared);
+    crate::kafka::coordinator::persist::clear_all(&port);
+    crate::kafka::log_adapter::clear_all(&port);
+    crate::kafka::idempotent::clear_all(&port);
     drop(guards);
     append_string(ctx.out, "OK");
 }

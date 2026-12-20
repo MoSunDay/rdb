@@ -626,3 +626,93 @@ async fn s3_security_sidecar_hidden_symlink_and_expect_auth() {
     );
     assert!(text.starts_with("HTTP/1.1 401"), "{text}");
 }
+
+#[tokio::test]
+async fn content_md5_and_conditional_headers() {
+    let mut node = spawn_s3_node(&dir_for("md5-cond"));
+    let http = node.http.clone();
+    wait_accepting(&mut node, &http, "s3 http").await;
+
+    // Invalid base64 Content-MD5 -> 400 InvalidDigest
+    let (st, _, body) = s3(
+        &http,
+        "PUT",
+        "/rdb/chk/bad-b64",
+        &[("Content-MD5", "not-valid-md5")],
+        b"hello",
+    )
+    .await;
+    assert_eq!(st, 400);
+    assert!(String::from_utf8_lossy(&body).contains("InvalidDigest"));
+
+    // Valid base64 length but wrong digest -> 400 BadDigest (object must not commit)
+    let (st, _, body) = s3(
+        &http,
+        "PUT",
+        "/rdb/chk/mismatch",
+        &[("Content-MD5", "AAAAAAAAAAAAAAAAAAAAAA==")],
+        b"hello",
+    )
+    .await;
+    assert_eq!(st, 400);
+    assert!(String::from_utf8_lossy(&body).contains("BadDigest"));
+    let (st, _, _) = s3(&http, "HEAD", "/rdb/chk/mismatch", &[], b"").await;
+    assert_eq!(st, 404, "failed BadDigest must not commit object");
+
+    // Correct Content-MD5 of "hello" (XUFAKrxLKna5cZ2REBfFkg==) -> 200 OK
+    let (st, head, _) = s3(
+        &http,
+        "PUT",
+        "/rdb/chk/ok",
+        &[("Content-MD5", "XUFAKrxLKna5cZ2REBfFkg==")],
+        b"hello",
+    )
+    .await;
+    assert_eq!(st, 200, "{head}");
+    let etag = head
+        .lines()
+        .find_map(|l| l.strip_prefix("etag:").or_else(|| l.strip_prefix("ETag:")))
+        .expect("etag header")
+        .trim()
+        .to_string();
+
+    // If-None-Match matching ETag -> 304 Not Modified (empty body)
+    let (st, _, body) = s3(
+        &http,
+        "GET",
+        "/rdb/chk/ok",
+        &[("If-None-Match", &etag)],
+        b"",
+    )
+    .await;
+    assert_eq!(st, 304);
+    assert!(body.is_empty());
+
+    // If-Match mismatch -> 412 PreconditionFailed
+    let (st, _, body) = s3(
+        &http,
+        "GET",
+        "/rdb/chk/ok",
+        &[("If-Match", "\"deadbeef\"")],
+        b"",
+    )
+    .await;
+    assert_eq!(st, 412);
+    assert!(String::from_utf8_lossy(&body).contains("PreconditionFailed"));
+
+    // Unsatisfiable Range -> 416 with RFC Content-Range: bytes */5
+    let (st, head, _) = s3(
+        &http,
+        "GET",
+        "/rdb/chk/ok",
+        &[("Range", "bytes=99-120")],
+        b"",
+    )
+    .await;
+    assert_eq!(st, 416);
+    assert!(
+        head.to_ascii_lowercase()
+            .contains("content-range: bytes */5"),
+        "expected Content-Range: bytes */5, got: {head}"
+    );
+}

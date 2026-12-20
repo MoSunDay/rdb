@@ -40,7 +40,9 @@ pub mod fetch_records;
 mod fetch_tests;
 pub mod frame;
 pub mod handshake;
+pub mod idempotent;
 pub mod ledger;
+pub mod log_adapter;
 pub mod mapping;
 pub mod offsets_commit;
 #[cfg(test)]
@@ -80,7 +82,9 @@ pub const API_KEY_LIST_GROUPS: i16 = 16; // admin (Batch 2)
 pub const API_KEY_SASL_HANDSHAKE: i16 = 17; // SASL PLAIN (Batch 2)
 pub const API_KEY_API_VERSIONS: i16 = 18; // P0
 pub const API_KEY_CREATE_TOPICS: i16 = 19; // topic admin (P3 backfill)
-pub const API_KEY_DELETE_TOPICS: i16 = 20; // topic admin (P3 backfill)
+pub const API_KEY_DELETE_TOPICS: i16 = 20;
+pub const API_KEY_DELETE_RECORDS: i16 = 21;
+pub const API_KEY_INIT_PRODUCER_ID: i16 = 22; // topic admin (P3 backfill)
 pub const API_KEY_OFFSET_FOR_LEADER_EPOCH: i16 = 23; // constant answer (P3)
 pub const API_KEY_DESCRIBE_CONFIGS: i16 = 32; // stub (P3 backfill)
 pub const API_KEY_SASL_AUTHENTICATE: i16 = 36; // SASL PLAIN (Batch 2)
@@ -110,6 +114,8 @@ pub fn implemented_apis() -> Vec<(i16, i16, i16)> {
         (API_KEY_API_VERSIONS, 0, 3),
         (API_KEY_CREATE_TOPICS, 0, 4),
         (API_KEY_DELETE_TOPICS, 0, 3),
+        (API_KEY_DELETE_RECORDS, 0, 1),
+        (API_KEY_INIT_PRODUCER_ID, 0, 1),
         (API_KEY_OFFSET_FOR_LEADER_EPOCH, 0, 3),
         (API_KEY_DESCRIBE_CONFIGS, 0, 3),
         (API_KEY_CREATE_PARTITIONS, 0, 1),
@@ -181,6 +187,8 @@ pub fn api_name(key: i16) -> &'static str {
         API_KEY_LIST_GROUPS => "ListGroups",
         API_KEY_CREATE_TOPICS => "CreateTopics",
         API_KEY_DELETE_TOPICS => "DeleteTopics",
+        API_KEY_DELETE_RECORDS => "DeleteRecords",
+        API_KEY_INIT_PRODUCER_ID => "InitProducerId",
         API_KEY_SASL_HANDSHAKE => "SaslHandshake",
         API_KEY_API_VERSIONS => "ApiVersions",
         API_KEY_SASL_AUTHENTICATE => "SaslAuthenticate",
@@ -210,6 +218,7 @@ pub fn bind(addr: &str) -> Result<TcpListener, String> {
 /// and every connection task shares it by Arc.
 pub async fn serve(listener: TcpListener, shared: Arc<state::Shared>) -> ! {
     let coord = Arc::new(coordinator::CoordRuntime::new());
+    coordinator::persist::restore_into_runtime(&state::storage_port(&shared), &coord);
     // Publish the runtime BEFORE the first accept so RESP-side wipes
     // (FLUSHDB evicts stale membership through the weak slot) can see
     // it from the very first connection onward.
@@ -310,9 +319,9 @@ mod tests {
         // so it never enters the base registry/api_range.
         assert_eq!(api_range(API_KEY_SASL_HANDSHAKE), None);
         assert_eq!(api_range(API_KEY_SASL_AUTHENTICATE), None);
-        assert_eq!(advertised_apis(false).len(), 20);
+        assert_eq!(advertised_apis(false).len(), 22);
         let with_sasl = advertised_apis(true);
-        assert_eq!(with_sasl.len(), 22);
+        assert_eq!(with_sasl.len(), 24);
         assert!(
             with_sasl.contains(&(API_KEY_SASL_HANDSHAKE, 0, 1))
                 && with_sasl.contains(&(API_KEY_SASL_AUTHENTICATE, 0, 1)),

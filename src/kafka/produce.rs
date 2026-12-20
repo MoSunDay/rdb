@@ -33,14 +33,16 @@ use std::sync::Arc;
 use rocksdb::WriteBatch;
 
 use crate::ds::{expire, latch, wait};
-use crate::hash;
 use crate::kafka::errors;
 use crate::kafka::frame::{put_array_len, put_i16, put_i32, put_i64, put_string, Reader};
+use crate::kafka::idempotent;
+use crate::kafka::log_adapter;
 use crate::kafka::mapping;
-use crate::kafka::record::{parse_batch, Record, RecordHeaders};
+use crate::kafka::record::{compression_of, parse_batch, Record, RecordHeaders};
 use crate::lite::{model, offset, stat_bump};
 use crate::monitor;
-use crate::state::Shared;
+use crate::state::{self, Shared};
+use crate::storage_port::types::LogAppendInput;
 use crate::store::ops;
 
 /// One requested topic-partition with its raw RecordBatch bytes.
@@ -82,7 +84,7 @@ pub async fn handle_produce(
                     base_offset: -1,
                 }
             } else {
-                match produce_one(shared, name, t, req.required_acks == 0).await {
+                match produce_one(shared, name, t, req.required_acks).await {
                     Ok(base) => PartitionOut {
                         partition: t.partition,
                         error: errors::NONE,
@@ -112,11 +114,14 @@ async fn produce_one(
     shared: &Shared,
     topic: &str,
     target: &Target,
-    fire_and_forget: bool,
+    required_acks: i16,
 ) -> Result<i64, i16> {
+    let fire_and_forget = required_acks == 0;
     mapping::validate_topic(topic.as_bytes())?;
+    let _policy =
+        log_adapter::enforce_produce_fence(shared, topic, target.partition, required_acks)?;
     let parent = topic.as_bytes().to_vec();
-    let prefix = hash::slot_with_prefix(&parent).1;
+    let prefix = log_adapter::parent_prefix(shared, &parent);
     let lookup = || {
         mapping::partition_queue(&shared.store, &prefix, &parent, target.partition)
             .map_err(|_| errors::UNKNOWN_SERVER_ERROR)
@@ -157,7 +162,20 @@ async fn produce_one(
             true,
         ),
     };
-    let base = meta.len as i64;
+    let port = state::storage_port(shared);
+    if let Some(dup_base) = idempotent::check_idempotent_batch(
+        &port,
+        topic,
+        target.partition,
+        batch.producer_id,
+        batch.producer_epoch,
+        batch.base_sequence,
+        batch.records.len(),
+    )? {
+        return Ok(dup_base);
+    }
+    let (_, cur_high) = log_adapter::effective_bounds(&port, topic, target.partition, meta.len);
+    let base = cur_high as i64;
     if fields.is_empty() {
         return Ok(base); // empty batch: a no-op probe, no meta touch
     }
@@ -210,6 +228,45 @@ async fn produce_one(
         return Ok(base);
     }
 
+    let log_inputs: Vec<LogAppendInput> = batch
+        .records
+        .iter()
+        .map(|r| LogAppendInput {
+            ts_ms: now as i64,
+            flags: 0,
+            key: r.key.clone().unwrap_or_default(),
+            value: r.value.clone().unwrap_or_default(),
+            headers: r
+                .headers
+                .iter()
+                .map(|(k, v)| {
+                    (
+                        String::from_utf8_lossy(k).into_owned(),
+                        v.clone().unwrap_or_default(),
+                    )
+                })
+                .collect(),
+        })
+        .collect();
+    let new_high = (base as u64).saturating_add(ids.len() as u64);
+    let _ = log_adapter::record_produce(
+        &port,
+        topic,
+        target.partition,
+        &log_inputs,
+        new_high,
+        compression_of(batch.attributes),
+    );
+    let _ = idempotent::record_idempotent_batch(
+        &port,
+        topic,
+        target.partition,
+        batch.producer_id,
+        batch.producer_epoch,
+        batch.base_sequence,
+        batch.records.len(),
+        base,
+    );
     if fresh {
         shared
             .lite

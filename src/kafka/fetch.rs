@@ -33,15 +33,15 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::ds::wait;
-use crate::hash;
 use crate::kafka::errors;
-use crate::kafka::fetch_records::collect_records;
+use crate::kafka::fetch_records::collect_records_at;
 use crate::kafka::frame::{
     put_array_len, put_bytes, put_i16, put_i32, put_i64, put_null_array_len, put_string, Reader,
 };
+use crate::kafka::log_adapter;
 use crate::kafka::mapping;
 use crate::lite::model;
-use crate::state::Shared;
+use crate::state::{self, Shared};
 
 /// One park slice cap (24h): renewable, mirrors `lite::park_wait`.
 const MAX_SLICE_MS: u64 = 86_400_000;
@@ -90,6 +90,7 @@ struct PartOut {
     partition: i32,
     error: i16,
     hwm: i64,
+    log_start_offset: i64,
     records: Vec<u8>,
 }
 
@@ -146,12 +147,14 @@ pub async fn handle_fetch(
                         partition: g.partition,
                         error: errors::UNKNOWN_TOPIC_OR_PARTITION,
                         hwm: -1,
+                        log_start_offset: -1,
                         records: Vec::new(),
                     },
                     Some((prefix, stream)) => {
                         live = true;
                         read_partition(
                             shared,
+                            &t.name,
                             prefix,
                             stream,
                             g.partition,
@@ -303,7 +306,7 @@ fn resolve_targets(
 fn resolve_stream(shared: &Shared, topic: &str, partition: i32) -> Option<(Vec<u8>, Vec<u8>)> {
     mapping::validate_topic(topic.as_bytes()).ok()?;
     let parent = topic.as_bytes().to_vec();
-    let prefix = hash::slot_with_prefix(&parent).1;
+    let prefix = log_adapter::parent_prefix(shared, &parent);
     let child = mapping::partition_queue(&shared.store, &prefix, &parent, partition).ok()??;
     let mut stream = parent;
     stream.push(b'/');
@@ -314,6 +317,7 @@ fn resolve_stream(shared: &Shared, topic: &str, partition: i32) -> Option<(Vec<u
 /// Read one partition: the records batch + high watermark.
 fn read_partition(
     shared: &Shared,
+    topic: &str,
     prefix: &[u8],
     stream: &[u8],
     partition: i32,
@@ -322,25 +326,33 @@ fn read_partition(
 ) -> Result<PartOut, String> {
     let len = mapping::latest_ordinal(&shared.store, prefix, stream)?
         .ok_or_else(|| "stream vanished".to_string())?;
-    if fetch_offset < 0 || fetch_offset > len as i64 {
+    let port = state::storage_port(shared);
+    let (lwm, hwm) = log_adapter::effective_bounds(&port, topic, partition, len);
+    if fetch_offset < lwm as i64 || fetch_offset > hwm as i64 {
         return Ok(PartOut {
             partition,
             error: errors::OFFSET_OUT_OF_RANGE,
-            hwm: len as i64,
+            hwm: hwm as i64,
+            log_start_offset: lwm as i64,
             records: Vec::new(),
         });
     }
-    let records = collect_records(
+    let rel_ordinal = (fetch_offset as u64).saturating_sub(lwm);
+    let codec = log_adapter::effective_fetch_codec(&port, topic, partition);
+    let records = collect_records_at(
         &shared.store,
         prefix,
         stream,
-        fetch_offset as u64,
+        rel_ordinal,
+        fetch_offset,
+        codec,
         budget.max(MIN_PARTITION_BUDGET) as usize,
     )?;
     Ok(PartOut {
         partition,
         error: errors::NONE,
-        hwm: len as i64,
+        hwm: hwm as i64,
+        log_start_offset: lwm as i64,
         records,
     })
 }
@@ -369,7 +381,7 @@ fn fetch_body(version: i16, topics: &[(String, Vec<PartOut>)]) -> Vec<u8> {
                 put_i64(&mut out, p.hwm); // last_stable_offset
             }
             if version >= 5 {
-                put_i64(&mut out, 0); // log_start_offset
+                put_i64(&mut out, p.log_start_offset);
             }
             if version >= 4 {
                 put_null_array_len(&mut out); // aborted_transactions: null

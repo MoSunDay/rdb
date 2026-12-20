@@ -21,11 +21,13 @@
 //! an error_code. Not-found by-timestamp (past the log end) answers
 //! offset -1 / timestamp -1, the broker behavior.
 
+#[cfg(test)]
 use crate::hash;
 use crate::kafka::errors;
 use crate::kafka::frame::{put_array_len, put_i16, put_i32, put_i64, put_string, Reader};
+use crate::kafka::log_adapter;
 use crate::kafka::mapping;
-use crate::state::Shared;
+use crate::state::{self, Shared};
 
 /// One requested partition lookup.
 struct OffsetQuery {
@@ -100,17 +102,19 @@ fn resolve(shared: &Shared, topic: &str, q: &OffsetQuery) -> Result<OffsetOut, S
         return Ok(miss(code));
     }
     let parent = topic.as_bytes();
-    let prefix = hash::slot_with_prefix(parent).1;
+    let prefix = log_adapter::parent_prefix(shared, parent);
     let Some(child) = mapping::partition_queue(&shared.store, &prefix, parent, q.partition)? else {
         return Ok(miss(errors::UNKNOWN_TOPIC_OR_PARTITION));
     };
     let mut stream = parent.to_vec();
     stream.push(b'/');
     stream.extend_from_slice(&child);
+    let port = state::storage_port(shared);
+    let lwm = log_adapter::load_partition_meta(&port, topic, q.partition).low_watermark;
     match q.timestamp {
         -2 => Ok(OffsetOut {
             error: errors::NONE,
-            offset: 0,
+            offset: lwm as i64,
             timestamp: -1,
         }),
         -1 | -3 => {
@@ -118,7 +122,7 @@ fn resolve(shared: &Shared, topic: &str, q: &OffsetQuery) -> Result<OffsetOut, S
                 .ok_or_else(|| "stream vanished".to_string())?;
             Ok(OffsetOut {
                 error: errors::NONE,
-                offset: len as i64,
+                offset: lwm.saturating_add(len) as i64,
                 timestamp: -1,
             })
         }
@@ -128,7 +132,7 @@ fn resolve(shared: &Shared, topic: &str, q: &OffsetQuery) -> Result<OffsetOut, S
             match mapping::offset_by_timestamp(&shared.store, &prefix, &stream, ts.max(0) as u64)? {
                 Some((ordinal, id)) => Ok(OffsetOut {
                     error: errors::NONE,
-                    offset: ordinal as i64,
+                    offset: lwm.saturating_add(ordinal) as i64,
                     timestamp: id.ms as i64,
                 }),
                 None => Ok(miss(errors::NONE)), // past the end: offset -1, ts -1

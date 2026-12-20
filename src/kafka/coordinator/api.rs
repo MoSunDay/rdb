@@ -19,6 +19,7 @@
 //!   gain group_instance_id only at v4. Unknown groups report state
 //!   "Dead" with error NONE (the broker behavior).
 
+use super::persist;
 use super::session;
 use super::state;
 use super::CoordRuntime;
@@ -26,10 +27,66 @@ use crate::kafka::errors;
 use crate::kafka::frame::{
     put_array_len, put_bytes, put_i16, put_i32, put_nullable_string, put_string, Reader,
 };
-use crate::kafka::handshake::NODE_ID;
+use crate::kafka::handshake::{self, NODE_ID};
+use crate::state::Shared;
 
 /// FindCoordinator v0-v1: any group key resolves to THIS broker (the
 /// only coordinator; tx-type keys are rejected).
+/// FindCoordinator v0-v1 routed through `ClusterRuntimePort` broker topology.
+pub fn handle_find_coordinator_in(
+    body: &mut Reader<'_>,
+    version: i16,
+    shared: &Shared,
+    ad: &(String, i32),
+) -> Result<Vec<u8>, String> {
+    let bad = || "malformed findcoordinator request".to_string();
+    let key = body.string().ok_or_else(bad)?;
+    let ctype = if version >= 1 {
+        body.i8().ok_or_else(bad)?
+    } else {
+        0
+    };
+    let broker = handshake::coordinator_broker(shared, ad, &key);
+    Ok(encode_find_coordinator(
+        version,
+        ctype,
+        broker.node_id,
+        &broker.host,
+        broker.port,
+    ))
+}
+
+fn encode_find_coordinator(
+    version: i16,
+    ctype: i8,
+    node_id: i32,
+    host: &str,
+    port: i32,
+) -> Vec<u8> {
+    let mut out = Vec::new();
+    if version >= 1 {
+        put_i32(&mut out, 0);
+    }
+    if ctype == 0 {
+        put_i16(&mut out, errors::NONE);
+        if version >= 1 {
+            put_nullable_string(&mut out, None);
+        }
+        put_i32(&mut out, node_id);
+        put_string(&mut out, host);
+        put_i32(&mut out, port);
+    } else {
+        put_i16(&mut out, errors::INVALID_REQUEST);
+        if version >= 1 {
+            put_nullable_string(&mut out, Some("only group coordination is supported"));
+        }
+        put_i32(&mut out, -1);
+        put_string(&mut out, "");
+        put_i32(&mut out, -1);
+    }
+    out
+}
+
 pub fn handle_find_coordinator(
     body: &mut Reader<'_>,
     version: i16,
@@ -110,6 +167,33 @@ pub async fn handle_heartbeat(
 /// `state::leave`. An unknown group or member answers
 /// UNKNOWN_MEMBER_ID (the v0/v1 broker behavior; v2 reports the same
 /// code per member).
+/// LeaveGroup v0-v2 with durable group metadata persistence.
+pub fn handle_leave_group_in(
+    body: &mut Reader<'_>,
+    version: i16,
+    rt: &CoordRuntime,
+    shared: &Shared,
+) -> Result<Vec<u8>, String> {
+    let bad = || "malformed leavegroup request".to_string();
+    let group = body.string().ok_or_else(bad)?;
+    let member = body.string().ok_or_else(bad)?;
+    let now = session::now_ms();
+    let code = session::apply(rt, &group, |st| {
+        state::leave(st, std::slice::from_ref(&member), now)
+    })
+    .map(|codes| codes[0])
+    .unwrap_or(errors::UNKNOWN_MEMBER_ID);
+    if code == errors::NONE {
+        persist::persist_runtime_group(&crate::state::storage_port(shared), rt, &group, now);
+    }
+    let mut out = Vec::new();
+    if version >= 1 {
+        put_i32(&mut out, 0);
+    }
+    put_i16(&mut out, code);
+    Ok(out)
+}
+
 pub fn handle_leave_group(
     body: &mut Reader<'_>,
     version: i16,

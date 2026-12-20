@@ -142,7 +142,7 @@ async fn restart_wipes_membership_but_keeps_offsets() {
     wait_accepting(&kafka, &mut node, "kafka").await;
     let mut sock = TcpStream::connect(&kafka).await.expect("reconnect kafka");
     let d = describe_v0(&mut sock, 10, "g1").await;
-    assert_eq!(d.state, "Dead");
+    assert_eq!(d.state, "Empty");
     assert_eq!(d.member_ids.len(), 0);
     assert_eq!(
         fetch_offset_v0(&mut sock, 11, "g1", "t", 0).await,

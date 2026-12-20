@@ -14,7 +14,7 @@
 //! store pass so a huge partition is walked incrementally.
 
 use crate::kafka::produce::parse_headers_json;
-use crate::kafka::record::{build_batch, BatchRecord, RecordHeaders};
+use crate::kafka::record::{build_batch_with_codec, BatchRecord, RecordHeaders};
 use crate::lite::entries::scan_entries;
 use crate::lite::model;
 use crate::store::Store;
@@ -53,11 +53,15 @@ type DecodedFields = (Option<Vec<u8>>, Option<Vec<u8>>, RecordHeaders);
 /// Walk entries from `from_ordinal`, capped by a byte budget; at least
 /// one record survives whenever the budget is positive (the Kafka
 /// rule -- a cap never yields an empty-but-nonempty log read).
-pub(super) fn collect_records(
+/// Walk entries from relative `from_ordinal`, stamping physical `base_offset`
+/// and optional compression `codec` (`0=none, 1=gzip, 2=snappy, 3=lz4`).
+pub(super) fn collect_records_at(
     store: &Store,
     prefix: &[u8],
     stream: &[u8],
     from_ordinal: u64,
+    base_offset: i64,
+    codec: u8,
     budget: usize,
 ) -> Result<Vec<u8>, String> {
     let mut after = model::MIN_ID;
@@ -125,7 +129,7 @@ pub(super) fn collect_records(
                 .collect(),
         })
         .collect();
-    Ok(build_batch(from_ordinal as i64, base_ms, &batch))
+    Ok(build_batch_with_codec(base_offset, base_ms, &batch, codec))
 }
 
 /// Inverse of `produce::record_fields`: entry pairs back to a Kafka
