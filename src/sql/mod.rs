@@ -13,6 +13,7 @@ pub mod front;
 pub mod hrana;
 pub mod index;
 pub mod parse;
+pub mod pg;
 pub mod plan;
 pub mod storage;
 pub mod temporal;

@@ -53,6 +53,12 @@ pub struct Config {
     /// Bearer token for Hrana HTTP (empty = fall back to `raft_token`).
     #[serde(default, rename = "hrana_token")]
     pub hrana_token: String,
+    /// PostgreSQL v3 Wire (`PGWire`) listener (empty = disabled).
+    #[serde(default, rename = "pg_bind")]
+    pub pg_bind: String,
+    /// Password for PGWire (empty = fall back to `raft_token`).
+    #[serde(default, rename = "pg_password")]
+    pub pg_password: String,
     /// Kafka wire front (P0: ApiVersions/Metadata; empty = disabled).
     #[serde(default, rename = "kafka_bind")]
     pub kafka_bind: String,

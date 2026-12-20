@@ -1,0 +1,23 @@
+//! PostgreSQL v3 Wire Protocol (`PGWire`) frontend:
+//! - `wire`: PGv3 binary framing (16 MiB cap), Startup/SSLRequest/Cancel,
+//!   Cleartext & MD5 constant-time password auth, and backend message writers.
+//! - `types`: PostgreSQL type OIDs (INT8/FLOAT8/TEXT/BYTEA/BOOL/NUMERIC/DATE/
+//!   TIMESTAMP), text & binary value codecs, command tags, and SQLSTATE mapping.
+//! - `params`: PG `$1..$N` lexical parameter rewriter and Describe column inference.
+//! - `exec` / `extended`: Simple Query (`Q`) + Extended Query (`Parse`/`Bind`/
+//!   `Describe`/`Execute`/`Sync`/`Close`), `I`/`T`/`E` transaction states, and
+//!   disconnect MVCC snapshot + row-latch cleanup guard.
+//! - `serve`: TCP listener (`MAX_PG_CONNS = 1024`, `allow_ip_list`, `TCP_NODELAY`,
+//!   64 KiB `BufWriter`, 10s pre-auth timeout).
+
+pub mod exec;
+pub mod extended;
+pub mod params;
+pub mod serve;
+pub mod types;
+pub mod wire;
+
+#[cfg(test)]
+mod pg_tests;
+
+pub use serve::{bind, serve};
