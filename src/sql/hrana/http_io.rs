@@ -5,8 +5,7 @@
 use std::io::Read;
 use std::time::Duration;
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::time::Instant;
 
 /// Maximum allowed HTTP request header section (32 KiB).
@@ -49,8 +48,8 @@ pub fn json_ok<T: serde::Serialize>(val: &T) -> HttpReply {
 
 /// Read one HTTP/1.1 request from `sock`, leaving any pipelined/keep-alive
 /// trailing bytes intact in `buf`. Returns `Ok(None)` on clean EOF/idle timeout.
-pub async fn read_request(
-    sock: &mut TcpStream,
+pub async fn read_request<S: AsyncRead + Unpin>(
+    sock: &mut S,
     buf: &mut Vec<u8>,
     head_timeout: Duration,
     body_timeout: Duration,
@@ -116,8 +115,8 @@ pub async fn read_request(
 }
 
 /// Write one HTTP/1.1 JSON response frame onto `sock`.
-pub async fn write_reply(
-    sock: &mut TcpStream,
+pub async fn write_reply<S: AsyncWrite + Unpin>(
+    sock: &mut S,
     rep: &HttpReply,
     keep_alive: bool,
 ) -> std::io::Result<()> {
@@ -253,8 +252,8 @@ fn parse_content_length(headers: &[(String, String)]) -> Result<Option<usize>, H
     Ok(found)
 }
 
-async fn read_chunked(
-    sock: &mut TcpStream,
+async fn read_chunked<S: AsyncRead + Unpin>(
+    sock: &mut S,
     buf: &mut Vec<u8>,
     max_bytes: usize,
     deadline: Instant,
@@ -311,8 +310,8 @@ fn find_seq(hay: &[u8], needle: &[u8]) -> Option<usize> {
     hay.windows(needle.len()).position(|w| w == needle)
 }
 
-async fn read_more(
-    sock: &mut TcpStream,
+async fn read_more<S: AsyncRead + Unpin>(
+    sock: &mut S,
     buf: &mut Vec<u8>,
     tmp: &mut [u8],
     deadline: Instant,

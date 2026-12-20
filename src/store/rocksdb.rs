@@ -62,6 +62,34 @@ pub fn open(path: &str) -> Result<Store, String> {
         .map_err(|e| e.to_string())
 }
 
+/// Open an existing RocksDB directory in static read-only mode (does not take
+/// the exclusive writer LOCK).
+pub fn open_read_only(path: &str) -> Result<Store, String> {
+    let opts = Options::default();
+    DB::open_for_read_only(&opts, path, false)
+        .map(|db| Store { db })
+        .map_err(|e| e.to_string())
+}
+
+/// Open an existing RocksDB directory as a secondary reader with its own
+/// scratch `secondary_path` so it can coexist with a live primary writer and
+/// catch up via [`try_catch_up`].
+pub fn open_secondary(path: &str, secondary_path: &str) -> Result<Store, String> {
+    let mut opts = Options::default();
+    opts.set_max_open_files(-1);
+    DB::open_as_secondary(&opts, path, secondary_path)
+        .map(|db| Store { db })
+        .map_err(|e| e.to_string())
+}
+
+/// Refresh a secondary RocksDB reader from the primary writer's latest MANIFEST/WAL.
+pub fn try_catch_up(store: &Store) -> Result<(), String> {
+    store
+        .db
+        .try_catch_up_with_primary()
+        .map_err(|e| e.to_string())
+}
+
 /// Explicitly close a store. `rocksdb::DB` already closes via `Drop`, so this
 /// only exists to mirror Go's `Close()`; a plain drop has the same effect.
 pub fn close(store: Store) {

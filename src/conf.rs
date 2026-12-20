@@ -59,6 +59,12 @@ pub struct Config {
     /// Password for PGWire (empty = fall back to `raft_token`).
     #[serde(default, rename = "pg_password")]
     pub pg_password: String,
+    /// Optional Linux Unix Domain Socket path (mode 0600, empty = disabled).
+    #[serde(default, rename = "unix_socket_path")]
+    pub unix_socket_path: String,
+    /// Protocol served on `unix_socket_path`: `"hrana"` (default) or `"mysql"`.
+    #[serde(default, rename = "unix_socket_protocol")]
+    pub unix_socket_protocol: String,
     /// Kafka wire front (P0: ApiVersions/Metadata; empty = disabled).
     #[serde(default, rename = "kafka_bind")]
     pub kafka_bind: String,

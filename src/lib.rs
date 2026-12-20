@@ -23,6 +23,8 @@ pub mod conf;
 #[cfg(feature = "full")]
 pub mod ds;
 #[cfg(feature = "full")]
+pub mod embedded;
+#[cfg(feature = "full")]
 pub mod es;
 #[cfg(feature = "full")]
 pub mod hash;

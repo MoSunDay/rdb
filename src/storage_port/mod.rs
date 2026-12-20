@@ -10,6 +10,7 @@ pub mod keyspace;
 pub mod multimodel;
 #[cfg(test)]
 mod multimodel_tests;
+#[cfg(feature = "full")]
 pub mod redis_port;
 pub mod tx_backup;
 pub mod types;

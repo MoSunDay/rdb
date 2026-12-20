@@ -31,6 +31,22 @@ pub fn spawn_protocol_fronts(conf: &conf::Config, shared: &Arc<state::Shared>) {
         eprintln!("[pg] listening on {}", conf.pg_bind);
         tokio::spawn(sql::pg::serve(listener, Arc::clone(shared)));
     }
+    if !conf.unix_socket_path.is_empty() {
+        let proto = sql::front::unix::parse_protocol(&conf.unix_socket_protocol);
+        let (listener, guard) = bind_or_exit(sql::front::unix::bind_unix(std::path::Path::new(
+            &conf.unix_socket_path,
+        )));
+        eprintln!(
+            "[unix] listening on {} (mode 0600, protocol={:?})",
+            conf.unix_socket_path, proto
+        );
+        tokio::spawn(sql::front::unix::serve_unix(
+            listener,
+            guard,
+            Arc::clone(shared),
+            proto,
+        ));
+    }
     if !conf.es_bind.is_empty() {
         let listener = bind_or_exit(es::http::bind(&conf.es_bind));
         let token = conf.es_token.clone();

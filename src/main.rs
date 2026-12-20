@@ -224,6 +224,7 @@ async fn do_main() {
         apply_count: 0,
         live_kv: Some(node.kv.clone()),
         apply_tx: Some(apply_tx),
+        local_sink: None,
     }));
     let topo = Arc::new(RwLock::new(topology::empty()));
     {

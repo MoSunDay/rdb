@@ -36,6 +36,7 @@ pub mod conv;
 pub mod conv_bin;
 pub mod serve;
 pub mod shim;
+pub mod unix;
 pub mod vars;
 
 pub use serve::{bind, serve};

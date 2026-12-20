@@ -6,8 +6,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::io::AsyncWriteExt;
-use tokio::net::{TcpListener, TcpStream};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+use tokio::net::TcpListener;
 
 use crate::conf::Config;
 use crate::state::Shared;
@@ -81,7 +81,7 @@ pub async fn serve_with_runtime(listener: TcpListener, shared: Arc<Shared>, rt: 
                 let shared = Arc::clone(&shared);
                 let rt = Arc::clone(&rt);
                 let peer_host = peer.ip().to_string();
-                tokio::spawn(handle_conn(sock, shared, rt, peer_host));
+                tokio::spawn(handle_stream(sock, shared, rt, peer_host));
             }
             Err(_) => tokio::time::sleep(Duration::from_millis(10)).await,
         }
@@ -119,8 +119,9 @@ pub fn hrana_authorized(headers: &[(String, String)], expected: &str) -> bool {
     })
 }
 
-async fn handle_conn(
-    mut sock: TcpStream,
+/// Serve HTTP/1.1 Keep-Alive Hrana requests over any async stream (TCP or UDS).
+pub async fn handle_stream<S: AsyncRead + AsyncWrite + Unpin>(
+    mut sock: S,
     shared: Arc<Shared>,
     rt: Arc<HranaRuntime>,
     peer_host: String,

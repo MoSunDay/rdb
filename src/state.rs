@@ -48,6 +48,10 @@ pub fn mode_label(mode: Mode) -> &'static str {
 /// Go `Apply(..., 5*time.Second)` — the same 5s at every Go call site.
 pub const APPLY_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Store prefix where `rdb::embedded` persists SQL catalog/sequence entries
+/// without running any Raft background threads.
+pub const EMBEDDED_CATALOG_PREFIX: &[u8] = b"\x00emb_cat/";
+
 /// D5: apply queue depth. The channel is BOUNDED so a stalled raft (each
 /// queued apply parks the worker for up to [`APPLY_TIMEOUT`]) can no
 /// longer buffer unbounded memory: a full queue fails the caller FAST
@@ -89,6 +93,8 @@ pub struct RaftState {
     pub live_kv: Option<KvMap>,
     /// Queue to the background client_write loop; None in the stub.
     pub apply_tx: Option<tokio::sync::mpsc::Sender<ApplyReq>>,
+    /// Durable local catalog store sink for `rdb::embedded` (zero Raft threads).
+    pub local_sink: Option<Arc<store::Store>>,
 }
 
 /// Go cacheManager.Get: missing key -> "". Live reads go through the FSM
@@ -127,6 +133,14 @@ pub fn raft_apply_start(
         return Err("not leader".to_string());
     }
     let Some(tx) = state.apply_tx.clone() else {
+        if let Some(sink) = &state.local_sink {
+            store::set(
+                sink,
+                EMBEDDED_CATALOG_PREFIX,
+                entry.key.as_bytes(),
+                entry.value.as_bytes(),
+            )?;
+        }
         state.kv.insert(entry.key.clone(), entry.value.clone());
         state.apply_count += 1;
         refresh_stub_stats(state);
@@ -293,6 +307,7 @@ pub fn stub_raft(conf: &conf::Config) -> RaftState {
         apply_count: 0,
         live_kv: None,
         apply_tx: None,
+        local_sink: None,
     };
     refresh_stub_stats(&mut state);
     state

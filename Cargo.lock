@@ -3145,6 +3145,7 @@ dependencies = [
  "openraft",
  "opensrv-mysql",
  "prometheus",
+ "rdb-sql-client",
  "regex",
  "rocksdb",
  "serde",
@@ -3167,6 +3168,17 @@ dependencies = [
  "sha1",
  "tokio",
  "turso",
+]
+
+[[package]]
+name = "rdb-sql-client"
+version = "0.3.0"
+dependencies = [
+ "rdb",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]

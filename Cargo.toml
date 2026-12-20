@@ -1,5 +1,5 @@
 [workspace]
-members = ["bench"]
+members = ["bench", "crates/rdb-sql-client"]
 resolver = "2"
 
 [package]
@@ -19,7 +19,7 @@ required-features = ["full"]
 # `full` = the rdb server stack (default); `store` = embedder-only slice
 # exposing just the RocksDB KV layer. `store` is deliberately independent
 # of `full` (`default-features = false, features = ["store"]`).
-default = ["full"]
+default = ["full", "turso-engine"]
 full = [
     "dep:async-trait",
     "dep:futures",
@@ -32,11 +32,7 @@ full = [
     "dep:sha1",
     "dep:socket2",
     "dep:sqlparser",
-    # The embedded engine's code is compiled into every full build and
-    # runtime-gated by conf (`turso_engine` + `turso_db_dir`); without
-    # the feature the e2e binary could not carry the engine at all.
     "legacy-slot-cluster",
-    "turso-engine",
     "dep:tracing-subscriber",
     "dep:flate2",
     "kafka-codecs",
@@ -110,6 +106,7 @@ tempfile = "3"
 sha1 = "0.10"
 mysql_async = "0.37.0"
 lapin = { version = "4", default-features = false, features = ["tokio"] }
+rdb-sql-client = { path = "crates/rdb-sql-client" }
 
 # Env-isolation carve-outs (tests-reorg 2026-11-10): these three set
 # RAFT_BOOTSTRAP process-wide, so they stay standalone targets instead

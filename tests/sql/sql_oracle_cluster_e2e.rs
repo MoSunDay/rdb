@@ -108,6 +108,7 @@ async fn start_node(bootstrap: bool) -> TestNode {
         apply_count: 0,
         live_kv: Some(kv.clone()),
         apply_tx: Some(apply_tx),
+        local_sink: None,
     }));
     let topo = Arc::new(RwLock::new(topology::empty()));
     spawn_state_sync(raft.clone(), raft_state.clone(), tcp_addr.clone());

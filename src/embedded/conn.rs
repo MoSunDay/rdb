@@ -1,0 +1,243 @@
+//! Per-connection embedded SQL execution (`EmbeddedConn`) with independent
+//! `SqlSession`, MVCC snapshot isolation, `?`/`?N`/`$N` parameter binding, and
+//! guaranteed RAII rollback on drop.
+
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::Arc;
+
+use tokio::sync::Mutex;
+
+use crate::sql::exec::{self, ExecOutcome, SessionInfo, SqlSession};
+use crate::sql::hrana::params::{rewrite_params, split_sql_sequence};
+use crate::sql::parse::ast::Statement;
+use crate::sql::parse::{bind_placeholders, parse_statement, placeholder_count};
+use crate::sql::pg::params::{bind_pg_values, rewrite_pg_sql};
+use crate::sql::storage::schema::Value;
+use crate::sql::tx;
+
+use super::db::{refresh_reader, EmbeddedDb};
+use super::tx::EmbeddedTx;
+use super::value::{
+    from_sql_value, map_sql_error, next_row, to_sql_value, EmbeddedError, EmbeddedRow,
+    EmbeddedRows, EmbeddedValue, TxBehavior,
+};
+
+static NEXT_CONN_ID: AtomicI64 = AtomicI64::new(1);
+
+/// Independent embedded SQL connection. Each connection holds its own
+/// [`SqlSession`] so concurrent connections execute parallel MVCC transactions
+/// without sharing any database-wide transaction lock.
+pub struct EmbeddedConn {
+    pub(crate) db: EmbeddedDb,
+    pub(crate) sess: Arc<Mutex<SqlSession>>,
+    pub(crate) last_insert_id: AtomicI64,
+    pub(crate) last_changes: AtomicU64,
+}
+
+impl Drop for EmbeddedConn {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.sess.try_lock() {
+            if let Some(txn) = guard.txn.take() {
+                tx::rollback(&self.db.shared.sql_ts, txn);
+            }
+        }
+    }
+}
+
+impl EmbeddedConn {
+    pub(crate) fn new(db: EmbeddedDb) -> Self {
+        let conn_id = NEXT_CONN_ID.fetch_add(1, Ordering::Relaxed);
+        let sess = SqlSession {
+            info: SessionInfo {
+                user: "embedded@local".to_string(),
+                connection_id: conn_id,
+            },
+            ..Default::default()
+        };
+        Self {
+            db,
+            sess: Arc::new(Mutex::new(sess)),
+            last_insert_id: AtomicI64::new(0),
+            last_changes: AtomicU64::new(0),
+        }
+    }
+
+    /// Execute one DML/DDL statement with positional (`?`, `?N`, `$N`) params.
+    pub async fn execute(&self, sql: &str, params: &[EmbeddedValue]) -> Result<u64, EmbeddedError> {
+        conn_execute(self, sql, params).await
+    }
+
+    /// Execute a semicolon-separated SQL script (DDL / seed batches).
+    pub async fn execute_batch(&self, sql: &str) -> Result<(), EmbeddedError> {
+        conn_execute_batch(self, sql).await
+    }
+
+    /// Execute a row-producing query (`SELECT` / `RETURNING` / `PRAGMA` / `SHOW`).
+    pub async fn query(
+        &self,
+        sql: &str,
+        params: &[EmbeddedValue],
+    ) -> Result<EmbeddedRows, EmbeddedError> {
+        conn_query(self, sql, params).await
+    }
+
+    /// Execute a query and return its first row or [`EmbeddedError::QueryReturnedNoRows`].
+    pub async fn query_row(
+        &self,
+        sql: &str,
+        params: &[EmbeddedValue],
+    ) -> Result<EmbeddedRow, EmbeddedError> {
+        let mut rows = conn_query(self, sql, params).await?;
+        next_row(&mut rows).ok_or(EmbeddedError::QueryReturnedNoRows)
+    }
+
+    /// Begin an explicit MVCC snapshot transaction on this connection.
+    pub async fn transaction(&self, behavior: TxBehavior) -> Result<EmbeddedTx<'_>, EmbeddedError> {
+        super::tx::begin_tx(self, behavior).await
+    }
+
+    /// Most recent `AUTO_INCREMENT` row id generated on this connection.
+    pub fn last_insert_rowid(&self) -> i64 {
+        self.last_insert_id.load(Ordering::Relaxed)
+    }
+
+    /// Most recent DML affected row count on this connection.
+    pub fn changes(&self) -> u64 {
+        self.last_changes.load(Ordering::Relaxed)
+    }
+
+    /// Synchronously roll back any uncommitted transaction on this connection
+    /// (used by RAII transaction drop guards in `rdb-sql-client`).
+    pub fn rollback_if_open_sync(&self) {
+        if let Ok(mut guard) = self.sess.try_lock() {
+            if let Some(txn) = guard.txn.take() {
+                tx::rollback(&self.db.shared.sql_ts, txn);
+            }
+        }
+    }
+}
+
+/// Core free function executing one parameterized statement on `conn`.
+pub async fn conn_run(
+    conn: &EmbeddedConn,
+    sql: &str,
+    params: &[EmbeddedValue],
+) -> Result<ExecOutcome, EmbeddedError> {
+    if conn.db.is_secondary {
+        refresh_reader(&conn.db)?;
+    }
+    let parsed = parse_and_bind(sql, params)?;
+    if conn.db.read_only && !is_read_only_stmt(&parsed) {
+        return Err(EmbeddedError::ReadOnly(
+            "write statement refused on read-only embedded database".to_string(),
+        ));
+    }
+    let mut sess = conn.sess.lock().await;
+    let out = exec::execute(&conn.db.shared, &mut sess, parsed)
+        .await
+        .map_err(|e| map_sql_error(&e))?;
+    conn.last_insert_id
+        .store(sess.last_insert_id, Ordering::Relaxed);
+    match &out {
+        ExecOutcome::Affected(n) => conn.last_changes.store(*n, Ordering::Relaxed),
+        ExecOutcome::Rows { rows, .. } => {
+            if sess.last_row_count >= 0 {
+                conn.last_changes
+                    .store(sess.last_row_count as u64, Ordering::Relaxed);
+            } else {
+                conn.last_changes
+                    .store(rows.len() as u64, Ordering::Relaxed);
+            }
+        }
+        ExecOutcome::Ok => conn.last_changes.store(0, Ordering::Relaxed),
+    }
+    Ok(out)
+}
+
+/// Execute one statement and return affected row count.
+pub async fn conn_execute(
+    conn: &EmbeddedConn,
+    sql: &str,
+    params: &[EmbeddedValue],
+) -> Result<u64, EmbeddedError> {
+    match conn_run(conn, sql, params).await? {
+        ExecOutcome::Affected(n) => Ok(n),
+        ExecOutcome::Rows { rows, .. } => Ok(rows.len() as u64),
+        ExecOutcome::Ok => Ok(0),
+    }
+}
+
+/// Execute one query and materialize all columns & rows.
+pub async fn conn_query(
+    conn: &EmbeddedConn,
+    sql: &str,
+    params: &[EmbeddedValue],
+) -> Result<EmbeddedRows, EmbeddedError> {
+    match conn_run(conn, sql, params).await? {
+        ExecOutcome::Rows { columns, rows } => Ok(EmbeddedRows {
+            columns: columns.into_iter().map(|c| c.name).collect(),
+            rows: rows
+                .into_iter()
+                .map(|r| r.iter().map(from_sql_value).collect())
+                .collect(),
+            cursor: 0,
+        }),
+        ExecOutcome::Affected(_) | ExecOutcome::Ok => Ok(EmbeddedRows {
+            columns: Vec::new(),
+            rows: Vec::new(),
+            cursor: 0,
+        }),
+    }
+}
+
+/// Execute a semicolon-separated SQL batch sequentially on `conn`.
+pub async fn conn_execute_batch(conn: &EmbeddedConn, sql: &str) -> Result<(), EmbeddedError> {
+    for part in split_sql_sequence(sql) {
+        conn_run(conn, &part, &[]).await?;
+    }
+    Ok(())
+}
+
+fn parse_and_bind(sql: &str, params: &[EmbeddedValue]) -> Result<Statement, EmbeddedError> {
+    let vals: Vec<Value> = params.iter().map(to_sql_value).collect();
+    let (rewritten, bound) = if contains_dollar_digits(sql) {
+        let rw = rewrite_pg_sql(sql).map_err(EmbeddedError::InvalidArgument)?;
+        let b = bind_pg_values(&rw, &vals).map_err(EmbeddedError::InvalidArgument)?;
+        (rw.sql, b)
+    } else {
+        rewrite_params(sql, &vals, &[]).map_err(EmbeddedError::InvalidArgument)?
+    };
+    let mut stmt = parse_statement(&rewritten).map_err(|e| map_sql_error(&e))?;
+    if !bound.is_empty() || placeholder_count(&stmt) > 0 {
+        bind_placeholders(&mut stmt, &bound).map_err(|e| map_sql_error(&e))?;
+    }
+    Ok(stmt)
+}
+
+fn contains_dollar_digits(sql: &str) -> bool {
+    let bytes = sql.as_bytes();
+    bytes
+        .windows(2)
+        .any(|w| w[0] == b'$' && w[1].is_ascii_digit())
+}
+
+fn is_read_only_stmt(stmt: &Statement) -> bool {
+    matches!(
+        stmt,
+        Statement::Select(_)
+            | Statement::SelectCompound(_)
+            | Statement::Explain(_)
+            | Statement::ShowTables
+            | Statement::ShowColumns(_)
+            | Statement::ShowFullColumns(_)
+            | Statement::ShowIndexes(_)
+            | Statement::ShowCreateTable(_)
+            | Statement::ShowDatabases
+            | Statement::ShowVariables { .. }
+            | Statement::ShowStatus { .. }
+            | Statement::Begin
+            | Statement::Commit
+            | Statement::Rollback
+            | Statement::Pragma { is_set: false, .. }
+    )
+}
