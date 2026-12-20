@@ -8,6 +8,7 @@
 //! so an embedder can build without the raft/SQL/search stack; `full`
 //! (default) adds every other module. See `Cargo.toml` `[features]`.
 
+pub mod cluster_port;
 pub mod storage_port;
 pub mod store;
 // Compile-time tokio_unstable guard; see build_guard.rs.

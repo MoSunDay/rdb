@@ -354,6 +354,11 @@ pub fn storage_port(shared: &Shared) -> crate::storage_port::StoragePort {
     crate::storage_port::from_legacy_store(Arc::clone(&shared.store))
 }
 
+/// Construct the slot-free cluster runtime handle for `shared` (02-3).
+pub fn cluster_runtime(shared: &Shared) -> crate::cluster_port::ClusterRuntimePort {
+    crate::cluster_port::legacy_guard::build_cluster_runtime(shared)
+}
+
 #[cfg(test)]
 pub mod testutil {
     use super::*;

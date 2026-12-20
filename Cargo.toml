@@ -35,9 +35,13 @@ full = [
     # The embedded engine's code is compiled into every full build and
     # runtime-gated by conf (`turso_engine` + `turso_db_dir`); without
     # the feature the e2e binary could not carry the engine at all.
+    "legacy-slot-cluster",
     "turso-engine",
     "dep:tracing-subscriber",
 ]
+# Stage-1 quarantine feature for legacy Redis 16,384-slot routing/migration.
+# Stage 2 (06-2) removes this from default/full after switching to orkv-cluster.
+legacy-slot-cluster = []
 store = []
 # Embedded turso engine (pure-Rust SQLite-compatible, tursodatabase/turso).
 # Runtime-gated by conf `turso_engine` + `turso_db_dir`; pinned pre-1.0

@@ -13,10 +13,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use md5::{Digest, Md5};
 use rocksdb::WriteBatch;
 
+use crate::cluster_port::legacy_guard::{self, LegacyKeyRoute};
 use crate::command::keys_core;
 use crate::ds::latch;
-use crate::hash;
-use crate::router::{self, RouteDecision};
 use crate::search::ft_cmd::{doc_record_of, index_state, IndexState};
 use crate::search::ft_index;
 use crate::search::index_codec::{DocRecord, IndexMeta};
@@ -74,23 +73,9 @@ impl From<String> for EsErr {
 /// lock recovers from poisoning (guarded data stays structurally
 /// valid), like the RESP dispatch path.
 pub fn slot_check(shared: &Shared, index: &str) -> Result<Vec<u8>, EsErr> {
-    let (slot, prefix) = hash::slot_with_prefix(index.as_bytes());
-    let decision = {
-        let topo = shared
-            .topology
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        router::route_with_owners(
-            slot,
-            &topo.stable_addrs,
-            topo.per_node_slots,
-            &shared.conf.bind,
-            &topo.owner_map,
-        )
-    };
-    match decision {
-        RouteDecision::Local => Ok(prefix),
-        RouteDecision::Moved { slot, addr } => Err(EsErr::new(
+    match legacy_guard::resolve_key_prefix_or_legacy_moved(shared, index.as_bytes()) {
+        LegacyKeyRoute::LocalPrefix(prefix) => Ok(prefix),
+        LegacyKeyRoute::Moved { slot, addr } => Err(EsErr::new(
             400,
             "routing_exception",
             format!(
@@ -147,7 +132,7 @@ pub async fn create_index(shared: &Shared, index: &str, body: &[u8]) -> Result<b
 
 /// Raw index meta read (no latch): `None` when the index is absent.
 pub fn index_meta(shared: &Shared, index: &str) -> Result<Option<IndexMeta>, EsErr> {
-    let (_slot, prefix) = hash::slot_with_prefix(index.as_bytes());
+    let prefix = legacy_guard::key_prefix_for(shared, index.as_bytes());
     match index_state(&shared.store, &prefix, index.as_bytes()) {
         IndexState::Missing => Ok(None),
         IndexState::WrongType => Err(EsErr::new(
@@ -295,7 +280,7 @@ pub fn get_doc(
     let Some(meta) = index_meta(shared, index)? else {
         return Ok(None);
     };
-    let (_slot, prefix) = hash::slot_with_prefix(index.as_bytes());
+    let prefix = legacy_guard::key_prefix_for(shared, index.as_bytes());
     let rec = ft_index::read_doc(&shared.store, &prefix, index.as_bytes(), docid.as_bytes())
         .map_err(EsErr::from)?;
     Ok(rec.map(|r| (meta, r)))

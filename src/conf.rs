@@ -121,6 +121,10 @@ pub struct Config {
     /// keyspace aligned with ORkv Multi-CF & native Regions).
     #[serde(default, rename = "keyspace_layout")]
     pub keyspace_layout: crate::storage_port::keyspace::KeyspaceLayout,
+    /// Cluster runtime mode (02-3): `standalone` (default local bypass: zero
+    /// network, zero locks) or `native_cluster` (orkv-cluster Key-Range Regions).
+    #[serde(default, rename = "cluster_mode")]
+    pub cluster_mode: crate::cluster_port::ClusterMode,
     /// Embedded turso engine switch (T1 of plans/2026-11-09-turso-engine):
     /// false (default) keeps the SQL plane exactly on the rocks engine.
     #[serde(default, rename = "turso_engine")]
