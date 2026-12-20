@@ -125,7 +125,7 @@ pub fn gc_from(shared: &state::Shared, now_ms: u64, from: &[u8]) -> (usize, Vec<
 /// skipped one round), one full-PEL emptiness proof, then ONE synced
 /// batch of registry-row deletions through the shared DELCONSUMER plan.
 fn gc_group(shared: &state::Shared, threshold: u64, now: u64, g: &Discovered) -> usize {
-    let Some(prefix) = model::stream_prefix(&g.stream) else {
+    let Some(prefix) = model::stream_prefix_for(shared.conf.keyspace_layout, &g.stream) else {
         return 0;
     };
     let Some(_guard) = latch::try_lock(&shared.latch, &model::meta_key(&prefix, &g.stream)) else {

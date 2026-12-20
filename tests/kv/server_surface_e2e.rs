@@ -11,7 +11,7 @@ use tokio::net::TcpStream;
 
 const TIMEOUT: Duration = Duration::from_secs(5);
 /// Documented `COMMAND` table size (see `src/command/cmd_meta.rs`).
-const TABLE: usize = 188;
+const TABLE: usize = 194;
 /// FLUSHDB chunk page (see `src/command/server_cmd.rs` `FLUSH_PAGE`).
 const FLUSH_PAGE: usize = 1024;
 
@@ -232,7 +232,7 @@ async fn command_info_docs_getkeys_and_subcommand_errors() {
     }
     assert_eq!(entries[0].arr()[0].bulk(), b"asking");
     assert!(matches!(entries[0].arr()[1], Frame::Int(1)));
-    w.is(&[b"COMMAND", b"COUNT"], b":188\r\n").await;
+    w.is(&[b"COMMAND", b"COUNT"], b":194\r\n").await;
 
     let entry = b"*6\r\n$3\r\nget\r\n:2\r\n*0\r\n:1\r\n:1\r\n:1\r\n";
     let one = [b"*1\r\n".as_slice(), entry].concat();

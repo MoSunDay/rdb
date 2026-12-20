@@ -223,7 +223,7 @@ fn parse_group_id(id_arg: &[u8]) -> Result<ReadId, &'static str> {
     } else if id_arg == b"$" {
         Err("ERR The $ ID is meaningless in the context of this command")
     } else {
-        model::parse_id(id_arg)
+        model::parse_id_lenient(id_arg)
             .map(ReadId::After)
             .ok_or("ERR Invalid stream ID specified as stream command argument")
     }
@@ -338,7 +338,11 @@ async fn deliver_new(
             .iter()
             .map(|s| model::meta_key(&s.prefix, &s.stream))
             .collect();
-        keys.extend(dlq_names.iter().filter_map(|n| dlq::dlq_latch_key(n)));
+        keys.extend(
+            dlq_names
+                .iter()
+                .filter_map(|n| dlq::dlq_latch_key_for(ctx.shared.conf.keyspace_layout, n)),
+        );
         keys.sort();
         keys.dedup();
         guards = Vec::with_capacity(keys.len());

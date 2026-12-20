@@ -345,7 +345,7 @@ fn vsim_attribs_and_errors() {
     );
     assert_eq!(
         call(&s, "vsim", &[b"nope", b"VALUES", b"1"]),
-        b"-ERR vector set does not exist\r\n".to_vec()
+        b"$-1\r\n".to_vec()
     );
     call(&s, "set", &[b"raw", b"x"]);
     assert_eq!(
@@ -377,6 +377,6 @@ fn ttl_survives_vadd_and_expires() {
     assert_eq!(call(&s, "exists", &[b"k"]), b":0\r\n".to_vec());
     assert_eq!(
         call(&s, "vsim", &[b"k", b"VALUES", b"1"]),
-        b"-ERR vector set does not exist\r\n".to_vec()
+        b"$-1\r\n".to_vec()
     );
 }

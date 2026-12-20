@@ -159,7 +159,7 @@ fn sweep_group(
     g: &Discovered,
     resumes: &mut ResumeMap,
 ) -> (usize, usize) {
-    let Some(prefix) = model::stream_prefix(&g.stream) else {
+    let Some(prefix) = model::stream_prefix_for(shared.conf.keyspace_layout, &g.stream) else {
         return (0, 0);
     };
     // Pre-lock state load (read-only, warms the cache): only the
@@ -175,7 +175,11 @@ fn sweep_group(
     .flatten()
     .filter(|st| st.maxdelivery > 0 && !st.dlq.is_empty())
     .map(|st| st.dlq);
-    let keys = dlq::latch_keys(model::meta_key(&prefix, &g.stream), dlq_stream.as_deref());
+    let keys = dlq::latch_keys_for(
+        shared.conf.keyspace_layout,
+        model::meta_key(&prefix, &g.stream),
+        dlq_stream.as_deref(),
+    );
     let mut guards = Vec::with_capacity(keys.len());
     for k in &keys {
         // Sorted order; RAII drops the partial set on a miss.

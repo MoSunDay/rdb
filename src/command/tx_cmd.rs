@@ -71,7 +71,9 @@ pub async fn watch(ctx: &mut Ctx<'_>) {
         };
         let _guards = keys_core::lock_key_latches(ctx.shared, &key_prefix, key).await;
         let mut prefixes = vec![key_prefix];
-        if let Some(stream_pfx) = crate::lite::model::stream_key_target(key) {
+        if let Some(stream_pfx) =
+            crate::lite::model::stream_key_target_for(ctx.shared.conf.keyspace_layout, key)
+        {
             if !prefixes.contains(&stream_pfx) {
                 prefixes.push(stream_pfx);
             }

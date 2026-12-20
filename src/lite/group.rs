@@ -40,7 +40,7 @@ fn group_start(stream_last: Option<EntryId>, arg: &[u8]) -> Result<EntryId, ()> 
     if arg == b"$" {
         Ok(stream_last.unwrap_or(model::MIN_ID))
     } else {
-        model::parse_id(arg).ok_or(())
+        model::parse_id_lenient(arg).ok_or(())
     }
 }
 
@@ -179,7 +179,7 @@ async fn create(ctx: &mut Ctx<'_>) {
         // (the PARENT-derived CRC16 slot), so an explicit target in a
         // DIFFERENT slot would land on another node's window -- only
         // same-slot targets are accepted.
-        if model::stream_prefix(&dlq) != Some(prefix.clone()) {
+        if model::stream_prefix_for(ctx.shared.conf.keyspace_layout, &dlq) != Some(prefix.clone()) {
             return resp::append_error(
                 ctx.out,
                 "ERR DLQ target must hash to the same slot as the source stream",

@@ -66,8 +66,7 @@ impl MultiState {
     }
 }
 
-/// Connection-lifetime transaction state (MULTI queue + watches).
-#[derive(Default)]
+/// Connection-lifetime transaction & protocol state (MULTI queue, watches, RESP version).
 pub struct ConnState {
     pub multi: Option<MultiState>,
     pub watches: Vec<WatchEntry>,
@@ -75,6 +74,28 @@ pub struct ConnState {
     /// next routed command, which is then served even while this node is
     /// only an ASK redirection target (IMPORTING slot).
     pub asking: bool,
+    /// Negotiated RESP wire protocol version (`2` default, `3` after `HELLO 3`).
+    pub proto_ver: u8,
+    /// Monotonic server-assigned connection id (`CLIENT ID` / `HELLO`).
+    pub client_id: u64,
+    /// Optional client label (`CLIENT SETNAME` / `HELLO SETNAME`).
+    pub client_name: Option<String>,
+    /// Client socket peer address (`CLIENT INFO` / `CLIENT LIST`).
+    pub peer_addr: String,
+}
+
+impl Default for ConnState {
+    fn default() -> Self {
+        Self {
+            multi: None,
+            watches: Vec::new(),
+            asking: false,
+            proto_ver: 2,
+            client_id: 0,
+            client_name: None,
+            peer_addr: String::new(),
+        }
+    }
 }
 
 /// Result of queuing one command.

@@ -92,10 +92,16 @@ pub fn sweep_due(shared: &state::Shared, now: u64) -> (usize, usize) {
     let mut due: Vec<DueRow> = Vec::new();
     let mut corrupt = 0usize;
     let mut last_slot = start_slot;
-    for step in 0u32..16384 {
+    let ordered_native = shared.conf.keyspace_layout.is_ordered_native();
+    let max_steps: u32 = if ordered_native { 1 } else { 16384 };
+    for step in 0u32..max_steps {
         let slot = (start_slot + step) % 16384;
         last_slot = slot;
-        let prefix = crate::store::rocksdb::slot_prefix(slot as u16);
+        let prefix = if ordered_native {
+            crate::storage_port::keyspace::KV_SLOT_FREE_PREFIX.to_vec()
+        } else {
+            crate::store::rocksdb::slot_prefix(slot as u16)
+        };
         let (lower, upper) = codec::delay_window(&prefix);
         // Early-stopping prefix scan of THIS slot's 0x1D window only:
         // the first key with due > now ends the walk (keys are
@@ -163,7 +169,7 @@ fn exchange_stream(
     stream: &[u8],
     rows: &[&DueRow],
 ) -> (usize, usize) {
-    let Some(prefix) = model::stream_prefix(stream) else {
+    let Some(prefix) = model::stream_prefix_for(shared.conf.keyspace_layout, stream) else {
         // No parent part (renamed to a slash-less name): no slot layout,
         // no meta key -- the row can never exchange. Drop it.
         return drop_rows(shared, rows);

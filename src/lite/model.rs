@@ -49,6 +49,16 @@ pub fn parse_id(s: &[u8]) -> Option<EntryId> {
     Some(EntryId { ms, seq })
 }
 
+/// Redis-standard lenient stream ID parser (`streamParseID`): accepts `<ms>-<seq>`
+/// or bare decimal `<ms>` (defaulting `seq = 0`, e.g., `0` == `0-0`).
+pub fn parse_id_lenient(s: &[u8]) -> Option<EntryId> {
+    if let Some(id) = parse_id(s) {
+        return Some(id);
+    }
+    let ms = std::str::from_utf8(s).ok()?.parse::<u64>().ok()?;
+    Some(EntryId { ms, seq: 0 })
+}
+
 /// Render `ms-seq`.
 pub fn format_id(id: EntryId) -> String {
     format!("{}-{}", id.ms, id.seq)
@@ -98,24 +108,62 @@ pub fn parse_bound(s: &[u8]) -> Option<RangeBound> {
             excl: false,
         }),
         rest if rest.first() == Some(&b'(') => Some(RangeBound {
-            id: parse_id(&rest[1..])?,
+            id: parse_id_lenient(&rest[1..])?,
             excl: true,
         }),
         rest => Some(RangeBound {
-            id: parse_id(rest)?,
+            id: parse_id_lenient(rest)?,
             excl: false,
         }),
     }
 }
 
+/// Layout-aware prefix of a stream parent topic (`kv/` in `OrderedNative`,
+/// CRC16 `<slot>/` in `LegacySlotted`).
+pub fn parent_prefix_for(
+    layout: crate::storage_port::keyspace::KeyspaceLayout,
+    parent: &[u8],
+) -> Vec<u8> {
+    if layout.is_ordered_native() {
+        crate::storage_port::keyspace::KV_SLOT_FREE_PREFIX.to_vec()
+    } else {
+        hash::slot_with_prefix(parent).1
+    }
+}
+
 /// Physical slot prefix of a stream: CRC16 slot of the PARENT topic name.
 pub fn stream_prefix(stream: &[u8]) -> Option<Vec<u8>> {
+    stream_prefix_for(
+        crate::storage_port::keyspace::KeyspaceLayout::LegacySlotted,
+        stream,
+    )
+}
+
+/// Layout-aware physical prefix of a stream (`parent/child`).
+pub fn stream_prefix_for(
+    layout: crate::storage_port::keyspace::KeyspaceLayout,
+    stream: &[u8],
+) -> Option<Vec<u8>> {
     let slash = stream.iter().position(|&b| b == b'/')?;
     let (parent, child) = stream.split_at(slash);
     if parent.is_empty() || child.len() < 2 {
         return None; // no child part ("t/") or bare parent
     }
-    Some(hash::slot_with_prefix(parent).1)
+    Some(parent_prefix_for(layout, parent))
+}
+
+/// Layout-aware [`stream_key_target`]: returns `kv/` in `OrderedNative` mode.
+pub fn stream_key_target_for(
+    layout: crate::storage_port::keyspace::KeyspaceLayout,
+    name: &[u8],
+) -> Option<Vec<u8>> {
+    if !name.contains(&b'/') {
+        return None;
+    }
+    match super::parse_topic_name(name) {
+        Ok(super::TopicName::Stream(_, _)) => stream_prefix_for(layout, name),
+        _ => None,
+    }
 }
 
 /// Physical slot prefix a key-space command (EXISTS/TYPE/DEL/EXPIRE/

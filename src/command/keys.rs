@@ -308,7 +308,7 @@ pub async fn randomkey(ctx: &mut Ctx<'_>) {
         arity(ctx.out, "randomkey");
         return;
     }
-    match keys_scan::random_user_key(&ctx.shared.store) {
+    match keys_scan::random_user_key_for(&ctx.shared.store, ctx.shared.conf.keyspace_layout) {
         Ok(Some(key)) => append_bulk(ctx.out, &key),
         Ok(None) => append_null(ctx.out),
         // A miss must mean "database empty", never "read failed".

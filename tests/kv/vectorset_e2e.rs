@@ -303,7 +303,7 @@ fn argument_and_type_errors() {
         &shared,
         "vsim",
         &[b"nope", b"VALUES", b"1", b"0"],
-        b"-ERR vector set does not exist\r\n",
+        b"$-1\r\n",
     );
     // Foreign kinds are WRONGTYPE everywhere in the family.
     expect(&shared, "set", &[b"raw", b"x"], b"+OK\r\n");

@@ -6,7 +6,6 @@
 use std::sync::atomic::Ordering;
 
 use crate::command::Ctx;
-use crate::hash;
 use crate::resp::codec as resp;
 use crate::store::{ops, Store};
 
@@ -92,7 +91,10 @@ pub(super) fn stream_of(ctx: &mut Ctx<'_>, i: usize) -> Option<(Vec<u8>, Vec<u8>
             let mut s = p.clone();
             s.push(b'/');
             s.extend_from_slice(&c);
-            Some((s, hash::slot_with_prefix(&p).1))
+            Some((
+                s,
+                model::parent_prefix_for(ctx.shared.conf.keyspace_layout, &p),
+            ))
         }
         Ok(TopicName::Parent(_)) => {
             resp::append_error(ctx.out, "ERR a full stream name 'parent/child' is required");

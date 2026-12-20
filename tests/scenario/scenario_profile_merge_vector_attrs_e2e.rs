@@ -413,7 +413,7 @@ async fn json_forget_vector_attrs_and_fp16_search() {
             &[b"VSIM", b"nope:such", b"VALUES", b"1", b"1", b"1", b"1"]
         )
         .await,
-        "-ERR vector set does not exist"
+        "$-1"
     );
     assert_eq!(
         rt(

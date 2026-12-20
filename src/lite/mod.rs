@@ -49,7 +49,6 @@ use std::time::Duration;
 use rocksdb::WriteBatch;
 
 use crate::ds::{codec, expire, latch};
-use crate::hash;
 use crate::monitor;
 use crate::state;
 use crate::store::ops;
@@ -331,11 +330,21 @@ pub fn new_runtime() -> Runtime {
 /// name). One derivation shared by flush rounds, FLUSHDB's wipe and the
 /// deferred orphan sweep, so all three serialize on the same lock.
 pub fn stream_latch_key(stream: &[u8]) -> Vec<u8> {
+    stream_latch_key_for(
+        crate::storage_port::keyspace::KeyspaceLayout::LegacySlotted,
+        stream,
+    )
+}
+
+pub fn stream_latch_key_for(
+    layout: crate::storage_port::keyspace::KeyspaceLayout,
+    stream: &[u8],
+) -> Vec<u8> {
     let parent = match stream.iter().position(|&b| b == b'/') {
         Some(i) => &stream[..i],
         None => stream,
     };
-    model::meta_key(&hash::slot_with_prefix(parent).1, stream)
+    model::meta_key(&model::parent_prefix_for(layout, parent), stream)
 }
 
 /// Byte-sorted, deduplicated latch keys of every currently-dirty stream
@@ -343,7 +352,7 @@ pub fn stream_latch_key(stream: &[u8]) -> Vec<u8> {
 pub fn dirty_latch_keys(shared: &state::Shared) -> Vec<Vec<u8>> {
     let mut keys: Vec<Vec<u8>> = offset::dirty_keys(&shared.lite.offsets)
         .into_iter()
-        .map(|(stream, _)| stream_latch_key(&stream))
+        .map(|(stream, _)| stream_latch_key_for(shared.conf.keyspace_layout, &stream))
         .collect();
     keys.sort();
     keys.dedup();
@@ -363,7 +372,11 @@ pub fn dirty_latch_keys(shared: &state::Shared) -> Vec<Vec<u8>> {
 /// CREATE) between the family delete and this sweep owns the window now
 /// and must not lose its records.
 pub async fn reap_stream(shared: &state::Shared, prefix: &[u8], stream: &[u8]) {
-    let _guard = latch::lock(&shared.latch, &stream_latch_key(stream)).await;
+    let _guard = latch::lock(
+        &shared.latch,
+        &stream_latch_key_for(shared.conf.keyspace_layout, stream),
+    )
+    .await;
     offset::remove_stream(&shared.lite.offsets, stream);
     let meta = model::meta_key(prefix, stream);
     let stale = match ops::get_physical(&shared.store, &meta) {
@@ -415,7 +428,7 @@ pub async fn flush_offsets_once(shared: &Arc<state::Shared>) -> Result<(), Strin
     let allowed_streams: HashSet<Vec<u8>> = dirty_list.iter().map(|(s, _)| s.clone()).collect();
     let mut latch_keys: Vec<Vec<u8>> = allowed_streams
         .iter()
-        .map(|s| stream_latch_key(s))
+        .map(|s| stream_latch_key_for(shared.conf.keyspace_layout, s))
         .collect();
     latch_keys.sort();
     latch_keys.dedup();
@@ -426,7 +439,7 @@ pub async fn flush_offsets_once(shared: &Arc<state::Shared>) -> Result<(), Strin
     let dirty = offset::flush_dirty_for(&shared.lite.offsets, &allowed_streams);
     let dirty = offset::drop_superseded(&shared.lite.offsets, dirty);
     monitor::set_lite_offset_dirty(&shared.monitor, dirty.len() as f64);
-    if let Some(batch) = offset::build_flush_batch(&dirty) {
+    if let Some(batch) = offset::build_flush_batch_for(shared.conf.keyspace_layout, &dirty) {
         if let Err(e) = ops::batch_write_async(Arc::clone(&shared.store), batch).await {
             offset::requeue_dirty(&shared.lite.offsets, &dirty);
             return Err(e);

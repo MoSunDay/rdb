@@ -236,13 +236,13 @@ fn keys_glob_patterns_and_lazy_expiry_visibility() {
     e("keys", &[b"{k}[ab]*"], &arr(&[b"{k}a", b"{k}ab", b"{k}b"]));
     e("keys", &[b"{k}c?"], &arr(&[b"{k}c1"]));
     e("keys", &[b"zz*"], b"*0\r\n");
-    // Lazy expiry: a due record stays listed (KEYS never resolves TTLs);
-    // the enveloped record sorts BEFORE the bare strings of the slot.
+    // 04-1 Redis 7 expiry consistency: KEYS/SCAN check the TTL envelope and
+    // skip already-expired records immediately without leaking stale keys.
     e("set", &[b"{k}dead", b"v", b"PXAT", b"1"], b"+OK\r\n");
     e(
         "keys",
         &[b"*"],
-        &arr(&[b"{k}dead", b"{k}a", b"{k}ab", b"{k}b", b"{k}c1"]),
+        &arr(&[b"{k}a", b"{k}ab", b"{k}b", b"{k}c1"]),
     );
     // A resolving read (TYPE) purges it synchronously.
     e("type", &[b"{k}dead"], b"+none\r\n");

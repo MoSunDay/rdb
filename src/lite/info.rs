@@ -6,7 +6,6 @@
 //! map type); `XINFO TOPICS` and `XINFO LITE` are Lite extensions.
 
 use crate::command::Ctx;
-use crate::hash;
 use crate::resp::codec as resp;
 
 use super::model::{self, MetaRead};
@@ -100,7 +99,7 @@ fn groups_info(ctx: &mut Ctx<'_>, stream: &[u8], prefix: &[u8]) {
 
 /// `XINFO TOPICS <parent>`: Lite extension listing `[child, length]` pairs.
 fn topics_info(ctx: &mut Ctx<'_>, parent: &[u8]) {
-    let prefix = hash::slot_with_prefix(parent).1;
+    let prefix = model::parent_prefix_for(ctx.shared.conf.keyspace_layout, parent);
     let children = match select::discover_children(
         &ctx.shared.store,
         &prefix,
@@ -315,7 +314,7 @@ pub async fn xpick(ctx: &mut Ctx<'_>) {
     if strategy == select::Strategy::Hash && ctx.args.len() != 3 {
         return resp::append_error(ctx.out, "ERR hash strategy requires a shard key");
     }
-    let prefix = hash::slot_with_prefix(&parent).1;
+    let prefix = model::parent_prefix_for(ctx.shared.conf.keyspace_layout, &parent);
     let children =
         match select::discover_children(&ctx.shared.store, &prefix, &parent, select::DEFAULT_LIMIT)
         {

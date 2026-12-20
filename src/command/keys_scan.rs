@@ -15,6 +15,20 @@ use crate::store::{ops, Store};
 /// STRING_TTL envelope are both "string", typed META records map via
 /// `ds::type_name`. Internal records (elements, expire index) yield
 /// `None`.
+fn is_record_expired(physical: &[u8], val: &[u8], now_ms: u64) -> bool {
+    let Some(plen) = expire::slot_prefix_len(physical) else {
+        return false;
+    };
+    let Some(after) = physical.get(plen..) else {
+        return false;
+    };
+    if matches!(codec::classify(after), codec::Classification::Typed(_)) {
+        let (exp, _) = codec::decode_envelope(val);
+        return expire::is_expired(exp, now_ms);
+    }
+    false
+}
+
 fn user_entry_of(physical: &[u8]) -> Option<(Vec<u8>, &'static str)> {
     if crate::sql::storage::is_sql_physical_key(physical) {
         return None;
@@ -92,11 +106,15 @@ pub fn collect_user_keys(
     } else {
         (from.to_vec(), true)
     };
+    let now_ms = expire::now_ms();
     let mut keys: Vec<Vec<u8>> = Vec::new();
     let mut resume: Option<Vec<u8>> = None;
-    ops::for_each_from(store, &start, excl, &mut |k, _| {
+    ops::for_each_from(store, &start, excl, &mut |k, v| {
         if !k.starts_with(prefix) {
             return false; // left the slot: done
+        }
+        if is_record_expired(k, v, now_ms) {
+            return true;
         }
         if let Some((user, type_name)) = user_entry_of(k) {
             let pattern_ok = pattern.is_none_or(|p| crate::utils::glob_match(p, &user));
@@ -132,8 +150,24 @@ pub fn all_user_keys(
 /// Err on storage failure (a miss must mean "database empty", not "read
 /// failed").
 pub fn random_user_key(store: &Store) -> Result<Option<Vec<u8>>, String> {
-    let slot = crate::utils::rand_u64() % 16_384;
-    let from = format!("{slot}/").into_bytes();
+    random_user_key_for(
+        store,
+        crate::storage_port::keyspace::KeyspaceLayout::LegacySlotted,
+    )
+}
+
+/// Layout-aware RANDOMKEY: jumps directly into `KV_SLOT_FREE_PREFIX` in
+/// `OrderedNative` mode (zero 16,384-slot assumption) and skips expired keys.
+pub fn random_user_key_for(
+    store: &Store,
+    layout: crate::storage_port::keyspace::KeyspaceLayout,
+) -> Result<Option<Vec<u8>>, String> {
+    let from = if layout.is_ordered_native() {
+        crate::storage_port::keyspace::KV_SLOT_FREE_PREFIX.to_vec()
+    } else {
+        let slot = crate::utils::rand_u64() % 16_384;
+        format!("{slot}/").into_bytes()
+    };
     let physical = match first_user_key_from(store, &from)? {
         Some(k) => Some(k),
         None => first_user_key_from(store, b"")?,
@@ -142,9 +176,10 @@ pub fn random_user_key(store: &Store) -> Result<Option<Vec<u8>>, String> {
 }
 
 fn first_user_key_from(store: &Store, from: &[u8]) -> Result<Option<Vec<u8>>, String> {
+    let now_ms = expire::now_ms();
     let mut found: Option<Vec<u8>> = None;
-    ops::for_each_from(store, from, false, &mut |k, _| {
-        if user_key_of(k).is_some() {
+    ops::for_each_from(store, from, false, &mut |k, v| {
+        if !is_record_expired(k, v, now_ms) && user_key_of(k).is_some() {
             found = Some(k.to_vec());
             false
         } else {

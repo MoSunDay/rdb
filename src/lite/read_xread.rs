@@ -52,7 +52,7 @@ fn parse_read_id(ctx: &Ctx<'_>, id_arg: &[u8], prefix: &[u8], stream: &[u8]) -> 
             _ => Some(model::MIN_ID),
         }
     } else {
-        model::parse_id(id_arg)
+        model::parse_id_lenient(id_arg)
     }
 }
 

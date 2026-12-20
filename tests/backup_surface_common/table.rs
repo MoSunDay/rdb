@@ -269,11 +269,7 @@ pub fn table() -> Vec<Row> {
             &[b"VGETATTR", b"vk", b"e1"],
             Pred::Exact(b"$-1"),
         ),
-        (
-            "vsim",
-            &[b"VSIM", b"vk"],
-            Pred::OwnErr("vector set does not exist"),
-        ),
+        ("vsim", &[b"VSIM", b"vk"], Pred::Exact(b"$-1")),
         // -- json reads --
         ("json.get", &[b"JSON.GET", b"jk"], Pred::Exact(b"$-1")),
         (

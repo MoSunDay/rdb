@@ -71,15 +71,38 @@ pub(crate) fn default_dlq_stream(stream: &[u8]) -> Vec<u8> {
 
 /// Meta latch key of a DLQ target under its own slot prefix (`None` if no valid slot layout).
 pub(crate) fn dlq_latch_key(dlq_stream: &[u8]) -> Option<Vec<u8>> {
-    model::stream_prefix(dlq_stream).map(|p| model::meta_key(&p, dlq_stream))
+    dlq_latch_key_for(
+        crate::storage_port::keyspace::KeyspaceLayout::LegacySlotted,
+        dlq_stream,
+    )
+}
+
+pub(crate) fn dlq_latch_key_for(
+    layout: crate::storage_port::keyspace::KeyspaceLayout,
+    dlq_stream: &[u8],
+) -> Option<Vec<u8>> {
+    model::stream_prefix_for(layout, dlq_stream).map(|p| model::meta_key(&p, dlq_stream))
 }
 
 /// Sorted, deduped latch keys of a source stream plus its group's DLQ
 /// target when configured (multi-key lockers take byte order, the
 /// deadlock convention); unconfigured groups pay zero extra keys.
+#[cfg(test)]
 pub(crate) fn latch_keys(stream_key: Vec<u8>, dlq_stream: Option<&[u8]>) -> Vec<Vec<u8>> {
+    latch_keys_for(
+        crate::storage_port::keyspace::KeyspaceLayout::LegacySlotted,
+        stream_key,
+        dlq_stream,
+    )
+}
+
+pub(crate) fn latch_keys_for(
+    layout: crate::storage_port::keyspace::KeyspaceLayout,
+    stream_key: Vec<u8>,
+    dlq_stream: Option<&[u8]>,
+) -> Vec<Vec<u8>> {
     let mut keys = vec![stream_key];
-    if let Some(k) = dlq_stream.and_then(dlq_latch_key) {
+    if let Some(k) = dlq_stream.and_then(|d| dlq_latch_key_for(layout, d)) {
         keys.push(k);
     }
     keys.sort();
@@ -117,7 +140,12 @@ pub(crate) async fn lock_group_latches(
             .ok()
             .flatten();
         let target = group_dlq_target(gst.as_ref());
-        let set = latch_keys(model::meta_key(prefix, stream), target.as_deref());
+        let layout = if prefix == crate::storage_port::keyspace::KV_SLOT_FREE_PREFIX {
+            crate::storage_port::keyspace::KeyspaceLayout::OrderedNative
+        } else {
+            crate::storage_port::keyspace::KeyspaceLayout::LegacySlotted
+        };
+        let set = latch_keys_for(layout, model::meta_key(prefix, stream), target.as_deref());
         let mut guards = Vec::with_capacity(set.len());
         for k in &set {
             guards.push(crate::ds::latch::lock(hub, k).await);
@@ -297,8 +325,8 @@ pub(crate) fn transfer_entries(
         return Ok(TransferTally::default());
     }
     let dlq_stream = st.dlq.clone();
-    let dlq_prefix =
-        model::stream_prefix(&dlq_stream).ok_or_else(|| "DLQ target has no slot".to_string())?;
+    let dlq_prefix = model::stream_prefix_for(shared.conf.keyspace_layout, &dlq_stream)
+        .ok_or_else(|| "DLQ target has no slot".to_string())?;
     let existing = read_dlq_meta(shared, &dlq_prefix, &dlq_stream)?;
     let fresh = existing.is_none();
     let mut meta = existing.unwrap_or_default();

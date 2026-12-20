@@ -8,7 +8,6 @@ use rocksdb::WriteBatch;
 
 use crate::command::Ctx;
 use crate::ds::{expire, latch, wait};
-use crate::hash;
 use crate::monitor;
 use crate::resp::codec as resp;
 use crate::store::ops;
@@ -41,7 +40,7 @@ pub async fn xadd(ctx: &mut Ctx<'_>) {
     let (parent, child, auto) = match &name {
         TopicName::Stream(p, c) => (p.clone(), c.clone(), false),
         TopicName::Parent(p) => {
-            let prefix0 = hash::slot_with_prefix(p).1;
+            let prefix0 = model::parent_prefix_for(ctx.shared.conf.keyspace_layout, p);
             let kids = match select::discover_children(&ctx.shared.store, &prefix0, p, 64) {
                 Ok(k) => k,
                 Err(e) => return resp::append_error(ctx.out, &format!("ERR: xadd failed: {e}")),
@@ -53,7 +52,7 @@ pub async fn xadd(ctx: &mut Ctx<'_>) {
     let mut stream = parent.clone();
     stream.push(b'/');
     stream.extend_from_slice(&child);
-    let prefix = hash::slot_with_prefix(&parent).1;
+    let prefix = model::parent_prefix_for(ctx.shared.conf.keyspace_layout, &parent);
     let _guard = latch::lock(&ctx.shared.latch, &model::meta_key(&prefix, &stream)).await;
     // An XADD-borne trim is a trim: the kafka committed-offset ledger
     // guard applies exactly as it does to XTRIM/XDEL.

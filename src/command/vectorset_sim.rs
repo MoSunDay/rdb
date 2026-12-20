@@ -5,9 +5,7 @@
 //! [0,1], ties broken by element byte order (ascending).
 
 use crate::command::hash_cmd::{arity, WRONGTYPE};
-use crate::command::vectorset_cmd::{
-    parse_vector, vectorset_state, VectorSetState, ERR_COUNT, ERR_NO_KEY,
-};
+use crate::command::vectorset_cmd::{parse_vector, vectorset_state, VectorSetState, ERR_COUNT};
 use crate::command::zset_util::eq_ignore_case;
 use crate::command::Ctx;
 use crate::ds::{expire, vectorset_ds};
@@ -38,7 +36,7 @@ pub async fn vsim(ctx: &mut Ctx<'_>) {
             return;
         }
         VectorSetState::Missing => {
-            append_error(ctx.out, ERR_NO_KEY);
+            append_null(ctx.out);
             return;
         }
         VectorSetState::VectorSet { dim, .. } => dim,

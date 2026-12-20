@@ -104,16 +104,31 @@ pub async fn handle_conn(sock: TcpStream, shared: Arc<state::Shared>) {
     latch::with_conn_scope(handle_conn_inner(sock, shared)).await
 }
 
+struct ClientGuard(u64);
+impl Drop for ClientGuard {
+    fn drop(&mut self) {
+        crate::command::client_cmd::unregister_client(self.0);
+    }
+}
+
 async fn handle_conn_inner(sock: TcpStream, shared: Arc<state::Shared>) {
+    let peer_addr = sock
+        .peer_addr()
+        .map(|a| a.to_string())
+        .unwrap_or_else(|_| "unknown".to_string());
+    let client_id = crate::command::client_cmd::register_client(peer_addr.clone());
+    let _client_guard = ClientGuard(client_id);
     let (mut rd, mut wr) = sock.into_split();
     let mut buf: Vec<u8> = Vec::with_capacity(1024);
     let mut out: Vec<u8> = Vec::with_capacity(1024);
     let mut chunk = [0u8; 4096];
     let mut authed = false;
-    // Per-connection transaction state (MULTI queue + WATCHes); dropped
-    // with the connection, so a vanished client takes its transaction
-    // with it.
-    let mut conn_state = ConnState::default();
+    // Per-connection transaction + RESP protocol state; dropped with the socket.
+    let mut conn_state = ConnState {
+        client_id,
+        peer_addr,
+        ..ConnState::default()
+    };
     // ONE cumulative pre-auth clock, started at connect: every
     // unauthenticated read below shares it, so slow-dribble clients
     // cannot reset the deadline per read. Meaningless once authed.
@@ -291,19 +306,45 @@ async fn process_command(
         return;
     }
 
-    // AUTH gate (MoSunDay/redcon fork, verbatim): pre-auth only a 2-arg
-    // AUTH/auth carrying the raft token succeeds; anything else -> NOAUTH.
-    // No latency is observed pre-auth (the handler is never invoked).
+    // AUTH gate: accepts `AUTH <token>`, Redis 6+ `AUTH <user> <token>`, and
+    // RESP3 handshake `HELLO [2|3] AUTH [user] <token> [SETNAME name]` pre-auth.
+    // All other pre-auth requests preserve the exact `-ERR: NOAUTH` reply.
     if !*authed {
-        if argv.len() == 2
-            && (argv[0] == b"AUTH"[..] || argv[0] == b"auth"[..])
-            && ct_eq(&argv[1], shared.conf.raft_token.as_bytes())
-        {
-            *authed = true;
-            codec::append_string(out, "OK");
-        } else {
-            codec::append_error(out, "ERR: NOAUTH");
+        if argv[0].eq_ignore_ascii_case(b"AUTH") {
+            let tok = match argv.len() {
+                2 => Some(argv[1].as_slice()),
+                3 => Some(argv[2].as_slice()),
+                _ => None,
+            };
+            if tok.is_some_and(|t| ct_eq(t, shared.conf.raft_token.as_bytes())) {
+                *authed = true;
+                codec::append_string(out, "OK");
+            } else {
+                codec::append_error(out, "ERR: NOAUTH");
+            }
+            return;
         }
+        if argv[0].eq_ignore_ascii_case(b"HELLO") {
+            match crate::command::client_cmd::parse_hello_args(&argv[1..]) {
+                Err(msg) => codec::append_error(out, &msg),
+                Ok(parsed) => match parsed.auth_token.as_deref() {
+                    Some(tok) if ct_eq(tok, shared.conf.raft_token.as_bytes()) => {
+                        *authed = true;
+                        crate::command::client_cmd::apply_hello(shared, conn, parsed, out);
+                    }
+                    Some(_) => codec::append_error(
+                        out,
+                        "WRONGPASS invalid username-password pair or user is disabled.",
+                    ),
+                    None => codec::append_error(
+                        out,
+                        "NOAUTH HELLO must be called with the client already authenticated",
+                    ),
+                },
+            }
+            return;
+        }
+        codec::append_error(out, "ERR: NOAUTH");
         return;
     }
 
@@ -330,7 +371,17 @@ async fn process_command(
         return;
     }
 
+    let sub = argv
+        .get(1)
+        .map(|a| String::from_utf8_lossy(a).to_lowercase());
+    let out_start = out.len();
     let wrote = command::dispatch(shared, argv, conn, out, close).await;
+    if conn.proto_ver >= 3 && first != "hello" && out.len() > out_start {
+        let converted =
+            crate::resp::resp3::translate_reply(&out[out_start..], &first, sub.as_deref());
+        out.truncate(out_start);
+        out.extend_from_slice(&converted);
+    }
     // Redis: a write executed on the connection OUTSIDE MULTI implicitly
     // discards its WATCHes. (Writes inside MULTI are only ever the EXEC
     // replay itself, which manages watches explicitly.)

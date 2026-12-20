@@ -8,6 +8,7 @@
 pub mod client;
 pub mod codec;
 pub mod conn;
+pub mod resp3;
 
 use std::sync::Arc;
 use std::time::Duration;

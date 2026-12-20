@@ -540,12 +540,22 @@ pub fn drop_superseded(cache: &OffsetCache, dirty: DirtySnapshot) -> DirtySnapsh
 
 /// Build the flush batch: one kind-0x0E record per dirty group.
 pub fn build_flush_batch(dirty: &DirtySnapshot) -> Option<WriteBatch> {
+    build_flush_batch_for(
+        crate::storage_port::keyspace::KeyspaceLayout::LegacySlotted,
+        dirty,
+    )
+}
+
+pub fn build_flush_batch_for(
+    layout: crate::storage_port::keyspace::KeyspaceLayout,
+    dirty: &DirtySnapshot,
+) -> Option<WriteBatch> {
     if dirty.is_empty() {
         return None;
     }
     let mut batch = WriteBatch::default();
     for ((stream, group), st) in dirty {
-        let Some(prefix) = model::stream_prefix(stream) else {
+        let Some(prefix) = model::stream_prefix_for(layout, stream) else {
             continue;
         };
         batch.put(

@@ -214,4 +214,11 @@ pub const COMMANDS: &[CmdMeta] = &[
     m("ft.build", 2, 1, 1, 1),
     m("ft.info", 2, 1, 1, 1),
     m("ft.search", -3, 1, 1, 1),
+    // Protocol / client / HyperLogLog (04-1).
+    m("auth", -2, 0, 0, 0),
+    m("client", -2, 0, 0, 0),
+    m("hello", -1, 0, 0, 0),
+    m("pfadd", -2, 1, 1, 1),
+    m("pfcount", -2, 1, -1, 1),
+    m("pfmerge", -2, 1, -1, 1),
 ];

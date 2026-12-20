@@ -40,7 +40,7 @@ pub async fn xautoclaim(ctx: &mut Ctx<'_>) {
     let start = match ctx.args[4].as_slice() {
         b"-" => model::MIN_ID,
         b"+" => model::MAX_ID,
-        raw => match model::parse_id(raw) {
+        raw => match model::parse_id_lenient(raw) {
             Some(id) => id,
             None => return resp::append_error(ctx.out, "ERR Invalid stream ID specified"),
         },

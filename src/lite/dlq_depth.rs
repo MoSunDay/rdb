@@ -12,7 +12,7 @@ use super::{dlq, model, offset};
 pub(crate) fn refresh_dlq_depth(shared: &state::Shared) {
     let mut total = 0u64;
     for name in offset::dlq_streams(&shared.lite.offsets) {
-        if let Some(p) = model::stream_prefix(&name) {
+        if let Some(p) = model::stream_prefix_for(shared.conf.keyspace_layout, &name) {
             if let Ok(Some(meta)) = dlq::read_dlq_meta(shared, &p, &name) {
                 total += meta.len;
             }

@@ -62,7 +62,9 @@ pub async fn run(shared: &Shared, conn: &mut ConnState, out: &mut Vec<u8>, close
     let mut latch_keys: BTreeSet<Vec<u8>> = BTreeSet::new();
     for k in multi.queued_keys() {
         latch_keys.insert(latch_key(&prefix, &k));
-        if let Some(stream_pfx) = crate::lite::model::stream_key_target(&k) {
+        if let Some(stream_pfx) =
+            crate::lite::model::stream_key_target_for(shared.conf.keyspace_layout, &k)
+        {
             latch_keys.insert(latch_key(&stream_pfx, &k));
         }
     }

@@ -129,7 +129,9 @@ pub fn resolve_located<'a>(
 /// both windows.
 pub async fn lock_key_latches(shared: &Shared, prefix: &[u8], key: &[u8]) -> Vec<latch::KeyGuard> {
     let mut keys = vec![latch_key(prefix, key)];
-    if let Some(stream) = crate::lite::model::stream_key_target(key) {
+    if let Some(stream) =
+        crate::lite::model::stream_key_target_for(shared.conf.keyspace_layout, key)
+    {
         keys.push(latch_key(&stream, key));
         keys.sort();
         keys.dedup();
@@ -471,8 +473,8 @@ async fn rename_under(
     let mut flush = Vec::new();
     if stream {
         let mut keys = vec![
-            crate::lite::stream_latch_key(src),
-            crate::lite::stream_latch_key(dst),
+            crate::lite::stream_latch_key_for(shared.conf.keyspace_layout, src),
+            crate::lite::stream_latch_key_for(shared.conf.keyspace_layout, dst),
         ];
         keys.sort();
         for k in &keys {

@@ -16,6 +16,9 @@ pub const ERROR: &str = "READONLY You can't write against a read only replica.";
 /// (or the raft/cluster admin plane) and is denied.
 pub const ALLOWED: &[&str] = &[
     // Protocol / meta.
+    "auth",
+    "client",
+    "hello",
     "ping",
     "quit",
     "echo",
@@ -33,6 +36,7 @@ pub const ALLOWED: &[&str] = &[
     "getbit",
     "bitcount",
     "bitpos",
+    "pfcount",
     // Key reads.
     "exists",
     "type",

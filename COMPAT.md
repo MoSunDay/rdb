@@ -379,8 +379,8 @@ expire idx = <slot_prefix> ++ 0xFD ++ <expire_ms:u64 BE> ++ <data key from kind 
   - `score = (cos + 1) / 2` in [0,1]; a zero vector (either side) has cosine 0, i.e. score 0.5.
     Scores format as Rust's shortest-roundtrip f64 (`1`, `0.5`, `0.8535533905932737`), not
     Redis' fixed decimals.
-  - `VDIM`/`VSIM` on a missing key error with `ERR vector set does not exist` (VSIM answers nil
-    in Redis); `VSETATTR` on a missing key/element replies `:0`.
+  - `VDIM` on a missing key errors with `ERR vector set does not exist`; `VSIM` on a missing key
+    answers nil (`$-1` in RESP2, `_` in RESP3, matching Redis 8); `VSETATTR` on a missing key/element replies `:0`.
   - `VGETATTR` implements the single-attribute model only (Redis 8.2 adds multi-attribute
     `ATTRS`); the empty string clears back to the null bulk.
   - `VADD` on an existing element replaces the vector but KEEPS the stored attribute (Redis

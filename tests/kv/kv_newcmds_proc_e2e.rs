@@ -225,7 +225,7 @@ async fn new_commands_warmup_kill9_persistence_and_flushdb() {
         (&[b"xadd", b"st/c", b"1-1", b"f", b"v"], b"$3\r\n1-1\r\n"),
         (&[b"xadd", b"st/c", b"2-1", b"f", b"v"], b"$3\r\n2-1\r\n"),
         (&[b"xrevrange", b"st/c", b"+", b"-"], XREV_FRAME),
-        (&[b"command", b"count"], b":188\r\n"),
+        (&[b"command", b"count"], b":194\r\n"),
         (
             &[b"command", b"getkeys", b"set", b"a", b"b"],
             b"*1\r\n$1\r\na\r\n",

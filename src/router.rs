@@ -96,7 +96,10 @@ pub fn routing_key_index(cmd_lowercase: &str) -> usize {
 pub fn is_whitelisted(cmd_lowercase: &str) -> bool {
     matches!(
         cmd_lowercase,
-        "ping"
+        "auth"
+            | "client"
+            | "hello"
+            | "ping"
             | "quit"
             | "command"
             | "info"

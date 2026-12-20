@@ -42,9 +42,9 @@ pub enum Shape {
 /// Static shape of a command; unlisted commands use [`Shape::First`].
 pub fn shape_of(cmd: &str) -> Shape {
     match cmd {
-        "ping" | "quit" | "config" | "cluster" | "raft" | "migrate" | "scan" | "keys"
-        | "randomkey" | "xread" | "xreadgroup" | "command" | "info" | "dbsize" | "echo"
-        | "select" | "flushdb" => Shape::None,
+        "auth" | "client" | "hello" | "ping" | "quit" | "config" | "cluster" | "raft"
+        | "migrate" | "scan" | "keys" | "randomkey" | "xread" | "xreadgroup" | "command"
+        | "info" | "dbsize" | "echo" | "select" | "flushdb" => Shape::None,
         "bitop" => Shape::Skip1,
         "sintercard" | "lmpop" => Shape::NumKeys,
         "json.mget" => Shape::AllButLast,
@@ -56,7 +56,7 @@ pub fn shape_of(cmd: &str) -> Shape {
         }
         "mset" => Shape::Even,
         "del" | "unlink" | "exists" | "mget" | "smismember" | "sdiff" | "sinter" | "sunion"
-        | "sdiffstore" | "sinterstore" | "sunionstore" => Shape::All,
+        | "sdiffstore" | "sinterstore" | "sunionstore" | "pfcount" | "pfmerge" => Shape::All,
         "zunionstore" | "zinterstore" | "zdiffstore" => Shape::ZStore,
         _ => Shape::First,
     }

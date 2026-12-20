@@ -5,6 +5,7 @@
 //! socket directly; `quit` asks for connection close via `close_conn`.
 
 pub mod bitops;
+pub mod client_cmd;
 pub mod cluster;
 pub mod cluster_slot;
 pub mod cmd_meta;
@@ -12,6 +13,7 @@ pub mod flushdb;
 pub mod hash_cmd;
 pub mod hash_incr;
 pub mod hash_scan;
+pub mod hll;
 pub mod json_arr;
 pub mod json_cmd;
 pub mod json_obj;
@@ -107,6 +109,12 @@ pub fn lookup(name: &str) -> Option<Handler> {
     match name {
         "ping" => Some(|ctx| Box::pin(string::ping(ctx))),
         "quit" => Some(|ctx| Box::pin(string::quit(ctx))),
+        "auth" => Some(|ctx| Box::pin(client_cmd::auth_cmd(ctx))),
+        "hello" => Some(|ctx| Box::pin(client_cmd::hello(ctx))),
+        "client" => Some(|ctx| Box::pin(client_cmd::client(ctx))),
+        "pfadd" => Some(|ctx| Box::pin(hll::pfadd(ctx))),
+        "pfcount" => Some(|ctx| Box::pin(hll::pfcount(ctx))),
+        "pfmerge" => Some(|ctx| Box::pin(hll::pfmerge(ctx))),
         "asking" => Some(|ctx| Box::pin(cluster::asking(ctx))),
         "restore" => Some(|ctx| Box::pin(migrate::restore(ctx))),
         "get" => Some(|ctx| Box::pin(string::get(ctx))),
