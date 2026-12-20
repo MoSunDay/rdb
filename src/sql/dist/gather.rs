@@ -127,7 +127,7 @@ fn join_gathers(shared: &Shared, tref: &TableRef) -> bool {
         // Derived tables materialize on this node (their own FROM
         // gathers if clustered); they are never gather targets.
         TableRef::Derived { .. } => false,
-        TableRef::NoTable => false,
+        TableRef::NoTable | TableRef::TableFunction { .. } => false,
     }
 }
 

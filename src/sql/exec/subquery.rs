@@ -179,8 +179,15 @@ pub async fn rewrite_expr(e: &Expr, ctx: &SubqCtx<'_>) -> SqlResult<Expr> {
             name: name.clone(),
             args: rewrite_all(args, ctx).await?,
         },
+        Expr::InHashSet { expr, set, negated } => Expr::InHashSet {
+            expr: Box::new(Box::pin(rewrite_expr(expr, ctx)).await?),
+            set: std::sync::Arc::clone(set),
+            negated: *negated,
+        },
         // Leaf shapes carry no subqueries.
-        Expr::Col { .. } | Expr::Lit(_) | Expr::Placeholder => e.clone(),
+        Expr::Col { .. } | Expr::Lit(_) | Expr::Placeholder | Expr::IndexedPlaceholder(_) => {
+            e.clone()
+        }
     })
 }
 
@@ -209,9 +216,15 @@ pub(crate) async fn materialize_uncorrelated(e: &Expr, ctx: &SubqCtx<'_>) -> Sql
                     ),
                 ));
             }
-            Ok(Expr::InList {
+            let vals: Vec<Value> = rel
+                .rows
+                .iter()
+                .map(|r| r.first().cloned().unwrap_or(Value::Null))
+                .collect();
+            let set = std::sync::Arc::new(crate::sql::exec::tvf_json::build_in_hash_set(&vals));
+            Ok(Expr::InHashSet {
                 expr: Box::new(Box::pin(rewrite_expr(expr, ctx)).await?),
-                list: rows_literals(&rel),
+                set,
                 negated: *negated,
             })
         }
@@ -350,10 +363,6 @@ pub(crate) fn scalar_of(rel: &crate::sql::exec::relation::Relation) -> SqlResult
             "Subquery returns more than 1 row",
         )),
     }
-}
-
-pub(crate) fn rows_literals(rel: &crate::sql::exec::relation::Relation) -> Vec<Expr> {
-    rel.rows.iter().map(|r| Expr::Lit(r[0].clone())).collect()
 }
 
 #[cfg(test)]

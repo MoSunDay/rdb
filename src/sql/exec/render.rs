@@ -22,6 +22,11 @@ pub fn expr_display(e: &Expr) -> String {
         },
         Expr::Lit(v) => lit_display(v),
         Expr::Placeholder => "?".to_string(),
+        Expr::IndexedPlaceholder(n) => format!("?{n}"),
+        Expr::InHashSet { expr, negated, .. } => {
+            let not = if *negated { " NOT" } else { "" };
+            format!("{}{not} IN (<hashset>)", expr_display(expr))
+        }
         // only ODKU assignments carry the marker; display mirrors MySQL
         Expr::InsertValues(col) => format!("VALUES({col})"),
         Expr::Subquery(_) => "(SELECT ...)".to_string(),
@@ -211,6 +216,8 @@ fn cast_spec_display(spec: &crate::sql::parse::ast::CastSpec) -> String {
         CastSpec::Char(None) => "CHAR".to_string(),
         CastSpec::Char(Some(n)) => format!("CHAR({n})"),
         CastSpec::Decimal { precision, scale } => format!("DECIMAL({precision},{scale})"),
+        CastSpec::Real => "REAL".to_string(),
+        CastSpec::Blob => "BLOB".to_string(),
     }
 }
 
@@ -389,6 +396,10 @@ pub(crate) fn from_display(t: &TableRef) -> String {
             None => name.clone(),
         },
         TableRef::NoTable => "(no table)".to_string(),
+        TableRef::TableFunction { name, alias, .. } => match alias {
+            Some(a) => format!("{name}(...) AS {a}"),
+            None => format!("{name}(...)"),
+        },
         TableRef::Derived { alias, .. } => format!("(SELECT ...) AS {alias}"),
         TableRef::Join {
             left, right, kind, ..
@@ -433,7 +444,8 @@ fn item_display(item: &SelectItem) -> String {
 fn collect_aggs(e: &Expr, out: &mut Vec<String>) {
     match e {
         Expr::Agg { .. } => out.push(expr_display(e)),
-        Expr::Lit(_) | Expr::Placeholder | Expr::Col { .. } => {}
+        Expr::Lit(_) | Expr::Placeholder | Expr::IndexedPlaceholder(_) | Expr::Col { .. } => {}
+        Expr::InHashSet { expr, .. } => collect_aggs(expr, out),
         Expr::Subquery(_) | Expr::InSubquery { .. } | Expr::InsertValues(_) => {}
         // EXISTS carries only the subquery; a bound correlated node's
         // keys/lhs carry no aggregates of THIS query.

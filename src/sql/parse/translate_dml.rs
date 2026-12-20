@@ -141,7 +141,12 @@ fn rewrite_values(e: &Expr, allow: bool) -> SqlResult<Expr> {
             table: table.clone(),
             name: name.clone(),
         },
-        Expr::Placeholder | Expr::InsertValues(_) => e.clone(),
+        Expr::Placeholder | Expr::IndexedPlaceholder(_) | Expr::InsertValues(_) => e.clone(),
+        Expr::InHashSet { expr, set, negated } => Expr::InHashSet {
+            expr: Box::new(rewrite_values(expr, allow)?),
+            set: std::sync::Arc::clone(set),
+            negated: *negated,
+        },
         Expr::BinaryOp { left, op, right } => Expr::BinaryOp {
             left: Box::new(rewrite_values(left, allow)?),
             op: *op,

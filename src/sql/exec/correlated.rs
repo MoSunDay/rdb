@@ -247,6 +247,23 @@ fn from_sides(ctx: &SubqCtx<'_>, t: &TableRef, out: &mut Vec<ShadowSide>) {
             });
         }
         TableRef::NoTable => {}
+        TableRef::TableFunction { name, alias, .. } => {
+            let qualifier = alias.clone().unwrap_or_else(|| name.clone());
+            let columns = if name.eq_ignore_ascii_case("json_each") {
+                [
+                    "key", "value", "type", "atom", "id", "parent", "fullkey", "path",
+                ]
+                .into_iter()
+                .map(String::from)
+                .collect()
+            } else {
+                Vec::new()
+            };
+            out.push(ShadowSide {
+                qualifier,
+                columns: Some(columns),
+            });
+        }
         TableRef::Derived { query, alias } => out.push(ShadowSide {
             qualifier: alias.clone(),
             columns: output_columns(ctx, &query.body),

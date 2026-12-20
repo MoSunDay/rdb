@@ -126,12 +126,14 @@ pub fn result_type(name: &str, args: &[Expr], ty: &dyn Fn(&Expr) -> SqlType) -> 
         // Vector family (01-vector-surface D5): the literal's width is
         // static when spelled inline, else unknown (dim 0 = "runtime
         // only" -- wire typing ignores the dimension).
-        "string_to_vector" | "to_vector" => SqlType::Vector {
+        "string_to_vector" | "to_vector" | "vector32" | "vector" => SqlType::Vector {
             dim: lit_vector_dim(args.first()),
         },
-        "vector_to_string" | "vec_to_text" => SqlType::VarChar,
-        "vector_dim" => SqlType::Int,
-        "distance" => SqlType::Double,
+        "vector_to_string" | "vec_to_text" | "vector_extract" => SqlType::VarChar,
+        "vector_dim" | "json_valid" | "json_array_length" => SqlType::Int,
+        "distance" | "vector_distance_cos" | "vector_distance_l2" | "vector_distance_dot" => {
+            SqlType::Double
+        }
         // Everything else in the string family answers text.
         _ => SqlType::VarChar,
     }

@@ -474,7 +474,8 @@ fn result_type(e: &Expr, scope: &FromScope) -> SqlType {
     match e {
         Expr::Lit(v) => v.sql_type().unwrap_or(SqlType::VarChar),
         Expr::Subquery(_) | Expr::InSubquery { .. } => SqlType::VarChar, // rewritten pre-typing
-        Expr::Exists { .. } => SqlType::Int,                             // boolean result column
+        Expr::Exists { .. } | Expr::InHashSet { .. } => SqlType::Int,
+        Expr::IndexedPlaceholder(_) => SqlType::VarChar, // boolean result column
         // Bound after rewrite; typed from the first pre-computed
         // scalar result, else the safe text default.
         Expr::Correlated { kind, cases, .. } => match kind {
@@ -625,6 +626,8 @@ fn cast_result_type(to: &crate::sql::parse::ast::CastSpec) -> SqlType {
             precision: *precision,
             scale: *scale,
         },
+        CastSpec::Real => SqlType::Double,
+        CastSpec::Blob => SqlType::Blob,
     }
 }
 

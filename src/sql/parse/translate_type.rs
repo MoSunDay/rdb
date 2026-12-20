@@ -28,9 +28,16 @@ pub fn translate_column(col: &SqlColumnDef) -> SqlResult<(ColumnSpec, bool, bool
         match &opt.option {
             ColumnOption::Null => nullable = true,
             ColumnOption::NotNull => nullable = false,
-            ColumnOption::PrimaryKey(_) => {
+            ColumnOption::PrimaryKey(pkc) => {
                 pk = true;
                 nullable = false;
+                if pkc
+                    .index_name
+                    .as_ref()
+                    .is_some_and(|n| n.value.eq_ignore_ascii_case("AUTOINCREMENT"))
+                {
+                    auto_increment = true;
+                }
             }
             ColumnOption::Unique(_) => {
                 unique = true;
@@ -42,7 +49,8 @@ pub fn translate_column(col: &SqlColumnDef) -> SqlResult<(ColumnSpec, bool, bool
             }
             ColumnOption::Comment(_) => {}
             ColumnOption::DialectSpecific(_)
-                if opt.to_string().eq_ignore_ascii_case("AUTO_INCREMENT") =>
+                if opt.to_string().eq_ignore_ascii_case("AUTO_INCREMENT")
+                    || opt.to_string().eq_ignore_ascii_case("AUTOINCREMENT") =>
             {
                 auto_increment = true;
             }
@@ -118,7 +126,7 @@ fn custom_type(name: &ObjectName, mods: &[String]) -> SqlResult<SqlType> {
         [ObjectNamePart::Identifier(id)] => id.value.clone(),
         _ => String::new(),
     };
-    if !single.eq_ignore_ascii_case("vector") {
+    if !single.eq_ignore_ascii_case("vector") && !single.eq_ignore_ascii_case("f32_blob") {
         return Err(SqlError::unsupported(format!(
             "column type {single} (v1: BOOL/INT/DOUBLE/DECIMAL/VARCHAR/BLOB/DATE/DATETIME/TIMESTAMP/VECTOR)"
         )));

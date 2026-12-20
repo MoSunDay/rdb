@@ -30,7 +30,7 @@ use crate::state::{self, Shared};
 /// What one AUTO_INCREMENT assign round returns from the blocking
 /// pool: the stamped rows, the session's first auto id, and the queued
 /// counter bump (if any) to commit after the raft guard is dropped.
-type AssignOutcome = (Vec<Vec<Value>>, Option<i64>, Option<catalog::QueuedApply>);
+type AssignOutcome = (Vec<Vec<Value>>, Option<i64>, Vec<catalog::QueuedApply>);
 
 /// Ids reserved per raft round-trip when a statement auto-allocates.
 /// Multi-row INSERTs of up to this size cost one replicated write.
@@ -120,20 +120,41 @@ pub async fn allocate(
             let floor = catalog::sequence_next_state(&guard, &table);
             let walk = assign(&mut rows, ai, floor);
             let target = persist_target(floor, &walk);
-            let mut queued = None;
-            if target > floor {
+            let hwm_key = format!("sql_sequence_hwm/{table}");
+            let prev_hwm = state::raft_get(&guard, &hwm_key)
+                .parse::<i64>()
+                .unwrap_or(0);
+            let max_in_rows = rows
+                .iter()
+                .filter_map(|r| match r.get(ai) {
+                    Some(Value::Int(i)) if *i > 0 => Some(*i),
+                    _ => None,
+                })
+                .max()
+                .unwrap_or(0);
+            let new_hwm = prev_hwm.max(max_in_rows);
+            let mut queued = Vec::new();
+            if target > floor || new_hwm > prev_hwm {
                 let mut txn = catalog::begin(&mut guard, "AUTO_INCREMENT allocation")
                     .map_err(SqlError::from)?;
-                queued = Some(
-                    txn.queue_put_kv(&catalog::sequence_key(&table), &target.to_string())
-                        .map_err(SqlError::from)?,
-                );
+                if target > floor {
+                    queued.push(
+                        txn.queue_put_kv(&catalog::sequence_key(&table), &target.to_string())
+                            .map_err(SqlError::from)?,
+                    );
+                }
+                if new_hwm > prev_hwm {
+                    queued.push(
+                        txn.queue_put_kv(&hwm_key, &new_hwm.to_string())
+                            .map_err(SqlError::from)?,
+                    );
+                }
             }
             Ok((rows, walk.first_auto, queued))
         })
         .await
         .map_err(|e| SqlError::new(ErrorCode::Unknown, e.to_string()))??;
-    if let Some(q) = queued {
+    for q in queued {
         state::raft_apply_await(q.ticket)
             .await
             .map_err(SqlError::from)?;

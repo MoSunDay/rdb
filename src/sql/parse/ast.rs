@@ -162,6 +162,16 @@ pub enum Statement {
     /// (UNION [ALL]) or a single SELECT, plus trailing ORDER BY /
     /// LIMIT that apply to the whole compound.
     SelectCompound(Box<CompoundQuery>),
+    /// SQLite/Turso `PRAGMA name [= arg | (arg)]` (03-3).
+    Pragma {
+        name: String,
+        arg: Option<Expr>,
+        is_set: bool,
+    },
+    /// SQLite/Turso `VACUUM` or `VACUUM INTO <expr>` online checkpoint (03-3).
+    VacuumInto {
+        target: Option<Expr>,
+    },
 }
 
 /// One inline CREATE TABLE index constraint (`KEY` / `UNIQUE KEY`).
@@ -391,6 +401,12 @@ pub enum TableRef {
     /// `SELECT 1` / `SELECT (subquery)`: no FROM clause. Materializes
     /// as exactly one empty row with an empty resolution scope.
     NoTable,
+    /// Table-valued function in FROM (`json_each(doc[, path]) AS alias`) (03-3).
+    TableFunction {
+        name: String,
+        args: Vec<Expr>,
+        alias: Option<String>,
+    },
     Join {
         left: Box<TableRef>,
         right: Box<TableRef>,
@@ -455,6 +471,8 @@ pub enum Expr {
     Lit(Value),
     /// `?` placeholder; bound to a value before execution.
     Placeholder,
+    /// SQLite numbered placeholder `?1`, `?2`, ... (1-based index) (03-3).
+    IndexedPlaceholder(usize),
     BinaryOp {
         left: Box<Expr>,
         op: BinOp,
@@ -469,6 +487,13 @@ pub enum Expr {
     InList {
         expr: Box<Expr>,
         list: Vec<Expr>,
+        negated: bool,
+    },
+    /// Pre-indexed HashSet `IN` / `NOT IN` (materialized from uncorrelated IN
+    /// subqueries such as `IN (SELECT value FROM json_each(?))`) (03-3).
+    InHashSet {
+        expr: Box<Expr>,
+        set: std::sync::Arc<crate::sql::exec::tvf_json::InHashSet>,
         negated: bool,
     },
     /// Scalar subquery `(SELECT ...)`: single column, at most one
@@ -610,12 +635,16 @@ pub enum BinOp {
 pub enum CastSpec {
     Signed,
     Unsigned,
-    /// `CHAR(n)`: n is the optional length in characters (truncate).
+    /// `CHAR(n)` / `TEXT`: n is the optional length in characters (truncate).
     Char(Option<u32>),
     Decimal {
         precision: u8,
         scale: u8,
     },
+    /// SQLite `CAST(... AS REAL)`.
+    Real,
+    /// SQLite `CAST(... AS BLOB)`.
+    Blob,
 }
 
 impl Statement {
@@ -636,6 +665,8 @@ impl Statement {
             Statement::Update { .. } => "update",
             Statement::Delete { .. } => "delete",
             Statement::Explain(_) => "explain",
+            Statement::Pragma { .. } => "pragma",
+            Statement::VacuumInto { .. } => "vacuum",
             _ => "other",
         }
     }

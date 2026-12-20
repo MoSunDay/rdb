@@ -31,6 +31,8 @@ pub(crate) mod insert_common;
 pub(crate) mod insert_select;
 mod join_hash;
 pub mod on_conflict;
+pub mod pragma;
+mod pragma_meta;
 pub mod relation;
 pub mod render;
 pub mod returning;
@@ -43,10 +45,13 @@ pub mod sequence;
 mod session_funcs;
 pub mod set_ops;
 pub mod show;
+pub mod sqlite_meta;
 pub mod subquery;
 pub mod topn;
+pub mod tvf_json;
 /// Explicit INSERT conflict paths: ON DUPLICATE KEY UPDATE / REPLACE.
 pub(crate) mod upsert;
+pub mod vacuum;
 mod vector_ann;
 mod vector_knn;
 pub mod write;
@@ -122,6 +127,8 @@ pub struct SqlSession {
     /// functions see it through per-exec substitution
     /// ([`session_funcs`]), never a global.
     pub info: SessionInfo,
+    /// Per-connection SQLite/Turso PRAGMA state (03-3).
+    pub pragmas: pragma::PragmaSettings,
     /// Pinned turso-engine connection of the session's current turso
     /// database (None while the session sits on a host-engine db; see
     /// `sql::turso`). One connection per (session, database), held
@@ -338,6 +345,10 @@ async fn dispatch(
             Ok(ExecOutcome::Ok)
         }
         Statement::SetIgnored => Ok(ExecOutcome::Ok),
+        Statement::Pragma { name, arg, is_set } => {
+            pragma::execute(shared, sess, &name, arg.as_ref(), is_set).await
+        }
+        Statement::VacuumInto { target } => vacuum::execute(shared, target.as_ref()).await,
         Statement::SetIsolation { level } => {
             // Stored for `@@transaction_isolation` reporting; the
             // engine runs one isolation (snapshot = REPEATABLE READ).

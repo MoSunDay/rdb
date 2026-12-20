@@ -127,7 +127,8 @@ pub fn check_expr(e: &Expr, scope: &FromScope) -> SqlResult<()> {
             scope.resolve_checked(table.as_deref(), name)?;
             Ok(())
         }
-        Expr::Lit(_) | Expr::Placeholder => Ok(()),
+        Expr::Lit(_) | Expr::Placeholder | Expr::IndexedPlaceholder(_) => Ok(()),
+        Expr::InHashSet { expr, .. } => check_expr(expr, scope),
         // Subqueries hoist out before any scope validation; their own
         // bodies validate against their own FROM scopes. The ODKU
         // VALUES(col) marker references the incoming row, not a FROM
@@ -469,12 +470,20 @@ pub async fn materialize(
             scope: FromScope::default(),
             rows: vec![Vec::new()],
         }),
+        TableRef::TableFunction { name, args, alias } => {
+            crate::sql::exec::tvf_json::materialize_tvf(name, args, alias.as_deref())
+        }
         TableRef::Table { name, alias, .. } => {
             // CTE names shadow catalog tables (checked first, like
             // MySQL's name resolution order).
             if let Some(rel) = ctes.lookup(name) {
                 let alias = alias.as_deref().unwrap_or(name);
                 return Ok(rel.clone().into_source(alias));
+            }
+            if let Some(src) =
+                crate::sql::exec::sqlite_meta::maybe_materialize(shared, name, alias.as_deref())
+            {
+                return Ok(src);
             }
             let schema = catalog::lookup(shared, name)
                 .map_err(SqlError::from)?

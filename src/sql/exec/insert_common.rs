@@ -180,6 +180,8 @@ pub(crate) fn reject_col_refs(e: &Expr) -> SqlResult<()> {
             reject_col_refs(expr)?;
             reject_col_refs(pattern)
         }
+        Expr::IndexedPlaceholder(_) => Ok(()),
+        Expr::InHashSet { expr, .. } => reject_col_refs(expr),
     }
 }
 /// Substitute `VALUES(col)` markers with the incoming row's value; the
@@ -195,7 +197,15 @@ pub(crate) fn subst_values(e: &Expr, schema: &TableSchema, incoming: &[Value]) -
             table: table.clone(),
             name: name.clone(),
         },
-        Expr::Placeholder | Expr::Subquery(_) | Expr::Agg { arg: None, .. } => e.clone(),
+        Expr::Placeholder
+        | Expr::IndexedPlaceholder(_)
+        | Expr::Subquery(_)
+        | Expr::Agg { arg: None, .. } => e.clone(),
+        Expr::InHashSet { expr, set, negated } => Expr::InHashSet {
+            expr: Box::new(subst_values(expr, schema, incoming)?),
+            set: std::sync::Arc::clone(set),
+            negated: *negated,
+        },
         Expr::Exists { query, negated } => Expr::Exists {
             query: query.clone(),
             negated: *negated,

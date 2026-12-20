@@ -186,10 +186,52 @@ pub fn eval_cast(v: Value, to: &CastSpec) -> SqlResult<Value> {
                 scale: *scale,
             },
         ),
+        CastSpec::Real => cast_real(v),
+        CastSpec::Blob => match v {
+            Value::Bytes(b) => Ok(Value::Bytes(b)),
+            Value::Str(s) => Ok(Value::Bytes(s.into_bytes())),
+            Value::Vector(vec) => {
+                let mut out = Vec::with_capacity(vec.len() * 4);
+                for f in vec {
+                    out.extend_from_slice(&f.to_le_bytes());
+                }
+                Ok(Value::Bytes(out))
+            }
+            other => Ok(Value::Bytes(super::value_text(&other)?.into_bytes())),
+        },
     }
 }
 
 /// Out-of-range error of an integer cast (MySQL 1690 style).
+fn cast_real(v: Value) -> SqlResult<Value> {
+    let f = match &v {
+        Value::Double(d) => *d,
+        Value::Int(i) => *i as f64,
+        Value::Bool(b) => f64::from(*b),
+        Value::Decimal(m, s) => (*m as f64) / 10f64.powi(i32::from(*s)),
+        Value::Str(s) => s.trim().parse::<f64>().map_err(|_| {
+            SqlError::new(ErrorCode::WrongValue, format!("cannot cast '{s}' to REAL"))
+        })?,
+        Value::Bytes(b) => {
+            let s = std::str::from_utf8(b)
+                .map_err(|_| SqlError::new(ErrorCode::WrongValue, "blob is not valid utf8"))?;
+            s.trim().parse::<f64>().map_err(|_| {
+                SqlError::new(ErrorCode::WrongValue, format!("cannot cast '{s}' to REAL"))
+            })?
+        }
+        other => {
+            return Err(SqlError::new(
+                ErrorCode::WrongValue,
+                format!("cannot cast {other:?} to REAL"),
+            ))
+        }
+    };
+    if !f.is_finite() {
+        return Err(SqlError::new(ErrorCode::WrongValue, "non-finite REAL cast"));
+    }
+    Ok(Value::Double(f))
+}
+
 fn int_out_of_range(target: &str, shown: &str) -> SqlError {
     SqlError::new(
         ErrorCode::WrongValue,

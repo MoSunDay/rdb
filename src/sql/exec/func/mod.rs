@@ -15,6 +15,8 @@
 mod control;
 mod datetime;
 mod datetime_more;
+mod json;
+pub(crate) mod json_path;
 pub(crate) mod meta;
 mod numeric;
 mod numeric_more;
@@ -43,6 +45,7 @@ pub fn eval_func(name: &str, args: &[Value]) -> SqlResult<Value> {
         .or_else(|| numeric::eval(name, args))
         .or_else(|| datetime::eval(name, args))
         .or_else(|| vector::eval(name, args))
+        .or_else(|| json::eval(name, args))
         .unwrap_or_else(|| Err(unknown(name)))
 }
 

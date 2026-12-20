@@ -70,10 +70,16 @@ fn signature(name: &str) -> Option<Sig> {
         "unix_timestamp" => (0, 1),
         // Vector family (01-vector-surface D5): MySQL-face names plus
         // the two aliases; DISTANCE always spells its metric.
-        "string_to_vector" | "to_vector" | "vector_to_string" | "vec_to_text" | "vector_dim" => {
-            (1, 1)
-        }
+        "string_to_vector" | "to_vector" | "vector32" | "vector" | "vector_to_string"
+        | "vec_to_text" | "vector_extract" | "vector_dim" => (1, 1),
+        "vector_distance_cos" | "vector_distance_l2" | "vector_distance_dot" => (2, 2),
         "distance" => (3, 3),
+        "json" | "json_valid" => (1, 1),
+        "json_type" | "json_array_length" => (1, 2),
+        "json_extract" => (2, VAR),
+        "json_arrow" | "json_arrow_text" => (2, 2),
+        "json_object" | "json_array" => (0, VAR),
+        "json_set" | "json_remove" => (1, VAR),
         _ => return None,
     })
 }

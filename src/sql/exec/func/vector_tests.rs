@@ -19,7 +19,8 @@ fn v(elems: &[f32]) -> Value {
 
 #[test]
 fn family_owns_only_its_names() {
-    assert!(eval("vector_distance_cos", &[v(&[1.0])]).is_none());
+    assert!(eval("vector_distance_cos", &[v(&[1.0])]).is_some_and(|r| r.is_err()));
+    assert!(eval("vector_distance_bogus", &[v(&[1.0])]).is_none());
     assert!(eval("libsql_vector_idx", &[]).is_none());
 }
 

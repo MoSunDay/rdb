@@ -347,6 +347,8 @@ pub fn has_agg(e: &Expr) -> bool {
         }
         Expr::Cast { expr, .. } => has_agg(expr),
         Expr::Regexp { expr, pattern, .. } => has_agg(expr) || has_agg(pattern),
+        Expr::IndexedPlaceholder(_) => false,
+        Expr::InHashSet { expr, .. } => has_agg(expr),
     }
 }
 

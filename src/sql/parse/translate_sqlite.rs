@@ -190,9 +190,15 @@ pub(crate) fn rewrite_excluded(e: &Expr) -> Expr {
         } if t.eq_ignore_ascii_case("excluded") => Expr::InsertValues(name.clone()),
         Expr::Lit(_)
         | Expr::Placeholder
+        | Expr::IndexedPlaceholder(_)
         | Expr::Col { .. }
         | Expr::InsertValues(_)
         | Expr::Correlated { .. } => e.clone(),
+        Expr::InHashSet { expr, set, negated } => Expr::InHashSet {
+            expr: Box::new(rewrite_excluded(expr)),
+            set: std::sync::Arc::clone(set),
+            negated: *negated,
+        },
         Expr::BinaryOp { left, op, right } => Expr::BinaryOp {
             left: Box::new(rewrite_excluded(left)),
             op: *op,
@@ -328,6 +334,14 @@ pub(crate) fn translate_add_column(
 pub(crate) fn parse_mysql_or_sqlite(text: &str) -> SqlResult<Vec<sqlparser::ast::Statement>> {
     use sqlparser::dialect::{MySqlDialect, PostgreSqlDialect, SQLiteDialect};
     use sqlparser::parser::Parser;
+    // sqlparser 0.62 evaluates `parse_keyword(AUTOINCREMENT) && dialect_of!(SQLite)`
+    // in the wrong order under MySqlDialect, silently consuming `AUTOINCREMENT`.
+    // Route statements carrying SQLite's `AUTOINCREMENT` to SQLiteDialect first.
+    if contains_word_ci(text, "AUTOINCREMENT") {
+        if let Ok(stmts) = Parser::parse_sql(&SQLiteDialect {}, text) {
+            return Ok(stmts);
+        }
+    }
     match Parser::parse_sql(&MySqlDialect {}, text) {
         Ok(stmts) => Ok(stmts),
         Err(mysql_err) => match Parser::parse_sql(&SQLiteDialect {}, text) {
@@ -343,4 +357,23 @@ pub(crate) fn parse_mysql_or_sqlite(text: &str) -> SqlResult<Vec<sqlparser::ast:
             }
         },
     }
+}
+
+fn contains_word_ci(haystack: &str, needle: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle.as_bytes();
+    if h.len() < n.len() {
+        return false;
+    }
+    for i in 0..=(h.len() - n.len()) {
+        if h[i..i + n.len()].eq_ignore_ascii_case(n) {
+            let left_ok = i == 0 || !(h[i - 1].is_ascii_alphanumeric() || h[i - 1] == b'_');
+            let right_ok = i + n.len() == h.len()
+                || !(h[i + n.len()].is_ascii_alphanumeric() || h[i + n.len()] == b'_');
+            if left_ok && right_ok {
+                return true;
+            }
+        }
+    }
+    false
 }

@@ -133,6 +133,11 @@ fn substitute_from(t: &mut TableRef, sess: &SessionState) {
             substitute_from(right, sess);
         }
         TableRef::Table { .. } | TableRef::NoTable => {}
+        TableRef::TableFunction { args, .. } => {
+            for a in args.iter_mut() {
+                substitute_expr(a, sess);
+            }
+        }
     }
 }
 
@@ -184,7 +189,12 @@ fn substitute_expr(e: &mut Expr, sess: &SessionState) {
                 substitute_expr(a, sess);
             }
         }
-        Expr::Col { .. } | Expr::Lit(_) | Expr::Placeholder | Expr::InsertValues(_) => {}
+        Expr::Col { .. }
+        | Expr::Lit(_)
+        | Expr::Placeholder
+        | Expr::IndexedPlaceholder(_)
+        | Expr::InsertValues(_) => {}
+        Expr::InHashSet { expr, .. } => substitute_expr(expr, sess),
         Expr::BinaryOp { left, right, .. } => {
             substitute_expr(left, sess);
             substitute_expr(right, sess);

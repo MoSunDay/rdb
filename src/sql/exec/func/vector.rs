@@ -76,6 +76,17 @@ pub(crate) fn vector_arg(name: &str, v: &Value) -> SqlResult<Vec<f32>> {
     match v {
         Value::Vector(vals) => Ok(vals.clone()),
         Value::Str(s) => vecstore::parse_vector_literal(s).map_err(|_| wrong_vector_arg(name, v)),
+        Value::Bytes(b) if !b.is_empty() && b.len().is_multiple_of(4) => {
+            let mut out = Vec::with_capacity(b.len() / 4);
+            for &chunk in b.as_chunks::<4>().0 {
+                let f = f32::from_le_bytes(chunk);
+                if !f.is_finite() {
+                    return Err(wrong_vector_arg(name, v));
+                }
+                out.push(f);
+            }
+            Ok(out)
+        }
         _ => Err(wrong_vector_arg(name, v)),
     }
 }
@@ -91,12 +102,28 @@ fn wrong_vector_arg(name: &str, v: &Value) -> SqlError {
 /// Evaluate one vector-family function; `None` = name not owned here.
 pub fn eval(name: &str, args: &[Value]) -> Option<SqlResult<Value>> {
     match name {
-        "string_to_vector" | "to_vector" => Some(string_to_vector(name, args)),
-        "vector_to_string" | "vec_to_text" => Some(vector_to_string(name, args)),
+        "string_to_vector" | "to_vector" | "vector32" | "vector" => {
+            Some(string_to_vector(name, args))
+        }
+        "vector_to_string" | "vec_to_text" | "vector_extract" => Some(vector_to_string(name, args)),
         "vector_dim" => Some(vector_dim(name, args)),
+        "vector_distance_cos" => Some(eval_distance_fixed(name, args, Metric::Cosine)),
+        "vector_distance_l2" => Some(eval_distance_fixed(name, args, Metric::Euclidean)),
+        "vector_distance_dot" => Some(eval_distance_fixed(name, args, Metric::Dot)),
         "distance" => Some(eval_distance(args)),
         _ => None,
     }
+}
+
+fn eval_distance_fixed(name: &str, args: &[Value], metric: Metric) -> SqlResult<Value> {
+    let [a, b] = args else {
+        return Err(wrong_param_count(name));
+    };
+    if matches!(a, Value::Null) || matches!(b, Value::Null) {
+        return Ok(Value::Null);
+    }
+    let (va, vb) = (vector_arg(name, a)?, vector_arg(name, b)?);
+    Ok(Value::Double(distance(&va, &vb, metric)?))
 }
 
 /// STRING_TO_VECTOR('[..]') / TO_VECTOR: text -> Vector. A Vector

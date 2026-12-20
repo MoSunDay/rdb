@@ -69,6 +69,9 @@ pub fn render_table_ref(t: &TableRef) -> SqlResult<String> {
         )),
         // The caller (render_select) folds NoTable into "no FROM
         // clause"; a join operand can never be one (parse rejects).
+        TableRef::TableFunction { .. } => Err(engine::turso_unsupported(
+            "table-valued function in turso pass-through",
+        )),
         TableRef::NoTable => Err(engine::turso_unsupported(
             "a FROM-less SELECT in a join position",
         )),

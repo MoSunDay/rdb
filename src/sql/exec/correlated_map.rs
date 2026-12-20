@@ -98,7 +98,14 @@ fn map_from(t: &TableRef, f: &mut impl FnMut(&Option<String>, &str) -> Option<Ex
 fn map_expr(e: &Expr, f: &mut impl FnMut(&Option<String>, &str) -> Option<Expr>) -> Expr {
     match e {
         Expr::Col { table, name } => f(table, name).unwrap_or_else(|| e.clone()),
-        Expr::Lit(_) | Expr::Placeholder | Expr::InsertValues(_) => e.clone(),
+        Expr::Lit(_) | Expr::Placeholder | Expr::IndexedPlaceholder(_) | Expr::InsertValues(_) => {
+            e.clone()
+        }
+        Expr::InHashSet { expr, set, negated } => Expr::InHashSet {
+            expr: Box::new(map_expr(expr, f)),
+            set: std::sync::Arc::clone(set),
+            negated: *negated,
+        },
         // Subquery bodies run through their own pipelines; only an
         // IN's left side evaluates in this scope.
         Expr::Subquery(cq) => Expr::Subquery(cq.clone()),

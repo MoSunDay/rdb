@@ -10,15 +10,18 @@ use sqlparser::ast::{
 };
 
 use crate::sql::parse::ast::*;
-use crate::sql::parse::error::{ErrorCode, SqlError, SqlResult};
+use crate::sql::parse::error::{SqlError, SqlResult};
 pub(crate) use crate::sql::parse::expr::translate_expr;
 pub(crate) use crate::sql::parse::translate_type;
 
 use crate::sql::parse::starrocks::StarRocksModel;
-use crate::sql::storage::schema::{Engine, KeyModel, Value};
+use crate::sql::storage::schema::{Engine, KeyModel};
 
 /// Parse one SQL string (MySQL dialect with SQLite fallback).
 pub fn parse_statement(sql: &str) -> SqlResult<Statement> {
+    if let Some(ctrl) = super::translate_pragma::try_parse_sqlite_control(sql)? {
+        return Ok(ctrl);
+    }
     let (text, model) = crate::sql::parse::starrocks::preparse(sql)?;
     // CREATE VECTOR INDEX rewrites into a marker-function CREATE INDEX
     // the grammar accepts; translate_ddl lifts it back out.
@@ -28,6 +31,7 @@ pub fn parse_statement(sql: &str) -> SqlResult<Statement> {
     // cannot take the keyword straight before FROM.
     let text = crate::sql::parse::trim_default::expand(&text);
     let text = crate::sql::parse::index_hint::rewrite(&text);
+    let text = super::translate_pragma::rewrite_sqlite_is(&text);
     let stmts = super::translate_sqlite::parse_mysql_or_sqlite(&text)?;
     match stmts.len() {
         0 => Err(SqlError::parse("empty statement")),
@@ -36,382 +40,7 @@ pub fn parse_statement(sql: &str) -> SqlResult<Statement> {
     }
 }
 
-/// Count `?` placeholders (prepared-statement parameter count).
-pub fn placeholder_count(stmt: &Statement) -> usize {
-    fn count_expr(x: &Expr) -> usize {
-        match x {
-            Expr::Placeholder => 1,
-            Expr::Lit(_) | Expr::Col { .. } | Expr::InsertValues(_) => 0,
-            Expr::Subquery(cq) | Expr::Exists { query: cq, .. } => count_compound(cq),
-            Expr::InSubquery {
-                expr, query: cq, ..
-            } => count_expr(expr) + count_compound(cq),
-            // Bind-time node: placeholders in keys/lhs bound above.
-            Expr::Correlated { .. } => 0,
-            Expr::BinaryOp { left, right, .. } => count_expr(left) + count_expr(right),
-            Expr::Not(x) | Expr::Neg(x) => count_expr(x),
-            Expr::IsNull { expr, .. } => count_expr(expr),
-            Expr::InList { expr, list, .. } => {
-                count_expr(expr) + list.iter().map(count_expr).sum::<usize>()
-            }
-            Expr::Between {
-                expr, low, high, ..
-            } => count_expr(expr) + count_expr(low) + count_expr(high),
-            Expr::Like { expr, pattern, .. } => count_expr(expr) + count_expr(pattern),
-            Expr::Agg { arg, .. } => arg.as_deref().map(count_expr).unwrap_or(0),
-            Expr::Func { args, .. } => args.iter().map(count_expr).sum(),
-            Expr::Case {
-                operand,
-                branches,
-                else_expr,
-            } => {
-                operand.as_deref().map(count_expr).unwrap_or(0)
-                    + branches
-                        .iter()
-                        .map(|(c, t)| count_expr(c) + count_expr(t))
-                        .sum::<usize>()
-                    + else_expr.as_deref().map(count_expr).unwrap_or(0)
-            }
-            Expr::Cast { expr, .. } => count_expr(expr),
-            Expr::Regexp { expr, pattern, .. } => count_expr(expr) + count_expr(pattern),
-        }
-    }
-    fn count_query(q: &Query) -> usize {
-        q.items
-            .iter()
-            .filter_map(|i| match i {
-                SelectItem::Expr { expr, .. } => Some(expr),
-                SelectItem::Wildcard => None,
-            })
-            .map(count_expr)
-            .sum::<usize>()
-            + count_from(&q.from)
-            + q.filter.as_ref().map(count_expr).unwrap_or(0)
-            + q.group_by.iter().map(count_expr).sum::<usize>()
-            + q.having.as_ref().map(count_expr).unwrap_or(0)
-            + q.order_by
-                .iter()
-                .map(|k| count_expr(&k.expr))
-                .sum::<usize>()
-            // LIMIT / OFFSET parameters come last in the SQL text.
-            + q.limit.as_ref().map(count_limit).unwrap_or(0)
-            + count_limit(&q.offset)
-    }
-    fn count_limit(l: &LimitValue) -> usize {
-        match l {
-            LimitValue::Const(_) => 0,
-            LimitValue::Param(e) => count_expr(e),
-        }
-    }
-    fn count_compound(cq: &CompoundQuery) -> usize {
-        cq.ctes
-            .iter()
-            .map(|c| count_compound(&c.query))
-            .sum::<usize>()
-            + count_body(&cq.body)
-            + cq.order_by
-                .iter()
-                .map(|k| count_expr(&k.expr))
-                .sum::<usize>()
-            + cq.limit.as_ref().map(count_limit).unwrap_or(0)
-            + count_limit(&cq.offset)
-    }
-    fn count_body(b: &QueryBody) -> usize {
-        match b {
-            QueryBody::Select(q) => count_query(q),
-            QueryBody::Nested(inner) => count_compound(inner),
-            QueryBody::SetOp { left, right, .. } => count_body(left) + count_body(right),
-        }
-    }
-    fn count_from(t: &TableRef) -> usize {
-        match t {
-            TableRef::Table { .. } | TableRef::NoTable => 0,
-            TableRef::Derived { query, .. } => count_compound(query),
-            TableRef::Join {
-                left, right, on, ..
-            } => count_from(left) + count_from(right) + on.as_ref().map(count_expr).unwrap_or(0),
-        }
-    }
-    match stmt {
-        Statement::Select(q) => count_query(q),
-        Statement::SelectCompound(cq) => count_compound(cq),
-        Statement::Insert {
-            source, conflict, ..
-        } => {
-            let rows = match source {
-                InsertSource::Values(rows) => rows
-                    .iter()
-                    .flat_map(|r| r.iter().map(count_expr))
-                    .sum::<usize>(),
-                InsertSource::Select(cq) => count_compound(cq),
-            };
-            rows + conflict
-                .assignments()
-                .map(|a| a.iter().map(|(_, x)| count_expr(x)).sum::<usize>())
-                .unwrap_or(0)
-                + conflict.filter().map(count_expr).unwrap_or(0)
-        }
-        Statement::Update {
-            table: _,
-            assignments,
-            filter,
-            order_by,
-            limit,
-            ..
-        } => {
-            assignments
-                .iter()
-                .map(|(_, x)| count_expr(x))
-                .sum::<usize>()
-                + filter.as_ref().map(count_expr).unwrap_or(0)
-                // ORDER BY / LIMIT trail the assignments and WHERE in
-                // the statement text (positional bind order).
-                + order_by
-                    .iter()
-                    .map(|k| count_expr(&k.expr))
-                    .sum::<usize>()
-                + limit.as_ref().map(count_limit).unwrap_or(0)
-        }
-        Statement::Delete {
-            table: _,
-            filter,
-            order_by,
-            limit,
-            ..
-        } => {
-            filter.as_ref().map(count_expr).unwrap_or(0)
-                + order_by.iter().map(|k| count_expr(&k.expr)).sum::<usize>()
-                + limit.as_ref().map(count_limit).unwrap_or(0)
-        }
-        _ => 0,
-    }
-}
-
-/// Substitute the i-th `?` with `v` (in-order across the whole statement).
-pub fn bind_placeholders(stmt: &mut Statement, values: &[Value]) -> SqlResult<()> {
-    let mut next = 0usize;
-    let total = placeholder_count(stmt);
-    if total != values.len() {
-        return Err(SqlError::new(
-            ErrorCode::WrongValueCount,
-            format!("statement needs {total} parameters, got {}", values.len()),
-        ));
-    }
-    fn bind(e: &mut Expr, next: &mut usize, values: &[Value]) {
-        match e {
-            Expr::Placeholder => {
-                *e = Expr::Lit(values[*next].clone());
-                *next += 1;
-            }
-            Expr::Lit(_) | Expr::Col { .. } | Expr::InsertValues(_) => {}
-            Expr::Subquery(cq) => bind_compound(cq, next, values),
-            Expr::InSubquery { expr, query, .. } => {
-                bind(expr, next, values);
-                bind_compound(query, next, values);
-            }
-            Expr::Exists { query, .. } => bind_compound(query, next, values),
-            // Bind-time node; unreachable on parsed statements (kept
-            // total for the exhaustive match).
-            Expr::Correlated { kind, keys, .. } => {
-                if let CorrelatedKind::In { lhs, .. } = kind {
-                    bind(lhs, next, values);
-                }
-                for k in keys {
-                    bind(k, next, values);
-                }
-            }
-            Expr::BinaryOp { left, right, .. } => {
-                bind(left, next, values);
-                bind(right, next, values);
-            }
-            Expr::Not(x) | Expr::Neg(x) => bind(x, next, values),
-            Expr::IsNull { expr, .. } => bind(expr, next, values),
-            Expr::InList { expr, list, .. } => {
-                bind(expr, next, values);
-                for item in list {
-                    bind(item, next, values);
-                }
-            }
-            Expr::Between {
-                expr, low, high, ..
-            } => {
-                bind(expr, next, values);
-                bind(low, next, values);
-                bind(high, next, values);
-            }
-            Expr::Like { expr, pattern, .. } => {
-                bind(expr, next, values);
-                bind(pattern, next, values);
-            }
-            Expr::Agg { arg, .. } => {
-                if let Some(a) = arg {
-                    bind(a, next, values);
-                }
-            }
-            Expr::Func { args, .. } => {
-                for a in args {
-                    bind(a, next, values);
-                }
-            }
-            Expr::Case {
-                operand,
-                branches,
-                else_expr,
-            } => {
-                if let Some(o) = operand.as_mut() {
-                    bind(o, next, values);
-                }
-                for (c, t) in branches.iter_mut() {
-                    bind(c, next, values);
-                    bind(t, next, values);
-                }
-                if let Some(e) = else_expr.as_mut() {
-                    bind(e, next, values);
-                }
-            }
-            Expr::Cast { expr, .. } => bind(expr, next, values),
-            Expr::Regexp { expr, pattern, .. } => {
-                bind(expr, next, values);
-                bind(pattern, next, values);
-            }
-        }
-    }
-    fn bind_query(q: &mut Query, next: &mut usize, values: &[Value]) {
-        for item in &mut q.items {
-            if let SelectItem::Expr { expr, .. } = item {
-                bind(expr, next, values);
-            }
-        }
-        // FROM (derived subqueries and JOIN ON) precedes WHERE in SQL text.
-        bind_from(&mut q.from, next, values);
-        if let Some(f) = q.filter.as_mut() {
-            bind(f, next, values);
-        }
-        for g in &mut q.group_by {
-            bind(g, next, values);
-        }
-        if let Some(h) = q.having.as_mut() {
-            bind(h, next, values);
-        }
-        for k in &mut q.order_by {
-            bind(&mut k.expr, next, values);
-        }
-        // LIMIT / OFFSET placeholders bind last (they trail the rest
-        // of the statement text), limit-then-offset -- the text order
-        // of `LIMIT ? OFFSET ?`. The two-placeholder comma form
-        // (`LIMIT ?, ?`, offset-first in text) is rejected at parse
-        // time, so this order is never ambiguous.
-        bind_limit(q.limit.as_mut(), next, values);
-        bind_limit(Some(&mut q.offset), next, values);
-    }
-    fn bind_compound(cq: &mut CompoundQuery, next: &mut usize, values: &[Value]) {
-        for cte in &mut cq.ctes {
-            bind_compound(&mut cte.query, next, values);
-        }
-        bind_body(&mut cq.body, next, values);
-        for k in &mut cq.order_by {
-            bind(&mut k.expr, next, values);
-        }
-        bind_limit(cq.limit.as_mut(), next, values);
-        bind_limit(Some(&mut cq.offset), next, values);
-    }
-    fn bind_limit(l: Option<&mut LimitValue>, next: &mut usize, values: &[Value]) {
-        if let Some(LimitValue::Param(e)) = l {
-            bind(e, next, values);
-        }
-    }
-    fn bind_body(b: &mut QueryBody, next: &mut usize, values: &[Value]) {
-        match b {
-            QueryBody::Select(q) => bind_query(q, next, values),
-            QueryBody::Nested(inner) => bind_compound(inner, next, values),
-            QueryBody::SetOp { left, right, .. } => {
-                bind_body(left, next, values);
-                bind_body(right, next, values);
-            }
-        }
-    }
-    fn bind_from(t: &mut TableRef, next: &mut usize, values: &[Value]) {
-        match t {
-            TableRef::Table { .. } | TableRef::NoTable => {}
-            TableRef::Derived { query, .. } => bind_compound(query, next, values),
-            TableRef::Join {
-                left, right, on, ..
-            } => {
-                bind_from(left, next, values);
-                bind_from(right, next, values);
-                if let Some(cond) = on.as_mut() {
-                    bind(cond, next, values);
-                }
-            }
-        }
-    }
-    match stmt {
-        Statement::Select(q) => bind_query(q, &mut next, values),
-        Statement::SelectCompound(cq) => bind_compound(cq, &mut next, values),
-        Statement::Insert {
-            source, conflict, ..
-        } => {
-            match source {
-                InsertSource::Values(rows) => {
-                    for row in rows {
-                        for v in row {
-                            bind(v, &mut next, values);
-                        }
-                    }
-                }
-                InsertSource::Select(cq) => bind_compound(cq, &mut next, values),
-            }
-            // ODKU assignment placeholders bind after the row sources
-            // (they trail the VALUES/SELECT clause in the statement
-            // text -- MySQL positional order).
-            if let Some(assigns) = conflict.assignments_mut() {
-                for (_, x) in assigns.iter_mut() {
-                    bind(x, &mut next, values);
-                }
-            }
-            if let Some(f) = conflict.filter_mut() {
-                bind(f, &mut next, values);
-            }
-        }
-        Statement::Update {
-            table: _,
-            assignments,
-            filter,
-            order_by,
-            limit,
-            ..
-        } => {
-            for (_, x) in assignments {
-                bind(x, &mut next, values);
-            }
-            if let Some(f) = filter.as_mut() {
-                bind(f, &mut next, values);
-            }
-            for k in order_by.iter_mut() {
-                bind(&mut k.expr, &mut next, values);
-            }
-            bind_limit(limit.as_mut(), &mut next, values);
-        }
-        Statement::Delete {
-            table: _,
-            filter,
-            order_by,
-            limit,
-            ..
-        } => {
-            if let Some(f) = filter.as_mut() {
-                bind(f, &mut next, values);
-            }
-            for k in order_by.iter_mut() {
-                bind(&mut k.expr, &mut next, values);
-            }
-            bind_limit(limit.as_mut(), &mut next, values);
-        }
-        _ => {}
-    }
-    debug_assert_eq!(next, values.len());
-    Ok(())
-}
+pub use super::placeholder::{bind_placeholders, placeholder_count};
 
 pub(crate) fn object_name(name: &ObjectName) -> SqlResult<String> {
     let parts: Vec<String> = name
@@ -768,6 +397,7 @@ pub(crate) fn translate_order(keys: &[sqlparser::ast::OrderByExpr]) -> SqlResult
 #[cfg(test)]
 mod wp5_placeholder_tests {
     use super::*;
+    use crate::sql::storage::schema::Value;
 
     #[test]
     fn placeholder_count_and_bind_cover_in_subquery_and_join_on_before_where() {

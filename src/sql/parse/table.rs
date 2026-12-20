@@ -22,9 +22,30 @@ fn translate_factor(f: &TableFactor) -> SqlResult<TableRef> {
         TableFactor::Table {
             name,
             alias,
+            args,
             index_hints,
             ..
         } => {
+            if let Some(tf_args) = args {
+                let mut exprs = Vec::with_capacity(tf_args.args.len());
+                for a in &tf_args.args {
+                    match a {
+                        sqlparser::ast::FunctionArg::Unnamed(
+                            sqlparser::ast::FunctionArgExpr::Expr(e),
+                        ) => exprs.push(translate_expr(e)?),
+                        other => {
+                            return Err(SqlError::unsupported(format!(
+                                "table function argument {other}"
+                            )));
+                        }
+                    }
+                }
+                return Ok(TableRef::TableFunction {
+                    name: object_name(name)?,
+                    args: exprs,
+                    alias: alias.as_ref().map(|a| a.name.value.clone()),
+                });
+            }
             if alias.is_none()
                 && index_hints.is_empty()
                 && name.0.len() == 1

@@ -200,6 +200,11 @@ pub async fn materialize_query(
         let alias = alias.as_deref().unwrap_or(name);
         return Ok(rel.clone().into_source(alias));
     }
+    if let Some(src) =
+        crate::sql::exec::sqlite_meta::maybe_materialize(shared, name, alias.as_deref())
+    {
+        return Ok(src);
+    }
     let schema = catalog::lookup(shared, name)
         .map_err(SqlError::from)?
         .ok_or_else(|| SqlError::no_such_table(name))?;

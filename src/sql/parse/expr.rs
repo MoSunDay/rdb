@@ -48,9 +48,21 @@ pub(crate) fn translate_expr(e: &SqlExpr) -> SqlResult<Expr> {
             }
         }
         S::Value(v) => match &v.value {
-            // Bare `?` is the prepared-statement parameter; anything with
-            // a name is rejected so binding stays positional.
+            // Bare `?` and SQLite positional `?1`, `?2`, ... are prepared-statement parameters.
             sqlparser::ast::Value::Placeholder(p) if p == "?" => Expr::Placeholder,
+            sqlparser::ast::Value::Placeholder(p)
+                if p.starts_with('?')
+                    && p.len() > 1
+                    && p[1..].bytes().all(|b| b.is_ascii_digit()) =>
+            {
+                let idx: usize = p[1..]
+                    .parse()
+                    .map_err(|_| SqlError::parse(format!("bad placeholder {p}")))?;
+                if idx == 0 {
+                    return Err(SqlError::parse("placeholder index must be >= 1"));
+                }
+                Expr::IndexedPlaceholder(idx)
+            }
             _ => Expr::Lit(translate_value(v)?),
         },
         // DATE '...' / DATETIME '...' / TIMESTAMP '...' literals ride as
@@ -90,6 +102,17 @@ pub(crate) fn translate_expr(e: &SqlExpr) -> SqlResult<Expr> {
                     right,
                 );
             }
+            if matches!(op, BinaryOperator::Arrow | BinaryOperator::LongArrow) {
+                let name = if matches!(op, BinaryOperator::LongArrow) {
+                    "json_arrow_text"
+                } else {
+                    "json_arrow"
+                };
+                return Ok(Expr::Func {
+                    name: name.to_string(),
+                    args: vec![translate_expr(left)?, translate_expr(right)?],
+                });
+            }
             Expr::BinaryOp {
                 left: Box::new(translate_expr(left)?),
                 op: translate_binop(op)?,
@@ -109,6 +132,36 @@ pub(crate) fn translate_expr(e: &SqlExpr) -> SqlResult<Expr> {
             expr: Box::new(translate_expr(inner)?),
             negated: true,
         },
+        S::IsNotDistinctFrom(l, r) => Expr::BinaryOp {
+            left: Box::new(translate_expr(l)?),
+            op: BinOp::NullSafeEq,
+            right: Box::new(translate_expr(r)?),
+        },
+        S::IsDistinctFrom(l, r) => Expr::Not(Box::new(Expr::BinaryOp {
+            left: Box::new(translate_expr(l)?),
+            op: BinOp::NullSafeEq,
+            right: Box::new(translate_expr(r)?),
+        })),
+        S::IsTrue(inner) => Expr::BinaryOp {
+            left: Box::new(translate_expr(inner)?),
+            op: BinOp::NullSafeEq,
+            right: Box::new(Expr::Lit(Value::Bool(true))),
+        },
+        S::IsNotTrue(inner) => Expr::Not(Box::new(Expr::BinaryOp {
+            left: Box::new(translate_expr(inner)?),
+            op: BinOp::NullSafeEq,
+            right: Box::new(Expr::Lit(Value::Bool(true))),
+        })),
+        S::IsFalse(inner) => Expr::BinaryOp {
+            left: Box::new(translate_expr(inner)?),
+            op: BinOp::NullSafeEq,
+            right: Box::new(Expr::Lit(Value::Bool(false))),
+        },
+        S::IsNotFalse(inner) => Expr::Not(Box::new(Expr::BinaryOp {
+            left: Box::new(translate_expr(inner)?),
+            op: BinOp::NullSafeEq,
+            right: Box::new(Expr::Lit(Value::Bool(false))),
+        })),
         S::InList {
             expr,
             list,
@@ -152,9 +205,6 @@ pub(crate) fn translate_expr(e: &SqlExpr) -> SqlResult<Expr> {
             negated: *negated,
         },
         S::Function(f) => translate_function(f)?,
-        S::IsTrue(_) | S::IsFalse(_) | S::IsNotTrue(_) | S::IsNotFalse(_) => {
-            return Err(SqlError::unsupported("IS TRUE / IS FALSE"))
-        }
         // CASE, both forms (operand present = simple CASE).
         S::Case {
             operand,
@@ -314,9 +364,13 @@ fn translate_cast_spec(dt: &sqlparser::ast::DataType) -> SqlResult<CastSpec> {
         ))
     };
     Ok(match dt {
-        D::Signed => CastSpec::Signed,
+        D::Signed | D::Int(_) | D::Integer(_) | D::BigInt(_) | D::SmallInt(_) | D::TinyInt(_) => {
+            CastSpec::Signed
+        }
         D::Unsigned => CastSpec::Unsigned,
-        D::Char(None) => CastSpec::Char(None),
+        D::Char(None) | D::Text | D::Varchar(_) | D::String(_) => CastSpec::Char(None),
+        D::Real => CastSpec::Real,
+        D::Blob(_) => CastSpec::Blob,
         D::Char(Some(CharacterLength::IntegerLength { length, unit: None })) => {
             CastSpec::Char(Some(u32::try_from(*length).map_err(|_| bad())?))
         }
@@ -401,10 +455,17 @@ fn translate_function(f: &sqlparser::ast::Function) -> SqlResult<Expr> {
         "count" => Some(AggFunc::Count),
         "sum" => Some(AggFunc::Sum),
         "avg" => Some(AggFunc::Avg),
-        "min" => Some(AggFunc::Min),
-        "max" => Some(AggFunc::Max),
+        "min" if args.len() <= 1 => Some(AggFunc::Min),
+        "max" if args.len() <= 1 => Some(AggFunc::Max),
         _ => None,
     };
+    if matches!(name.as_str(), "max" | "min") && args.len() >= 2 && !distinct && f.over.is_none() {
+        let scalar = if name == "max" { "greatest" } else { "least" };
+        return Ok(Expr::Func {
+            name: scalar.to_string(),
+            args,
+        });
+    }
     if let Some(func) = agg {
         if f.over.is_some() {
             return Err(SqlError::unsupported("window functions"));

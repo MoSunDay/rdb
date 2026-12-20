@@ -25,9 +25,6 @@ pub struct SingleTableScope<'a> {
 
 impl ColumnScope for SingleTableScope<'_> {
     fn resolve(&self, table: Option<&str>, name: &str) -> Option<usize> {
-        // A qualified reference against a single-table scope is accepted only
-        // when the qualifier matches nothing we know -> reject upstream; here
-        // we simply ignore the qualifier (executor validates aliases).
         let _ = table;
         self.columns
             .iter()
@@ -40,18 +37,18 @@ pub fn eval<S: ColumnScope>(e: &Expr, scope: &S, row: &[Value]) -> SqlResult<Val
     let _depth_guard = super::expr_decimal::enter_eval_depth()?;
     match e {
         Expr::Lit(v) => Ok(v.clone()),
-        Expr::Placeholder => Err(SqlError::new(
+        Expr::Placeholder | Expr::IndexedPlaceholder(_) => Err(SqlError::new(
             ErrorCode::NotSupported,
             "unbound placeholder".to_string(),
         )),
-        // Subqueries are pre-materialized by `exec::subquery`; one
-        // reaching eval means the rewrite was skipped.
+        Expr::InHashSet { expr, set, negated } => {
+            let v = eval(expr, scope, row)?;
+            crate::sql::exec::tvf_json::eval_in_hash_set(&v, set, *negated)
+        }
         Expr::Subquery(_) | Expr::InSubquery { .. } | Expr::Exists { .. } => Err(SqlError::new(
             ErrorCode::NotSupported,
             "internal: unrewritten subquery reached evaluation",
         )),
-        // Bound correlated subquery: the keys select a pre-computed
-        // case computed by `exec::correlated::bind`.
         Expr::Correlated { kind, keys, cases } => {
             let key: Vec<Value> = keys
                 .iter()
@@ -100,13 +97,11 @@ pub fn eval<S: ColumnScope>(e: &Expr, scope: &S, row: &[Value]) -> SqlResult<Val
         Expr::Neg(inner) => {
             let v = eval(inner, scope, row)?;
             match v {
-                // i64::MIN has no positive peer: loud 1690, not a wrap.
                 Value::Int(i) => Ok(Value::Int(
                     i.checked_neg()
                         .ok_or_else(|| bigint_out_of_range(&format!("(- {i})")))?,
                 )),
                 Value::Double(d) => Ok(Value::Double(-d)),
-                // Same i128::MIN edge on the decimal mantissa.
                 Value::Decimal(m, s) => Ok(Value::Decimal(
                     m.checked_neg().ok_or_else(|| {
                         bigint_out_of_range(&format!("(- {})", format_decimal(m, s)))
@@ -188,9 +183,6 @@ pub fn eval<S: ColumnScope>(e: &Expr, scope: &S, row: &[Value]) -> SqlResult<Val
             scope,
             row,
         ),
-        // The operand evaluates eagerly; the cast itself is a pure
-        // value-level rewrite (func::control, reusing the coercion
-        // helpers).
         Expr::Cast { expr, to } => eval_cast(eval(expr, scope, row)?, to),
         Expr::Regexp {
             expr,
@@ -199,7 +191,6 @@ pub fn eval<S: ColumnScope>(e: &Expr, scope: &S, row: &[Value]) -> SqlResult<Val
         } => {
             let v = eval(expr, scope, row)?;
             let p = eval(pattern, scope, row)?;
-            // 1/0 like MySQL's own REGEXP result; NULL propagates.
             Ok(match regexp_match(&v, &p)? {
                 Value::Int(i) => Value::Int(if *negated { 1 - i } else { i }),
                 null @ Value::Null => null,
@@ -207,10 +198,6 @@ pub fn eval<S: ColumnScope>(e: &Expr, scope: &S, row: &[Value]) -> SqlResult<Val
             })
         }
         Expr::Func { name, args } => {
-            // The control family's lazy entries (IF/IFNULL/NULLIF/
-            // COALESCE) intercept BEFORE argument evaluation: IF must
-            // not evaluate the untaken branch, NULLIF stops at the
-            // second operand when the first is NULL.
             if let Some(r) = eval_lazy(name, args, scope, row) {
                 return r;
             }
@@ -220,10 +207,6 @@ pub fn eval<S: ColumnScope>(e: &Expr, scope: &S, row: &[Value]) -> SqlResult<Val
             }
             eval_func(name, &vals)
         }
-        // VALUES(col) markers only exist inside ODKU assignments and
-        // are substituted against the incoming row before this generic
-        // evaluator runs (exec::upsert); one reaching here is an
-        // internal routing error, reported loudly.
         Expr::InsertValues(col) => Err(crate::sql::exec::upsert::stray_values_marker(col)),
     }
 }
@@ -237,8 +220,6 @@ fn in_predicate(v: &Value, items: &[Value], negated: bool) -> SqlResult<Value> {
     if matches!(v, Value::Null) {
         return Ok(Value::Null);
     }
-    // Equality short-circuits first; a NULL member only makes the
-    // predicate unknown when no member compared equal.
     let mut saw_null = false;
     for item in items {
         if matches!(item, Value::Null) {
@@ -295,9 +276,6 @@ pub(crate) fn eval_binop(op: &BinOp, l: &Value, r: &Value) -> SqlResult<Value> {
             if matches!(l, Value::Null) || matches!(r, Value::Null) {
                 return Ok(Value::Null);
             }
-            // VECTOR equality is bytewise and needs no order; an
-            // unequal pair must still answer `!=` (ranges keep
-            // refusing through `cmp_values` below).
             if matches!(op, Eq | NotEq)
                 && (matches!(l, Value::Vector(_)) || matches!(r, Value::Vector(_)))
             {
@@ -316,7 +294,6 @@ pub(crate) fn eval_binop(op: &BinOp, l: &Value, r: &Value) -> SqlResult<Value> {
             };
             Ok(Value::Bool(b))
         }
-        // `<=>` never yields NULL: both NULL is TRUE, one NULL FALSE.
         NullSafeEq => {
             let b = match (l, r) {
                 (Value::Null, Value::Null) => true,
@@ -325,12 +302,10 @@ pub(crate) fn eval_binop(op: &BinOp, l: &Value, r: &Value) -> SqlResult<Value> {
             };
             Ok(Value::Bool(b))
         }
-        // `a XOR b`: three-valued (NULL on either side -> NULL).
         LogicalXor => Ok(match (truthy_as_tristate(l)?, truthy_as_tristate(r)?) {
             (Some(a), Some(b)) => Value::Bool(a != b),
             _ => Value::Null,
         }),
-        // `& | ^ << >>`: 64-bit unsigned on Int, NULL propagating.
         BitAnd | BitOr | BitXor | Shl | Shr => eval_bitop(op, l, r),
         Add | Sub | Mul | Div | Mod => {
             if matches!(l, Value::Null) || matches!(r, Value::Null) {
@@ -360,8 +335,6 @@ pub(crate) fn bigint_out_of_range(expr: &str) -> SqlError {
 
 fn arith(op: &BinOp, l: &Value, r: &Value) -> SqlResult<Value> {
     use BinOp::*;
-    // No date arithmetic in v1 (no interval type); say so explicitly
-    // instead of leaking the raw debug pairing below.
     if matches!(l, Value::Date(_) | Value::DateTime(_))
         || matches!(r, Value::Date(_) | Value::DateTime(_))
     {
@@ -370,17 +343,12 @@ fn arith(op: &BinOp, l: &Value, r: &Value) -> SqlResult<Value> {
             "DATE/DATETIME values do not support arithmetic".to_string(),
         ));
     }
-    // Decimal arithmetic stays exact: operands align to the coarser
-    // scale, add/sub/mul ride checked i128 ops (mul adds the scales),
-    // and div carries scale+4 with half-away rounding (expr_decimal).
-    // A Double operand still wins (coarsened double mode below).
     let decimal_mode = (matches!(l, Value::Decimal(..)) || matches!(r, Value::Decimal(..)))
         && !matches!(l, Value::Double(_))
         && !matches!(r, Value::Double(_));
     if decimal_mode {
         return arith_decimal(op, l, r);
     }
-    // Integer arithmetic stays integer unless an operand is a double.
     let double_mode = matches!(l, Value::Double(_)) || matches!(r, Value::Double(_));
     if double_mode {
         let a = as_double(l)?;
@@ -411,8 +379,6 @@ fn arith(op: &BinOp, l: &Value, r: &Value) -> SqlResult<Value> {
             format!("arithmetic on {l:?} and {r:?}"),
         ));
     };
-    // Checked integer arithmetic: overflow raises the loud 1690-style
-    // error (the old wrapping_* ops silently returned i64::MIN etc).
     let sym = match op {
         Add => "+",
         Sub => "-",
@@ -428,14 +394,12 @@ fn arith(op: &BinOp, l: &Value, r: &Value) -> SqlResult<Value> {
             if *b == 0 {
                 return Ok(Value::Null);
             }
-            // MIN / -1 overflows i64: loud like Add/Sub/Mul.
             a.checked_div(*b)
         }
         Mod => {
             if *b == 0 {
                 return Ok(Value::Null);
             }
-            // MIN % -1 is mathematically 0 and fits; checked_rem
             // rejects it (its overflow is the paired division), so the
             // wrapping rem is the exact answer here.
             return Ok(Value::Int(a.wrapping_rem(*b)));
@@ -661,7 +625,7 @@ fn cmp_unsupported(l: &Value, r: &Value) -> SqlError {
 /// surface share it).
 pub(crate) use super::expr_like::like_match;
 
-fn eq_values(l: &Value, r: &Value) -> SqlResult<bool> {
+pub(crate) fn eq_values(l: &Value, r: &Value) -> SqlResult<bool> {
     // Vectors are equality-only; `cmp_values` would refuse an unequal
     // pair (see `vector_eq`).
     if matches!(l, Value::Vector(_)) || matches!(r, Value::Vector(_)) {
@@ -772,12 +736,16 @@ pub fn coerce(v: Value, ty: SqlType) -> SqlResult<Value> {
         (Value::Bytes(b), SqlType::VarChar) => Value::Str(String::from_utf8(b).map_err(|_| {
             SqlError::new(ErrorCode::BadNull, "blob is not valid utf8".to_string())
         })?),
-        // VECTOR columns take the '[e,e,...]' literal spelling; an
-        // existing Vector value re-checks the dimension. Wrong values
-        // are loud (MySQL 1292), never silent truncation.
         (vv @ (Value::Str(_) | Value::Vector(_)), SqlType::Vector { dim }) => Value::Vector(
             vector::coerce_value(vv, dim).map_err(|e| SqlError::new(ErrorCode::WrongValue, e))?,
         ),
+        (Value::Bytes(b), SqlType::Vector { dim }) => {
+            let vec = crate::sql::exec::func::vector_arg("vector", &Value::Bytes(b))?;
+            Value::Vector(
+                vector::coerce_value(Value::Vector(vec), dim)
+                    .map_err(|e| SqlError::new(ErrorCode::WrongValue, e))?,
+            )
+        }
         (v, t) if v.sql_type() == Some(t) => v,
         (v, t) => {
             return Err(SqlError::new(

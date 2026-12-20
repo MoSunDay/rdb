@@ -67,7 +67,8 @@ fn projection_at(items: &[SelectItem], pos: u64) -> Hit<'_> {
 /// would break positional binding counts -- reject loudly instead.
 fn has_placeholder(e: &Expr) -> bool {
     match e {
-        Expr::Placeholder => true,
+        Expr::Placeholder | Expr::IndexedPlaceholder(_) => true,
+        Expr::InHashSet { expr, .. } => has_placeholder(expr),
         Expr::Lit(_) | Expr::Col { .. } | Expr::InsertValues(_) => false,
         Expr::Subquery(cq) => compound_has_placeholder(cq),
         Expr::InSubquery { expr, query, .. } => {
@@ -156,6 +157,7 @@ fn body_has_placeholder(b: &QueryBody) -> bool {
 fn from_has_placeholder(t: &TableRef) -> bool {
     match t {
         TableRef::Table { .. } | TableRef::NoTable => false,
+        TableRef::TableFunction { args, .. } => args.iter().any(has_placeholder),
         TableRef::Derived { query, .. } => compound_has_placeholder(query),
         TableRef::Join { left, right, .. } => {
             from_has_placeholder(left) || from_has_placeholder(right)
@@ -210,7 +212,12 @@ fn substitute_aliases(e: Expr, aliases: &[(&str, &Expr)]) -> SqlResult<Expr> {
             None => Expr::Col { table: None, name },
         },
         Expr::Col { table, name } => Expr::Col { table, name },
-        Expr::Lit(_) | Expr::Placeholder | Expr::InsertValues(_) => e,
+        Expr::Lit(_) | Expr::Placeholder | Expr::IndexedPlaceholder(_) | Expr::InsertValues(_) => e,
+        Expr::InHashSet { expr, set, negated } => Expr::InHashSet {
+            expr: Box::new(substitute_aliases(*expr, aliases)?),
+            set,
+            negated,
+        },
         Expr::BinaryOp { left, op, right } => Expr::BinaryOp {
             left: Box::new(substitute_aliases(*left, aliases)?),
             op,

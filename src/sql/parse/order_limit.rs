@@ -32,6 +32,15 @@ fn translate_limit_operand(e: &SqlExpr) -> SqlResult<LimitValue> {
         sqlparser::ast::Value::Placeholder(p) if p == "?" => {
             Ok(LimitValue::Param(Box::new(Expr::Placeholder)))
         }
+        sqlparser::ast::Value::Placeholder(p)
+            if p.starts_with('?') && p.len() > 1 && p[1..].bytes().all(|b| b.is_ascii_digit()) =>
+        {
+            let idx: usize = p[1..].parse().map_err(|_| bad_limit())?;
+            if idx == 0 {
+                return Err(bad_limit());
+            }
+            Ok(LimitValue::Param(Box::new(Expr::IndexedPlaceholder(idx))))
+        }
         _ => Err(bad_limit()),
     }
 }
@@ -66,6 +75,7 @@ pub fn limit_display(v: &LimitValue) -> String {
         LimitValue::Const(n) => n.to_string(),
         LimitValue::Param(e) => match e.as_ref() {
             Expr::Placeholder => "?".to_string(),
+            Expr::IndexedPlaceholder(n) => format!("?{n}"),
             Expr::Lit(Value::Int(n)) => n.to_string(),
             _ => "(param)".to_string(),
         },
