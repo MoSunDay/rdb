@@ -359,6 +359,7 @@ mod tests {
             indexes: Vec::new(),
             key_model: KeyModel::MySql,
             distribution: None,
+            ordered_native: false,
         })
         .unwrap()
     }

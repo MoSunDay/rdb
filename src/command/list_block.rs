@@ -191,7 +191,7 @@ async fn block_pop_cmd(ctx: &mut Ctx<'_>, left: bool, cmd: &str) {
         return;
     };
     let keys = ctx.args[..ctx.args.len() - 1].to_vec();
-    if !setops::same_slot(&keys) {
+    if !setops::same_slot_for(ctx.shared.conf.keyspace_layout, &keys) {
         append_error(ctx.out, setops::CROSSSLOT_ERROR);
         return;
     }
@@ -274,7 +274,7 @@ async fn block_move(
     push_left: bool,
     block_ms: u64,
 ) {
-    if !setops::same_slot(&[src.clone(), dst.clone()]) {
+    if !setops::same_slot_for(ctx.shared.conf.keyspace_layout, &[src.clone(), dst.clone()]) {
         append_error(ctx.out, setops::CROSSSLOT_ERROR);
         return;
     }

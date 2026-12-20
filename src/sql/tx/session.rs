@@ -318,15 +318,47 @@ pub fn conflict_check(store: &Store, txn: &Txn) -> SqlResult<()> {
 /// after the version prefix is the newest one -- one seek per staged pk.
 /// Prepared (0x02) versions count too: an in-flight 2PC write must
 /// lose a racing prepare exactly like a committed one.
+/// Schema-aware first-committer-wins conflict check (supports both slot-free
+/// `ordered_native` tables and legacy slotted tables).
+pub fn conflict_check_with_schemas(
+    store: &Store,
+    txn: &Txn,
+    schemas: &BTreeMap<u32, TableSchema>,
+) -> SqlResult<()> {
+    for (table_id, pk) in txn.writes.keys() {
+        let prefix = match schemas.get(table_id) {
+            Some(s) => row::version_prefix_for(s, pk),
+            None => row::version_prefix(*table_id, pk),
+        };
+        if let Some(ts) = newest_version_ts_at_prefix(store, &prefix).map_err(SqlError::from)? {
+            if ts > txn.read_ts {
+                return Err(SqlError::new(
+                    ErrorCode::WriteConflict,
+                    format!(
+                        "write-write conflict on PK (table {table_id}, key {}):                          committed at ts {ts} after snapshot ts {}",
+                        hex(pk),
+                        txn.read_ts
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn newest_version_ts(
     store: &Store,
     table_id: u32,
     pk_key: &[u8],
 ) -> Result<Option<u64>, String> {
     let prefix = row::version_prefix(table_id, pk_key);
+    newest_version_ts_at_prefix(store, &prefix)
+}
+
+fn newest_version_ts_at_prefix(store: &Store, prefix: &[u8]) -> Result<Option<u64>, String> {
     let mut found: Option<u64> = None;
-    ops::for_each_from(store, &prefix, false, &mut |key, _| {
-        if key.starts_with(&prefix) {
+    ops::for_each_from(store, prefix, false, &mut |key, _| {
+        if key.starts_with(prefix) {
             if let Some((_, _, _, ts)) = row::parse_version_key(key) {
                 found = Some(ts);
             }
@@ -483,7 +515,7 @@ async fn commit_inner(shared: &Shared, txn: &Txn) -> SqlResult<()> {
         commit_t0.elapsed().as_secs_f64(),
     );
     crate::sql::tx::latch::check_write_conflict(txn.id, &latch_keys)?;
-    conflict_check(&shared.store, txn)?;
+    conflict_check_with_schemas(&shared.store, txn, &schemas)?;
     let idx = commit_index_ops(shared, txn, &schemas)?;
     // Rows and columnar appends share ONE ts range and publish in one
     // atomic batch: rows take the head, one ts per columnar table's

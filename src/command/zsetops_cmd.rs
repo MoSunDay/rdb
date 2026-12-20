@@ -222,7 +222,7 @@ async fn store_variant(ctx: &mut Ctx<'_>, cmd: &str, op: Op) {
     let mut all = Vec::with_capacity(opts.keys.len() + 1);
     all.push(opts.dest.clone());
     all.extend(opts.keys.iter().cloned());
-    if !setops::same_slot(&all) {
+    if !setops::same_slot_for(ctx.shared.conf.keyspace_layout, &all) {
         append_error(ctx.out, setops::CROSSSLOT_ERROR);
         return;
     }

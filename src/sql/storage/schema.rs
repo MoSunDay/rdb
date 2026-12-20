@@ -319,6 +319,10 @@ pub struct TableSchema {
     /// Parsed `DISTRIBUTED BY HASH(...) BUCKETS n`, metadata only.
     #[serde(default)]
     pub distribution: Option<Distribution>,
+    /// Slot-free contiguous ordered keyspace flag (02-2): rows use `0x1F` and
+    /// indexes use `0x1E` (zero 16,384 CRC16 slot scatter; aligned with ORkv).
+    #[serde(default)]
+    pub ordered_native: bool,
 }
 
 impl TableSchema {
@@ -464,6 +468,7 @@ mod tests {
             indexes: vec![],
             key_model: KeyModel::MySql,
             distribution: None,
+            ordered_native: false,
         }
     }
 

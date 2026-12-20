@@ -135,8 +135,11 @@ fn fold_delay_rows(
     });
 }
 
-/// Length of a leading `"<decimal slot>/"` prefix, if `k` starts with one.
+/// Length of a leading `"<decimal slot>/"` OR slot-free `"kv/"` prefix.
 pub fn slot_prefix_len(k: &[u8]) -> Option<usize> {
+    if k.starts_with(crate::storage_port::keyspace::KV_SLOT_FREE_PREFIX) {
+        return Some(crate::storage_port::keyspace::KV_SLOT_FREE_PREFIX.len());
+    }
     let digits = k.iter().take_while(|b| b.is_ascii_digit()).count();
     if digits == 0 || digits > 5 || k.get(digits) != Some(&b'/') {
         return None;

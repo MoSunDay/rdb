@@ -362,7 +362,10 @@ pub async fn smove(ctx: &mut Ctx<'_>) {
         ctx.args[1].clone(),
         ctx.args[2].clone(),
     );
-    if !crate::ds::setops::same_slot(&[src.clone(), dst.clone()]) {
+    if !crate::ds::setops::same_slot_for(
+        ctx.shared.conf.keyspace_layout,
+        &[src.clone(), dst.clone()],
+    ) {
         append_error(ctx.out, crate::ds::setops::CROSSSLOT_ERROR);
         return;
     }

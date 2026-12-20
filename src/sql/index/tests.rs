@@ -35,6 +35,7 @@ fn schema() -> TableSchema {
         engine: Engine::Row,
         key_model: KeyModel::MySql,
         distribution: None,
+        ordered_native: false,
         indexes: vec![
             IndexDef {
                 vector: None,

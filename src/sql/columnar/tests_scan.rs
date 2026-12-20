@@ -27,6 +27,7 @@ fn columnar_schema(id: u32) -> TableSchema {
         indexes: vec![],
         key_model: KeyModel::MySql,
         distribution: None,
+        ordered_native: false,
     }
 }
 
@@ -78,6 +79,7 @@ fn decode_segment_rejects_width_mismatch() {
         indexes: vec![],
         key_model: KeyModel::MySql,
         distribution: None,
+        ordered_native: false,
     };
     let err = reader::decode_segment(&file, &three).unwrap_err();
     assert!(err.msg.contains("width mismatch"), "{}", err.msg);

@@ -264,7 +264,7 @@ async fn move_elem(
     push_left: bool,
     cmd: &str,
 ) {
-    if !setops::same_slot(&[src.clone(), dst.clone()]) {
+    if !setops::same_slot_for(ctx.shared.conf.keyspace_layout, &[src.clone(), dst.clone()]) {
         append_error(ctx.out, setops::CROSSSLOT_ERROR);
         return;
     }

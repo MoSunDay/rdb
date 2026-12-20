@@ -93,6 +93,50 @@ pub fn require_same_slot(out: &mut Vec<u8>, keys: &[Vec<u8>]) -> bool {
     false
 }
 
+/// Layout-aware same-slot check: slot-free `OrderedNative` mode places all KV
+/// keys in one contiguous `CF_KV` space and never rejects with `CROSSSLOT`.
+pub fn same_slot_for(
+    layout: crate::storage_port::keyspace::KeyspaceLayout,
+    keys: &[Vec<u8>],
+) -> bool {
+    layout.is_ordered_native() || same_slot(keys)
+}
+
+/// Layout-aware multi-key guard (zero `CROSSSLOT` in `OrderedNative` mode).
+pub fn require_same_slot_for(
+    layout: crate::storage_port::keyspace::KeyspaceLayout,
+    out: &mut Vec<u8>,
+    keys: &[Vec<u8>],
+) -> bool {
+    if same_slot_for(layout, keys) {
+        return true;
+    }
+    append_error(out, CROSSSLOT_ERROR);
+    false
+}
+
+/// Layout-aware RENAME window rule: in `OrderedNative` mode both ordinary keys
+/// share `KV_SLOT_FREE_PREFIX` (zero cross-slot restriction).
+pub fn rename_slot_for(
+    layout: crate::storage_port::keyspace::KeyspaceLayout,
+    src: &[u8],
+    dst: &[u8],
+) -> RenameSlot {
+    if !layout.is_ordered_native() {
+        return rename_slot(src, dst);
+    }
+    match (
+        crate::lite::model::stream_key_target(src),
+        crate::lite::model::stream_key_target(dst),
+    ) {
+        (Some(_), Some(_)) => {
+            RenameSlot::Stream(crate::storage_port::keyspace::KV_SLOT_FREE_PREFIX.to_vec())
+        }
+        (None, None) => RenameSlot::Ordinary,
+        _ => RenameSlot::Mixed,
+    }
+}
+
 /// One operand's members; `WrongType` = key exists but is not a set.
 #[derive(Debug, PartialEq)]
 pub enum MembersRead {

@@ -29,6 +29,7 @@ fn schema(id: u32, name: &str) -> TableSchema {
         indexes: vec![],
         key_model: KeyModel::MySql,
         distribution: None,
+        ordered_native: false,
     }
 }
 
@@ -166,6 +167,7 @@ async fn materialize_nested_loop_join_with_on() {
         indexes: vec![],
         key_model: KeyModel::MySql,
         distribution: None,
+        ordered_native: false,
     };
     seed_catalog(&shared, &u);
     seed_catalog(&shared, &o);
@@ -221,6 +223,7 @@ fn resolve_reports_ambiguity() {
         indexes: vec![],
         key_model: KeyModel::MySql,
         distribution: None,
+        ordered_native: false,
     };
     let scope = FromScope {
         sides: vec![table_side(&s, &None), {

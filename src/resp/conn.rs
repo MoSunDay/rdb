@@ -404,17 +404,26 @@ fn queue_command(
             conn.mark_dirty();
             return;
         }
-        let tag = hash::hash_tag(&argv[key_idx]);
-        let (slot, _) = hash::slot_with_prefix(tag);
-        if let Some(line) = command::redirect_line(shared, slot, &argv[key_idx], conn.asking) {
-            codec::append_error(out, &line);
-            conn.mark_dirty();
-            return;
+        if !shared.conf.keyspace_layout.is_ordered_native() {
+            let tag = hash::hash_tag(&argv[key_idx]);
+            let (slot, _) = hash::slot_with_prefix(tag);
+            if let Some(line) = command::redirect_line(shared, slot, &argv[key_idx], conn.asking) {
+                codec::append_error(out, &line);
+                conn.mark_dirty();
+                return;
+            }
         }
     }
     let args: Vec<Vec<u8>> = argv.iter().skip(1).cloned().collect();
     let keys = keyspec::keys_of(first, &args);
-    let slot_of = |key: &[u8]| hash::slot_with_prefix(hash::hash_tag(key)).0;
+    let ordered_native = shared.conf.keyspace_layout.is_ordered_native();
+    let slot_of = |key: &[u8]| {
+        if ordered_native {
+            0
+        } else {
+            hash::slot_with_prefix(hash::hash_tag(key)).0
+        }
+    };
     match conn.queue(argv, &keys, &slot_of) {
         QueueResult::Queued => {
             monitor::tx_event(&shared.monitor, "queued");

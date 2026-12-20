@@ -18,6 +18,11 @@ pub mod vector;
 /// Ordinary RESP raw strings starting with `0x20..=0x26` (ASCII space through `&`)
 /// fail the structural/CRC16 checks and remain user keys.
 pub fn is_sql_physical_key(physical: &[u8]) -> bool {
+    if crate::storage_port::keyspace::parse_ordered_row_key(physical).is_some()
+        || crate::storage_port::keyspace::parse_ordered_index_key(physical).is_some()
+    {
+        return true;
+    }
     let Some(slash) = physical.iter().position(|&b| b == b'/') else {
         return false;
     };

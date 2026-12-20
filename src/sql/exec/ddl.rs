@@ -269,7 +269,8 @@ struct CreateTableBody<'a> {
 
 async fn create_table(shared: &Shared, body: &CreateTableBody<'_>) -> SqlResult<ExecOutcome> {
     let (name, if_not_exists, indexes) = (&body.name, body.if_not_exists, body.indexes);
-    let schema = build_schema(0, name, body.columns, body.pk, body.engine, body.starrocks)?;
+    let mut schema = build_schema(0, name, body.columns, body.pk, body.engine, body.starrocks)?;
+    schema.ordered_native = shared.conf.keyspace_layout.is_ordered_native();
     // Inline KEY/UNIQUE KEY constraints become real indexes only after
     // the table lands (below); a VECTOR key column would fail there
     // too late, so gate it before any catalog write. Foreign keys never
@@ -608,6 +609,7 @@ pub fn build_schema(
         indexes: Vec::new(),
         key_model,
         distribution: starrocks.and_then(|m| m.distribution.clone()),
+        ordered_native: false,
     })
 }
 

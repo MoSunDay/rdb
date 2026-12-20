@@ -64,7 +64,11 @@ pub async fn watch(ctx: &mut Ctx<'_>) {
     for key in &ctx.args {
         // Compute EACH key's own slot prefix so multi-key WATCH k1 k2 hashes
         // k2 under k2's slot rather than k1's slot.
-        let (_, key_prefix) = crate::hash::slot_with_prefix(crate::hash::hash_tag(key));
+        let key_prefix = if ctx.shared.conf.keyspace_layout.is_ordered_native() {
+            crate::storage_port::keyspace::KV_SLOT_FREE_PREFIX.to_vec()
+        } else {
+            crate::hash::slot_with_prefix(crate::hash::hash_tag(key)).1
+        };
         let _guards = keys_core::lock_key_latches(ctx.shared, &key_prefix, key).await;
         let mut prefixes = vec![key_prefix];
         if let Some(stream_pfx) = crate::lite::model::stream_key_target(key) {

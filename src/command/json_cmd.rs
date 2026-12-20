@@ -339,7 +339,7 @@ pub async fn json_mget(ctx: &mut Ctx<'_>) {
         append_error(ctx.out, ERR_PATH_SYNTAX);
         return;
     };
-    if !setops::same_slot(keys) {
+    if !setops::same_slot_for(ctx.shared.conf.keyspace_layout, keys) {
         append_error(ctx.out, setops::CROSSSLOT_ERROR);
         return;
     }

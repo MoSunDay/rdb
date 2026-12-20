@@ -52,7 +52,7 @@ pub async fn exists(ctx: &mut Ctx<'_>) {
         arity(ctx.out, "exists");
         return;
     }
-    if !ds::setops::require_same_slot(ctx.out, &ctx.args) {
+    if !ds::setops::require_same_slot_for(ctx.shared.conf.keyspace_layout, ctx.out, &ctx.args) {
         return;
     }
     let now = ds::expire::now_ms();
@@ -71,7 +71,7 @@ pub async fn del(ctx: &mut Ctx<'_>) {
         arity(ctx.out, "del");
         return;
     }
-    if !ds::setops::require_same_slot(ctx.out, &ctx.args) {
+    if !ds::setops::require_same_slot_for(ctx.shared.conf.keyspace_layout, ctx.out, &ctx.args) {
         return;
     }
     let now = ds::expire::now_ms();
@@ -325,7 +325,7 @@ async fn rename_common(ctx: &mut Ctx<'_>, cmd: &str, nx: bool) {
         return;
     }
     let (src, dst) = (&ctx.args[0], &ctx.args[1]);
-    let outcome = match ds::setops::rename_slot(src, dst) {
+    let outcome = match ds::setops::rename_slot_for(ctx.shared.conf.keyspace_layout, src, dst) {
         ds::setops::RenameSlot::CrossSlot => {
             append_error(ctx.out, ds::setops::CROSSSLOT_ERROR);
             return;

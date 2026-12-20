@@ -130,14 +130,26 @@ pub fn ts_from_suffix(suffix: &[u8]) -> u64 {
     !u64::from_be_bytes(suffix.try_into().expect("ts suffix len"))
 }
 
-/// Full physical RocksDB key of one row VERSION.
+/// Full physical key of one row VERSION (slot-free `0x1F` when `schema.ordered_native`).
 pub fn version_key(schema: &TableSchema, slot: u16, pk_key: &[u8], ts: u64) -> Vec<u8> {
+    if schema.ordered_native {
+        return crate::storage_port::keyspace::ordered_row_key(schema.id, pk_key, ts);
+    }
     let mut k = store::rocksdb::slot_prefix(slot);
     k.push(KIND_SQL_ROW);
     k.extend_from_slice(&schema.id.to_be_bytes());
     k.extend_from_slice(pk_key);
     k.extend_from_slice(&ts_suffix(ts));
     k
+}
+
+/// Schema-aware version prefix for `(schema, pk_key)` (slot-free `0x1F` or legacy slotted).
+pub fn version_prefix_for(schema: &TableSchema, pk_key: &[u8]) -> Vec<u8> {
+    if schema.ordered_native {
+        crate::storage_port::keyspace::ordered_pk_prefix(schema.id, pk_key)
+    } else {
+        version_prefix(schema.id, pk_key)
+    }
 }
 
 /// Slot-prefix part of a scan over one table+slot (version_key minus pk).
@@ -166,6 +178,9 @@ pub fn pk_from_key_tail(tail: &[u8], schema: &TableSchema) -> Result<Vec<Value>,
 /// Decompose a store key into `(slot, table_id, pk_key, ts)` when it is a
 /// SQL row version; the whole-table scan filter.
 pub fn parse_version_key(key: &[u8]) -> Option<(u16, u32, Vec<u8>, u64)> {
+    if let Some((table_id, pk, ts)) = crate::storage_port::keyspace::parse_ordered_row_key(key) {
+        return Some((0, table_id, pk, ts));
+    }
     let slash = key.iter().position(|&b| b == b'/')?;
     let slot: u32 = std::str::from_utf8(&key[..slash]).ok()?.parse().ok()?;
     if key.len() < slash + 1 + 1 + 4 + TS_SUFFIX_LEN || key[slash + 1] != KIND_SQL_ROW {
@@ -443,6 +458,7 @@ mod tests {
             indexes: vec![],
             key_model: KeyModel::MySql,
             distribution: None,
+            ordered_native: false,
         }
     }
 
@@ -488,6 +504,7 @@ mod tests {
             indexes: vec![],
             key_model: KeyModel::MySql,
             distribution: None,
+            ordered_native: false,
         };
         for v in [
             Value::Decimal(0, 4),
@@ -561,6 +578,7 @@ mod tests {
             indexes: vec![],
             key_model: KeyModel::MySql,
             distribution: None,
+            ordered_native: false,
         };
         let rows = vec![
             vec![Value::Int(1), Value::Date(-1), Value::DateTime(-1)],

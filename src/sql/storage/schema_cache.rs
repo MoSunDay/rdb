@@ -75,6 +75,7 @@ mod tests {
             indexes: Vec::new(),
             key_model: KeyModel::MySql,
             distribution: None,
+            ordered_native: false,
         };
         let raw1 = serde_json::to_string(&s1).unwrap();
         assert_eq!(parse_cached(&raw1).unwrap(), s1);

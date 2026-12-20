@@ -132,7 +132,9 @@ pub fn scan_max_ts(store: &Store) -> u64 {
     let mut max = 0u64;
     let scan = ops::for_each_from(store, b"", false, &mut |key, value| {
         if let Some((slot, table_id, pk, ts)) = row::parse_version_key(key) {
-            if row::slot_of(table_id, &pk) == slot && ts > max {
+            let valid = key.first() == Some(&crate::storage_port::keyspace::NAMESPACE_SQL_ROW)
+                || row::slot_of(table_id, &pk) == slot;
+            if valid && ts > max {
                 max = ts;
             }
         } else if columnar::meta::parse_meta_key(key).is_some() {

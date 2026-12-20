@@ -244,7 +244,7 @@ pub async fn mget(ctx: &mut Ctx<'_>) {
         arity(ctx.out, "mget");
         return;
     }
-    if !setops::require_same_slot(ctx.out, &ctx.args) {
+    if !setops::require_same_slot_for(ctx.shared.conf.keyspace_layout, ctx.out, &ctx.args) {
         return;
     }
     let now = expire::now_ms();
@@ -288,7 +288,7 @@ pub async fn mset(ctx: &mut Ctx<'_>) {
         return;
     }
     let keys: Vec<Vec<u8>> = ctx.args.chunks(2).map(|c| c[0].clone()).collect();
-    if !setops::require_same_slot(ctx.out, &keys) {
+    if !setops::require_same_slot_for(ctx.shared.conf.keyspace_layout, ctx.out, &keys) {
         return;
     }
     let pairs = std::mem::take(&mut ctx.args);

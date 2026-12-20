@@ -203,7 +203,33 @@ fn sweep_with_live_indexes(
     let bounded = !end.is_empty();
     let mut cur = GroupCursor::default();
     let mut dead: Vec<Vec<u8>> = Vec::new();
+    // 1. Sweep slot-free OrderedNative SQL band (`0x1E..=0x1F`, below `"0/"`).
+    let ordered_lo = [crate::storage_port::keyspace::NAMESPACE_SQL_IDX];
+    let ordered_hi = [crate::storage_port::keyspace::NAMESPACE_SQL_ROW + 1];
+    let _ = ops::for_each_from(store, &ordered_lo, false, &mut |key, val| {
+        if key >= ordered_hi.as_slice() || dead.len() >= cap {
+            return false;
+        }
+        if let Some(parsed) = parse_version_key(key) {
+            if let Some(k) = fold_version(&mut cur, watermark, dropped, key, parsed, val) {
+                dead.push(k);
+            }
+            return dead.len() < cap;
+        }
+        if let Some((kind, tid, col, _)) = keys::parse_index_key(key) {
+            let orphan_live = live_indexes
+                .is_some_and(|(lt, li, _)| lt.contains(&tid) && !li.contains(&(tid, col, kind)));
+            if dropped.contains(&tid) || orphan_live {
+                dead.push(key.to_vec());
+            }
+        }
+        dead.len() < cap
+    });
+    cur = GroupCursor::default();
     let scanned = ops::for_each_from(store, b"0/", false, &mut |key, val| {
+        if dead.len() >= cap {
+            return false;
+        }
         if bounded && key >= end.as_slice() {
             return false; // past the last slot: no SQL rows beyond
         }
@@ -343,6 +369,7 @@ mod tests {
             indexes: vec![],
             key_model: KeyModel::MySql,
             distribution: None,
+            ordered_native: false,
         }
     }
 

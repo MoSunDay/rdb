@@ -20,7 +20,7 @@ use crate::command::set_cmd::set_state;
 use crate::command::{keys_core, Ctx};
 use crate::ds::{expire, latch, setops};
 use crate::resp::codec::{append_array, append_bulk, append_error, append_int};
-use setops::require_same_slot;
+use setops::require_same_slot_for;
 
 /// Which algebra the shared bodies compute.
 #[derive(Clone, Copy, PartialEq)]
@@ -71,7 +71,7 @@ async fn read_variant(ctx: &mut Ctx<'_>, cmd: &str, op: Op) {
         arity(ctx.out, cmd);
         return;
     }
-    if !setops::same_slot(&ctx.args) {
+    if !setops::same_slot_for(ctx.shared.conf.keyspace_layout, &ctx.args) {
         append_error(ctx.out, setops::CROSSSLOT_ERROR);
         return;
     }
@@ -94,7 +94,7 @@ async fn store_variant(ctx: &mut Ctx<'_>, cmd: &str, op: Op) {
         arity(ctx.out, cmd);
         return;
     }
-    if !setops::same_slot(&ctx.args) {
+    if !setops::same_slot_for(ctx.shared.conf.keyspace_layout, &ctx.args) {
         append_error(ctx.out, setops::CROSSSLOT_ERROR);
         return;
     }
@@ -196,7 +196,7 @@ pub async fn sintercard(ctx: &mut Ctx<'_>) {
         return;
     }
     let keys = ctx.args[1..1 + numkeys as usize].to_vec();
-    if !require_same_slot(ctx.out, &keys) {
+    if !require_same_slot_for(ctx.shared.conf.keyspace_layout, ctx.out, &keys) {
         return;
     }
     let mut limit: i64 = -1; // -1 / 0 both mean unlimited

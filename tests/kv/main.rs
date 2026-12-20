@@ -20,6 +20,7 @@ mod resp_e2e;
 mod resp_reply_semantics;
 mod server_surface_e2e;
 mod set_more_e2e;
+mod slot_free_e2e;
 mod string_e2e;
 mod string_more_e2e;
 mod tx_e2e;

@@ -116,6 +116,11 @@ pub struct Config {
     /// Node-to-node SQL RPC (sub-plans, 2PC); empty = disabled.
     #[serde(default, rename = "sql_rpc_bind")]
     pub sql_rpc_bind: String,
+    /// Physical keyspace layout (02-2): `legacy_slotted` (default for existing
+    /// Redis Cluster tests/configs) or `ordered_native` (slot-free contiguous
+    /// keyspace aligned with ORkv Multi-CF & native Regions).
+    #[serde(default, rename = "keyspace_layout")]
+    pub keyspace_layout: crate::storage_port::keyspace::KeyspaceLayout,
     /// Embedded turso engine switch (T1 of plans/2026-11-09-turso-engine):
     /// false (default) keeps the SQL plane exactly on the rocks engine.
     #[serde(default, rename = "turso_engine")]

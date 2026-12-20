@@ -348,6 +348,12 @@ pub struct Shared {
     pub migrate_busy: Arc<AtomicBool>,
 }
 
+/// Obtain the multi-model, slot-free [`crate::storage_port::StoragePort`] view
+/// over `shared` (O(1) `Arc` clone; switches seamlessly to ORkv in Stage 2).
+pub fn storage_port(shared: &Shared) -> crate::storage_port::StoragePort {
+    crate::storage_port::from_legacy_store(Arc::clone(&shared.store))
+}
+
 #[cfg(test)]
 pub mod testutil {
     use super::*;

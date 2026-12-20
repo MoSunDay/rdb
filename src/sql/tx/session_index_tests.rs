@@ -34,6 +34,7 @@ fn indexed_schema(id: u32, name: &str) -> TableSchema {
         engine: Engine::Row,
         key_model: KeyModel::MySql,
         distribution: None,
+        ordered_native: false,
         indexes: vec![
             IndexDef {
                 vector: None,

@@ -45,6 +45,7 @@ fn columnar_schema() -> TableSchema {
         indexes: vec![],
         key_model: KeyModel::MySql,
         distribution: None,
+        ordered_native: false,
     }
 }
 

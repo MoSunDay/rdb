@@ -84,9 +84,9 @@ pub fn entries_for_row(
         let ck = keys::col_key_of(v)?;
         ops.push((
             if index.unique {
-                keys::unique_key(schema.id, col_pos as u32, &ck)
+                keys::unique_key_for(schema, col_pos as u32, &ck)
             } else {
-                keys::secondary_key(schema.id, col_pos as u32, &ck, side.pk_key)
+                keys::secondary_key_for(schema, col_pos as u32, &ck, side.pk_key)
             },
             None,
         ));
@@ -95,9 +95,9 @@ pub fn entries_for_row(
         let ck = keys::col_key_of(v)?;
         ops.push((
             if index.unique {
-                keys::unique_key(schema.id, col_pos as u32, &ck)
+                keys::unique_key_for(schema, col_pos as u32, &ck)
             } else {
-                keys::secondary_key(schema.id, col_pos as u32, &ck, side.pk_key)
+                keys::secondary_key_for(schema, col_pos as u32, &ck, side.pk_key)
             },
             Some(if index.unique {
                 side.pk_key.to_vec()
@@ -135,7 +135,7 @@ pub fn unique_owner(
         return Ok(None);
     }
     let col_pos = column_pos(schema, index)?;
-    let key = keys::unique_key(schema.id, col_pos as u32, &keys::col_key_of(value)?);
+    let key = keys::unique_key_for(schema, col_pos as u32, &keys::col_key_of(value)?);
     Ok(ops::get_physical(store, &key)?.filter(|v| !v.is_empty()))
 }
 
@@ -157,7 +157,7 @@ pub fn lookup_pks(
             .into_iter()
             .collect());
     }
-    let prefix = keys::secondary_value_prefix(schema.id, col_pos as u32, &ck);
+    let prefix = keys::secondary_value_prefix_for(schema, col_pos as u32, &ck);
     let mut pks = Vec::new();
     ops::for_each_from(store, &prefix, false, &mut |key, _| {
         if !key.starts_with(&prefix) {
@@ -196,7 +196,7 @@ pub fn lookup_range(
     } else {
         crate::sql::storage::codec::KIND_SQL_INDEX
     };
-    let prefix = keys::index_prefix(schema.id, col_pos as u32, kind);
+    let prefix = keys::index_prefix_for(schema, col_pos as u32, kind);
     let mut from = prefix.clone();
     from.extend_from_slice(&lo);
     let mut pks = Vec::new();
@@ -242,7 +242,7 @@ pub fn visible_row_at_pk(
     pk_key: &[u8],
     read_ts: u64,
 ) -> Result<Option<Vec<Value>>, String> {
-    let prefix = row::version_prefix(schema.id, pk_key);
+    let prefix = row::version_prefix_for(schema, pk_key);
     let mut visible: Option<Vec<u8>> = None;
     ops::for_each_from(store, &prefix, false, &mut |key, val| {
         if !key.starts_with(&prefix) {
@@ -349,6 +349,43 @@ pub async fn drop_entries_of_kind(
         crate::sql::storage::codec::KIND_SQL_INDEX
     };
     drop_entries_filtered(store, table_id, col_pos, Some(kind)).await
+}
+
+/// Drop all index entries of one kind for `schema`, using single-range delete
+/// for `ordered_native` tables or legacy slotted sweep otherwise.
+pub async fn drop_entries_of_kind_for(
+    store: std::sync::Arc<Store>,
+    schema: &TableSchema,
+    col_pos: u32,
+    unique: bool,
+) -> Result<usize, String> {
+    if !schema.ordered_native {
+        return drop_entries_of_kind(store, schema.id, col_pos, unique).await;
+    }
+    let kind = if unique {
+        crate::sql::storage::codec::KIND_SQL_UNIQUE_INDEX
+    } else {
+        crate::sql::storage::codec::KIND_SQL_INDEX
+    };
+    let prefix = keys::index_prefix_for(schema, col_pos, kind);
+    let end = key_upper_bound(&prefix).unwrap_or_default();
+    let mut dead: Vec<Vec<u8>> = Vec::new();
+    ops::for_each_from(&store, &prefix, false, &mut |k, _| {
+        if !end.is_empty() && k >= end.as_slice() {
+            return false;
+        }
+        dead.push(k.to_vec());
+        true
+    })?;
+    let n = dead.len();
+    if n > 0 {
+        let mut batch = rocksdb::WriteBatch::default();
+        for k in &dead {
+            batch.delete(k);
+        }
+        ops::batch_write_async(store, batch).await?;
+    }
+    Ok(n)
 }
 
 async fn drop_entries_filtered(

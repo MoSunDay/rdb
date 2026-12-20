@@ -446,29 +446,34 @@ pub(crate) async fn dispatch(
             arity_error(out, &first);
             return false;
         }
-        let tag = hash::hash_tag(&argv[key_idx]);
-        let (slot, prefix) = hash::slot_with_prefix(tag);
-        prefix_key = prefix;
-        let asking = conn.asking;
-        conn.asking = false; // single-shot: consumed by this routed command
-                             // The routing read runs BEFORE the handler panic net below but can
-                             // panic in principle too (the MIGRATING check does a best-effort
-                             // store read): catch it and reply exactly like a panicked handler,
-                             // closing the connection after the flush.
-        let line = match std::panic::catch_unwind(AssertUnwindSafe(|| {
-            redirect_line(shared, slot, &argv[key_idx], asking)
-        })) {
-            Ok(line) => line,
-            Err(payload) => {
-                codec::append_error(out, &format!("fatal error: {}", panic_payload(&payload)));
-                *close = true;
+        if shared.conf.keyspace_layout.is_ordered_native() {
+            prefix_key = crate::storage_port::keyspace::KV_SLOT_FREE_PREFIX.to_vec();
+            conn.asking = false;
+        } else {
+            let tag = hash::hash_tag(&argv[key_idx]);
+            let (slot, prefix) = hash::slot_with_prefix(tag);
+            prefix_key = prefix;
+            let asking = conn.asking;
+            conn.asking = false; // single-shot: consumed by this routed command
+                                 // The routing read runs BEFORE the handler panic net below but can
+                                 // panic in principle too (the MIGRATING check does a best-effort
+                                 // store read): catch it and reply exactly like a panicked handler,
+                                 // closing the connection after the flush.
+            let line = match std::panic::catch_unwind(AssertUnwindSafe(|| {
+                redirect_line(shared, slot, &argv[key_idx], asking)
+            })) {
+                Ok(line) => line,
+                Err(payload) => {
+                    codec::append_error(out, &format!("fatal error: {}", panic_payload(&payload)));
+                    *close = true;
+                    return false;
+                }
+            };
+            if let Some(line) = line {
+                codec::append_error(out, &line);
+                observe(shared, &first, true, start);
                 return false;
             }
-        };
-        if let Some(line) = line {
-            codec::append_error(out, &line);
-            observe(shared, &first, true, start);
-            return false;
         }
     }
 

@@ -10,7 +10,7 @@ use crate::command::hash_cmd::{arity, parse_i64};
 use crate::command::list_cmd::lock_sorted;
 use crate::command::list_ops::pop_core;
 use crate::command::Ctx;
-use crate::ds::setops::require_same_slot;
+use crate::ds::setops::require_same_slot_for;
 use crate::resp::codec::{append_array, append_bulk, append_error};
 
 /// LMPOP numkeys key [key ...] <LEFT|RIGHT> [COUNT count] -> a 2-element
@@ -36,7 +36,7 @@ pub async fn lmpop(ctx: &mut Ctx<'_>) {
         return;
     }
     let keys = ctx.args[1..1 + numkeys as usize].to_vec();
-    if !require_same_slot(ctx.out, &keys) {
+    if !require_same_slot_for(ctx.shared.conf.keyspace_layout, ctx.out, &keys) {
         return;
     }
     let mut i = 1 + numkeys as usize;

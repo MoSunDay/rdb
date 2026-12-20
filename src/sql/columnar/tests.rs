@@ -30,6 +30,7 @@ fn all_types_schema() -> TableSchema {
         indexes: vec![],
         key_model: KeyModel::MySql,
         distribution: None,
+        ordered_native: false,
     }
 }
 
@@ -44,6 +45,7 @@ fn int_schema() -> TableSchema {
         indexes: vec![],
         key_model: KeyModel::MySql,
         distribution: None,
+        ordered_native: false,
     }
 }
 
@@ -61,6 +63,7 @@ fn str_schema(nullable: bool) -> TableSchema {
         indexes: vec![],
         key_model: KeyModel::MySql,
         distribution: None,
+        ordered_native: false,
     }
 }
 
@@ -178,6 +181,7 @@ fn temporal_columns_round_trip_plain_with_zonemap() {
         indexes: vec![],
         key_model: KeyModel::MySql,
         distribution: None,
+        ordered_native: false,
     };
     let day = |s: &str| Value::Date(crate::sql::temporal::parse_date(s).unwrap());
     let at = |s: &str| Value::DateTime(crate::sql::temporal::parse_datetime(s).unwrap());

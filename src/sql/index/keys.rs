@@ -91,10 +91,80 @@ pub fn secondary_value_prefix(table_id: u32, col_pos: u32, col_key: &[u8]) -> Ve
     tail(KIND_SQL_INDEX, table_id, col_pos, col_key, b"")
 }
 
+pub fn index_prefix_for(
+    schema: &crate::sql::storage::schema::TableSchema,
+    col_pos: u32,
+    kind: u8,
+) -> Vec<u8> {
+    if schema.ordered_native {
+        crate::storage_port::keyspace::ordered_index_prefix(schema.id, col_pos, kind)
+    } else {
+        index_prefix(schema.id, col_pos, kind)
+    }
+}
+
+pub fn secondary_key_for(
+    schema: &crate::sql::storage::schema::TableSchema,
+    col_pos: u32,
+    col_key: &[u8],
+    pk_key: &[u8],
+) -> Vec<u8> {
+    if schema.ordered_native {
+        crate::storage_port::keyspace::ordered_index_key(
+            KIND_SQL_INDEX,
+            schema.id,
+            col_pos,
+            col_key,
+            pk_key,
+        )
+    } else {
+        secondary_key(schema.id, col_pos, col_key, pk_key)
+    }
+}
+
+pub fn unique_key_for(
+    schema: &crate::sql::storage::schema::TableSchema,
+    col_pos: u32,
+    col_key: &[u8],
+) -> Vec<u8> {
+    if schema.ordered_native {
+        crate::storage_port::keyspace::ordered_index_key(
+            KIND_SQL_UNIQUE_INDEX,
+            schema.id,
+            col_pos,
+            col_key,
+            b"",
+        )
+    } else {
+        unique_key(schema.id, col_pos, col_key)
+    }
+}
+
+pub fn secondary_value_prefix_for(
+    schema: &crate::sql::storage::schema::TableSchema,
+    col_pos: u32,
+    col_key: &[u8],
+) -> Vec<u8> {
+    if schema.ordered_native {
+        crate::storage_port::keyspace::ordered_index_key(
+            KIND_SQL_INDEX,
+            schema.id,
+            col_pos,
+            col_key,
+            b"",
+        )
+    } else {
+        secondary_value_prefix(schema.id, col_pos, col_key)
+    }
+}
+
 /// Decompose an index entry key: `(kind, table_id, col_pos, rest)` where
-/// `rest = key_encode(value) ++ pk_key` (pk empty for unique). The whole
-/// slot-space walk filter, mirroring `row::parse_version_key`.
+/// `rest = key_encode(value) ++ pk_key` (pk empty for unique). Supports both
+/// slot-free `0x1E` keys and legacy slotted `0x21/0x22` keys.
 pub fn parse_index_key(key: &[u8]) -> Option<(u8, u32, u32, Vec<u8>)> {
+    if let Some(parsed) = crate::storage_port::keyspace::parse_ordered_index_key(key) {
+        return Some(parsed);
+    }
     let slash = key.iter().position(|&b| b == b'/')?;
     let slot: u32 = std::str::from_utf8(&key[..slash]).ok()?.parse().ok()?;
     let _ = u16::try_from(slot).ok()?;

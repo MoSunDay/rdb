@@ -54,7 +54,11 @@ pub async fn run(shared: &Shared, conn: &mut ConnState, out: &mut Vec<u8>, close
     }
 
     // 2. latch every physical root (queued keys + their parent stream targets + WATCH keys), byte-sorted.
-    let prefix = slot_prefix(multi.slot);
+    let prefix = if shared.conf.keyspace_layout.is_ordered_native() {
+        crate::storage_port::keyspace::KV_SLOT_FREE_PREFIX.to_vec()
+    } else {
+        slot_prefix(multi.slot)
+    };
     let mut latch_keys: BTreeSet<Vec<u8>> = BTreeSet::new();
     for k in multi.queued_keys() {
         latch_keys.insert(latch_key(&prefix, &k));

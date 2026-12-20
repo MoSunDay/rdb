@@ -239,7 +239,7 @@ pub async fn bitop(ctx: &mut Ctx<'_>) {
         );
         return;
     }
-    if !setops::require_same_slot(ctx.out, &ctx.args[1..]) {
+    if !setops::require_same_slot_for(ctx.shared.conf.keyspace_layout, ctx.out, &ctx.args[1..]) {
         return;
     }
     // Every distinct key (destination included) under its latch, in byte

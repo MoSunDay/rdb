@@ -373,9 +373,9 @@ pub(crate) async fn drop_index(
             .await
             .map_err(SqlError::from)?;
     } else {
-        index::drop_entries_of_kind(
+        index::drop_entries_of_kind_for(
             Arc::clone(&shared.store),
-            snapshot.id,
+            &snapshot,
             col_pos as u32,
             snapshot.indexes[pos].unique,
         )

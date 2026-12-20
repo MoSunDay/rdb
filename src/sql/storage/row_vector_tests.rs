@@ -29,6 +29,7 @@ fn schema(dim: u32) -> TableSchema {
         indexes: vec![],
         key_model: KeyModel::MySql,
         distribution: None,
+        ordered_native: false,
     }
 }
 
