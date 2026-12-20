@@ -148,7 +148,8 @@ async fn decide_blocking(
     commit: bool,
     ops: &[(Vec<u8>, Option<Vec<u8>>)],
 ) -> Result<(), String> {
-    let _write_guard = shared.sql_ts.write_mu().lock().await;
+    let _write_guard =
+        crate::sql::tx::commit_latch::acquire_exclusive(shared.sql_ts.commit_latches()).await;
     let store = Arc::clone(&shared.store);
     let dir = crate::sql::columnar::writer::columnar_dir(&shared.conf);
     let registry = crate::sql::columnar::registry_of(shared);

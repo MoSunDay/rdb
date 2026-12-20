@@ -195,7 +195,7 @@ pub fn lookup_state(raft: &RaftState, table: &str) -> Result<Option<TableSchema>
     if raw.is_empty() {
         return Ok(None); // pre-upgrade `""` tombstone: absent
     }
-    if let Ok(schema) = serde_json::from_str::<TableSchema>(&raw) {
+    if let Ok(schema) = super::schema_cache::parse_cached(&raw) {
         return Ok(Some(schema));
     }
     // A bare decimal is the dropped-table tombstone (its id) and reads
@@ -251,7 +251,7 @@ where
             if v.is_empty() || name.is_empty() {
                 continue; // tombstone
             }
-            if let Ok(s) = serde_json::from_str::<TableSchema>(v) {
+            if let Ok(s) = super::schema_cache::parse_cached(v) {
                 out.push(s);
             }
         }

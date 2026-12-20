@@ -7,6 +7,7 @@ pub mod gc;
 pub mod replicate;
 pub mod row;
 pub mod schema;
+pub mod schema_cache;
 pub mod vector;
 
 /// True when `physical` is a SQL-owned record inside the shared slot space:

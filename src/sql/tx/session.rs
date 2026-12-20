@@ -428,25 +428,56 @@ async fn commit_inner(shared: &Shared, txn: &Txn) -> SqlResult<()> {
     let latch_keys: Vec<crate::sql::tx::latch::LatchKey> = txn.writes.keys().cloned().collect();
     crate::sql::tx::latch::check_write_conflict(txn.id, &latch_keys)?;
 
-    let idx = commit_index_ops(shared, txn, &schemas)?;
-    let mut probes: Vec<Vec<u8>> = txn
-        .writes
-        .keys()
-        .map(|(table_id, pk)| crate::sql::dist::row_probe(*table_id, pk))
-        .collect();
-    probes.extend(idx.iter().map(|(k, _)| k.clone()));
-    let strict = crate::sql::dist::any_remote_owner(shared, &probes);
-    shared
-        .sql_ts
-        .reserve_write_frontier(txn.read_ts, want, strict)
-        .await?;
-    if let Some(plan) = crate::sql::dist::plan::try_plan_txn(shared, txn)? {
-        return crate::sql::dist::twopc::run(shared, &plan).await;
+    let is_remote =
+        crate::sql::dist::routing(shared).is_some_and(|r| r.addrs.iter().any(|a| a != &r.host));
+    if is_remote {
+        let idx = commit_index_ops(shared, txn, &schemas)?;
+        let mut probes: Vec<Vec<u8>> = txn
+            .writes
+            .keys()
+            .map(|(table_id, pk)| crate::sql::dist::row_probe(*table_id, pk))
+            .collect();
+        probes.extend(idx.iter().map(|(k, _)| k.clone()));
+        let strict = crate::sql::dist::any_remote_owner(shared, &probes);
+        shared
+            .sql_ts
+            .reserve_write_frontier(txn.read_ts, want, strict)
+            .await?;
+        if let Some(plan) = crate::sql::dist::plan::try_plan_txn(shared, txn)? {
+            return crate::sql::dist::twopc::run(shared, &plan).await;
+        }
     }
-    // H2-1: serialize local FCW conflict check + unique index validation +
-    // RocksDB batch write under `write_mu` so concurrent commits cannot race.
+    // Collect old rows for any touched table carrying unique indexes so both
+    // vacated and newly-claimed unique-key stripes are locked deterministically.
+    let mut old_unique_rows: Vec<(u32, Vec<Value>)> = Vec::new();
+    for (tid, pk) in txn.writes.keys() {
+        if let Some(schema) = schemas.get(tid) {
+            if schema
+                .indexes
+                .iter()
+                .any(|i| i.unique && i.vector.is_none())
+            {
+                let old = match txn.olds.get(&(*tid, pk.clone())) {
+                    Some(v) => v.clone(),
+                    None => {
+                        crate::sql::index::visible_row_at_pk(&shared.store, schema, pk, txn.read_ts)
+                            .map_err(SqlError::from)?
+                    }
+                };
+                if let Some(o) = old {
+                    old_unique_rows.push((*tid, o));
+                }
+            }
+        }
+    }
+    let stripes =
+        crate::sql::tx::commit_latch::stripes_for_txn(&txn.writes, &schemas, &old_unique_rows);
+    // H2-1 (02-1): sharded per-key commit latch serializes conflicting PK and
+    // unique-index writers while disjoint commits run fully in parallel.
     let commit_t0 = std::time::Instant::now();
-    let _write_guard = shared.sql_ts.write_mu().lock().await;
+    let _write_guard =
+        crate::sql::tx::commit_latch::acquire_stripes(shared.sql_ts.commit_latches(), &stripes)
+            .await;
     crate::monitor_sql::observe_lock_wait(
         &shared.monitor.sql_storage,
         commit_t0.elapsed().as_secs_f64(),
@@ -458,7 +489,7 @@ async fn commit_inner(shared: &Shared, txn: &Txn) -> SqlResult<()> {
     // atomic batch: rows take the head, one ts per columnar table's
     // segment takes the tail (BTreeMap order = deterministic).
     let total = txn.writes.len() as u64 + txn.appends.len() as u64;
-    let ts = shared.sql_ts.alloc_n_above(total, txn.read_ts);
+    let (ts, horizon_guard) = shared.sql_ts.begin_commit(total, txn.read_ts);
     let row_ts = ts.start..ts.start + txn.writes.len() as u64;
     let mut batch = build_commit_batch(&txn.writes, &schemas, row_ts)?;
     crate::sql::index::maintain::apply_ops(&mut batch, idx);
@@ -474,13 +505,15 @@ async fn commit_inner(shared: &Shared, txn: &Txn) -> SqlResult<()> {
         );
         metas.push(meta);
     }
-    // Segment metas took the range's tail timestamps: re-stamp the floor
-    // with the WHOLE txn's max (last stamp in the batch wins).
-    floor::stamp(&mut batch, ts.end - 1);
+    // Segment metas took the range's tail timestamps: re-stamp the monotonic
+    // per-stripe floor with the WHOLE txn's max.
+    floor::stamp_stripe(&mut batch, stripes.first().copied(), ts.end - 1);
     let batch_bytes = batch.size_in_bytes();
     ops::batch_write_async(Arc::clone(&shared.store), batch)
         .await
         .map_err(SqlError::from)?;
+    drop(_write_guard);
+    horizon_guard.finish_and_await_visible().await;
     crate::monitor_sql::observe_group_commit(&shared.monitor.sql_storage, 1, batch_bytes);
     crate::monitor_sql::observe_commit(
         &shared.monitor.sql_storage,

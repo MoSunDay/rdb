@@ -2693,6 +2693,7 @@ version = "0.3.0"
 dependencies = [
  "sha1",
  "tokio",
+ "turso",
 ]
 
 [[package]]

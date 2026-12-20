@@ -47,6 +47,7 @@ pub(crate) mod upsert;
 mod vector_ann;
 mod vector_knn;
 pub mod write;
+mod write_match;
 mod write_probe;
 
 use crate::sql::parse::ast::Statement;

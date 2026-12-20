@@ -118,7 +118,12 @@ async fn dispatch(req: &Req, shared: &Shared) -> Resp {
             read_ts,
             entries,
         } => {
-            let _guard = shared.sql_ts.write_mu().lock().await;
+            let stripes = crate::sql::tx::commit_latch::stripes_for_2pc_entries(entries);
+            let _guard = crate::sql::tx::commit_latch::acquire_stripes(
+                shared.sql_ts.commit_latches(),
+                &stripes,
+            )
+            .await;
             match participant::vote(
                 &shared.store,
                 &shared.raft,
@@ -147,7 +152,9 @@ async fn dispatch(req: &Req, shared: &Shared) -> Resp {
             watermark,
             index_ops,
         } => {
-            let _guard = shared.sql_ts.write_mu().lock().await;
+            let _guard =
+                crate::sql::tx::commit_latch::acquire_exclusive(shared.sql_ts.commit_latches())
+                    .await;
             match participant::decide(
                 &shared.store,
                 &crate::sql::columnar::writer::columnar_dir(&shared.conf),

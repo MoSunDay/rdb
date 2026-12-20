@@ -17,11 +17,12 @@
 //! timestamp still readable (`watermark`).
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::sql::parse::error::{ErrorCode, SqlError, SqlResult};
 
+use super::commit_latch::{self, CommitLatchTable};
 use super::global::ClusterTs;
 
 /// Timestamp oracle + live-snapshot registry.
@@ -35,10 +36,58 @@ pub struct Oracle {
     /// exist (composition, no Arc cycles: `ClusterTs` holds narrow deps,
     /// never the `Shared`).
     cluster: OnceLock<Arc<ClusterTs>>,
-    /// Per-store SQL write serializer (H2-1): serializes local check-then-write
-    /// commit/2PC batches so concurrent writers cannot both pass unique/FCW
-    /// validation before either writes. Never held across remote network RPCs.
-    write_mu: tokio::sync::Mutex<()>,
+    /// Sharded per-key commit latch table (02-1): disjoint row/unique-key
+    /// writes commit concurrently while conflicting keys serialize deterministically.
+    commit_latches: CommitLatchTable,
+    /// Active in-flight local commit start timestamps (refcounted) so `now()`
+    /// never advances past an uncommitted RocksDB batch write.
+    in_flight: Mutex<BTreeMap<u64, u32>>,
+    /// Lock-free fast check: 0 when no local batch write is in flight.
+    in_flight_count: AtomicUsize,
+    /// Highest timestamp guaranteed durable in RocksDB for all ts <= committed_hi.
+    committed_hi: AtomicU64,
+    /// Wakes commits that finished out-of-order once `committed_hi` advances past their `end_ts`.
+    horizon_notify: tokio::sync::Notify,
+}
+
+/// RAII handle that releases an in-flight commit timestamp on drop and advances
+/// the safe read horizon (`committed_hi`).
+pub struct CommitHorizonGuard<'a> {
+    oracle: &'a Oracle,
+    start_ts: u64,
+    end_ts: u64,
+    finished: bool,
+}
+
+impl CommitHorizonGuard<'_> {
+    fn finish_now(&mut self) {
+        if !self.finished {
+            self.finished = true;
+            self.oracle.finish_commit(self.start_ts);
+        }
+    }
+
+    /// Release this commit's in-flight pin and wait until the oracle's safe
+    /// read horizon reaches `end_ts`, guaranteeing strict linearizability
+    /// (read-your-own-writes across all connections) once the caller replies OK.
+    /// Callers MUST drop stripe commit latches before awaiting this method.
+    pub async fn finish_and_await_visible(mut self) {
+        let target = self.end_ts;
+        self.finish_now();
+        while self.oracle.now() < target {
+            let notified = self.oracle.horizon_notify.notified();
+            if self.oracle.now() >= target {
+                break;
+            }
+            notified.await;
+        }
+    }
+}
+
+impl Drop for CommitHorizonGuard<'_> {
+    fn drop(&mut self) {
+        self.finish_now();
+    }
 }
 
 impl Default for Oracle {
@@ -53,13 +102,83 @@ impl Oracle {
             next: AtomicU64::new(1),
             snaps: Mutex::new(BTreeMap::new()),
             cluster: OnceLock::new(),
-            write_mu: tokio::sync::Mutex::new(()),
+            commit_latches: commit_latch::new_table(),
+            in_flight: Mutex::new(BTreeMap::new()),
+            in_flight_count: AtomicUsize::new(0),
+            committed_hi: AtomicU64::new(0),
+            horizon_notify: tokio::sync::Notify::new(),
         }
     }
 
-    /// Per-store SQL write serializer (never hold across remote RPCs).
-    pub fn write_mu(&self) -> &tokio::sync::Mutex<()> {
-        &self.write_mu
+    /// Sharded per-key commit latch table (never hold across remote RPCs).
+    pub fn commit_latches(&self) -> &CommitLatchTable {
+        &self.commit_latches
+    }
+
+    /// Allocate `n` commit timestamps above `floor` AND pin `range.start` in
+    /// the in-flight commit tracker until the returned guard completes after
+    /// the batch write lands, ensuring concurrent readers never observe a
+    /// `read_ts` above an uncommitted write batch.
+    pub fn begin_commit(
+        &self,
+        n: u64,
+        floor: u64,
+    ) -> (std::ops::Range<u64>, CommitHorizonGuard<'_>) {
+        let mut inflight = self
+            .in_flight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Pin `committed_hi` and increment `in_flight_count` BEFORE advancing
+        // `next` (`SeqCst`) so a concurrent reader in `now()` can never read
+        // the newly allocated uncommitted timestamp via `raw_now()`.
+        if inflight.is_empty() {
+            self.committed_hi
+                .fetch_max(self.raw_now(), Ordering::SeqCst);
+        }
+        self.in_flight_count.fetch_add(1, Ordering::SeqCst);
+        let range = self.alloc_n_above(n, floor);
+        let start_ts = range.start;
+        let end_ts = range.end.saturating_sub(1);
+        *inflight.entry(start_ts).or_insert(0) += 1;
+        (
+            range,
+            CommitHorizonGuard {
+                oracle: self,
+                start_ts,
+                end_ts,
+                finished: false,
+            },
+        )
+    }
+
+    fn finish_commit(&self, start_ts: u64) {
+        {
+            let mut inflight = self
+                .in_flight
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(c) = inflight.get_mut(&start_ts) {
+                *c -= 1;
+                if *c == 0 {
+                    inflight.remove(&start_ts);
+                }
+            }
+            let safe = match inflight.keys().next().copied() {
+                Some(min_pending) => min_pending.saturating_sub(1),
+                None => self.raw_now(),
+            };
+            self.committed_hi.fetch_max(safe, Ordering::SeqCst);
+            self.in_flight_count.fetch_sub(1, Ordering::SeqCst);
+        }
+        self.horizon_notify.notify_waiters();
+    }
+
+    /// Unbounded allocated timestamp (may include currently in-flight batches).
+    fn raw_now(&self) -> u64 {
+        match self.cluster_core() {
+            Some(core) => core.now(),
+            None => self.next.load(Ordering::SeqCst).saturating_sub(1),
+        }
     }
 
     /// Install the M3 cluster core (first install wins; later calls are
@@ -175,9 +294,15 @@ impl Oracle {
     /// (`global_hi`); it may lag cluster-wide grants by up to one block
     /// + one refresh, which is safe for snapshot reads.
     pub fn now(&self) -> u64 {
-        match self.cluster_core() {
-            Some(core) => core.now(),
-            None => self.next.load(Ordering::SeqCst) - 1,
+        // Read `raw_now()` BEFORE checking `in_flight_count` (`SeqCst`): since
+        // `begin_commit` increments `in_flight_count` BEFORE bumping `next`,
+        // observing `in_flight_count == 0` here proves `hi` includes no
+        // uncommitted local write.
+        let hi = self.raw_now();
+        if self.in_flight_count.load(Ordering::SeqCst) == 0 {
+            hi
+        } else {
+            self.committed_hi.load(Ordering::SeqCst)
         }
     }
 
@@ -191,6 +316,9 @@ impl Oracle {
             core.observe_floor(ts);
         }
         self.next.fetch_max(ts.saturating_add(1), Ordering::SeqCst);
+        if self.in_flight_count.load(Ordering::Acquire) == 0 {
+            self.committed_hi.fetch_max(ts, Ordering::Release);
+        }
     }
 
     /// Register an open snapshot (M2 BEGIN); refcounted per ts.
@@ -264,5 +392,41 @@ mod tests {
         o.advance_to(499);
         let prev = o.now();
         assert!(o.alloc() > prev);
+    }
+
+    #[tokio::test]
+    async fn out_of_order_finish_awaits_visibility_linearizably() {
+        let oracle = Oracle::new();
+        let (r1, g1) = oracle.begin_commit(1, 0);
+        let (r2, g2) = oracle.begin_commit(1, 0);
+        let (r3, g3) = oracle.begin_commit(1, 0);
+        assert_eq!(r1, 1..2);
+        assert_eq!(r2, 2..3);
+        assert_eq!(r3, 3..4);
+        assert_eq!(oracle.now(), 0, "readers must not see uncommitted ts 1..3");
+
+        let done2 = std::sync::atomic::AtomicBool::new(false);
+        let fut2 = async {
+            g2.finish_and_await_visible().await;
+            done2.store(true, Ordering::SeqCst);
+        };
+        let fut1 = async {
+            tokio::task::yield_now().await;
+            assert!(
+                !done2.load(Ordering::SeqCst),
+                "g2 must wait until earlier commit g1 is visible"
+            );
+            assert_eq!(oracle.now(), 0);
+            g1.finish_and_await_visible().await;
+        };
+        tokio::join!(fut2, fut1);
+        assert!(done2.load(Ordering::SeqCst));
+        assert_eq!(
+            oracle.now(),
+            2,
+            "horizon advances to 2 while g3 (ts 3) is still pending"
+        );
+        g3.finish_and_await_visible().await;
+        assert_eq!(oracle.now(), 3);
     }
 }

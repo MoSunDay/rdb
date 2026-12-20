@@ -44,12 +44,28 @@ pub fn stamp(batch: &mut WriteBatch, ts: u64) {
     batch.put(FLOOR_KEY, ts.to_be_bytes());
 }
 
-/// Highest persisted floor on this store, 0 when the key is absent
-/// (fresh store) or unreadable -- the pre-fix behavior, never a safety
-/// regression (an under-reported floor only risks the old bug, it can
-/// never shadow live data by itself).
+/// Per-stripe monotonic floor key: because every concurrent writer holding
+/// primary stripe `s` holds `commit_latches[s]` across BOTH timestamp
+/// allocation and `batch_write_async`, writes to `FLOOR_KEY || ':' || s`
+/// are strictly monotonic even when disjoint stripes flush out of order.
+pub fn stamp_stripe(batch: &mut WriteBatch, stripe: Option<usize>, ts: u64) {
+    match stripe {
+        Some(s) => {
+            let mut key = Vec::with_capacity(FLOOR_KEY.len() + 2);
+            key.extend_from_slice(FLOOR_KEY);
+            key.push(b':');
+            key.push((s & 0xff) as u8);
+            batch.put(key, ts.to_be_bytes());
+        }
+        None => stamp(batch, ts),
+    }
+}
+
+/// Highest persisted floor on this store across both the legacy single
+/// `FLOOR_KEY` and all per-stripe `FLOOR_KEY:<s>` entries (at most 257
+/// tiny keys total), 0 when absent or unreadable.
 pub fn recover(store: &Store) -> u64 {
-    match ops::get_physical(store, FLOOR_KEY) {
+    let mut max = match ops::get_physical(store, FLOOR_KEY) {
         Ok(Some(raw)) if raw.len() == 8 => {
             u64::from_be_bytes(raw[..8].try_into().expect("8-byte floor"))
         }
@@ -58,7 +74,20 @@ pub fn recover(store: &Store) -> u64 {
             eprintln!("sql ts: floor key unreadable, starting at 1: {e}");
             0
         }
-    }
+    };
+    let mut prefix = Vec::with_capacity(FLOOR_KEY.len() + 1);
+    prefix.extend_from_slice(FLOOR_KEY);
+    prefix.push(b':');
+    let _ = ops::for_each_prefix(store, &[prefix], &mut |_k, v| {
+        if v.len() == 8 {
+            let ts = u64::from_be_bytes(v[..8].try_into().expect("8-byte stripe floor"));
+            if ts > max {
+                max = ts;
+            }
+        }
+        true
+    });
+    max
 }
 
 /// Boot-time fallback for the one store state [`recover`] cannot answer:
@@ -167,6 +196,20 @@ mod tests {
     fn recover_defaults_to_zero_on_a_fresh_store() {
         let (dir, st) = store();
         assert_eq!(recover(&st), 0);
+        drop(st);
+        drop(dir);
+    }
+
+    #[test]
+    fn stripe_floor_never_regresses_on_out_of_order_flushes() {
+        let (dir, st) = store();
+        let mut b2 = WriteBatch::default();
+        stamp_stripe(&mut b2, Some(7), 100);
+        ops::batch_write(&st, b2).expect("write stripe 7");
+        let mut b1 = WriteBatch::default();
+        stamp_stripe(&mut b1, Some(2), 50);
+        ops::batch_write(&st, b1).expect("write stripe 2");
+        assert_eq!(recover(&st), 100);
         drop(st);
         drop(dir);
     }

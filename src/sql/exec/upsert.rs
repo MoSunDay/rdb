@@ -73,10 +73,13 @@ fn unique_indexes(schema: &TableSchema) -> Vec<(usize, &crate::sql::storage::sch
 }
 
 /// Build the conflict snapshot (see the module doc for the read point).
+/// Fast path: when autocommit OR no unique indexes exist, probe only the exact
+/// incoming PKs and unique keys in O(1) per row instead of scanning the table.
 fn conflict_view(
     shared: &Shared,
     schema: &TableSchema,
     txn: Option<&Txn>,
+    incoming: &[Vec<Value>],
 ) -> SqlResult<ConflictView> {
     let read_ts = match txn {
         Some(t) => t.read_ts,
@@ -85,6 +88,68 @@ fn conflict_view(
             shared.sql_ts.now()
         }
     };
+    let uqs = unique_indexes(schema);
+    if txn.is_none() || uqs.is_empty() {
+        let mut rows: BTreeMap<Vec<u8>, Vec<Value>> = BTreeMap::new();
+        let mut uniques: Vec<BTreeMap<Vec<u8>, Vec<u8>>> =
+            (0..uqs.len()).map(|_| BTreeMap::new()).collect();
+        let load_pk = |pk: &[u8], rows: &mut BTreeMap<Vec<u8>, Vec<Value>>| -> SqlResult<()> {
+            if rows.contains_key(pk) {
+                return Ok(());
+            }
+            if let Some(t) = txn {
+                if let Some(w) = t.writes.get(&(schema.id, pk.to_vec())) {
+                    if let crate::sql::tx::TxnWrite::Row(v) = w {
+                        rows.insert(pk.to_vec(), v.clone());
+                    }
+                    return Ok(());
+                }
+            }
+            if let Some(v) =
+                crate::sql::index::visible_row_at_pk(&shared.store, schema, pk, read_ts)
+                    .map_err(SqlError::from)?
+            {
+                rows.insert(pk.to_vec(), v);
+            }
+            Ok(())
+        };
+        for inc in incoming {
+            let pk = pk_key_of(schema, inc)?;
+            load_pk(&pk, &mut rows)?;
+            for (uidx, &(pos, def)) in uqs.iter().enumerate() {
+                let v = &inc[pos];
+                if matches!(v, Value::Null) {
+                    continue;
+                }
+                let iref = crate::sql::index::IndexRef::of(def);
+                if let Some(owner) =
+                    crate::sql::index::unique_owner(&shared.store, schema, &iref, v)
+                        .map_err(SqlError::from)?
+                {
+                    load_pk(&owner, &mut rows)?;
+                    if let Some(r) = rows.get(&owner) {
+                        if let Some(ck) = unique_claim(r, pos)? {
+                            uniques[uidx].insert(ck, owner);
+                        }
+                    }
+                }
+            }
+        }
+        // Populate unique map entries for any loaded rows (e.g. PK-matched rows).
+        for (pk, r) in &rows {
+            for (uidx, &(pos, _)) in uqs.iter().enumerate() {
+                if let Some(ck) = unique_claim(r, pos)? {
+                    uniques[uidx].insert(ck, pk.clone());
+                }
+            }
+        }
+        return Ok(ConflictView {
+            read_ts,
+            rows,
+            uniques,
+            overlay: BTreeMap::new(),
+        });
+    }
     let mut live = crate::sql::exec::scan::visible_rows(&shared.store, schema, read_ts)?;
     if let Some(t) = txn {
         live = crate::sql::tx::merge_rows(schema, live, t)?;
@@ -93,8 +158,8 @@ fn conflict_view(
     for r in live {
         rows.insert(pk_key_of(schema, &r)?, r);
     }
-    let mut uniques = Vec::with_capacity(schema.indexes.len());
-    for (pos, _) in unique_indexes(schema) {
+    let mut uniques = Vec::with_capacity(uqs.len());
+    for (pos, _) in uqs {
         let mut m = BTreeMap::new();
         for (pk, r) in &rows {
             let v = &r[pos];
@@ -211,7 +276,7 @@ pub(crate) async fn run_odku(
         schema.column_index(col).ok_or_else(|| bad_field(col))?;
     }
     let scope = single_table_scope(schema);
-    let mut view = conflict_view(shared, schema, sess.txn.as_ref())?;
+    let mut view = conflict_view(shared, schema, sess.txn.as_ref(), &incoming)?;
     let read_ts = view.read_ts;
     let mut writes: Vec<RowWrite> = Vec::with_capacity(incoming.len());
     let mut affected = 0u64;
@@ -239,8 +304,21 @@ pub(crate) async fn run_odku(
         // A pk move must not land on another live/overlaid row
         // (MySQL ER 1062) -- silently overwriting it would lose data.
         let new_pk = pk_key_of(schema, &new)?;
-        if new_pk != cpk && row_at(&view, &new_pk).is_some() {
-            return Err(pk_dup_entry(schema, &new));
+        if new_pk != cpk {
+            let occupied = row_at(&view, &new_pk).is_some()
+                || (sess.txn.is_none()
+                    && !view.overlay.contains_key(&new_pk)
+                    && crate::sql::index::visible_row_at_pk(
+                        &shared.store,
+                        schema,
+                        &new_pk,
+                        read_ts,
+                    )
+                    .map_err(SqlError::from)?
+                    .is_some());
+            if occupied {
+                return Err(pk_dup_entry(schema, &new));
+            }
         }
         // Unique-value preemption, same decide-time rejection: the
         // updated row's new UNIQUE values must not be owned by a
@@ -252,7 +330,19 @@ pub(crate) async fn run_odku(
         // pk moved, and any other resident at `new_pk` was already
         // rejected above.
         for (uidx, (pos, idx)) in unique_indexes(schema).into_iter().enumerate() {
-            if let Some(owner) = unique_owner(&view, uidx, &new[pos])? {
+            let mut owner = unique_owner(&view, uidx, &new[pos])?;
+            if owner.is_none() && sess.txn.is_none() && !matches!(new[pos], Value::Null) {
+                let iref = crate::sql::index::IndexRef::of(idx);
+                if let Some(disk_owner) =
+                    crate::sql::index::unique_owner(&shared.store, schema, &iref, &new[pos])
+                        .map_err(SqlError::from)?
+                {
+                    if !view.overlay.contains_key(&disk_owner) {
+                        owner = Some(disk_owner);
+                    }
+                }
+            }
+            if let Some(owner) = owner {
                 if owner != cpk && owner != new_pk {
                     return Err(dup_entry(&new[pos], &idx.name));
                 }
@@ -276,7 +366,7 @@ pub(crate) async fn run_replace(
     schema: &TableSchema,
     incoming: Vec<Vec<Value>>,
 ) -> SqlResult<ExecOutcome> {
-    let mut view = conflict_view(shared, schema, sess.txn.as_ref())?;
+    let mut view = conflict_view(shared, schema, sess.txn.as_ref(), &incoming)?;
     let read_ts = view.read_ts;
     let mut writes: Vec<RowWrite> = Vec::with_capacity(incoming.len());
     let mut affected = 0u64;

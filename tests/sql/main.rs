@@ -10,6 +10,7 @@ mod columnar_e2e;
 mod mysql_compat_e2e;
 mod sql_2pc_e2e;
 mod sql_composite_pk_e2e;
+mod sql_concurrent_write_e2e;
 mod sql_ddl_surface_cluster_e2e;
 mod sql_ddl_surface_e2e;
 mod sql_ddl_visibility_e2e;

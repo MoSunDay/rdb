@@ -22,16 +22,15 @@ use crate::sql::dist;
 use crate::sql::exec::expr::{coerce, eval};
 use crate::sql::exec::insert_common::{bad_field, build_row_values, check_not_null, eval_cells};
 use crate::sql::exec::scan::{self, FromScope};
-use crate::sql::exec::select::{filter_rows, order_rows};
 use crate::sql::exec::sequence;
 use crate::sql::exec::upsert;
+use crate::sql::exec::write_match::{matched_rows, visible_live_rows};
 use crate::sql::exec::write_probe;
 use crate::sql::exec::{ExecOutcome, SqlSession};
 use crate::sql::index::maintain::{self, Transition};
 use crate::sql::index::{self, RowSide};
-use crate::sql::parse::ast::{ConflictAction, Expr, InsertSource, LimitValue, OrderKey, Statement};
+use crate::sql::parse::ast::{ConflictAction, Expr, InsertSource, Statement};
 use crate::sql::parse::error::{ErrorCode, SqlError, SqlResult};
-use crate::sql::parse::order_limit::limit_u64;
 use crate::sql::storage::catalog;
 use crate::sql::storage::row;
 use crate::sql::storage::schema::{KeyModel, TableSchema, Value};
@@ -428,67 +427,6 @@ fn lookup(shared: &Shared, table: &str) -> SqlResult<TableSchema> {
         .ok_or_else(|| SqlError::no_such_table(table))
 }
 
-/// WHERE + ORDER BY + LIMIT shared by UPDATE and DELETE. In a ready
-/// multi-node cluster the candidate rows are gathered from every slot
-/// owner exactly like a SELECT (a local scan would see only this
-/// node's band and silently miss remote rows). Inside a txn the read
-/// runs at its pinned `read_ts` MERGED with its staged writes, so
-/// UPDATE-twice/DELETE-then-UPDATE chains see own writes.
-async fn matched_rows(
-    shared: &Shared,
-    schema: &TableSchema,
-    scope: &FromScope,
-    filter: Option<&Expr>,
-    order_by: &[OrderKey],
-    limit: Option<&LimitValue>,
-    txn: Option<&crate::sql::tx::Txn>,
-) -> SqlResult<Vec<Vec<Value>>> {
-    let mut rows = visible_live_rows(shared, schema, txn).await?;
-    rows = filter_rows(&rows, scope, filter)?;
-    if !order_by.is_empty() {
-        order_rows(&mut rows, order_by, scope)?;
-    }
-    // A placeholder LIMIT binds to a literal first; the u64 coercion
-    // (non-negative integer, exactly like a parse-time literal) runs
-    // once per execution here.
-    if let Some(l) = limit {
-        rows.truncate(limit_u64(l)? as usize);
-    }
-    Ok(rows)
-}
-
-/// The UNFILTERED live row set behind [`matched_rows`]: identical
-/// visibility (autocommit: frontier-synced `now()`; txn: pinned
-/// `read_ts` merged with staged writes; cluster: per-owner band
-/// gather). The pk-move check below needs it because a WHERE clause
-/// may have skipped the very row a moved pk wants to land on.
-async fn visible_live_rows(
-    shared: &Shared,
-    schema: &TableSchema,
-    txn: Option<&crate::sql::tx::Txn>,
-) -> SqlResult<Vec<Vec<Value>>> {
-    // Autocommit takes its read point fresh: fold the raft cursor
-    // frontier first so `now()` rides the cluster's latest applied ts
-    // (a follower coordinating a write would otherwise match at its
-    // stale ts-block tail and silently miss rows stamped above it).
-    // Txn mode keeps the snapshot pinned at BEGIN.
-    let read_ts = txn.map(|t| t.read_ts).unwrap_or_else(|| {
-        shared.sql_ts.sync_cursor_frontier();
-        shared.sql_ts.now()
-    });
-    // Same fan-out verdict as a SELECT: per-owner bands when the
-    // cluster is ready (UPDATE/DELETE reject columnar tables before
-    // this point, so the band gather is the only distributed shape).
-    let mut rows = match dist::gather::gatherable_by_name(shared) {
-        Some(bs) => dist::gather::gather_rows(shared, &bs, schema, read_ts).await?,
-        None => scan::visible_rows(&shared.store, schema, read_ts)?,
-    };
-    if let Some(t) = txn {
-        rows = crate::sql::tx::merge_rows(schema, rows, t)?;
-    }
-    Ok(rows)
-}
-
 /// Apply SET assignments: every expression evaluates against the
 /// CURRENT row (all of them, then applied), coerced to the column type;
 /// NOT NULL is re-checked on the result.
@@ -714,53 +652,68 @@ pub(crate) async fn apply_writes(
     // lands, so two concurrent statements cannot drop each other's
     // appended entries.
     let _vec_guards = crate::sql::index::vector::lock_schema_indexes(&shared.latch, schema).await;
-    let idx = index_ops(shared, schema, &trans)?;
-    // No-op ODKU (e.g. `ON DUPLICATE KEY UPDATE v = v` leaving row unchanged)
-    // produces 0 versions and 0 index ops: return immediately instead of
-    // calling `alloc_n_above(0, read_ts)` and underflowing `ts.end - 1`.
-    if versions == 0 && idx.is_empty() {
-        return Ok(ExecOutcome::Affected(affected));
-    }
-    // M3 2PC hook: the write list widens pk moves into tombstone + row,
-    // exactly the versions the local batch below stamps.
-    let mut dist_writes: dist::plan::SimpleWrites = Vec::with_capacity(sides.len());
-    for s in &sides {
-        for (pk, _, tombstone) in &s.dels {
-            if *tombstone {
-                dist_writes.push((pk.clone(), None));
+    if cluster_spans_remote(shared) {
+        let idx = index_ops(shared, schema, &trans)?;
+        if versions == 0 && idx.is_empty() {
+            return Ok(ExecOutcome::Affected(affected));
+        }
+        let mut dist_writes: dist::plan::SimpleWrites = Vec::with_capacity(sides.len());
+        for s in &sides {
+            for (pk, _, tombstone) in &s.dels {
+                if *tombstone {
+                    dist_writes.push((pk.clone(), None));
+                }
+            }
+            if let Some((ppk, pvals)) = &s.put {
+                dist_writes.push((ppk.clone(), Some(pvals)));
             }
         }
-        if let Some((ppk, pvals)) = &s.put {
-            dist_writes.push((ppk.clone(), Some(pvals)));
+        write_probe::reserve(
+            shared,
+            schema.id,
+            read_ts,
+            versions.max(1),
+            dist_writes.iter().map(|(pk, _)| pk.as_slice()),
+            &idx,
+        )
+        .await?;
+        if let Some(plan) =
+            dist::plan::try_plan_simple(shared, read_ts, schema, &dist_writes, &idx)?
+        {
+            return dist::twopc::run(shared, &plan)
+                .await
+                .map(|_| ExecOutcome::Affected(affected));
         }
     }
-    // Write frontier before planning (see write_probe): one ts per version.
-    write_probe::reserve(
-        shared,
-        schema.id,
-        read_ts,
-        versions.max(1),
-        dist_writes.iter().map(|(pk, _)| pk.as_slice()),
-        &idx,
-    )
-    .await?;
-    if let Some(plan) = dist::plan::try_plan_simple(shared, read_ts, schema, &dist_writes, &idx)? {
-        return dist::twopc::run(shared, &plan)
-            .await
-            .map(|_| ExecOutcome::Affected(affected));
+    // Collect row PK + old/new unique-index stripes so disjoint writes run
+    // concurrently while conflicting PK/unique writes serialize deterministically.
+    let mut pks: Vec<&[u8]> = Vec::with_capacity(sides.len() * 2);
+    let mut rows_for_uq: Vec<&[Value]> = Vec::with_capacity(sides.len() * 2);
+    for s in &sides {
+        for (pk, vals, _) in &s.dels {
+            pks.push(pk.as_slice());
+            rows_for_uq.push(vals.as_slice());
+        }
+        if let Some((ppk, pvals)) = &s.put {
+            pks.push(ppk.as_slice());
+            rows_for_uq.push(pvals.as_slice());
+        }
     }
-    // H2-1: serialize local unique-index validation + batch write under
-    // `write_mu` so concurrent autocommit writers cannot race `check_unique`.
+    let stripes = tx::commit_latch::stripes_for_table_batch(schema, &pks, &rows_for_uq);
     let commit_t0 = std::time::Instant::now();
-    let _write_guard = shared.sql_ts.write_mu().lock().await;
+    let _write_guard =
+        tx::commit_latch::acquire_stripes(shared.sql_ts.commit_latches(), &stripes).await;
     crate::monitor_sql::observe_lock_wait(
         &shared.monitor.sql_storage,
         commit_t0.elapsed().as_secs_f64(),
     );
     let idx = index_ops(shared, schema, &trans)?;
+    if versions == 0 && idx.is_empty() {
+        return Ok(ExecOutcome::Affected(affected));
+    }
     let mut batch = WriteBatch::default();
-    if versions > 0 {
-        let ts = shared.sql_ts.alloc_n_above(versions, read_ts);
+    let horizon_guard = if versions > 0 {
+        let (ts, guard) = shared.sql_ts.begin_commit(versions, read_ts);
         let mut next = ts.start;
         for s in &sides {
             for (pk, _, tombstone) in &s.dels {
@@ -778,14 +731,21 @@ pub(crate) async fn apply_writes(
                 next += 1;
             }
         }
-        // Same-batch ts floor (restart clock fencing, see tx::floor).
-        tx::floor::stamp(&mut batch, ts.end - 1);
-    }
+        // Same-batch monotonic per-stripe ts floor (restart clock fencing).
+        tx::floor::stamp_stripe(&mut batch, stripes.first().copied(), ts.end - 1);
+        Some(guard)
+    } else {
+        None
+    };
     maintain::apply_ops(&mut batch, idx);
     let batch_bytes = batch.size_in_bytes();
     ops::batch_write_async(Arc::clone(&shared.store), batch)
         .await
         .map_err(SqlError::from)?;
+    drop(_write_guard);
+    if let Some(hg) = horizon_guard {
+        hg.finish_and_await_visible().await;
+    }
     crate::monitor_sql::observe_group_commit(&shared.monitor.sql_storage, 1, batch_bytes);
     crate::monitor_sql::observe_commit(
         &shared.monitor.sql_storage,

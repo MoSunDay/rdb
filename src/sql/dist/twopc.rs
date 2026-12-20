@@ -94,7 +94,10 @@ async fn prepare_one(
     pp: &super::plan::ParticipantPlan,
 ) -> Result<(), SqlError> {
     if addr == shared.conf.bind {
-        let _write_guard = shared.sql_ts.write_mu().lock().await;
+        let stripes = crate::sql::tx::commit_latch::stripes_for_2pc_entries(&pp.entries);
+        let _write_guard =
+            crate::sql::tx::commit_latch::acquire_stripes(shared.sql_ts.commit_latches(), &stripes)
+                .await;
         let store = Arc::clone(&shared.store);
         let raft = Arc::clone(&shared.raft);
         let dir = crate::sql::columnar::writer::columnar_dir(&shared.conf);
@@ -212,7 +215,9 @@ async fn broadcast_decides(
             .map(|pp| pp.index_ops.clone())
             .unwrap_or_default();
         if addr == &shared.conf.bind {
-            let _write_guard = shared.sql_ts.write_mu().lock().await;
+            let _write_guard =
+                crate::sql::tx::commit_latch::acquire_exclusive(shared.sql_ts.commit_latches())
+                    .await;
             let store = Arc::clone(&shared.store);
             let dir = crate::sql::columnar::writer::columnar_dir(&shared.conf);
             let registry = crate::sql::columnar::registry_of(shared);
