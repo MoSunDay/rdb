@@ -159,15 +159,38 @@ async fn handle_conn(
     store: &StoreSlot,
 ) -> io::Result<()> {
     let (head, _rest) = read_head(&mut stream).await?;
+    let method = request_method(&head).unwrap_or("GET");
     let Some(target) = request_target(&head) else {
         return write_response(&mut stream, "400 Bad Request", "").await;
     };
     let (path, query) = split_target(target);
     let params = parse_query(query);
-    // Only the membership-mutating routes touch `mux`; `/get` and 404s
-    // stay lock-free. `/join` and `/depart` pick their own status (401 on
-    // a wrong token), the rest is always 200.
     let (status, body) = match path {
+        "/healthz" => {
+            let ready = store
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_some();
+            crate::store::backup::route_healthz(ready, "legacy_rocks", "cluster")
+        }
+        "/readyz" => {
+            let guard = store
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let m = raft.metrics().borrow().clone();
+            let epoch = m.current_term;
+            let wm = guard
+                .as_ref()
+                .map(|s| crate::sql::tx::floor::recover(s))
+                .unwrap_or(0);
+            crate::store::backup::route_readyz(guard.as_ref(), "legacy_rocks", "cluster", epoch, wm)
+        }
+        "/admin/backup" => {
+            let guard = store
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            crate::store::backup::route_admin_backup(guard.as_ref(), method, &head, token, &params)
+        }
         "/get" => ("200 OK", do_get(kv, token, &params)),
         "/join" => do_join(raft, mux, token, &params).await,
         "/depart" => do_depart(raft, mux, token, &params).await,
@@ -226,6 +249,11 @@ pub(crate) async fn read_head_with_timeout(
     }
 }
 
+/// First whitespace-delimited word of the request line (HTTP method).
+fn request_method(head: &str) -> Option<&str> {
+    head.split("\r\n").next()?.split_whitespace().next()
+}
+
 /// Second whitespace-delimited word of the request line (the target).
 fn request_target(head: &str) -> Option<&str> {
     head.split("\r\n").next()?.split_whitespace().nth(1)
@@ -244,7 +272,7 @@ fn split_target(target: &str) -> (&str, &str) {
 /// split each pair on the first '=', unescape both sides, skip pairs with
 /// an invalid escape, keep duplicate keys in order (`Get` returns the
 /// first one).
-fn parse_query(query: &str) -> Vec<(String, String)> {
+pub fn parse_query(query: &str) -> Vec<(String, String)> {
     let mut pairs = Vec::new();
     for part in query.split('&') {
         if part.is_empty() {

@@ -11,6 +11,7 @@
 //! - `del` returns whether the key existed (Go always replied success).
 //! - `size` returns an estimated key count (Go always returned 0).
 
+pub mod backup;
 pub mod ops;
 pub mod rocksdb;
 

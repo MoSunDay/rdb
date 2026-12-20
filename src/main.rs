@@ -5,6 +5,7 @@
 mod beacon;
 mod boot;
 mod standalone;
+mod standalone_opts;
 #[cfg(test)]
 mod standalone_tests;
 
@@ -134,6 +135,15 @@ async fn do_main() {
             std::process::exit(1);
         }
     });
+
+    if let Some(boot) = standalone_opts
+        .as_ref()
+        .filter(|b| b.opts.disable_legacy_raft)
+        .cloned()
+    {
+        standalone::run_no_raft(conf, boot, collector).await;
+        return;
+    }
 
     let data_dir = raft_data_dir(&conf);
     let force_bootstrap = standalone_opts.is_some();

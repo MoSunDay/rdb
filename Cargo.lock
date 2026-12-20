@@ -3171,6 +3171,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "rdb-migrate"
+version = "0.3.0"
+dependencies = [
+ "hex",
+ "rdb-sql-client",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "rdb-sql-client"
 version = "0.3.0"
 dependencies = [

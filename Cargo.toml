@@ -1,5 +1,5 @@
 [workspace]
-members = ["bench", "crates/rdb-sql-client"]
+members = ["bench", "crates/rdb-sql-client", "crates/rdb-migrate"]
 resolver = "2"
 
 [package]

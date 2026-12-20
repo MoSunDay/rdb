@@ -12,6 +12,12 @@ fn opts() -> StandaloneOpts {
         dir: PathBuf::from("./rdb-standalone"),
         token: None,
         turso_db_dir: None,
+        unix_socket_dir: None,
+        hrana_port: None,
+        pg_port: None,
+        amqp_port: None,
+        storage_backend: "legacy_rocks".to_string(),
+        disable_legacy_raft: false,
     }
 }
 
@@ -168,4 +174,37 @@ fn topology_plan_three_branches() {
     for v in ["127.0.0.1:6379,127.0.0.1:7000", "127.0.0.1:7000"] {
         assert_eq!(topology_plan(v, own), TopologyPlan::Refuse(v.to_string()));
     }
+}
+
+#[test]
+fn parse_production_flags_and_overrides() {
+    let o = parse(&[
+        "--port",
+        "30000",
+        "--unix-socket-dir",
+        "/tmp/uds",
+        "--hrana-port",
+        "41001",
+        "--pg-port",
+        "41002",
+        "--amqp-port",
+        "41003",
+        "--storage-backend",
+        "orkv",
+        "--disable-legacy-raft",
+    ])
+    .expect("parse extended flags");
+    assert_eq!(o.unix_socket_dir, Some(PathBuf::from("/tmp/uds")));
+    assert_eq!(o.hrana_port, Some(41001));
+    assert_eq!(o.pg_port, Some(41002));
+    assert_eq!(o.amqp_port, Some(41003));
+    assert_eq!(o.storage_backend, "orkv");
+    assert!(o.disable_legacy_raft);
+    let c = build_conf(&o, "tok");
+    assert_eq!(c.hrana_bind, "127.0.0.1:41001");
+    assert_eq!(c.pg_bind, "127.0.0.1:41002");
+    assert_eq!(c.amqp_bind, "127.0.0.1:41003");
+    assert_eq!(c.unix_socket_path, "/tmp/uds/rdb.sock");
+    assert!(c.keyspace_layout.is_ordered_native());
+    assert!(parse(&["--storage-backend", "invalid"]).is_err());
 }
