@@ -82,9 +82,9 @@ pub(crate) fn parse_args(args: &[String]) -> Result<StandaloneOpts, String> {
                     .parse()
                     .map_err(|_| format!("invalid --port (expected 1-65535)\n{USAGE}"))?;
                 // +10 derivation must stay inside the u16 port range.
-                if p > 65525 {
+                if p > 65522 {
                     return Err(format!(
-                        "--port {p} too high: +10 derivation would overflow\n{USAGE}"
+                        "--port {p} too high: +13 derivation would overflow\n{USAGE}"
                     ));
                 }
                 opts.port = p;
@@ -112,6 +112,7 @@ pub(crate) struct DerivedBinds {
     pub rocksmq: String,
     pub es: String,
     pub s3: String,
+    pub amqp: String,
 }
 
 pub(crate) fn derived_binds(host: &str, port: u16) -> DerivedBinds {
@@ -127,6 +128,7 @@ pub(crate) fn derived_binds(host: &str, port: u16) -> DerivedBinds {
         rocksmq: at(8),
         es: at(9),
         s3: at(10),
+        amqp: at(13),
     }
 }
 
@@ -258,6 +260,8 @@ pub(crate) fn build_conf(opts: &StandaloneOpts, token: &str) -> conf::Config {
         es_token: token.to_string(),
         s3_bind: b.s3,
         s3_token: token.to_string(),
+        amqp_bind: b.amqp,
+        amqp_token: token.to_string(),
         turso_engine: opts.turso_db_dir.is_some(),
         turso_db_dir: opts
             .turso_db_dir
@@ -279,7 +283,7 @@ pub(crate) fn endpoints(c: &conf::Config) -> String {
     };
     format!(
         "endpoints: resp={} monitor={} raft-http={} raft-tcp={} mysql={} sql-rpc={} \
-         kafka={} rocksmq={} es={} s3={} turso={}",
+         kafka={} rocksmq={} es={} s3={} amqp={} turso={}",
         c.bind,
         c.monitor_addr,
         c.http_address,
@@ -290,6 +294,7 @@ pub(crate) fn endpoints(c: &conf::Config) -> String {
         c.rocksmq_bind,
         c.es_bind,
         c.s3_bind,
+        c.amqp_bind,
         turso
     )
 }

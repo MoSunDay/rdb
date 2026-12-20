@@ -39,7 +39,7 @@ fn parse_defaults_and_forms() {
     assert!(parse(&["--port", "65530"])
         .unwrap_err()
         .contains("too high"));
-    assert!(parse(&["--port", "65525"]).is_ok());
+    assert!(parse(&["--port", "65522"]).is_ok());
     assert!(parse(&["--port"]).unwrap_err().contains("needs a value"));
     assert!(parse(&["--wat", "x"])
         .unwrap_err()
@@ -59,6 +59,7 @@ fn derived_binds_follow_e2e_offsets() {
     assert_eq!(b.rocksmq, "127.0.0.1:32708");
     assert_eq!(b.es, "127.0.0.1:32709");
     assert_eq!(b.s3, "127.0.0.1:32710");
+    assert_eq!(b.amqp, "127.0.0.1:32713");
 }
 
 #[test]

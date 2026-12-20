@@ -15,6 +15,8 @@ pub mod store;
 pub mod build_guard;
 
 #[cfg(feature = "full")]
+pub mod amqp;
+#[cfg(feature = "full")]
 pub mod command;
 #[cfg(feature = "full")]
 pub mod conf;

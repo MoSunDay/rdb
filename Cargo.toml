@@ -109,6 +109,7 @@ tempfile = "3"
 # tests/sql/sql_e2e.rs hand-rolls the mysql_native_password scramble.
 sha1 = "0.10"
 mysql_async = "0.37.0"
+lapin = { version = "4", default-features = false, features = ["tokio"] }
 
 # Env-isolation carve-outs (tests-reorg 2026-11-10): these three set
 # RAFT_BOOTSTRAP process-wide, so they stay standalone targets instead

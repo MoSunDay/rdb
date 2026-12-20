@@ -107,6 +107,12 @@ pub struct Config {
     /// Bearer token for the S3 frontend (empty = no auth).
     #[serde(default, rename = "s3_token")]
     pub s3_token: String,
+    /// RabbitMQ / AMQP 0-9-1 wire front (empty = disabled).
+    #[serde(default, rename = "amqp_bind")]
+    pub amqp_bind: String,
+    /// AMQP 0-9-1 SASL PLAIN/AMQPLAIN token (empty = open).
+    #[serde(default, rename = "amqp_token")]
+    pub amqp_token: String,
     /// RocksDB checkpoint publish period in ms (0 = never publish).
     #[serde(default, rename = "s3_checkpoint_interval_ms")]
     pub s3_checkpoint_interval_ms: u64,

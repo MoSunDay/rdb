@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use rdb::{conf, es, kafka, rocksmq, s3, sql, state};
+use rdb::{amqp, conf, es, kafka, rocksmq, s3, sql, state};
 
 fn bind_or_exit<T>(res: Result<T, String>) -> T {
     match res {
@@ -33,6 +33,10 @@ pub fn spawn_protocol_fronts(conf: &conf::Config, shared: &Arc<state::Shared>) {
     if !conf.rocksmq_bind.is_empty() {
         let listener = bind_or_exit(rocksmq::bind(&conf.rocksmq_bind));
         tokio::spawn(rocksmq::serve(listener, Arc::clone(shared)));
+    }
+    if !conf.amqp_bind.is_empty() {
+        let listener = bind_or_exit(amqp::bind(&conf.amqp_bind));
+        tokio::spawn(amqp::serve(listener, Arc::clone(shared)));
     }
     if !conf.s3_bind.is_empty() {
         let listener = bind_or_exit(s3::http::bind(&conf.s3_bind));

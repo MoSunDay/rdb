@@ -97,6 +97,7 @@ pub async fn flushdb(ctx: &mut Ctx<'_>) {
     crate::kafka::coordinator::persist::clear_all(&port);
     crate::kafka::log_adapter::clear_all(&port);
     crate::kafka::idempotent::clear_all(&port);
+    crate::amqp::clear_all(&port);
     drop(guards);
     append_string(ctx.out, "OK");
 }
