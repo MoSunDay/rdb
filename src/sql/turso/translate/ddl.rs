@@ -113,7 +113,9 @@ pub fn render_create_index(stmt: &Statement) -> SqlResult<String> {
         table,
         name,
         column,
+        columns,
         unique,
+        predicate,
         if_not_exists,
     } = stmt
     else {
@@ -121,13 +123,33 @@ pub fn render_create_index(stmt: &Statement) -> SqlResult<String> {
             "non-CREATE INDEX in the CREATE INDEX renderer",
         ));
     };
+    let cols_sql = if columns.is_empty() {
+        quote_ident(column)
+    } else {
+        columns
+            .iter()
+            .map(|c| {
+                if c.asc {
+                    quote_ident(&c.name)
+                } else {
+                    format!("{} DESC", quote_ident(&c.name))
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let pred_sql = predicate
+        .as_deref()
+        .map(|p| format!(" WHERE {p}"))
+        .unwrap_or_default();
     Ok(format!(
-        "CREATE {}INDEX {}{} ON {} ({})",
+        "CREATE {}INDEX {}{} ON {} ({}){}",
         if *unique { "UNIQUE " } else { "" },
         if *if_not_exists { "IF NOT EXISTS " } else { "" },
         quote_ident(name),
         quote_ident(table),
-        quote_ident(column)
+        cols_sql,
+        pred_sql
     ))
 }
 

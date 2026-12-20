@@ -41,14 +41,18 @@ fn indexed_schema(id: u32, name: &str) -> TableSchema {
                 id: 1,
                 name: "idx_v".into(),
                 column: "v".into(),
+                columns: Vec::new(),
                 unique: false,
+                predicate: None,
             },
             IndexDef {
                 vector: None,
                 id: 2,
                 name: "uq_n".into(),
                 column: "n".into(),
+                columns: Vec::new(),
                 unique: true,
+                predicate: None,
             },
         ],
     }

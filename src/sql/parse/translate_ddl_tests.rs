@@ -66,7 +66,12 @@ fn alter_index_forms_map_to_plain_statements() {
             table: "t".into(),
             name: "idx_v".into(),
             column: "v".into(),
+            columns: vec![crate::sql::storage::schema::IndexColDef {
+                name: "v".into(),
+                asc: true,
+            }],
             unique: false,
+            predicate: None,
             if_not_exists: false,
         }
     );
@@ -99,7 +104,12 @@ fn alter_index_forms_map_to_plain_statements() {
             table: "t".into(),
             name: "i".into(),
             column: "v".into(),
+            columns: vec![crate::sql::storage::schema::IndexColDef {
+                name: "v".into(),
+                asc: true,
+            }],
             unique: false,
+            predicate: None,
             if_not_exists: false,
         }
     );
@@ -107,20 +117,24 @@ fn alter_index_forms_map_to_plain_statements() {
 
 #[test]
 fn index_key_rejections_stay_loud() {
-    // composite and prefix keys are the P2 deferred surface
+    // Composite keys now succeed (03-1); prefix-length keys stay loudly rejected.
     for sql in [
         "ALTER TABLE t ADD INDEX c (a, b)",
         "ALTER TABLE t ADD UNIQUE KEY c (a, b)",
-        "CREATE INDEX c ON t (a, b)",
+        "CREATE INDEX c ON t (a ASC, b DESC) WHERE a > 0",
+    ] {
+        assert!(
+            matches!(stmt(sql), Statement::CreateIndex { ref columns, .. } if columns.len() == 2),
+            "{sql}"
+        );
+    }
+    for sql in [
         "ALTER TABLE t ADD INDEX p (v(10))",
         "CREATE INDEX p ON t (v(10))",
     ] {
         let e = err_of(sql);
         assert_eq!(e.code, ErrorCode::NotSupported, "{sql}: {e}");
-        assert!(
-            e.msg.contains("single-column") || e.msg.contains("index key"),
-            "{sql}: {e}"
-        );
+        assert!(e.msg.contains("index key"), "{sql}: {e}");
     }
 }
 

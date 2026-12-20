@@ -96,6 +96,7 @@ fn tref(name: &str) -> TableRef {
     TableRef::Table {
         name: name.to_string(),
         alias: None,
+        index_hint: crate::sql::parse::ast::IndexHint::Auto,
     }
 }
 

@@ -317,7 +317,8 @@ pub async fn run_gc_loop(shared: Arc<Shared>) {
                             } else {
                                 crate::sql::storage::codec::KIND_SQL_INDEX
                             };
-                            live_idx.insert((s.id, cpos as u32, kind));
+                            let ns_id = crate::sql::index::composite::index_ns_id(s, idx);
+                            live_idx.insert((s.id, ns_id, kind));
                         }
                     }
                 }

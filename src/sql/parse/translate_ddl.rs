@@ -18,10 +18,29 @@ use crate::sql::parse::ast::Statement;
 use crate::sql::parse::error::{SqlError, SqlResult};
 use crate::sql::parse::translate::object_name;
 
-/// Shared single-column extraction over sqlparser `IndexColumn`s (the
-/// CREATE TABLE inline constraints use the same shape).
-pub(crate) fn index_column_of(cols: &[sqlparser::ast::IndexColumn]) -> SqlResult<String> {
-    single_index_column(cols)
+/// Extract 1..N index columns with `ASC`/`DESC` direction (03-1).
+pub(crate) fn index_columns_of(
+    cols: &[sqlparser::ast::IndexColumn],
+) -> SqlResult<Vec<crate::sql::storage::schema::IndexColDef>> {
+    if cols.is_empty() {
+        return Err(SqlError::parse("index requires at least one column"));
+    }
+    let mut out = Vec::with_capacity(cols.len());
+    for c in cols {
+        let name = match &c.column.expr {
+            SqlExpr::Identifier(id) => id.value.clone(),
+            other => {
+                return Err(SqlError::unsupported(format!(
+                    "index key {other} (plain columns only)"
+                )))
+            }
+        };
+        out.push(crate::sql::storage::schema::IndexColDef {
+            name,
+            asc: c.column.options.asc.unwrap_or(true),
+        });
+    }
+    Ok(out)
 }
 
 pub(crate) fn translate_drop(
@@ -59,14 +78,16 @@ pub(crate) fn translate_drop(
     }
 }
 
-/// `CREATE [UNIQUE] INDEX [name] ON t (col)`: one plain column key.
+/// `CREATE [UNIQUE] INDEX [name] ON t (c1 [ASC|DESC], ...) [WHERE pred]` (03-1).
 pub(crate) fn translate_create_index(c: sqlparser::ast::CreateIndex) -> SqlResult<Statement> {
     // The vector-DDL rewrite injected `vec_ann(col, 'metric', nprobe)`
     // as the sole "column"; lift it back into CreateVectorIndex.
     if let Some(v) = marker_vector_index(&c) {
         return Ok(v);
     }
-    let column = single_index_column(&c.columns)?;
+    let columns = index_columns_of(&c.columns)?;
+    let column = columns[0].name.clone();
+    let predicate = c.predicate.as_ref().map(ToString::to_string);
     Ok(Statement::CreateIndex {
         table: object_name(&c.table_name)?,
         name: c
@@ -76,26 +97,11 @@ pub(crate) fn translate_create_index(c: sqlparser::ast::CreateIndex) -> SqlResul
             .transpose()?
             .unwrap_or_else(|| format!("idx_{column}")),
         column,
+        columns,
         unique: c.unique,
+        predicate,
         if_not_exists: c.if_not_exists,
     })
-}
-
-/// The one column an index key covers: a bare identifier. Composite
-/// lists and prefix/expression keys (`col(10)`, `LOWER(x)`) reject --
-/// the M2 index encodes exactly one column value.
-fn single_index_column(cols: &[sqlparser::ast::IndexColumn]) -> SqlResult<String> {
-    if cols.len() != 1 {
-        return Err(SqlError::unsupported(
-            "multi-column or prefix indexes (single-column indexes only)",
-        ));
-    }
-    match &cols[0].column.expr {
-        SqlExpr::Identifier(id) => Ok(id.value.clone()),
-        other => Err(SqlError::unsupported(format!(
-            "index key {other} (single plain columns only)"
-        ))),
-    }
 }
 
 /// `TRUNCATE [TABLE] t` for exactly one table, plain MySQL form (no
@@ -154,9 +160,8 @@ pub(crate) fn translate_alter_table(a: sqlparser::ast::AlterTable) -> SqlResult<
     match a.operations.into_iter().next().expect("len checked") {
         Op::AddConstraint { constraint, .. } => match constraint {
             Cons::Index(idx) => {
-                // `ADD INDEX [name] (col)`: an IndexConstraint with the
-                // name slot spelled `idx.name`.
-                let column = single_index_column(&idx.columns)?;
+                let columns = index_columns_of(&idx.columns)?;
+                let column = columns[0].name.clone();
                 Ok(Statement::CreateIndex {
                     name: idx
                         .name
@@ -164,13 +169,15 @@ pub(crate) fn translate_alter_table(a: sqlparser::ast::AlterTable) -> SqlResult<
                         .unwrap_or_else(|| format!("idx_{column}")),
                     table,
                     column,
+                    columns,
                     unique: false,
+                    predicate: None,
                     if_not_exists: false,
                 })
             }
             Cons::Unique(cons) => {
-                // `ADD UNIQUE [INDEX|KEY] [name] (col)`.
-                let column = single_index_column(&cons.columns)?;
+                let columns = index_columns_of(&cons.columns)?;
+                let column = columns[0].name.clone();
                 let name = cons
                     .index_name
                     .map(|n| n.value)
@@ -180,7 +187,9 @@ pub(crate) fn translate_alter_table(a: sqlparser::ast::AlterTable) -> SqlResult<
                     table,
                     name,
                     column,
+                    columns,
                     unique: true,
+                    predicate: None,
                     if_not_exists: false,
                 })
             }

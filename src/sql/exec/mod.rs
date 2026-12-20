@@ -42,6 +42,7 @@ mod session_funcs;
 pub mod set_ops;
 pub mod show;
 pub mod subquery;
+pub mod topn;
 /// Explicit INSERT conflict paths: ON DUPLICATE KEY UPDATE / REPLACE.
 pub(crate) mod upsert;
 mod vector_ann;

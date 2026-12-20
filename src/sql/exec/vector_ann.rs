@@ -41,7 +41,7 @@ pub(crate) fn ann_source(shared: &Shared, q: &Query, read_ts: u64, in_txn: bool)
     // The probe reuses the exact path's constant evaluation: query and
     // metric must be row-constant, and the column operand a bare
     // column of the single FROM table.
-    let TableRef::Table { name, alias } = &q.from else {
+    let TableRef::Table { name, alias, .. } = &q.from else {
         return None;
     };
     let col = match shape.col {

@@ -208,17 +208,60 @@ pub struct ColumnDef {
     pub nullable: bool,
 }
 
-/// One secondary index. v1 indexes exactly one column.
+fn default_true() -> bool {
+    true
+}
+
+/// One column specification inside an index key (03-1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IndexColDef {
+    pub name: String,
+    #[serde(default = "default_true")]
+    pub asc: bool,
+}
+
+/// One secondary/unique index (single-column, multi-column composite, or partial WHERE).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct IndexDef {
     pub id: u32,
     pub name: String,
+    /// Leading column name (retained for v1 JSON & single-column backward compatibility).
     pub column: String,
+    /// Ordered key columns (empty in v1 catalog JSON => single ASC `column`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub columns: Vec<IndexColDef>,
     pub unique: bool,
+    /// Optional partial-index `WHERE` predicate SQL expression.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub predicate: Option<String>,
     /// Present iff this is a vector (ANN) index: plain CREATE INDEX
     /// rejects VECTOR columns, so the two families never overlap.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vector: Option<crate::sql::index::vector::VectorIndexParams>,
+}
+
+impl IndexDef {
+    /// Ordered key columns (falls back to single ASC `column` for v1 schemas).
+    pub fn effective_columns(&self) -> Vec<IndexColDef> {
+        if self.columns.is_empty() {
+            vec![IndexColDef {
+                name: self.column.clone(),
+                asc: true,
+            }]
+        } else {
+            self.columns.clone()
+        }
+    }
+
+    /// True when the index uses the composite multi-column / directional key codec.
+    pub fn uses_composite_codec(&self) -> bool {
+        self.columns.len() > 1 || self.columns.iter().any(|c| !c.asc)
+    }
+
+    /// True when physical keys use `COMPOSITE_INDEX_NS_BIT | id` instead of `col_pos`.
+    pub fn uses_index_id_ns(&self) -> bool {
+        self.uses_composite_codec() || self.predicate.is_some()
+    }
 }
 
 /// Table storage engine. Row = the MVCC row-store in RocksDB (the

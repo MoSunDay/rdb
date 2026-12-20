@@ -42,7 +42,7 @@ use crate::sql::exec::write::{
     apply_assignments, apply_writes, pk_dup_entry, pk_key_of, single_table_scope, RowWrite,
 };
 use crate::sql::exec::{ExecOutcome, SqlSession};
-use crate::sql::index::{dup_entry, keys};
+use crate::sql::index::dup_entry;
 use crate::sql::parse::ast::Expr;
 use crate::sql::parse::error::{ErrorCode, SqlError, SqlResult};
 use crate::sql::storage::schema::{TableSchema, Value};
@@ -116,19 +116,15 @@ fn conflict_view(
         for inc in incoming {
             let pk = pk_key_of(schema, inc)?;
             load_pk(&pk, &mut rows)?;
-            for (uidx, &(pos, def)) in uqs.iter().enumerate() {
-                let v = &inc[pos];
-                if matches!(v, Value::Null) {
-                    continue;
-                }
+            for (uidx, &(_, def)) in uqs.iter().enumerate() {
                 let iref = crate::sql::index::IndexRef::of(def);
                 if let Some(owner) =
-                    crate::sql::index::unique_owner(&shared.store, schema, &iref, v)
+                    crate::sql::index::unique_owner_for_row(&shared.store, schema, &iref, inc)
                         .map_err(SqlError::from)?
                 {
                     load_pk(&owner, &mut rows)?;
                     if let Some(r) = rows.get(&owner) {
-                        if let Some(ck) = unique_claim(r, pos)? {
+                        if let Some(ck) = unique_claim(schema, def, r)? {
                             uniques[uidx].insert(ck, owner);
                         }
                     }
@@ -137,8 +133,8 @@ fn conflict_view(
         }
         // Populate unique map entries for any loaded rows (e.g. PK-matched rows).
         for (pk, r) in &rows {
-            for (uidx, &(pos, _)) in uqs.iter().enumerate() {
-                if let Some(ck) = unique_claim(r, pos)? {
+            for (uidx, &(_, def)) in uqs.iter().enumerate() {
+                if let Some(ck) = unique_claim(schema, def, r)? {
                     uniques[uidx].insert(ck, pk.clone());
                 }
             }
@@ -159,12 +155,11 @@ fn conflict_view(
         rows.insert(pk_key_of(schema, &r)?, r);
     }
     let mut uniques = Vec::with_capacity(uqs.len());
-    for (pos, _) in uqs {
+    for (_, def) in uqs {
         let mut m = BTreeMap::new();
         for (pk, r) in &rows {
-            let v = &r[pos];
-            if !matches!(v, Value::Null) {
-                m.insert(keys::col_key_of(v).map_err(SqlError::from)?, pk.clone());
+            if let Some(ck) = unique_claim(schema, def, r)? {
+                m.insert(ck, pk.clone());
             }
         }
         uniques.push(m);
@@ -189,11 +184,16 @@ fn row_at<'a>(view: &'a ConflictView, pk: &[u8]) -> Option<&'a Vec<Value>> {
 /// Owning live pk of one unique value: the map IS the live truth
 /// (`overlay_write` keeps it in step with every decided write), so
 /// this is one lookup -- no overlay scan, no stale snapshot owners.
-fn unique_owner(view: &ConflictView, uidx: usize, value: &Value) -> SqlResult<Option<Vec<u8>>> {
-    if matches!(value, Value::Null) {
-        return Ok(None); // NULLs never conflict
-    }
-    let ck = keys::col_key_of(value).map_err(SqlError::from)?;
+fn unique_owner_row(
+    view: &ConflictView,
+    schema: &TableSchema,
+    uidx: usize,
+    def: &crate::sql::storage::schema::IndexDef,
+    row: &[Value],
+) -> SqlResult<Option<Vec<u8>>> {
+    let Some(ck) = unique_claim(schema, def, row)? else {
+        return Ok(None);
+    };
     Ok(view.uniques[uidx].get(&ck).cloned())
 }
 
@@ -209,8 +209,8 @@ fn find_conflict(
     if let Some(r) = row_at(view, &pk) {
         return Ok(Some((pk, r.clone())));
     }
-    for (uidx, (pos, _)) in unique_indexes(schema).into_iter().enumerate() {
-        let Some(owner) = unique_owner(view, uidx, &incoming[pos])? else {
+    for (uidx, (_, def)) in unique_indexes(schema).into_iter().enumerate() {
+        let Some(owner) = unique_owner_row(view, schema, uidx, def, incoming)? else {
             continue;
         };
         if owner != pk {
@@ -231,8 +231,8 @@ fn find_conflict(
 fn overlay_write(view: &mut ConflictView, schema: &TableSchema, w: &RowWrite) -> SqlResult<()> {
     let indexes = unique_indexes(schema);
     for (pk, row) in &w.deletes {
-        for (m, &(pos, _)) in view.uniques.iter_mut().zip(&indexes) {
-            if let Some(ck) = unique_claim(row, pos)? {
+        for (m, &(_, def)) in view.uniques.iter_mut().zip(&indexes) {
+            if let Some(ck) = unique_claim(schema, def, row)? {
                 if m.get(&ck) == Some(pk) {
                     m.remove(&ck); // only release our own ownership
                 }
@@ -242,8 +242,8 @@ fn overlay_write(view: &mut ConflictView, schema: &TableSchema, w: &RowWrite) ->
     }
     if let Some(put) = &w.put {
         let pk = pk_key_of(schema, put)?;
-        for (m, &(pos, _)) in view.uniques.iter_mut().zip(&indexes) {
-            if let Some(ck) = unique_claim(put, pos)? {
+        for (m, &(_, def)) in view.uniques.iter_mut().zip(&indexes) {
+            if let Some(ck) = unique_claim(schema, def, put)? {
                 m.insert(ck, pk.clone());
             }
         }
@@ -252,13 +252,14 @@ fn overlay_write(view: &mut ConflictView, schema: &TableSchema, w: &RowWrite) ->
     Ok(())
 }
 
-/// Encoded unique key of one row at `pos`; None for NULL (NULLs never
-/// conflict, so they hold no ownership to release or claim).
-fn unique_claim(row: &[Value], pos: usize) -> SqlResult<Option<Vec<u8>>> {
-    match &row[pos] {
-        Value::Null => Ok(None),
-        v => keys::col_key_of(v).map(Some).map_err(SqlError::from),
-    }
+/// Encoded unique key of one row for `def`; None when excluded by NULL or partial WHERE.
+fn unique_claim(
+    schema: &TableSchema,
+    def: &crate::sql::storage::schema::IndexDef,
+    row: &[Value],
+) -> SqlResult<Option<Vec<u8>>> {
+    let iref = crate::sql::index::IndexRef::of(def);
+    crate::sql::index::partial::encoded_claim_for_row(schema, &iref, row).map_err(SqlError::from)
 }
 
 /// `INSERT ... ON DUPLICATE KEY UPDATE`: per incoming row, no conflict
@@ -330,11 +331,11 @@ pub(crate) async fn run_odku(
         // pk moved, and any other resident at `new_pk` was already
         // rejected above.
         for (uidx, (pos, idx)) in unique_indexes(schema).into_iter().enumerate() {
-            let mut owner = unique_owner(&view, uidx, &new[pos])?;
-            if owner.is_none() && sess.txn.is_none() && !matches!(new[pos], Value::Null) {
+            let mut owner = unique_owner_row(&view, schema, uidx, idx, &new)?;
+            if owner.is_none() && sess.txn.is_none() {
                 let iref = crate::sql::index::IndexRef::of(idx);
                 if let Some(disk_owner) =
-                    crate::sql::index::unique_owner(&shared.store, schema, &iref, &new[pos])
+                    crate::sql::index::unique_owner_for_row(&shared.store, schema, &iref, &new)
                         .map_err(SqlError::from)?
                 {
                     if !view.overlay.contains_key(&disk_owner) {
@@ -376,8 +377,8 @@ pub(crate) async fn run_replace(
         if let Some(r) = row_at(&view, &pk) {
             hits.push((pk.clone(), r.clone()));
         }
-        for (uidx, (pos, _)) in unique_indexes(schema).into_iter().enumerate() {
-            let Some(owner) = unique_owner(&view, uidx, &row[pos])? else {
+        for (uidx, (_, def)) in unique_indexes(schema).into_iter().enumerate() {
+            let Some(owner) = unique_owner_row(&view, schema, uidx, def, &row)? else {
                 continue;
             };
             if owner == pk || hits.iter().any(|(hpk, _)| *hpk == owner) {

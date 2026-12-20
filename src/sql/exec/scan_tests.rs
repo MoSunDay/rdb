@@ -120,6 +120,7 @@ async fn materialize_single_table_reads_catalog() {
         &TableRef::Table {
             name: "t".into(),
             alias: Some("x".into()),
+            index_hint: crate::sql::parse::ast::IndexHint::Auto,
         },
         5,
         None,
@@ -139,6 +140,7 @@ async fn materialize_single_table_reads_catalog() {
         &TableRef::Table {
             name: "nope".into(),
             alias: None,
+            index_hint: crate::sql::parse::ast::IndexHint::Auto,
         },
         5,
         None,
@@ -195,10 +197,12 @@ async fn materialize_nested_loop_join_with_on() {
         left: Box::new(TableRef::Table {
             name: "u".into(),
             alias: None,
+            index_hint: crate::sql::parse::ast::IndexHint::Auto,
         }),
         right: Box::new(TableRef::Table {
             name: "o".into(),
             alias: None,
+            index_hint: crate::sql::parse::ast::IndexHint::Auto,
         }),
         kind: crate::sql::parse::ast::JoinKind::Cross,
         on: None,
@@ -259,10 +263,12 @@ fn join_ref(kind: JoinKind, on: Option<Expr>, using: &[&str]) -> TableRef {
         left: Box::new(TableRef::Table {
             name: "l".into(),
             alias: None,
+            index_hint: crate::sql::parse::ast::IndexHint::Auto,
         }),
         right: Box::new(TableRef::Table {
             name: "r".into(),
             alias: None,
+            index_hint: crate::sql::parse::ast::IndexHint::Auto,
         }),
         kind,
         on,

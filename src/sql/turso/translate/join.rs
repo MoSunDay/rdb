@@ -20,7 +20,7 @@ use super::quote_ident;
 /// SQLite's own equal-precedence left-fold parser.
 pub fn render_table_ref(t: &TableRef) -> SqlResult<String> {
     match t {
-        TableRef::Table { name, alias } => Ok(match alias {
+        TableRef::Table { name, alias, .. } => Ok(match alias {
             Some(a) => format!("{} AS {}", quote_ident(name), quote_ident(a)),
             None => quote_ident(name),
         }),

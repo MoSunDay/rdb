@@ -22,6 +22,7 @@ mod sql_funcs_control_e2e;
 mod sql_funcs_datetime_e2e;
 mod sql_funcs_numeric_e2e;
 mod sql_funcs_string_e2e;
+mod sql_index_and_range_e2e;
 mod sql_index_e2e;
 mod sql_insert_select_e2e;
 mod sql_join_cluster_e2e;

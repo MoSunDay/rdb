@@ -384,7 +384,7 @@ fn explain_select(q: &Query, headline: Vec<String>) -> Vec<String> {
 /// FROM rendering shared with the EXPLAIN headline builders.
 pub(crate) fn from_display(t: &TableRef) -> String {
     match t {
-        TableRef::Table { name, alias } => match alias {
+        TableRef::Table { name, alias, .. } => match alias {
             Some(a) => format!("{name} AS {a}"),
             None => name.clone(),
         },

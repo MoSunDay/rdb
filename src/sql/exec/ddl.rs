@@ -72,9 +72,25 @@ pub async fn run(shared: &Shared, stmt: Statement) -> SqlResult<ExecOutcome> {
             table,
             name,
             column,
+            columns,
             unique,
+            predicate,
             if_not_exists,
-        } => ddl_alter::create_index(shared, &table, &name, &column, unique, if_not_exists).await,
+        } => {
+            ddl_alter::create_index_ext(
+                shared,
+                ddl_alter::CreateIndexSpec {
+                    table: &table,
+                    name: &name,
+                    column: &column,
+                    columns: &columns,
+                    unique,
+                    predicate: predicate.as_deref(),
+                    if_not_exists,
+                },
+            )
+            .await
+        }
         Statement::CreateVectorIndex {
             table,
             name,
@@ -331,13 +347,17 @@ async fn create_table(shared: &Shared, body: &CreateTableBody<'_>) -> SqlResult<
     // the schema lands: the same windowed path CREATE INDEX takes (the
     // fresh table is empty, so there is nothing to backfill).
     for idx in indexes {
-        ddl_alter::create_index(
+        ddl_alter::create_index_ext(
             shared,
-            &schema.name,
-            &idx.name,
-            &idx.column,
-            idx.unique,
-            false,
+            ddl_alter::CreateIndexSpec {
+                table: &schema.name,
+                name: &idx.name,
+                column: &idx.column,
+                columns: &idx.columns,
+                unique: idx.unique,
+                predicate: None,
+                if_not_exists: false,
+            },
         )
         .await?;
     }

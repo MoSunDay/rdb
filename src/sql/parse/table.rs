@@ -2,8 +2,11 @@
 
 use sqlparser::ast::{JoinConstraint, JoinOperator, ObjectNamePart, TableFactor, TableWithJoins};
 
-use crate::sql::parse::ast::{Expr, JoinKind, TableRef};
+use sqlparser::ast::TableIndexHintType;
+
+use crate::sql::parse::ast::{Expr, IndexHint, JoinKind, TableRef};
 use crate::sql::parse::error::{SqlError, SqlResult};
+use crate::sql::parse::index_hint::NOT_INDEXED_SENTINEL;
 use crate::sql::parse::translate::{object_name, translate_expr};
 
 pub(crate) fn translate_table_with_joins(twj: &TableWithJoins) -> SqlResult<TableRef> {
@@ -16,21 +19,25 @@ pub(crate) fn translate_table_with_joins(twj: &TableWithJoins) -> SqlResult<Tabl
 
 fn translate_factor(f: &TableFactor) -> SqlResult<TableRef> {
     match f {
-        TableFactor::Table { name, alias, .. } => {
-            // `FROM DUAL` (case-insensitive, single-part, unaliased) is
-            // MySQL's no-table placeholder: same path as a FROM-less
-            // SELECT. A qualified `db.dual`, a `dual2`, or an aliased
-            // `dual d` stays an ordinary table name, like MySQL.
+        TableFactor::Table {
+            name,
+            alias,
+            index_hints,
+            ..
+        } => {
             if alias.is_none()
+                && index_hints.is_empty()
                 && name.0.len() == 1
                 && matches!(&name.0[0], ObjectNamePart::Identifier(id)
                     if id.value.eq_ignore_ascii_case("dual"))
             {
                 return Ok(TableRef::NoTable);
             }
+            let index_hint = translate_index_hints(index_hints)?;
             Ok(TableRef::Table {
                 name: object_name(name)?,
                 alias: alias.as_ref().map(|a| a.name.value.clone()),
+                index_hint,
             })
         }
         TableFactor::Derived {
@@ -129,4 +136,28 @@ fn constraint_parts(c: &JoinConstraint) -> SqlResult<(Option<Expr>, Vec<String>)
         )),
         JoinConstraint::Natural => Err(SqlError::unsupported("NATURAL JOIN")),
     }
+}
+
+fn translate_index_hints(hints: &[sqlparser::ast::TableIndexHints]) -> SqlResult<IndexHint> {
+    let mut out = IndexHint::Auto;
+    for h in hints {
+        match h.hint_type {
+            TableIndexHintType::Ignore => {
+                if h.index_names
+                    .iter()
+                    .any(|n| n.value.eq_ignore_ascii_case(NOT_INDEXED_SENTINEL))
+                {
+                    out = IndexHint::NotIndexed;
+                }
+            }
+            TableIndexHintType::Force | TableIndexHintType::Use => {
+                let first = h
+                    .index_names
+                    .first()
+                    .ok_or_else(|| SqlError::parse("INDEXED BY requires an index name"))?;
+                out = IndexHint::IndexedBy(first.value.clone());
+            }
+        }
+    }
+    Ok(out)
 }

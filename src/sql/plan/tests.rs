@@ -38,7 +38,9 @@ fn schema() -> TableSchema {
             id: 1,
             name: "idx_v".into(),
             column: "v".into(),
+            columns: Vec::new(),
             unique: false,
+            predicate: None,
         }],
     }
 }

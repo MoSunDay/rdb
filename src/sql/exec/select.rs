@@ -87,17 +87,7 @@ pub async fn run_at(
     // through to the exact paths below unchanged.
     let src = match vector_ann::ann_source(shared, &rewritten, read_ts, txn.is_some()) {
         Some(src) => src,
-        None => {
-            gather::materialize(
-                shared,
-                &rewritten.from,
-                read_ts,
-                txn,
-                rewritten.filter.as_ref(),
-                ctes,
-            )
-            .await?
-        }
+        None => gather::materialize_query(shared, &rewritten, read_ts, txn, ctes).await?,
     };
     // Correlated subqueries deferred by the rewrite above bind here,
     // per distinct outer-row binding (no cost when none deferred).
@@ -165,13 +155,32 @@ fn headline_lines(shared: &Shared, q: &Query) -> Vec<String> {
 /// line. Planning here is exactly what `scan::materialize` will do, so
 /// the explained plan and the executed plan cannot drift.
 fn access_line(shared: &Shared, q: &Query) -> Option<String> {
-    let TableRef::Table { name, alias } = &q.from else {
+    let TableRef::Table {
+        name,
+        alias,
+        index_hint,
+    } = &q.from
+    else {
         return None; // joins always plan as SeqScan
     };
     let schema = crate::sql::storage::catalog::lookup(shared, name)
         .ok()
         .flatten()?;
-    match plan::plan(&shared.store, &schema, alias.as_deref(), q.filter.as_ref()) {
+    match plan::plan_query(
+        &shared.store,
+        &schema,
+        alias.as_deref(),
+        q,
+        index_hint,
+        true,
+    )
+    .ok()?
+    {
+        plan::Path::CoveringIndexScan { index, rows } => Some(format!(
+            "CoveringIndexScan {} -> {} rows",
+            index.name,
+            rows.len()
+        )),
         plan::Path::IndexLookup { index, pks, .. } => {
             Some(format!("IndexScan {} -> {} pks", index.name, pks.len()))
         }
@@ -256,29 +265,22 @@ pub fn execute_query(q: &Query, src: &Source) -> SqlResult<(Vec<ColMeta>, Vec<Ve
     }
 
     if q.distinct {
-        dedupe_pairs(&mut pairs);
+        crate::sql::exec::topn::dedupe_pairs_hash(&mut pairs);
     }
 
-    // LIMIT / OFFSET coerce once here: a bound `?` must be a
-    // non-negative integer, exactly like a numeric literal.
     let take = match &q.limit {
         Some(l) => limit_u64(l)? as usize,
         None => usize::MAX,
     };
     let offset = limit_u64(&q.offset)? as usize;
-
-    // Top-N shortcut: with an ORDER BY and a window of offset+limit
-    // smaller than the row count, partition once so only that window
-    // reaches the full sort (O(n) select + O(k log k) sort instead of
-    // O(n log n)). Boundary ties between the window and the rest may
-    // resolve either way, matching MySQL's unspecified tie order.
     let bound = offset.saturating_add(take).min(pairs.len());
-    if q.limit.is_some() && !q.order_by.is_empty() && bound < pairs.len() {
-        let cmp = order_cmp(&q.order_by);
-        pairs.select_nth_unstable_by(bound, |a, b| cmp(a, b));
-    }
-    sort_pairs(&mut pairs[..bound], &q.order_by);
-    let rows = pairs
+    let ordered = if q.limit.is_some() && !q.order_by.is_empty() {
+        crate::sql::exec::topn::top_n_pairs(pairs, &q.order_by, bound)
+    } else {
+        sort_pairs(&mut pairs, &q.order_by);
+        pairs
+    };
+    let rows = ordered
         .into_iter()
         .skip(offset)
         .take(take)
@@ -370,25 +372,13 @@ pub fn filter_rows(
     Ok(out)
 }
 
-/// Group rows by evaluated group-by key values (NULLs group together
-/// via Value equality). Group order = first appearance.
+/// Group rows by evaluated group-by key values in O(N) via HashMap (03-1).
 fn group_by_keys(
     rows: Vec<Vec<Value>>,
     scope: &FromScope,
     keys: &[Expr],
 ) -> SqlResult<Vec<Vec<Vec<Value>>>> {
-    let mut groups: Vec<(Vec<Value>, Vec<Vec<Value>>)> = Vec::new();
-    for row in rows {
-        let mut key = Vec::with_capacity(keys.len());
-        for k in keys {
-            key.push(eval(k, scope, &row)?);
-        }
-        match groups.iter_mut().find(|(k, _)| *k == key) {
-            Some((_, g)) => g.push(row),
-            None => groups.push((key, vec![row])),
-        }
-    }
-    Ok(groups.into_iter().map(|(_, g)| g).collect())
+    crate::sql::exec::topn::group_by_keys_hash(rows, scope, keys)
 }
 
 /// Expand the select list into (expr, metadata) pairs; `*` becomes
@@ -675,19 +665,6 @@ pub fn cmp_null_first(l: &Value, r: &Value) -> std::cmp::Ordering {
         (_, Value::Null) => std::cmp::Ordering::Greater,
         (a, b) => cmp_values(a, b).unwrap_or(std::cmp::Ordering::Equal),
     }
-}
-
-/// DISTINCT over projected rows (first occurrence wins).
-fn dedupe_pairs(pairs: &mut Vec<(Vec<Value>, Vec<Value>)>) {
-    let mut seen: Vec<Vec<Value>> = Vec::with_capacity(pairs.len());
-    pairs.retain(|(_, projected)| {
-        if seen.contains(projected) {
-            false
-        } else {
-            seen.push(projected.clone());
-            true
-        }
-    });
 }
 
 /// ORDER BY a row set (UPDATE/DELETE reuse this): evaluate the keys per

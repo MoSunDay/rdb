@@ -8,8 +8,10 @@
 //! function `entries_for_row(old, new)` over old-vs-new row values and
 //! commits the ops in the same RocksDB batch as the row versions.
 
+pub mod composite;
 pub mod keys;
 pub mod maintain;
+pub mod partial;
 pub mod vector;
 pub mod vector_build;
 
@@ -43,18 +45,43 @@ pub fn column_pos(schema: &TableSchema, index: &IndexRef) -> Result<usize, Strin
 /// Borrowed index metadata the maintenance layer needs (from `IndexDef`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct IndexRef {
+    pub id: u32,
     pub name: String,
     pub column: String,
+    pub columns: Vec<crate::sql::storage::schema::IndexColDef>,
     pub unique: bool,
+    pub predicate: Option<String>,
 }
 
 impl IndexRef {
     pub fn of(index: &crate::sql::storage::schema::IndexDef) -> IndexRef {
         IndexRef {
+            id: index.id,
             name: index.name.clone(),
             column: index.column.clone(),
+            columns: index.columns.clone(),
             unique: index.unique,
+            predicate: index.predicate.clone(),
         }
+    }
+
+    pub fn effective_columns(&self) -> Vec<crate::sql::storage::schema::IndexColDef> {
+        if self.columns.is_empty() {
+            vec![crate::sql::storage::schema::IndexColDef {
+                name: self.column.clone(),
+                asc: true,
+            }]
+        } else {
+            self.columns.clone()
+        }
+    }
+
+    pub fn uses_composite_codec(&self) -> bool {
+        self.columns.len() > 1 || self.columns.iter().any(|c| !c.asc)
+    }
+
+    pub fn uses_index_id_ns(&self) -> bool {
+        self.uses_composite_codec() || self.predicate.is_some()
     }
 }
 
@@ -70,6 +97,9 @@ pub fn entries_for_row(
     old: Option<RowSide<'_>>,
     new: Option<RowSide<'_>>,
 ) -> Result<IndexOps, String> {
+    if index.uses_index_id_ns() {
+        return partial::entries_for_row_extended(schema, index, old, new);
+    }
     let col_pos = column_pos(schema, index)?;
     let ov = old.map(|s| &s.values[col_pos]);
     let nv = new.map(|s| &s.values[col_pos]);
@@ -125,6 +155,24 @@ pub fn entries_for_live_row(
 }
 
 /// Owning pk of one exact value under a UNIQUE index (point get).
+/// Owning pk of one full row's claim under a single/composite/partial UNIQUE index.
+pub fn unique_owner_for_row(
+    store: &Store,
+    schema: &TableSchema,
+    index: &IndexRef,
+    row_values: &[Value],
+) -> Result<Option<Vec<u8>>, String> {
+    if !index.unique {
+        return Ok(None);
+    }
+    let Some(ck) = partial::encoded_claim_for_row(schema, index, row_values)? else {
+        return Ok(None);
+    };
+    let ns_id = composite::index_ns_id_ref(schema, index)?;
+    let key = keys::unique_key_for(schema, ns_id, &ck);
+    Ok(ops::get_physical(store, &key)?.filter(|v| !v.is_empty()))
+}
+
 pub fn unique_owner(
     store: &Store,
     schema: &TableSchema,
@@ -134,8 +182,14 @@ pub fn unique_owner(
     if matches!(value, Value::Null) || !index.unique {
         return Ok(None);
     }
-    let col_pos = column_pos(schema, index)?;
-    let key = keys::unique_key_for(schema, col_pos as u32, &keys::col_key_of(value)?);
+    let ns_id = composite::index_ns_id_ref(schema, index)?;
+    let ck = if index.uses_composite_codec() {
+        let asc = index.effective_columns().first().is_none_or(|c| c.asc);
+        composite::encode_col_part(value, asc)?
+    } else {
+        keys::col_key_of(value)?
+    };
+    let key = keys::unique_key_for(schema, ns_id, &ck);
     Ok(ops::get_physical(store, &key)?.filter(|v| !v.is_empty()))
 }
 

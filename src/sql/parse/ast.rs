@@ -32,7 +32,9 @@ pub enum Statement {
         table: String,
         name: String,
         column: String,
+        columns: Vec<crate::sql::storage::schema::IndexColDef>,
         unique: bool,
+        predicate: Option<String>,
         if_not_exists: bool,
     },
     /// `CREATE VECTOR INDEX name ON t (col) [WITH (...)`: the ANN
@@ -162,6 +164,7 @@ pub enum Statement {
 pub struct InlineIndex {
     pub name: String,
     pub column: String,
+    pub columns: Vec<crate::sql::storage::schema::IndexColDef>,
     pub unique: bool,
 }
 
@@ -324,11 +327,21 @@ pub struct Cte {
     pub query: Box<CompoundQuery>,
 }
 
+/// SQLite `INDEXED BY` / `NOT INDEXED` & MySQL `FORCE`/`IGNORE INDEX` hint (03-1).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum IndexHint {
+    #[default]
+    Auto,
+    IndexedBy(String),
+    NotIndexed,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum TableRef {
     Table {
         name: String,
         alias: Option<String>,
+        index_hint: IndexHint,
     },
     /// `SELECT 1` / `SELECT (subquery)`: no FROM clause. Materializes
     /// as exactly one empty row with an empty resolution scope.

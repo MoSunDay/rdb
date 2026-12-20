@@ -469,7 +469,7 @@ pub async fn materialize(
             scope: FromScope::default(),
             rows: vec![Vec::new()],
         }),
-        TableRef::Table { name, alias } => {
+        TableRef::Table { name, alias, .. } => {
             // CTE names shadow catalog tables (checked first, like
             // MySQL's name resolution order).
             if let Some(rel) = ctes.lookup(name) {
@@ -486,6 +486,13 @@ pub async fn materialize(
                 crate::sql::columnar::reader::scan_local(shared, &schema, read_ts, overlay)?
             } else {
                 let rows = match plan::plan(&shared.store, &schema, alias.as_deref(), filter) {
+                    plan::Path::CoveringIndexScan { rows, .. } => {
+                        crate::monitor_sql::inc_scan_path(
+                            &shared.monitor.sql_storage,
+                            "index_lookup",
+                        );
+                        rows
+                    }
                     plan::Path::IndexLookup { pks, .. } => {
                         crate::monitor_sql::inc_scan_path(
                             &shared.monitor.sql_storage,

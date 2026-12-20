@@ -138,6 +138,20 @@ fn join_gathers(shared: &Shared, tref: &TableRef) -> bool {
 /// else -> the exact single-node `scan::materialize` path (no cluster
 /// at all). The residual filter stays downstream in all paths; it is
 /// only forwarded to the local planner in the fallback.
+/// Query-aware local or scatter-gather materialization (03-1).
+pub async fn materialize_query(
+    shared: &Shared,
+    q: &crate::sql::parse::ast::Query,
+    read_ts: u64,
+    txn: Option<&Txn>,
+    ctes: &crate::sql::exec::relation::CteScope,
+) -> SqlResult<Source> {
+    if gatherable(shared, &q.from).is_none() {
+        return crate::sql::exec::topn::materialize_query(shared, q, read_ts, txn, ctes).await;
+    }
+    materialize(shared, &q.from, read_ts, txn, q.filter.as_ref(), ctes).await
+}
+
 pub async fn materialize(
     shared: &Shared,
     tref: &TableRef,
@@ -167,7 +181,7 @@ pub async fn materialize(
     // ready multi-node cluster fans out to EVERY member (no slot
     // bands); single-node reads stay on the local segment scan. The
     // residual filter applies downstream, exactly like band gathers.
-    if let TableRef::Table { name, alias } = tref {
+    if let TableRef::Table { name, alias, .. } = tref {
         if ctes.lookup(name).is_some() {
             // CTEs are in-memory relations on this node: never gather.
             return scan::materialize(shared, tref, read_ts, txn, filter, ctes).await;
@@ -192,7 +206,7 @@ pub async fn materialize(
             return Ok(Source { scope, rows });
         }
     }
-    let TableRef::Table { name, alias } = tref else {
+    let TableRef::Table { name, alias, .. } = tref else {
         return scan::materialize(shared, tref, read_ts, txn, filter, ctes).await;
     };
     let Some(bs) = gatherable(shared, tref) else {

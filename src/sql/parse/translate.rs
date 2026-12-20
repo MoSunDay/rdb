@@ -30,6 +30,7 @@ pub fn parse_statement(sql: &str) -> SqlResult<Statement> {
     // implicit ' ' remstr made explicit: sqlparser's TRIM grammar
     // cannot take the keyword straight before FROM.
     let text = crate::sql::parse::trim_default::expand(&text);
+    let text = crate::sql::parse::index_hint::rewrite(&text);
     let stmts =
         Parser::parse_sql(&MySqlDialect {}, &text).map_err(|e| SqlError::parse(e.to_string()))?;
     match stmts.len() {
@@ -616,6 +617,10 @@ fn translate_create_table(
             indexes.push(InlineIndex {
                 name: spec.name.clone(),
                 column: spec.name.clone(),
+                columns: vec![crate::sql::storage::schema::IndexColDef {
+                    name: spec.name.clone(),
+                    asc: true,
+                }],
                 unique: true,
             });
         }
@@ -641,7 +646,8 @@ fn translate_create_table(
                 }
             }
             TableConstraint::Index(cons) => {
-                let column = super::translate_ddl::index_column_of(&cons.columns)?;
+                let cols = super::translate_ddl::index_columns_of(&cons.columns)?;
+                let column = cols[0].name.clone();
                 indexes.push(InlineIndex {
                     name: cons
                         .name
@@ -649,11 +655,13 @@ fn translate_create_table(
                         .map(|n| n.value.clone())
                         .unwrap_or_else(|| format!("idx_{column}")),
                     column,
+                    columns: cols,
                     unique: false,
                 });
             }
             TableConstraint::Unique(cons) => {
-                let column = super::translate_ddl::index_column_of(&cons.columns)?;
+                let cols = super::translate_ddl::index_columns_of(&cons.columns)?;
+                let column = cols[0].name.clone();
                 let name = cons
                     .index_name
                     .as_ref()
@@ -663,6 +671,7 @@ fn translate_create_table(
                 indexes.push(InlineIndex {
                     name,
                     column,
+                    columns: cols,
                     unique: true,
                 });
             }

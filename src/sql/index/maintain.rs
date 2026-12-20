@@ -183,6 +183,9 @@ pub fn assert_no_duplicates(
     index: &IndexRef,
     rows: &[Vec<Value>],
 ) -> SqlResult<()> {
+    if index.uses_index_id_ns() {
+        return super::partial::assert_no_duplicates_extended(schema, index, rows);
+    }
     let pos = super::column_pos(schema, index).map_err(SqlError::from)?;
     let mut owners: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
     for row in rows {

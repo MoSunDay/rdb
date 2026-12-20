@@ -67,28 +67,40 @@ use crate::store::ops;
 
 use super::ddl::{alloc_table_id, catalog_txn, lookup_table, CatalogMutation, DdlPlan};
 
-pub(crate) async fn create_index(
+/// Borrowed parameters for `CREATE [UNIQUE] INDEX` (03-1 composite & partial).
+pub(crate) struct CreateIndexSpec<'a> {
+    pub table: &'a str,
+    pub name: &'a str,
+    pub column: &'a str,
+    pub columns: &'a [crate::sql::storage::schema::IndexColDef],
+    pub unique: bool,
+    pub predicate: Option<&'a str>,
+    pub if_not_exists: bool,
+}
+
+pub(crate) async fn create_index_ext(
     shared: &Shared,
-    table: &str,
-    name: &str,
-    column: &str,
-    unique: bool,
-    if_not_exists: bool,
+    spec: CreateIndexSpec<'_>,
 ) -> SqlResult<ExecOutcome> {
-    // Store handle + snapshot ts are captured BEFORE the window: the
-    // unique-index pre-check reads local rows inside it.
     let store = Arc::clone(&shared.store);
     let now = shared.sql_ts.now();
-    let (table, name, column) = (table.to_string(), name.to_string(), column.to_string());
-    let index = IndexRef {
-        name: name.clone(),
-        column: column.clone(),
-        unique,
+    let table = spec.table.to_string();
+    let name = spec.name.to_string();
+    let column = spec.column.to_string();
+    let columns: Vec<crate::sql::storage::schema::IndexColDef> = if spec.columns.is_empty() {
+        vec![crate::sql::storage::schema::IndexColDef {
+            name: column.clone(),
+            asc: true,
+        }]
+    } else {
+        spec.columns.to_vec()
     };
-    let probe = index.clone();
+    let predicate = spec.predicate.map(str::to_string);
+    let unique = spec.unique;
+    let if_not_exists = spec.if_not_exists;
     let target = table.clone();
+    let idx_name = name.clone();
     let plan = catalog_txn(shared, move |raft| {
-        let index = probe;
         let mut schema =
             catalog::lookup_state(raft, &table)?.ok_or_else(|| SqlError::no_such_table(&table))?;
         if schema.engine.is_columnar() {
@@ -106,57 +118,63 @@ pub(crate) async fn create_index(
                 format!("index '{name}' already exists"),
             ));
         }
-        if schema.column_index(&column).is_none() {
-            return Err(SqlError::new(
-                ErrorCode::BadField,
-                format!("unknown column '{column}' in '{table}'"),
-            ));
+        for col in &columns {
+            let Some(cpos) = schema.column_index(&col.name) else {
+                return Err(SqlError::new(
+                    ErrorCode::BadField,
+                    format!("unknown column '{}' in '{table}'", col.name),
+                ));
+            };
+            if matches!(schema.column(cpos).sql_type, SqlType::Vector { .. }) {
+                return Err(SqlError::unsupported(format!(
+                    "index '{name}' on VECTOR column '{}'",
+                    col.name
+                )));
+            }
         }
-        // Secondary (0x21) and UNIQUE (0x22) keys are keyed by
-        // (table_id, col_pos) without index_id: allowing two indexes of the
-        // same kind on one column would make DROP INDEX wipe both.
-        if let Some(existing) = schema.indexes.iter().find(|d| {
-            d.vector.is_none() && d.unique == unique && d.column.eq_ignore_ascii_case(&column)
-        }) {
-            return Err(SqlError::new(
-                ErrorCode::NotSupported,
-                format!(
-                    "column '{column}' already has a {} index '{}'",
-                    if unique { "UNIQUE" } else { "secondary" },
-                    existing.name
-                ),
-            ));
-        }
-        // Vectors are an equality-only domain with no index key
-        // encoding (the same 1235 family as the vector pk guard in
-        // `ddl::build_schema`).
-        if matches!(
-            schema
-                .column(schema.column_index(&column).expect("checked"))
-                .sql_type,
-            SqlType::Vector { .. }
-        ) {
-            return Err(SqlError::unsupported(format!(
-                "index '{name}' on VECTOR column '{column}'"
-            )));
-        }
-        // Multi-column indexes never reach here (translate rejects them),
-        // but keep the guard local: M2 indexes exactly one column.
-        // UNIQUE pre-check runs BEFORE the catalog entry exists, so a clean
-        // rejection leaves nothing behind. Rows are read at the CURRENT
-        // committed snapshot.
-        if unique {
-            let rows = scan::visible_rows(&store, &schema, now)?;
-            index::maintain::assert_no_duplicates(&schema, &index, &rows)?;
+        if let Some(pred) = &predicate {
+            index::partial::validate_predicate(&schema, pred)?;
         }
         let id = catalog::next_index_id(&schema);
-        schema.indexes.push(IndexDef {
+        let stored_cols = if columns.len() == 1 && columns[0].asc {
+            Vec::new()
+        } else {
+            columns.clone()
+        };
+        let new_def = IndexDef {
             id,
-            name,
-            column,
+            name: name.clone(),
+            column: column.clone(),
+            columns: stored_cols,
             unique,
+            predicate: predicate.clone(),
             vector: None,
-        });
+        };
+        // Legacy plain single-column ASC non-partial indexes share (table_id, col_pos):
+        // reject a second identical legacy index on the same column.
+        if !new_def.uses_index_id_ns() {
+            if let Some(existing) = schema.indexes.iter().find(|d| {
+                d.vector.is_none()
+                    && !d.uses_index_id_ns()
+                    && d.unique == unique
+                    && d.column.eq_ignore_ascii_case(&column)
+            }) {
+                return Err(SqlError::new(
+                    ErrorCode::NotSupported,
+                    format!(
+                        "column '{column}' already has a {} index '{}'",
+                        if unique { "UNIQUE" } else { "secondary" },
+                        existing.name
+                    ),
+                ));
+            }
+        }
+        if unique {
+            let iref = IndexRef::of(&new_def);
+            let rows = scan::visible_rows(&store, &schema, now)?;
+            index::maintain::assert_no_duplicates(&schema, &iref, &rows)?;
+        }
+        schema.indexes.push(new_def);
         Ok(DdlPlan {
             mutations: vec![CatalogMutation::Put(schema)],
             schema: None,
@@ -164,17 +182,14 @@ pub(crate) async fn create_index(
         })
     })
     .await?;
-    // IF NOT EXISTS on an existing index: the window decided nothing.
     if !plan.changed {
         return Ok(ExecOutcome::Ok);
     }
-    // Backfill: rescan AFTER the catalog entry is committed, so every
-    // row visible at this point is covered (any writer that started
-    // earlier and lands later may miss its entry -- the accepted M2
-    // race window; the residual WHERE filter hides stale entries, and
-    // missing entries only cost the planner an index that finds fewer
-    // pks than exist, which the fallback heuristic bounds).
     let schema = lookup_table(shared, &target)?;
+    let def = schema
+        .index(&idx_name)
+        .ok_or_else(|| SqlError::new(ErrorCode::Unknown, format!("index '{idx_name}' missing")))?;
+    let index = IndexRef::of(def);
     if let Err(err) = backfill_index(shared, &schema, &index).await {
         // Roll back the newly added catalog entry so a failed backfill
         // (e.g. duplicate values found across cluster shards or transient
@@ -373,10 +388,11 @@ pub(crate) async fn drop_index(
             .await
             .map_err(SqlError::from)?;
     } else {
+        let ns_id = index::composite::index_ns_id(&snapshot, &snapshot.indexes[pos]);
         index::drop_entries_of_kind_for(
             Arc::clone(&shared.store),
             &snapshot,
-            col_pos as u32,
+            ns_id,
             snapshot.indexes[pos].unique,
         )
         .await
@@ -436,7 +452,9 @@ pub(crate) async fn create_vector_index(
             id,
             name,
             column,
+            columns: Vec::new(),
             unique: false,
+            predicate: None,
             vector: Some(crate::sql::index::vector::VectorIndexParams {
                 metric: metric_col,
                 dim,

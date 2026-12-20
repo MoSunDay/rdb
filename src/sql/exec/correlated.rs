@@ -239,7 +239,7 @@ fn body_sides(ctx: &SubqCtx<'_>, b: &QueryBody, out: &mut Vec<ShadowSide>) {
 
 fn from_sides(ctx: &SubqCtx<'_>, t: &TableRef, out: &mut Vec<ShadowSide>) {
     match t {
-        TableRef::Table { name, alias } => {
+        TableRef::Table { name, alias, .. } => {
             let columns = catalog_columns(ctx, name).or_else(|| visible_cte_columns(ctx, name));
             out.push(ShadowSide {
                 qualifier: alias.clone().unwrap_or_else(|| name.clone()),

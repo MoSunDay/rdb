@@ -8,6 +8,8 @@ pub mod error;
 pub(crate) mod expr;
 pub(crate) mod func_forms;
 pub(crate) mod func_sig;
+/// Pre-parse TRIM default-remstr expansion (sqlparser grammar gap).
+pub(crate) mod index_hint;
 pub(crate) mod order_keys;
 pub(crate) mod order_limit;
 pub(crate) mod query;
@@ -18,7 +20,6 @@ pub(crate) mod translate;
 pub(crate) mod translate_ddl;
 pub(crate) mod translate_dml;
 pub(crate) mod translate_type;
-/// Pre-parse TRIM default-remstr expansion (sqlparser grammar gap).
 pub(crate) mod trim_default;
 mod vector_ddl;
 

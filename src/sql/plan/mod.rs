@@ -15,6 +15,12 @@
 //! Everything here is read-only; errors degrade to SeqScan, never fail
 //! the query.
 
+pub mod bounds;
+pub mod range;
+pub mod range_scan;
+
+pub use range::plan_query;
+
 use crate::sql::exec::expr::coerce;
 use crate::sql::index::{self, IndexRef};
 use crate::sql::parse::ast::{BinOp, Expr};
@@ -37,6 +43,11 @@ pub enum Path {
     IndexLookup {
         index: IndexMeta,
         pks: Vec<Vec<u8>>,
+    },
+    /// Covering index scan (03-1): rows decoded directly from index keys (zero CF_SQL_ROW gets).
+    CoveringIndexScan {
+        index: IndexMeta,
+        rows: Vec<Vec<Value>>,
     },
 }
 
@@ -110,7 +121,7 @@ pub fn plan(
 /// `=`, or (single-column pk) an `IN` list. Coercion/encoding reuse the
 /// sargable parser, so literals already carry the column type. Output
 /// is deduped and sorted like `resolve` does.
-fn resolve_pk(
+pub(crate) fn resolve_pk(
     schema: &TableSchema,
     alias: Option<&str>,
     conjuncts: &[&Expr],
@@ -159,7 +170,7 @@ fn resolve_pk(
 
 /// Split `a AND b AND c` into [a, b, c] (AND binds tighter than OR, so
 /// an OR at the top level stays one opaque conjunct -> SeqScan).
-fn collect_conjuncts<'a>(e: &'a Expr, out: &mut Vec<&'a Expr>) {
+pub(crate) fn collect_conjuncts<'a>(e: &'a Expr, out: &mut Vec<&'a Expr>) {
     if let Expr::BinaryOp {
         left,
         op: BinOp::And,
@@ -235,7 +246,11 @@ fn sargable(e: &Expr, schema: &TableSchema, alias: Option<&str>) -> Option<(Stri
 
 /// The column name of a bare/qualified reference into THIS table
 /// (qualifier must match the table name or its alias, case-insensitive).
-fn column_of<'a>(e: &'a Expr, schema: &TableSchema, alias: Option<&str>) -> Option<&'a String> {
+pub(crate) fn column_of<'a>(
+    e: &'a Expr,
+    schema: &TableSchema,
+    alias: Option<&str>,
+) -> Option<&'a String> {
     let Expr::Col { table, name } = e else {
         return None;
     };
