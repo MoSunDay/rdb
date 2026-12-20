@@ -24,6 +24,8 @@ pub fn translate_column(col: &SqlColumnDef) -> SqlResult<(ColumnSpec, bool, bool
     let mut unique = false;
     let mut auto_increment = false;
     let mut default = None;
+    let mut checks = Vec::new();
+    let mut foreign_keys = Vec::new();
     for opt in &col.options {
         match &opt.option {
             ColumnOption::Null => nullable = true,
@@ -48,6 +50,20 @@ pub fn translate_column(col: &SqlColumnDef) -> SqlResult<(ColumnSpec, bool, bool
                 );
             }
             ColumnOption::Comment(_) => {}
+            ColumnOption::Check(chk) => {
+                checks.push(crate::sql::storage::schema::CheckDef {
+                    name: chk.name.as_ref().map(|n| n.value.clone()),
+                    expr_sql: chk.expr.to_string(),
+                });
+            }
+            ColumnOption::ForeignKey(fk) => {
+                foreign_keys.push(
+                    crate::sql::parse::translate_trigger::translate_fk_constraint(
+                        fk,
+                        Some(&col.name.value),
+                    )?,
+                );
+            }
             ColumnOption::DialectSpecific(_)
                 if opt.to_string().eq_ignore_ascii_case("AUTO_INCREMENT")
                     || opt.to_string().eq_ignore_ascii_case("AUTOINCREMENT") =>
@@ -79,6 +95,8 @@ pub fn translate_column(col: &SqlColumnDef) -> SqlResult<(ColumnSpec, bool, bool
             nullable,
             auto_increment,
             default,
+            checks,
+            foreign_keys,
         },
         pk,
         unique,

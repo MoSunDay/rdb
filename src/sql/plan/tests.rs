@@ -46,6 +46,8 @@ fn schema() -> TableSchema {
             predicate: None,
         }],
         base_column_count: None,
+        checks: Vec::new(),
+        foreign_keys: Vec::new(),
     }
 }
 

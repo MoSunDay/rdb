@@ -186,7 +186,6 @@ pub async fn materialize_query(
     use crate::sql::parse::ast::TableRef;
     use crate::sql::parse::error::SqlError;
     use crate::sql::plan;
-    use crate::sql::storage::catalog;
 
     let TableRef::Table {
         name,
@@ -201,12 +200,11 @@ pub async fn materialize_query(
         return Ok(rel.clone().into_source(alias));
     }
     if let Some(src) =
-        crate::sql::exec::sqlite_meta::maybe_materialize(shared, name, alias.as_deref())
+        crate::sql::exec::sqlite_meta::maybe_materialize(shared, txn, name, alias.as_deref())
     {
         return Ok(src);
     }
-    let schema = catalog::lookup(shared, name)
-        .map_err(SqlError::from)?
+    let schema = crate::sql::exec::txn_ddl::lookup_effective(shared, txn, name)?
         .ok_or_else(|| SqlError::no_such_table(name))?;
     let rows = if schema.engine.is_columnar() {
         let overlay = txn

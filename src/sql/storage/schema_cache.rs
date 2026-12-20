@@ -54,6 +54,13 @@ pub fn parse_cached(raw: &str) -> Result<TableSchema, serde_json::Error> {
     Ok(parsed)
 }
 
+/// Clear all cached schemas (called after transactional DDL COMMIT).
+pub fn invalidate_all() {
+    if let Ok(mut guard) = cache().write() {
+        guard.clear();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -78,6 +85,8 @@ mod tests {
             distribution: None,
             ordered_native: false,
             base_column_count: None,
+            checks: Vec::new(),
+            foreign_keys: Vec::new(),
         };
         let raw1 = serde_json::to_string(&s1).unwrap();
         assert_eq!(parse_cached(&raw1).unwrap(), s1);

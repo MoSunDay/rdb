@@ -38,7 +38,8 @@ fn signature(name: &str) -> Option<Sig> {
         // Session scalar functions (M4): bound per execution by
         // `exec::session_funcs` -- zero arguments by MySQL's grammar.
         "database" | "schema" | "user" | "current_user" | "session_user" => (0, 0),
-        "connection_id" => (0, 0),
+        "connection_id" | "row_count" => (0, 0),
+        "raise" => (1, 2),
         // Lazy control family (evaluated before arguments; the arity
         // shape is still checked here so prepare-time errors match).
         "if" => (3, 3),

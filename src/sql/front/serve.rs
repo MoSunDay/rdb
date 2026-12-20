@@ -15,7 +15,7 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 
 use opensrv_mysql::AsyncMysqlIntermediary;
-use tokio::io::{AsyncRead, ReadBuf};
+use tokio::io::{AsyncRead, BufWriter, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 
 use crate::state::Shared;
@@ -94,7 +94,8 @@ async fn handle_conn(sock: TcpStream, shared: Arc<Shared>, user: String, passwor
         .unwrap_or_else(|_| "unknown".to_string());
     let (read_half, write_half) = sock.into_split();
     let framed_read = SinglePacketReader::new(read_half);
-    let shim = new_shim::<tokio::net::tcp::OwnedWriteHalf>(
+    let buffered_write = BufWriter::with_capacity(64 * 1024, write_half);
+    let shim = new_shim::<BufWriter<tokio::net::tcp::OwnedWriteHalf>>(
         Arc::clone(&shared),
         user,
         password,
@@ -104,7 +105,7 @@ async fn handle_conn(sock: TcpStream, shared: Arc<Shared>, user: String, passwor
     let sess = shim.session_handle();
     let opts = intermediary_options();
     if let Err(e) =
-        AsyncMysqlIntermediary::run_with_options(shim, framed_read, write_half, &opts).await
+        AsyncMysqlIntermediary::run_with_options(shim, framed_read, buffered_write, &opts).await
     {
         eprintln!("[mysql] connection ended with error: {e}");
     }

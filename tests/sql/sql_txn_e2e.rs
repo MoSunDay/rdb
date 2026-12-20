@@ -217,12 +217,9 @@ async fn ddl_rejected_inside_txn() {
     let (mut node, mut a) = world("ddl", "CREATE TABLE base (id BIGINT PRIMARY KEY)").await;
 
     a.query_drop("BEGIN").await.expect("begin");
+    // 03-4: TRUNCATE / RENAME remain rejected inside a txn; CREATE/DROP/INDEX
+    // are buffered transactionally and discarded cleanly on ROLLBACK.
     for sql in [
-        "CREATE TABLE nope (id BIGINT PRIMARY KEY)",
-        "DROP TABLE base",
-        "CREATE INDEX noix ON base (id)",
-        // M4 DDL surface rejects identically inside a txn (TRUNCATE is
-        // DDL by decision point 5; RENAME mutates the raft catalog).
         "TRUNCATE TABLE base",
         "RENAME TABLE base TO nope",
         "ALTER TABLE base RENAME TO nope",
@@ -234,9 +231,16 @@ async fn ddl_rejected_inside_txn() {
             "wrong error for {sql}: {msg}"
         );
     }
-    // SHOW stays allowed inside the txn, and DDL works again after it.
+    a.query_drop("CREATE TABLE nope (id BIGINT PRIMARY KEY)")
+        .await
+        .expect("staged create");
+    a.query_drop("CREATE INDEX noix ON base (id)")
+        .await
+        .expect("staged index");
     assert_eq!(one_int(&rows(&mut a, "SELECT COUNT(*) FROM base").await), 0);
     a.query_drop("ROLLBACK").await.expect("rollback");
+    // Uncommitted CREATE TABLE nope vanished on ROLLBACK.
+    assert!(a.query_drop("SELECT * FROM nope").await.is_err());
     ddl(&mut a, "CREATE TABLE fine (id BIGINT PRIMARY KEY)").await;
     node.kill_now();
 }

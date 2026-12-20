@@ -191,15 +191,14 @@ async fn turso_tenant_lifecycle_and_errors() {
             .unwrap_or_else(|e| panic!("{sql}: {e}"));
     }
     let audit = col(&mut c, "SELECT note FROM audit_log ORDER BY id").await;
-    // Contrast: the same DDL inside a transaction on the HOST engine.
+    // 03-4 supports transactional CREATE/DROP/ALTER DDL on host;
+    // TRUNCATE remains non-transactional and rejected inside BEGIN.
     c.query_drop("USE rdb").await.expect("use host db");
+    c.query_drop("CREATE TABLE IF NOT EXISTS host_trunc_guard (id INT PRIMARY KEY)")
+        .await
+        .expect("create host guard");
     c.query_drop("BEGIN").await.expect("host begin");
-    let host_ddl = expect_error(
-        &mut c,
-        "CREATE TABLE host_in_txn (id INT PRIMARY KEY)",
-        ER_NOT_SUPPORTED,
-    )
-    .await;
+    let host_ddl = expect_error(&mut c, "TRUNCATE TABLE host_trunc_guard", ER_NOT_SUPPORTED).await;
     c.query_drop("ROLLBACK").await.expect("host rollback");
     c.query_drop(format!("USE {DB}"))
         .await

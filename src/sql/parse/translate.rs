@@ -22,6 +22,9 @@ pub fn parse_statement(sql: &str) -> SqlResult<Statement> {
     if let Some(ctrl) = super::translate_pragma::try_parse_sqlite_control(sql)? {
         return Ok(ctrl);
     }
+    if let Some(trig) = super::translate_trigger::try_parse_trigger(sql)? {
+        return Ok(trig);
+    }
     let (text, model) = crate::sql::parse::starrocks::preparse(sql)?;
     // CREATE VECTOR INDEX rewrites into a marker-function CREATE INDEX
     // the grammar accepts; translate_ddl lifts it back out.
@@ -126,13 +129,20 @@ fn translate(stmt: SqlStatement, sr: Option<&StarRocksModel>) -> SqlResult<State
             _ => Err(SqlError::unsupported("USE <object> other than database")),
         },
         SqlStatement::ShowTables { .. } => Ok(Statement::ShowTables),
-        SqlStatement::ShowColumns { show_options, .. } => {
+        SqlStatement::ShowColumns {
+            full, show_options, ..
+        } => {
             let name = show_options
                 .show_in
                 .as_ref()
                 .and_then(|in_| in_.parent_name.clone())
                 .ok_or_else(|| SqlError::parse("SHOW COLUMNS FROM <table> required"))?;
-            Ok(Statement::ShowColumns(object_name(&name)?))
+            let tbl = object_name(&name)?;
+            Ok(if full {
+                Statement::ShowFullColumns(tbl)
+            } else {
+                Statement::ShowColumns(tbl)
+            })
         }
         // No dedicated SHOW INDEX parse: a ShowVariable [index, from, <table>].
         SqlStatement::ShowVariable { variable } if variable.len() == 3 => {
@@ -239,8 +249,12 @@ fn translate_create_table(
     let mut columns = Vec::new();
     let mut inline_pk: Option<String> = None;
     let mut indexes = Vec::new();
+    let mut checks = Vec::new();
+    let mut foreign_keys = Vec::new();
     for col in &c.columns {
         let (spec, pk, unique) = translate_type::translate_column(col)?;
+        checks.extend(spec.checks.clone());
+        foreign_keys.extend(spec.foreign_keys.clone());
         if pk {
             if inline_pk.is_some() {
                 return Err(SqlError::unsupported("multiple inline PRIMARY KEY columns"));
@@ -308,6 +322,15 @@ fn translate_create_table(
                     unique: true,
                 });
             }
+            TableConstraint::Check(chk) => {
+                checks.push(crate::sql::storage::schema::CheckDef {
+                    name: chk.name.as_ref().map(|n| n.value.clone()),
+                    expr_sql: chk.expr.to_string(),
+                });
+            }
+            TableConstraint::ForeignKey(fk) => {
+                foreign_keys.push(super::translate_trigger::translate_fk_constraint(fk, None)?);
+            }
             _ => return Err(SqlError::unsupported("other table constraints")),
         }
     }
@@ -349,6 +372,8 @@ fn translate_create_table(
         engine: table_engine(&c.table_options),
         starrocks: sr.cloned(),
         indexes,
+        checks,
+        foreign_keys,
     })
 }
 

@@ -44,12 +44,15 @@ pub fn parse_sysvar_query(sql: &str) -> Option<Vec<String>> {
     for part in rest.split(',') {
         let part = part.trim();
         let body = part.strip_prefix("@@")?;
-        // Variable name only; skip any alias (`AS x` / bare alias).
-        let name = body.split_whitespace().next()?;
+        let raw_name = body.split_whitespace().next()?.to_ascii_lowercase();
+        let name = raw_name
+            .strip_prefix("session.")
+            .or_else(|| raw_name.strip_prefix("global."))
+            .unwrap_or(&raw_name);
         if name.is_empty() {
             return None;
         }
-        names.push(name.to_ascii_lowercase());
+        names.push(name.to_string());
     }
     Some(names)
 }

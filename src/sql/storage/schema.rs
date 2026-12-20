@@ -10,6 +10,8 @@
 
 use serde::{Deserialize, Serialize};
 
+pub use super::constraints_schema::*;
+
 /// Max scale of a DECIMAL value (mantissa stays inside `i128`).
 pub const MAX_DECIMAL_SCALE: u8 = 38;
 
@@ -398,6 +400,10 @@ pub struct TableSchema {
     /// enabling O(1) lazy default padding for pre-ALTER `HEADER_LIVE` rows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_column_count: Option<usize>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub checks: Vec<CheckDef>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub foreign_keys: Vec<ForeignKeyDef>,
 }
 
 impl TableSchema {
@@ -548,6 +554,8 @@ mod tests {
             distribution: None,
             ordered_native: false,
             base_column_count: None,
+            checks: Vec::new(),
+            foreign_keys: Vec::new(),
         }
     }
 

@@ -24,6 +24,7 @@ pub fn render_create_table(stmt: &Statement) -> SqlResult<Vec<String>> {
         engine: eng,
         starrocks,
         indexes,
+        ..
     } = stmt
     else {
         return Err(engine::turso_unsupported(

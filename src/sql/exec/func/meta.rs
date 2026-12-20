@@ -66,7 +66,7 @@ pub fn result_type(name: &str, args: &[Expr], ty: &dyn Fn(&Expr) -> SqlType) -> 
         // Int answers.
         "length" | "char_length" | "locate" | "instr" | "sign" | "datediff" | "unix_timestamp"
         | "year" | "month" | "day" | "dayofmonth" | "hour" | "minute" | "second"
-        | "last_insert_id" => SqlType::Int,
+        | "last_insert_id" | "row_count" => SqlType::Int,
         // Clock family.
         "now" | "current_timestamp" | "sysdate" | "localtime" | "localtimestamp" => {
             SqlType::DateTime

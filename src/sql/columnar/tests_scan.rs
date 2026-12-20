@@ -30,6 +30,8 @@ fn columnar_schema(id: u32) -> TableSchema {
         distribution: None,
         ordered_native: false,
         base_column_count: None,
+        checks: Vec::new(),
+        foreign_keys: Vec::new(),
     }
 }
 
@@ -83,6 +85,8 @@ fn decode_segment_rejects_width_mismatch() {
         distribution: None,
         ordered_native: false,
         base_column_count: None,
+        checks: Vec::new(),
+        foreign_keys: Vec::new(),
     };
     let err = reader::decode_segment(&file, &three).unwrap_err();
     assert!(err.msg.contains("width mismatch"), "{}", err.msg);

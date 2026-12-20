@@ -222,6 +222,31 @@ pub fn list_tables_raft(raft: &std::sync::RwLock<RaftState>) -> Vec<TableSchema>
 
 /// [`list_tables_raft`] over an already-borrowed state (a DDL critical
 /// section reads through its held write guard).
+/// Scan all catalog KV entries starting with `prefix` (live FSM view or stub map).
+pub fn scan_prefix(raft: &RaftState, prefix: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    match &raft.live_kv {
+        Some(kv) => {
+            if let Ok(map) = kv.read() {
+                for (k, v) in map.iter() {
+                    if k.starts_with(prefix) {
+                        out.push((k.clone(), v.clone()));
+                    }
+                }
+            }
+        }
+        None => {
+            for (k, v) in &raft.kv {
+                if k.starts_with(prefix) {
+                    out.push((k.clone(), v.clone()));
+                }
+            }
+        }
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
 pub fn list_tables_state(raft: &RaftState) -> Vec<TableSchema> {
     let mut out = Vec::new();
     // live_kv is the FSM view on a real node; the leader-local `kv` map
@@ -362,6 +387,8 @@ mod tests {
             distribution: None,
             ordered_native: false,
             base_column_count: None,
+            checks: Vec::new(),
+            foreign_keys: Vec::new(),
         })
         .unwrap()
     }

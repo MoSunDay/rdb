@@ -55,8 +55,26 @@ fn translate_factor(f: &TableFactor) -> SqlResult<TableRef> {
                 return Ok(TableRef::NoTable);
             }
             let index_hint = translate_index_hints(index_hints)?;
+            let tbl_name = if name.0.len() == 2 {
+                match (&name.0[0], &name.0[1]) {
+                    (ObjectNamePart::Identifier(s), ObjectNamePart::Identifier(t))
+                        if s.value.eq_ignore_ascii_case("information_schema")
+                            && (t.value.eq_ignore_ascii_case("tables")
+                                || t.value.eq_ignore_ascii_case("columns")) =>
+                    {
+                        format!(
+                            "{}.{}",
+                            s.value.to_ascii_lowercase(),
+                            t.value.to_ascii_lowercase()
+                        )
+                    }
+                    _ => object_name(name)?,
+                }
+            } else {
+                object_name(name)?
+            };
             Ok(TableRef::Table {
-                name: object_name(name)?,
+                name: tbl_name,
                 alias: alias.as_ref().map(|a| a.name.value.clone()),
                 index_hint,
             })

@@ -489,6 +489,8 @@ mod tests {
             distribution: None,
             ordered_native: false,
             base_column_count: None,
+            checks: Vec::new(),
+            foreign_keys: Vec::new(),
         }
     }
 
@@ -538,6 +540,8 @@ mod tests {
             distribution: None,
             ordered_native: false,
             base_column_count: None,
+            checks: Vec::new(),
+            foreign_keys: Vec::new(),
         };
         for v in [
             Value::Decimal(0, 4),
@@ -618,6 +622,8 @@ mod tests {
             distribution: None,
             ordered_native: false,
             base_column_count: None,
+            checks: Vec::new(),
+            foreign_keys: Vec::new(),
         };
         let rows = vec![
             vec![Value::Int(1), Value::Date(-1), Value::DateTime(-1)],

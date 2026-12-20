@@ -62,6 +62,8 @@ pub struct Savepoint {
     pub appends: BTreeMap<String, usize>,
     /// Latch keys this txn held when the marker was set.
     pub latches: Vec<crate::sql::tx::latch::LatchKey>,
+    pub staged_ddl_len: usize,
+    pub staged_schemas: BTreeMap<String, Option<TableSchema>>,
 }
 
 /// One open snapshot transaction: pure state, no behavior attached.
@@ -85,6 +87,10 @@ pub struct Txn {
     /// SAVEPOINT markers in creation order; a repeated name shadows
     /// (lookups find the LAST marker of that name).
     pub savepoints: Vec<Savepoint>,
+    /// Buffered transactional DDL ops (committed atomically on COMMIT, dropped on ROLLBACK) (03-4).
+    pub staged_ddl: Vec<crate::sql::exec::txn_ddl::TxnDdlOp>,
+    /// Transaction-local schema overlay (`lower(name) -> Some(schema) | None (dropped)`).
+    pub staged_schemas: BTreeMap<String, Option<TableSchema>>,
 }
 
 /// BEGIN: pin the latest committed timestamp and register the snapshot
@@ -100,6 +106,8 @@ pub fn begin(oracle: &Oracle) -> Txn {
         appends: BTreeMap::new(),
         mode: None,
         savepoints: Vec::new(),
+        staged_ddl: Vec::new(),
+        staged_schemas: BTreeMap::new(),
     }
 }
 
@@ -194,6 +202,8 @@ pub fn savepoint(txn: &mut Txn, name: &str) {
             .map(|(t, rows)| (t.clone(), rows.len()))
             .collect(),
         latches: crate::sql::tx::latch::held_by(txn.id),
+        staged_ddl_len: txn.staged_ddl.len(),
+        staged_schemas: txn.staged_schemas.clone(),
     });
 }
 
@@ -225,6 +235,8 @@ pub fn rollback_to(txn: &mut Txn, name: &str) -> SqlResult<()> {
         let len = lens.get(t).copied().unwrap_or(0);
         rows.truncate(len);
     }
+    txn.staged_ddl.truncate(marker.staged_ddl_len);
+    txn.staged_schemas = marker.staged_schemas.clone();
     txn.savepoints.truncate(pos + 1);
     let keep: std::collections::BTreeSet<_> = marker.latches.into_iter().collect();
     let stale: Vec<_> = crate::sql::tx::latch::held_by(txn.id)
@@ -424,8 +436,14 @@ pub async fn commit(shared: &Shared, txn: Txn) -> SqlResult<()> {
 }
 
 async fn commit_inner(shared: &Shared, txn: &Txn) -> SqlResult<()> {
-    if txn.writes.is_empty() && txn.appends.is_empty() {
+    if txn.writes.is_empty() && txn.appends.is_empty() && txn.staged_ddl.is_empty() {
         return Ok(()); // read-only txn: nothing to validate or write
+    }
+    if !txn.staged_ddl.is_empty() {
+        crate::sql::exec::txn_ddl::commit_staged_ddl(shared, txn.staged_ddl.clone()).await?;
+        if txn.writes.is_empty() && txn.appends.is_empty() {
+            return Ok(());
+        }
     }
     // M3: with a ready cluster and any remote slot-owner, the commit
     // becomes a 2PC (participants validate; the coordinator's own

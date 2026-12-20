@@ -311,7 +311,16 @@ async fn missing_floor_key_boot_scan_recovers_the_clock() {
         wo.set_sync(true);
         let mut batch = rocksdb::WriteBatch::default();
         batch.delete(rdb::sql::tx::floor::FLOOR_KEY);
-        db.write_opt(batch, &wo).expect("delete floor key");
+        let mut stripe_prefix = Vec::from(rdb::sql::tx::floor::FLOOR_KEY);
+        stripe_prefix.push(b':');
+        for item in db.prefix_iterator(&stripe_prefix) {
+            let (k, _) = item.expect("scan stripe floor keys");
+            if !k.starts_with(&stripe_prefix) {
+                break;
+            }
+            batch.delete(k);
+        }
+        db.write_opt(batch, &wo).expect("delete floor keys");
         assert!(
             db.get(rdb::sql::tx::floor::FLOOR_KEY)
                 .expect("get floor key")

@@ -122,23 +122,43 @@ pub(crate) fn pragma_index_info(shared: &Shared, arg: Option<&Value>) -> SqlResu
 }
 
 pub(crate) fn pragma_foreign_key_list(
-    _shared: &Shared,
+    shared: &Shared,
     arg: Option<&Value>,
 ) -> SqlResult<ExecOutcome> {
-    let _table = require_name(arg, "foreign_key_list")?;
-    Ok(ExecOutcome::Rows {
-        columns: vec![
-            ColMeta::computed("", "id", SqlType::Int),
-            ColMeta::computed("", "seq", SqlType::Int),
-            ColMeta::computed("", "table", SqlType::VarChar),
-            ColMeta::computed("", "from", SqlType::VarChar),
-            ColMeta::computed("", "to", SqlType::VarChar),
-            ColMeta::computed("", "on_update", SqlType::VarChar),
-            ColMeta::computed("", "on_delete", SqlType::VarChar),
-            ColMeta::computed("", "match", SqlType::VarChar),
-        ],
-        rows: Vec::new(),
-    })
+    let table = require_name(arg, "foreign_key_list")?;
+    let columns = vec![
+        ColMeta::computed("", "id", SqlType::Int),
+        ColMeta::computed("", "seq", SqlType::Int),
+        ColMeta::computed("", "table", SqlType::VarChar),
+        ColMeta::computed("", "from", SqlType::VarChar),
+        ColMeta::computed("", "to", SqlType::VarChar),
+        ColMeta::computed("", "on_update", SqlType::VarChar),
+        ColMeta::computed("", "on_delete", SqlType::VarChar),
+        ColMeta::computed("", "match", SqlType::VarChar),
+    ];
+    let Some(schema) = catalog::lookup(shared, &table).map_err(SqlError::from)? else {
+        return Ok(ExecOutcome::Rows {
+            columns,
+            rows: Vec::new(),
+        });
+    };
+    let mut rows = Vec::new();
+    for (fk_id, fk) in schema.foreign_keys.iter().enumerate() {
+        for (seq, from_col) in fk.columns.iter().enumerate() {
+            let to_col = fk.ref_columns.get(seq).cloned().unwrap_or_default();
+            rows.push(vec![
+                Value::Int(fk_id as i64),
+                Value::Int(seq as i64),
+                Value::Str(fk.ref_table.clone()),
+                Value::Str(from_col.clone()),
+                Value::Str(to_col),
+                Value::Str(fk.on_update.as_sql().into()),
+                Value::Str(fk.on_delete.as_sql().into()),
+                Value::Str("NONE".into()),
+            ]);
+        }
+    }
+    Ok(ExecOutcome::Rows { columns, rows })
 }
 
 pub(crate) fn pragma_integrity_check(shared: &Shared) -> SqlResult<ExecOutcome> {

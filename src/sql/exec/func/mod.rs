@@ -46,6 +46,7 @@ pub fn eval_func(name: &str, args: &[Value]) -> SqlResult<Value> {
         .or_else(|| datetime::eval(name, args))
         .or_else(|| vector::eval(name, args))
         .or_else(|| json::eval(name, args))
+        .or_else(|| (name == "raise").then(|| crate::sql::exec::trigger::eval_raise(args)))
         .unwrap_or_else(|| Err(unknown(name)))
 }
 

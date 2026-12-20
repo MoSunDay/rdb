@@ -480,13 +480,15 @@ pub async fn materialize(
                 let alias = alias.as_deref().unwrap_or(name);
                 return Ok(rel.clone().into_source(alias));
             }
-            if let Some(src) =
-                crate::sql::exec::sqlite_meta::maybe_materialize(shared, name, alias.as_deref())
-            {
+            if let Some(src) = crate::sql::exec::sqlite_meta::maybe_materialize(
+                shared,
+                txn,
+                name,
+                alias.as_deref(),
+            ) {
                 return Ok(src);
             }
-            let schema = catalog::lookup(shared, name)
-                .map_err(SqlError::from)?
+            let schema = crate::sql::exec::txn_ddl::lookup_effective(shared, txn, name)?
                 .ok_or_else(|| SqlError::no_such_table(name))?;
             let rows = if schema.engine.is_columnar() {
                 let overlay = txn

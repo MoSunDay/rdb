@@ -19,7 +19,8 @@ const SERVER_VERSION: &str = "8.0.32-rdb";
 pub fn run(shared: &Shared, sess: &SqlSession, stmt: &Statement) -> SqlResult<ExecOutcome> {
     match stmt {
         Statement::ShowTables => show_tables(shared, sess),
-        Statement::ShowColumns(table) => show_columns(shared, table),
+        Statement::ShowColumns(table) => show_columns(shared, table, false),
+        Statement::ShowFullColumns(table) => show_columns(shared, table, true),
         Statement::ShowIndexes(table) => show_indexes(shared, table),
         Statement::ShowCreateTable(table) => show_create_table(shared, table),
         Statement::ShowDatabases => show_databases(shared, sess),
@@ -201,11 +202,52 @@ fn show_tables(shared: &Shared, sess: &SqlSession) -> SqlResult<ExecOutcome> {
     })
 }
 
-fn show_columns(shared: &Shared, table: &str) -> SqlResult<ExecOutcome> {
+fn show_columns(shared: &Shared, table: &str, full: bool) -> SqlResult<ExecOutcome> {
     let schema = catalog::lookup(shared, table)
         .map_err(SqlError::from)?
         .ok_or_else(|| SqlError::no_such_table(table))?;
     let str_col = |name: &str| ColMeta::computed("", name, SqlType::VarChar);
+    if full {
+        return Ok(ExecOutcome::Rows {
+            columns: vec![
+                str_col("Field"),
+                str_col("Type"),
+                str_col("Collation"),
+                str_col("Null"),
+                str_col("Key"),
+                str_col("Default"),
+                str_col("Extra"),
+                str_col("Privileges"),
+                str_col("Comment"),
+            ],
+            rows: schema
+                .columns
+                .iter()
+                .map(|c| {
+                    let extra = if schema
+                        .auto_increment
+                        .as_ref()
+                        .is_some_and(|a| a.eq_ignore_ascii_case(&c.name))
+                    {
+                        "auto_increment"
+                    } else {
+                        ""
+                    };
+                    vec![
+                        Value::Str(c.name.clone()),
+                        Value::Str(type_name(c.sql_type)),
+                        Value::Str("utf8mb4_bin".into()),
+                        Value::Str(if c.nullable { "YES" } else { "NO" }.into()),
+                        Value::Str(key_flag(&schema, &c.name).into()),
+                        Value::Str("NULL".into()),
+                        Value::Str(extra.into()),
+                        Value::Str("select,insert,update,references".into()),
+                        Value::Str(String::new()),
+                    ]
+                })
+                .collect(),
+        });
+    }
     Ok(ExecOutcome::Rows {
         columns: vec![
             str_col("Field"),

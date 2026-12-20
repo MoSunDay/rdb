@@ -14,19 +14,25 @@ use crate::state::Shared;
 /// `sqlite_sequence`), materialize its live rows and scope; else return `None`.
 pub(crate) fn maybe_materialize(
     shared: &Shared,
+    txn: Option<&crate::sql::tx::Txn>,
     name: &str,
     alias: Option<&str>,
 ) -> Option<Source> {
     if name.eq_ignore_ascii_case("sqlite_master") || name.eq_ignore_ascii_case("sqlite_schema") {
-        return Some(materialize_master(shared, name, alias));
+        return Some(materialize_master(shared, txn, name, alias));
     }
     if name.eq_ignore_ascii_case("sqlite_sequence") {
         return Some(materialize_sequence(shared, alias));
     }
-    None
+    crate::sql::exec::info_schema::maybe_materialize(shared, txn, name, alias)
 }
 
-fn materialize_master(shared: &Shared, raw_name: &str, alias: Option<&str>) -> Source {
+fn materialize_master(
+    shared: &Shared,
+    txn: Option<&crate::sql::tx::Txn>,
+    raw_name: &str,
+    alias: Option<&str>,
+) -> Source {
     let qualifier = alias.unwrap_or(raw_name).to_string();
     let side = ScopeSide {
         qualifier,
@@ -50,7 +56,7 @@ fn materialize_master(shared: &Shared, raw_name: &str, alias: Option<&str>) -> S
         offset: 0,
     };
 
-    let mut tables = catalog::list_tables(shared);
+    let mut tables = crate::sql::exec::txn_ddl::list_effective_tables(shared, txn);
     tables.sort_by(|a, b| a.name.cmp(&b.name));
 
     let mut rows = Vec::new();
@@ -84,6 +90,16 @@ fn materialize_master(shared: &Shared, raw_name: &str, alias: Option<&str>) -> S
             Value::Str("sqlite_sequence".into()),
             Value::Int(0),
             Value::Str("CREATE TABLE sqlite_sequence(name,seq)".into()),
+        ]);
+    }
+
+    for trig in crate::sql::exec::trigger::list_triggers(shared, None) {
+        rows.push(vec![
+            Value::Str("trigger".into()),
+            Value::Str(trig.name),
+            Value::Str(trig.table),
+            Value::Int(0),
+            Value::Str(trig.raw_sql),
         ]);
     }
 

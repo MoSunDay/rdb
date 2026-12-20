@@ -35,6 +35,7 @@ use crate::sql::storage::schema::Value;
 pub(crate) struct SessionState {
     pub db: String,
     pub info: SessionInfo,
+    pub row_count: i64,
 }
 
 /// Rewrite every session function call in `stmt` to its literal value.
@@ -170,6 +171,7 @@ fn literal(name: &str, sess: &SessionState) -> Option<Value> {
         "database" | "schema" => Some(Value::Str(sess.db.clone())),
         "user" | "current_user" | "session_user" => Some(Value::Str(sess.info.user.clone())),
         "connection_id" => Some(Value::Int(sess.info.connection_id)),
+        "row_count" => Some(Value::Int(sess.row_count)),
         _ => None,
     }
 }
@@ -270,6 +272,7 @@ mod tests {
                 user: user.to_string(),
                 connection_id: id,
             },
+            row_count: 0,
         }
     }
 

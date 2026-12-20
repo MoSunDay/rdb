@@ -33,6 +33,8 @@ fn schema(pks: &[&str]) -> TableSchema {
         distribution: None,
         ordered_native: false,
         base_column_count: None,
+        checks: Vec::new(),
+        foreign_keys: Vec::new(),
     }
 }
 

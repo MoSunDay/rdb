@@ -59,6 +59,8 @@ fn indexed_schema(id: u32, name: &str) -> TableSchema {
             },
         ],
         base_column_count: None,
+        checks: Vec::new(),
+        foreign_keys: Vec::new(),
     }
 }
 

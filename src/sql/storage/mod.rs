@@ -3,6 +3,7 @@
 
 pub mod catalog;
 pub mod codec;
+pub mod constraints_schema;
 pub mod gc;
 pub mod replicate;
 pub mod row;

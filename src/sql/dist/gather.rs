@@ -146,7 +146,7 @@ pub async fn materialize_query(
     txn: Option<&Txn>,
     ctes: &crate::sql::exec::relation::CteScope,
 ) -> SqlResult<Source> {
-    if gatherable(shared, &q.from).is_none() {
+    if headline(shared, &q.from).is_none() {
         return crate::sql::exec::topn::materialize_query(shared, q, read_ts, txn, ctes).await;
     }
     materialize(shared, &q.from, read_ts, txn, q.filter.as_ref(), ctes).await
@@ -186,8 +186,7 @@ pub async fn materialize(
             // CTEs are in-memory relations on this node: never gather.
             return scan::materialize(shared, tref, read_ts, txn, filter, ctes).await;
         }
-        let schema = catalog::lookup(shared, name)
-            .map_err(SqlError::from)?
+        let schema = crate::sql::exec::txn_ddl::lookup_effective(shared, txn, name)?
             .ok_or_else(|| SqlError::no_such_table(name))?;
         if schema.engine.is_columnar() {
             let mut rows = match routing(shared) {
@@ -212,8 +211,7 @@ pub async fn materialize(
     let Some(bs) = gatherable(shared, tref) else {
         return scan::materialize(shared, tref, read_ts, txn, filter, ctes).await;
     };
-    let schema = catalog::lookup(shared, name)
-        .map_err(SqlError::from)?
+    let schema = crate::sql::exec::txn_ddl::lookup_effective(shared, txn, name)?
         .ok_or_else(|| SqlError::no_such_table(name))?;
     let rows = gather_rows(shared, &bs, &schema, read_ts).await?;
     let rows = match txn {

@@ -6,6 +6,8 @@
 //! BEGIN/COMMIT snapshot transactions on top of the same entry point.
 
 pub mod agg;
+pub mod constraints;
+mod constraints_io;
 /// Correlated-subquery binding (per outer-row pre-computation) plus
 /// the column-rewrite traversal it shares with detection.
 mod correlated;
@@ -23,6 +25,7 @@ pub(crate) mod expr_like;
 /// `eval_func` entry plus the CASE/CAST/bit-op helpers the expression
 /// executor routes through.
 pub mod func;
+pub mod info_schema;
 /// Row construction shared by every INSERT source (VALUES / SELECT /
 /// SET-normalized): column-list mapping, coercion, NOT NULL.
 pub(crate) mod insert_common;
@@ -48,13 +51,16 @@ pub mod show;
 pub mod sqlite_meta;
 pub mod subquery;
 pub mod topn;
+pub mod trigger;
 pub mod tvf_json;
+pub mod txn_ddl;
 /// Explicit INSERT conflict paths: ON DUPLICATE KEY UPDATE / REPLACE.
 pub(crate) mod upsert;
 pub mod vacuum;
 mod vector_ann;
 mod vector_knn;
 pub mod write;
+mod write_integrity;
 mod write_match;
 mod write_probe;
 
@@ -129,6 +135,10 @@ pub struct SqlSession {
     pub info: SessionInfo,
     /// Per-connection SQLite/Turso PRAGMA state (03-3).
     pub pragmas: pragma::PragmaSettings,
+    /// Last DML affected-row count for MySQL `ROW_COUNT()` (-1 after SELECT/DDL).
+    pub last_row_count: i64,
+    /// Current trigger recursion depth (capped at 16).
+    pub trigger_depth: usize,
     /// Pinned turso-engine connection of the session's current turso
     /// database (None while the session sits on a host-engine db; see
     /// `sql::turso`). One connection per (session, database), held
@@ -202,12 +212,23 @@ pub async fn execute(
                 sess.db.clone()
             },
             info: sess.info.clone(),
+            row_count: sess.last_row_count,
         },
     );
+    let is_row_count_query = matches!(&stmt, Statement::Select(q) if q.items.iter().any(|it| matches!(it, crate::sql::parse::ast::SelectItem::Expr { expr: crate::sql::parse::ast::Expr::Func { name, .. }, .. } if name.eq_ignore_ascii_case("row_count"))));
     let (out, updated_last_id) =
         sequence::with_session_last_insert_id(sess.last_insert_id, dispatch(shared, sess, stmt))
             .await;
     sess.last_insert_id = updated_last_id;
+    if !is_row_count_query {
+        if let Ok(ref res) = out {
+            sess.last_row_count = match res {
+                ExecOutcome::Affected(n) => *n as i64,
+                ExecOutcome::Rows { .. } => -1,
+                ExecOutcome::Ok => 0,
+            };
+        }
+    }
     crate::monitor::observe_sql_latency(
         &shared.monitor,
         kind,
@@ -230,29 +251,27 @@ async fn dispatch(
     // live on the pinned engine connection), so turso DDL executes
     // natively inside the open SQLite transaction while rocks DDL is
     // rejected.
-    if sess.txn.is_some()
-        && matches!(
-            stmt,
+    if sess.txn.is_some() {
+        match &stmt {
             Statement::CreateTable { .. }
-                | Statement::DropTable { .. }
-                | Statement::CreateVectorIndex { .. } | Statement::CreateIndex { .. }
-                | Statement::DropIndex { .. }
-                // TRUNCATE/RENAME are DDL exactly like CREATE/DROP
-                // (decision point 5): reject in-txn, never stage.
-                | Statement::TruncateTable { .. }
-                | Statement::RenameTable { .. }
-                | Statement::AddColumn { .. }
-                // CREATE/DROP DATABASE mutate the raft catalog (and
-                // the turso library files) exactly like table DDL:
-                // refused inside an open transaction.
-                | Statement::CreateDatabase { .. }
-                | Statement::DropDatabase { .. }
-        )
-    {
-        return Err(SqlError::new(
-            ErrorCode::TxnDdl,
-            "DDL not allowed inside a transaction".to_string(),
-        ));
+            | Statement::DropTable { .. }
+            | Statement::CreateIndex { .. }
+            | Statement::DropIndex { .. }
+            | Statement::AddColumn { .. } => {
+                return txn_ddl::stage_ddl(shared, sess, stmt);
+            }
+            Statement::CreateVectorIndex { .. }
+            | Statement::TruncateTable { .. }
+            | Statement::RenameTable { .. }
+            | Statement::CreateDatabase { .. }
+            | Statement::DropDatabase { .. } => {
+                return Err(SqlError::new(
+                    ErrorCode::TxnDdl,
+                    "DDL not allowed inside a transaction".to_string(),
+                ));
+            }
+            _ => {}
+        }
     }
     // Per-session engine routing: turso_* databases ride the embedded
     // engine (None = host engine, fall through unchanged).
@@ -323,6 +342,7 @@ async fn dispatch(
         }
         Statement::ShowTables
         | Statement::ShowColumns(_)
+        | Statement::ShowFullColumns(_)
         | Statement::ShowIndexes(_)
         | Statement::ShowCreateTable(_)
         | Statement::ShowDatabases
@@ -349,6 +369,37 @@ async fn dispatch(
             pragma::execute(shared, sess, &name, arg.as_ref(), is_set).await
         }
         Statement::VacuumInto { target } => vacuum::execute(shared, target.as_ref()).await,
+        Statement::CreateTrigger {
+            name,
+            if_not_exists,
+            table,
+            timing,
+            event,
+            update_columns,
+            when_sql,
+            body_stmts,
+            raw_sql,
+        } => {
+            trigger::create_trigger(
+                shared,
+                sess,
+                crate::sql::storage::schema::TriggerDef {
+                    name,
+                    table,
+                    timing,
+                    event,
+                    update_columns,
+                    when_sql,
+                    body_stmts,
+                    raw_sql,
+                },
+                if_not_exists,
+            )
+            .await
+        }
+        Statement::DropTrigger { name, if_exists } => {
+            trigger::drop_trigger(shared, sess, &name, if_exists).await
+        }
         Statement::SetIsolation { level } => {
             // Stored for `@@transaction_isolation` reporting; the
             // engine runs one isolation (snapshot = REPEATABLE READ).

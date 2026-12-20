@@ -31,7 +31,6 @@ use crate::sql::index::maintain::{self, Transition};
 use crate::sql::index::{self, RowSide};
 use crate::sql::parse::ast::{ConflictAction, Expr, InsertSource, Statement};
 use crate::sql::parse::error::{ErrorCode, SqlError, SqlResult};
-use crate::sql::storage::catalog;
 use crate::sql::storage::row;
 use crate::sql::storage::schema::{KeyModel, TableSchema, Value};
 use crate::sql::tx;
@@ -53,7 +52,7 @@ pub async fn insert(
     else {
         unreachable!("dispatch maps only Insert here");
     };
-    let schema = lookup(shared, &table)?;
+    let schema = lookup_txn(shared, sess.txn.as_ref(), &table)?;
     if schema.engine.is_columnar() {
         // The explicit conflict paths need the row engine (unique-index
         // reads/migration), and INSERT ... SELECT needs the pre-write
@@ -188,16 +187,16 @@ async fn plain_insert(
     full_rows: Vec<Vec<Value>>,
     n: u64,
 ) -> SqlResult<ExecOutcome> {
-    if let Some(txn) = sess.txn.as_mut() {
-        let mut keys = Vec::with_capacity(full_rows.len());
-        for values in &full_rows {
-            keys.push((schema.id, pk_key_of(schema, values)?));
-        }
-        tx::latch::check_write_conflict(txn.id, &keys)?;
-        for values in full_rows {
-            tx::stage_upsert(txn, schema, values)?;
-        }
-        return Ok(ExecOutcome::Affected(n));
+    if sess.txn.is_some() {
+        let read_ts = sess.txn.as_ref().unwrap().read_ts;
+        let writes: Vec<RowWrite> = full_rows
+            .into_iter()
+            .map(|v| RowWrite {
+                deletes: Vec::new(),
+                put: Some(v),
+            })
+            .collect();
+        return apply_writes(shared, sess, schema, writes, read_ts, n).await;
     }
     let read_ts = shared.sql_ts.now();
     let mut writes: Vec<RowWrite> = Vec::with_capacity(full_rows.len());
@@ -308,7 +307,7 @@ pub async fn update(
     else {
         unreachable!("dispatch maps only Update here");
     };
-    let schema = lookup(shared, &table)?;
+    let schema = lookup_txn(shared, sess.txn.as_ref(), &table)?;
     if schema.engine.is_columnar() {
         return Err(SqlError::new(
             ErrorCode::NotSupported,
@@ -406,7 +405,7 @@ pub async fn delete(
     else {
         unreachable!("dispatch maps only Delete here");
     };
-    let schema = lookup(shared, &table)?;
+    let schema = lookup_txn(shared, sess.txn.as_ref(), &table)?;
     if schema.engine.is_columnar() {
         return Err(SqlError::new(
             ErrorCode::NotSupported,
@@ -460,9 +459,8 @@ pub async fn delete(
     }
 }
 
-fn lookup(shared: &Shared, table: &str) -> SqlResult<TableSchema> {
-    catalog::lookup(shared, table)
-        .map_err(SqlError::from)?
+fn lookup_txn(shared: &Shared, txn: Option<&tx::Txn>, table: &str) -> SqlResult<TableSchema> {
+    crate::sql::exec::txn_ddl::lookup_effective(shared, txn, table)?
         .ok_or_else(|| SqlError::no_such_table(table))
 }
 
@@ -581,6 +579,24 @@ fn sides_of(schema: &TableSchema, writes: &[RowWrite]) -> SqlResult<Vec<Sides>> 
 /// each count differently); every physical version consumes one ts of
 /// the allocated range, in batch order.
 pub(crate) async fn apply_writes(
+    shared: &Shared,
+    sess: &mut SqlSession,
+    schema: &TableSchema,
+    writes: Vec<RowWrite>,
+    read_ts: u64,
+    affected: u64,
+) -> SqlResult<ExecOutcome> {
+    if let Some(out) = crate::sql::exec::write_integrity::apply_with_integrity_and_triggers(
+        shared, sess, schema, &writes, read_ts, affected,
+    )
+    .await?
+    {
+        return Ok(out);
+    }
+    apply_writes_raw(shared, sess, schema, writes, read_ts, affected).await
+}
+
+pub(crate) async fn apply_writes_raw(
     shared: &Shared,
     sess: &mut SqlSession,
     schema: &TableSchema,

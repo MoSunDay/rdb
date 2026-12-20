@@ -11,6 +11,8 @@ fn spec(name: &str, ty: crate::sql::storage::schema::SqlType, nullable: bool) ->
         nullable,
         auto_increment: false,
         default: None,
+        checks: Vec::new(),
+        foreign_keys: Vec::new(),
     }
 }
 

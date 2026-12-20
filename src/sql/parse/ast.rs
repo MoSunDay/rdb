@@ -23,6 +23,8 @@ pub enum Statement {
         /// real index entries right after the schema put (same path as
         /// CREATE INDEX; the fresh table has nothing to backfill).
         indexes: Vec<InlineIndex>,
+        checks: Vec<crate::sql::storage::schema::CheckDef>,
+        foreign_keys: Vec<crate::sql::storage::schema::ForeignKeyDef>,
     },
     DropTable {
         name: String,
@@ -122,6 +124,7 @@ pub enum Statement {
     Use(String),
     ShowTables,
     ShowColumns(String),
+    ShowFullColumns(String),
     /// SHOW INDEX FROM <table> (sqlparser parses it as ShowVariable).
     ShowIndexes(String),
     /// SHOW CREATE TABLE <table>: canonical MySQL-style DDL rendered
@@ -172,6 +175,21 @@ pub enum Statement {
     VacuumInto {
         target: Option<Expr>,
     },
+    CreateTrigger {
+        name: String,
+        if_not_exists: bool,
+        table: String,
+        timing: crate::sql::storage::schema::TriggerTiming,
+        event: crate::sql::storage::schema::TriggerEvent,
+        update_columns: Vec<String>,
+        when_sql: Option<String>,
+        body_stmts: Vec<String>,
+        raw_sql: String,
+    },
+    DropTrigger {
+        name: String,
+        if_exists: bool,
+    },
 }
 
 /// One inline CREATE TABLE index constraint (`KEY` / `UNIQUE KEY`).
@@ -190,6 +208,8 @@ pub struct ColumnSpec {
     pub nullable: bool,
     pub auto_increment: bool,
     pub default: Option<crate::sql::storage::schema::ColumnDefault>,
+    pub checks: Vec<crate::sql::storage::schema::CheckDef>,
+    pub foreign_keys: Vec<crate::sql::storage::schema::ForeignKeyDef>,
 }
 
 /// Row source of an INSERT. `INSERT ... SET c = e` normalizes to one
@@ -659,7 +679,9 @@ impl Statement {
             | Statement::RenameTable { .. }
             | Statement::AddColumn { .. }
             | Statement::CreateDatabase { .. }
-            | Statement::DropDatabase { .. } => "ddl",
+            | Statement::DropDatabase { .. }
+            | Statement::CreateTrigger { .. }
+            | Statement::DropTrigger { .. } => "ddl",
             Statement::Select(_) => "select",
             Statement::Insert { .. } => "insert",
             Statement::Update { .. } => "update",

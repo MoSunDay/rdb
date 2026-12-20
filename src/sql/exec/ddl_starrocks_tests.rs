@@ -17,6 +17,8 @@ fn spec(name: &str, ty: SqlType, nullable: bool) -> ColumnSpec {
         nullable,
         auto_increment: false,
         default: None,
+        checks: Vec::new(),
+        foreign_keys: Vec::new(),
     }
 }
 

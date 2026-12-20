@@ -50,6 +50,8 @@ pub async fn run(shared: &Shared, stmt: Statement) -> SqlResult<ExecOutcome> {
             engine,
             starrocks,
             indexes,
+            checks,
+            foreign_keys,
         } => {
             create_table(
                 shared,
@@ -61,6 +63,8 @@ pub async fn run(shared: &Shared, stmt: Statement) -> SqlResult<ExecOutcome> {
                     engine,
                     starrocks: starrocks.as_ref(),
                     indexes: &indexes,
+                    checks: &checks,
+                    foreign_keys: &foreign_keys,
                 },
             )
             .await
@@ -286,11 +290,22 @@ struct CreateTableBody<'a> {
     engine: Engine,
     starrocks: Option<&'a crate::sql::parse::starrocks::StarRocksModel>,
     indexes: &'a [crate::sql::parse::ast::InlineIndex],
+    checks: &'a [crate::sql::storage::schema::CheckDef],
+    foreign_keys: &'a [crate::sql::storage::schema::ForeignKeyDef],
 }
 
 async fn create_table(shared: &Shared, body: &CreateTableBody<'_>) -> SqlResult<ExecOutcome> {
     let (name, if_not_exists, indexes) = (&body.name, body.if_not_exists, body.indexes);
-    let mut schema = build_schema(0, name, body.columns, body.pk, body.engine, body.starrocks)?;
+    let mut schema = build_table_schema(
+        0,
+        name,
+        body.columns,
+        body.pk.to_vec(),
+        body.engine,
+        body.starrocks,
+        body.checks.to_vec(),
+        body.foreign_keys.to_vec(),
+    )?;
     schema.ordered_native = shared.conf.keyspace_layout.is_ordered_native();
     // Inline KEY/UNIQUE KEY constraints become real indexes only after
     // the table lands (below); a VECTOR key column would fail there
@@ -432,6 +447,42 @@ pub(crate) fn alloc_table_id(raft: &RaftState) -> u32 {
 
 /// Validate a CREATE TABLE body and build its schema (id supplied by
 /// the caller: 0 while validating, the allocated id before the put).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_table_schema(
+    id: u32,
+    name: &str,
+    columns: &[ColumnSpec],
+    pk: Vec<String>,
+    engine: Engine,
+    starrocks: Option<&crate::sql::parse::starrocks::StarRocksModel>,
+    checks: Vec<crate::sql::storage::schema::CheckDef>,
+    foreign_keys: Vec<crate::sql::storage::schema::ForeignKeyDef>,
+) -> SqlResult<TableSchema> {
+    let mut s = build_schema(id, name, columns, &pk, engine, starrocks)?;
+    for fk in &foreign_keys {
+        for col_name in &fk.columns {
+            if let Some(c) = s
+                .columns
+                .iter()
+                .find(|c| c.name.eq_ignore_ascii_case(col_name))
+            {
+                if matches!(
+                    c.sql_type,
+                    crate::sql::storage::schema::SqlType::Vector { .. }
+                ) {
+                    return Err(SqlError::new(
+                        ErrorCode::NotSupported,
+                        format!("foreign key on VECTOR column '{}' is not supported", c.name),
+                    ));
+                }
+            }
+        }
+    }
+    s.checks = checks;
+    s.foreign_keys = foreign_keys;
+    Ok(s)
+}
+
 pub fn build_schema(
     id: u32,
     name: &str,
@@ -637,6 +688,8 @@ pub fn build_schema(
         distribution: starrocks.and_then(|m| m.distribution.clone()),
         ordered_native: false,
         base_column_count: None,
+        checks: Vec::new(),
+        foreign_keys: Vec::new(),
     })
 }
 

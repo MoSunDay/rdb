@@ -59,6 +59,12 @@ pub enum ErrorCode {
     /// against storage opened read-only (the turso engine's
     /// permission-decided read-only library files).
     ReadOnly,
+    /// MySQL 1451 (ER_ROW_IS_REFERENCED_2): parent delete/update blocked by FK.
+    RowIsReferenced,
+    /// MySQL 1452 (ER_NO_REFERENCED_ROW_2): child insert/update references missing parent.
+    NoReferencedRow,
+    /// CHECK constraint / trigger RAISE(ABORT) violation.
+    CheckConstraintViolated,
     Unknown,
 }
 
@@ -134,6 +140,9 @@ impl SqlError {
             // 1213: the MySQL serialization-failure error clients retry on.
             ErrorCode::WriteConflict => ErrorKind::ER_LOCK_DEADLOCK,
             ErrorCode::TxnDdl => ErrorKind::ER_NOT_SUPPORTED_YET,
+            ErrorCode::RowIsReferenced => ErrorKind::ER_ROW_IS_REFERENCED_2,
+            ErrorCode::NoReferencedRow => ErrorKind::ER_NO_REFERENCED_ROW_2,
+            ErrorCode::CheckConstraintViolated => ErrorKind::ER_TRUNCATED_WRONG_VALUE,
             ErrorCode::Unknown => ErrorKind::ER_UNKNOWN_ERROR,
         }
     }
