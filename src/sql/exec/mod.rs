@@ -30,8 +30,10 @@ pub(crate) mod insert_common;
 /// completion before any write of the statement.
 pub(crate) mod insert_select;
 mod join_hash;
+pub mod on_conflict;
 pub mod relation;
 pub mod render;
+pub mod returning;
 pub mod scan;
 pub mod select;
 pub mod sequence;
@@ -232,6 +234,7 @@ async fn dispatch(
                 // (decision point 5): reject in-txn, never stage.
                 | Statement::TruncateTable { .. }
                 | Statement::RenameTable { .. }
+                | Statement::AddColumn { .. }
                 // CREATE/DROP DATABASE mutate the raft catalog (and
                 // the turso library files) exactly like table DDL:
                 // refused inside an open transaction.
@@ -281,7 +284,8 @@ async fn dispatch(
         | Statement::CreateVectorIndex { .. }
         | Statement::DropIndex { .. }
         | Statement::TruncateTable { .. }
-        | Statement::RenameTable { .. } => ddl::run(shared, stmt).await,
+        | Statement::RenameTable { .. }
+        | Statement::AddColumn { .. } => ddl::run(shared, stmt).await,
         Statement::Insert { .. } => write::insert(shared, sess, stmt).await,
         Statement::Update { .. } => write::update(shared, sess, stmt).await,
         Statement::Delete { .. } => write::delete(shared, sess, stmt).await,

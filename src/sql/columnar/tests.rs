@@ -10,6 +10,7 @@ fn col(name: &str, sql_type: SqlType, nullable: bool) -> ColumnDef {
         name: name.into(),
         sql_type,
         nullable,
+        default: None,
     }
 }
 
@@ -31,6 +32,7 @@ fn all_types_schema() -> TableSchema {
         key_model: KeyModel::MySql,
         distribution: None,
         ordered_native: false,
+        base_column_count: None,
     }
 }
 
@@ -46,6 +48,7 @@ fn int_schema() -> TableSchema {
         key_model: KeyModel::MySql,
         distribution: None,
         ordered_native: false,
+        base_column_count: None,
     }
 }
 
@@ -64,6 +67,7 @@ fn str_schema(nullable: bool) -> TableSchema {
         key_model: KeyModel::MySql,
         distribution: None,
         ordered_native: false,
+        base_column_count: None,
     }
 }
 
@@ -182,6 +186,7 @@ fn temporal_columns_round_trip_plain_with_zonemap() {
         key_model: KeyModel::MySql,
         distribution: None,
         ordered_native: false,
+        base_column_count: None,
     };
     let day = |s: &str| Value::Date(crate::sql::temporal::parse_date(s).unwrap());
     let at = |s: &str| Value::DateTime(crate::sql::temporal::parse_datetime(s).unwrap());

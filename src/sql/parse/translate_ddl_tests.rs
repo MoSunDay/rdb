@@ -140,8 +140,11 @@ fn index_key_rejections_stay_loud() {
 
 #[test]
 fn alter_column_forms_stay_deferred() {
+    assert!(matches!(
+        stmt("ALTER TABLE t ADD COLUMN x BIGINT DEFAULT 0"),
+        Statement::AddColumn { ref table, .. } if table == "t"
+    ));
     for sql in [
-        "ALTER TABLE t ADD COLUMN x BIGINT",
         "ALTER TABLE t DROP COLUMN x",
         "ALTER TABLE t MODIFY COLUMN v BIGINT NOT NULL",
         "ALTER TABLE t ADD PRIMARY KEY (id)",

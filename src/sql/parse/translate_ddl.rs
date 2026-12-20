@@ -197,6 +197,11 @@ pub(crate) fn translate_alter_table(a: sqlparser::ast::AlterTable) -> SqlResult<
                 "ALTER TABLE ADD {other} (P2 deferred)"
             ))),
         },
+        Op::AddColumn {
+            column_def,
+            if_not_exists,
+            ..
+        } => super::translate_sqlite::translate_add_column(table, &column_def, if_not_exists),
         Op::DropIndex { name } => Ok(Statement::DropIndex {
             table,
             name: name.value,

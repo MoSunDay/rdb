@@ -199,6 +199,32 @@ impl Value {
     }
 }
 
+/// Persisted column DEFAULT specification (03-2).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
+pub enum ColumnDefault {
+    Literal(Value),
+    DatetimeNow,
+}
+
+/// Format current UTC wall-clock timestamp as SQLite `datetime('now')` (`YYYY-MM-DD HH:MM:SS`).
+pub fn format_utc_datetime_now() -> String {
+    let whole_sec_us = (crate::sql::temporal::now_micros() / 1_000_000) * 1_000_000;
+    crate::sql::temporal::format_datetime(whole_sec_us)
+}
+
+/// Evaluate a column's DEFAULT expression for INSERT omission or ALTER TABLE ADD COLUMN lazy read.
+pub fn eval_column_default(col: &ColumnDef) -> Option<Value> {
+    match col.default.as_ref()? {
+        ColumnDefault::Literal(v) => Some(v.clone()),
+        ColumnDefault::DatetimeNow => Some(match col.sql_type {
+            SqlType::DateTime => Value::DateTime(crate::sql::temporal::now_micros()),
+            SqlType::Date => Value::Date(crate::sql::temporal::today_days()),
+            _ => Value::Str(format_utc_datetime_now()),
+        }),
+    }
+}
+
 /// One column of a table.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ColumnDef {
@@ -206,6 +232,8 @@ pub struct ColumnDef {
     #[serde(rename = "type")]
     pub sql_type: SqlType,
     pub nullable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default: Option<ColumnDefault>,
 }
 
 fn default_true() -> bool {
@@ -366,6 +394,10 @@ pub struct TableSchema {
     /// indexes use `0x1E` (zero 16,384 CRC16 slot scatter; aligned with ORkv).
     #[serde(default)]
     pub ordered_native: bool,
+    /// Original column count recorded before the first `ALTER TABLE ADD COLUMN` (03-2),
+    /// enabling O(1) lazy default padding for pre-ALTER `HEADER_LIVE` rows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_column_count: Option<usize>,
 }
 
 impl TableSchema {
@@ -482,6 +514,7 @@ mod tests {
             name: "amount".into(),
             sql_type: ty,
             nullable: true,
+            default: None,
         });
         let js = serde_json::to_string(&s).expect("ser");
         assert!(js.contains(r#""type":{"decimal""#));
@@ -498,11 +531,13 @@ mod tests {
                     name: "id".into(),
                     sql_type: SqlType::Int,
                     nullable: false,
+                    default: None,
                 },
                 ColumnDef {
                     name: "v".into(),
                     sql_type: SqlType::VarChar,
                     nullable: true,
+                    default: None,
                 },
             ],
             pk: vec!["id".into()],
@@ -512,6 +547,7 @@ mod tests {
             key_model: KeyModel::MySql,
             distribution: None,
             ordered_native: false,
+            base_column_count: None,
         }
     }
 
@@ -585,6 +621,7 @@ mod tests {
             name: "day".into(),
             sql_type: SqlType::Date,
             nullable: false,
+            default: None,
         });
         s.pk = vec!["day".into(), "id".into()];
         let js = serde_json::to_string(&s).expect("ser");

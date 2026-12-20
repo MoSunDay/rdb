@@ -16,7 +16,7 @@
 
 use sqlparser::ast::{FromTable, SetExpr, TableFactor, TableWithJoins};
 
-use crate::sql::parse::ast::{ConflictAction, Expr, InsertSource, Statement};
+use crate::sql::parse::ast::{Expr, InsertSource, Statement};
 use crate::sql::parse::error::{ErrorCode, SqlError, SqlResult};
 use crate::sql::parse::expr::translate_expr;
 use crate::sql::parse::order_limit::translate_limit_value;
@@ -25,9 +25,6 @@ use crate::sql::parse::translate::{object_name, translate_order};
 
 /// Translate one sqlparser `Insert` into the IR `Statement::Insert`.
 pub(crate) fn translate_insert(i: sqlparser::ast::Insert) -> SqlResult<Statement> {
-    if let Some(or) = &i.or {
-        return Err(SqlError::unsupported(format!("INSERT OR {or}")));
-    }
     if i.insert_alias.is_some() {
         return Err(SqlError::unsupported("INSERT row aliases"));
     }
@@ -35,49 +32,17 @@ pub(crate) fn translate_insert(i: sqlparser::ast::Insert) -> SqlResult<Statement
         sqlparser::ast::TableObject::TableName(n) => object_name(n)?,
         other => return Err(SqlError::unsupported(format!("INSERT target {other}"))),
     };
-    let conflict = conflict_action(&i)?;
+    let conflict =
+        super::translate_sqlite::translate_insert_conflict(&i, &|e| rewrite_values(e, true))?;
+    let returning = super::translate_sqlite::translate_returning(i.returning.as_deref())?;
     let (columns, source) = source_of(&i)?;
     Ok(Statement::Insert {
         table,
         columns,
         source,
         conflict,
+        returning,
     })
-}
-
-/// Conflict clause: `ON DUPLICATE KEY UPDATE ...` (assignments with the
-/// `VALUES(col)` marker), `REPLACE INTO`, or the plain default.
-fn conflict_action(i: &sqlparser::ast::Insert) -> SqlResult<ConflictAction> {
-    let on_duplicate = match &i.on {
-        None => None,
-        Some(sqlparser::ast::OnInsert::DuplicateKeyUpdate(a)) => Some(a.as_slice()),
-        Some(sqlparser::ast::OnInsert::OnConflict(c)) => {
-            return Err(SqlError::unsupported(format!("ON CONFLICT {c}")));
-        }
-        // OnInsert is #[non_exhaustive] upstream
-        other => return Err(SqlError::unsupported(format!("ON INSERT clause {other:?}"))),
-    };
-    if let Some(assigns) = on_duplicate {
-        if i.replace_into {
-            return Err(SqlError::parse(
-                "REPLACE ... ON DUPLICATE KEY UPDATE is not valid",
-            ));
-        }
-        let assigns = assigns
-            .iter()
-            .map(|a| {
-                let (col, e) = assignment(a)?;
-                // VALUES(col) -> the incoming row's column (IR marker);
-                // only this context accepts it.
-                Ok((col, rewrite_values(&e, true)?))
-            })
-            .collect::<SqlResult<Vec<_>>>()?;
-        return Ok(ConflictAction::OnDuplicate(assigns));
-    }
-    if i.replace_into {
-        return Ok(ConflictAction::Replace);
-    }
-    Ok(ConflictAction::Error)
 }
 
 /// One `target = value` assignment (ODKU and INSERT ... SET share it).
@@ -303,10 +268,11 @@ fn reject_values_fn(e: &Expr) -> SqlResult<()> {
 /// (shared with the INSERT family here: single-table target rules,
 /// ORDER BY keys, and the `LIMIT <literal | ?>` operand).
 pub(crate) fn translate_update(u: sqlparser::ast::Update) -> SqlResult<Statement> {
-    if u.from.is_some() || u.returning.is_some() || u.or.is_some() {
-        return Err(SqlError::unsupported("UPDATE with FROM/RETURNING/OR"));
+    if u.from.is_some() || u.or.is_some() {
+        return Err(SqlError::unsupported("UPDATE with FROM/OR"));
     }
     let name = single_table(&u.table)?;
+    let returning = super::translate_sqlite::translate_returning(u.returning.as_deref())?;
     let assignments = u
         .assignments
         .iter()
@@ -324,6 +290,7 @@ pub(crate) fn translate_update(u: sqlparser::ast::Update) -> SqlResult<Statement
         filter: u.selection.as_ref().map(translate_expr).transpose()?,
         order_by: translate_order(&u.order_by)?,
         limit: translate_limit_value(&u.limit)?,
+        returning,
     })
 }
 
@@ -331,9 +298,10 @@ pub(crate) fn translate_delete(d: sqlparser::ast::Delete) -> SqlResult<Statement
     if d.using.as_ref().is_some_and(|u| !u.is_empty()) {
         return Err(SqlError::unsupported("DELETE ... USING"));
     }
-    if !d.tables.is_empty() || d.returning.is_some() {
-        return Err(SqlError::unsupported("multi-table DELETE / RETURNING"));
+    if !d.tables.is_empty() {
+        return Err(SqlError::unsupported("multi-table DELETE"));
     }
+    let returning = super::translate_sqlite::translate_returning(d.returning.as_deref())?;
     let name = match &d.from {
         FromTable::WithFromKeyword(tables) | FromTable::WithoutKeyword(tables) => {
             if tables.len() != 1 {
@@ -347,6 +315,7 @@ pub(crate) fn translate_delete(d: sqlparser::ast::Delete) -> SqlResult<Statement
         filter: d.selection.as_ref().map(translate_expr).transpose()?,
         order_by: translate_order(&d.order_by)?,
         limit: translate_limit_value(&d.limit)?,
+        returning,
     })
 }
 

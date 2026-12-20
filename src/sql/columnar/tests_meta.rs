@@ -140,11 +140,13 @@ fn two_col_schema() -> TableSchema {
                 name: "id".into(),
                 sql_type: SqlType::Int,
                 nullable: false,
+                default: None,
             },
             ColumnDef {
                 name: "s".into(),
                 sql_type: SqlType::VarChar,
                 nullable: true,
+                default: None,
             },
         ],
         pk: vec!["id".to_string()],
@@ -154,6 +156,7 @@ fn two_col_schema() -> TableSchema {
         key_model: KeyModel::MySql,
         distribution: None,
         ordered_native: false,
+        base_column_count: None,
     }
 }
 

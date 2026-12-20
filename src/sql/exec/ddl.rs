@@ -117,6 +117,11 @@ pub async fn run(shared: &Shared, stmt: Statement) -> SqlResult<ExecOutcome> {
         } => ddl_alter::drop_index(shared, &table, &name, if_exists).await,
         Statement::TruncateTable { name } => ddl_alter::truncate_table(shared, &name).await,
         Statement::RenameTable { from, to } => ddl_alter::rename_table(shared, &from, &to).await,
+        Statement::AddColumn {
+            table,
+            column,
+            if_not_exists,
+        } => ddl_alter::add_column(shared, &table, column, if_not_exists).await,
         _ => unreachable!("dispatch maps only DDL statements here"),
     }
 }
@@ -611,6 +616,7 @@ pub fn build_schema(
             name: c.name.clone(),
             sql_type: c.sql_type,
             nullable: c.nullable && !pk_not_null,
+            default: c.default.clone(),
         });
     }
     // Canonical pk names (the column list's casing, not the
@@ -630,6 +636,7 @@ pub fn build_schema(
         key_model,
         distribution: starrocks.and_then(|m| m.distribution.clone()),
         ordered_native: false,
+        base_column_count: None,
     })
 }
 

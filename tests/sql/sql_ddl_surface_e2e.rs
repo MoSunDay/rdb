@@ -266,15 +266,13 @@ async fn index_ddl_forms_and_unique_prechecks() {
     let e = server_error(&mut c, "INSERT INTO k (id, v, u) VALUES (3, 'z', 10)").await;
     assert_eq!(e.code, ER_DUP_ENTRY, "{}", e.message);
 
-    // Composite / prefix keys: loud 1235 (P2 deferral)
-    for sql in [
-        "CREATE INDEX comp ON t (v, u)",
-        "CREATE INDEX pref ON t (v(10))",
-        "ALTER TABLE t ADD INDEX comp2 (v, u)",
-    ] {
-        let e = server_error(&mut c, sql).await;
-        assert_eq!(e.code, ER_NOT_SUPPORTED_YET, "{sql}: {}", e.message);
-    }
+    // Composite indexes are supported (03-1); prefix-length keys remain 1235.
+    c.query_drop("CREATE INDEX comp ON t (v, u)").await.unwrap();
+    c.query_drop("ALTER TABLE t ADD INDEX comp2 (v, u)")
+        .await
+        .unwrap();
+    let e = server_error(&mut c, "CREATE INDEX pref ON t (v(10))").await;
+    assert_eq!(e.code, ER_NOT_SUPPORTED_YET, "prefix key: {}", e.message);
     node.kill_now();
 }
 

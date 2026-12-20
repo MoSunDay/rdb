@@ -600,3 +600,63 @@ pub(crate) async fn rename_table(shared: &Shared, from: &str, to: &str) -> SqlRe
 #[cfg(test)]
 #[path = "ddl_alter_tests.rs"]
 mod tests;
+
+/// `ALTER TABLE <table> ADD [COLUMN] [IF NOT EXISTS] <col_def>` (03-2).
+pub(crate) async fn add_column(
+    shared: &Shared,
+    table: &str,
+    column: crate::sql::parse::ast::ColumnSpec,
+    if_not_exists: bool,
+) -> SqlResult<ExecOutcome> {
+    let table_name = table.to_string();
+    let _plan = catalog_txn(shared, move |raft| {
+        let mut schema = catalog::lookup_state(raft, &table_name)?
+            .ok_or_else(|| SqlError::no_such_table(&table_name))?;
+        if schema.engine.is_columnar() {
+            return Err(SqlError::unsupported(format!(
+                "ALTER TABLE ADD COLUMN on columnar table '{table_name}'"
+            )));
+        }
+        if schema.column_index(&column.name).is_some() {
+            if if_not_exists {
+                return Ok(DdlPlan::noop());
+            }
+            return Err(SqlError::new(
+                ErrorCode::DupEntry,
+                format!("duplicate column '{}'", column.name),
+            ));
+        }
+        if !column.nullable
+            && matches!(
+                column.default,
+                None | Some(crate::sql::storage::schema::ColumnDefault::Literal(
+                    crate::sql::storage::schema::Value::Null
+                ))
+            )
+        {
+            return Err(SqlError::new(
+                ErrorCode::BadNull,
+                format!(
+                    "Cannot add a NOT NULL column '{}' with default value NULL",
+                    column.name
+                ),
+            ));
+        }
+        if schema.base_column_count.is_none() {
+            schema.base_column_count = Some(schema.columns.len());
+        }
+        schema.columns.push(crate::sql::storage::schema::ColumnDef {
+            name: column.name.clone(),
+            sql_type: column.sql_type,
+            nullable: column.nullable,
+            default: column.default.clone(),
+        });
+        Ok(DdlPlan {
+            mutations: vec![CatalogMutation::Put(schema)],
+            schema: None,
+            changed: true,
+        })
+    })
+    .await?;
+    Ok(ExecOutcome::Ok)
+}

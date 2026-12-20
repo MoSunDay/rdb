@@ -22,6 +22,7 @@ fn schema(pks: &[&str]) -> TableSchema {
                 name: (*n).into(),
                 sql_type: *t,
                 nullable: false,
+                default: None,
             })
             .collect(),
         pk: pks.iter().map(|p| p.to_string()).collect(),
@@ -31,6 +32,7 @@ fn schema(pks: &[&str]) -> TableSchema {
         key_model: KeyModel::MySql,
         distribution: None,
         ordered_native: false,
+        base_column_count: None,
     }
 }
 
@@ -224,4 +226,40 @@ fn escaped_nul_key_and_plain_sibling_survive_scan_and_gc() {
     .unwrap();
     let rows = visible_versions_between(&reopened, &s, 5, 0, n).unwrap();
     assert_eq!(rows.len(), 2, "both keys survive a store reopen");
+}
+
+#[test]
+fn prepared_tombstone_and_versioned_flip_roundtrip() {
+    let final_del = vec![HEADER_TOMBSTONE];
+    let prep = prepared_value(&final_del);
+    assert_eq!(prep, vec![HEADER_PREPARED]);
+    assert_eq!(final_header(&prep), HEADER_TOMBSTONE);
+
+    let final_live = vec![HEADER_LIVE, 0x00, 0x00];
+    let prep = prepared_value(&final_live);
+    assert!(is_prepared(&prep));
+    assert_eq!(final_header(&prep), HEADER_LIVE);
+    assert_eq!(prep[1..], final_live[1..]);
+
+    let final_ver = vec![HEADER_LIVE_VERSIONED, 0x00, 0x03, 0x00];
+    let prep_ver = prepared_value(&final_ver);
+    assert!(is_prepared(&prep_ver));
+    assert_eq!(prep_ver[0], HEADER_PREPARED_VERSIONED);
+    assert_eq!(final_header(&prep_ver), HEADER_LIVE_VERSIONED);
+}
+
+#[test]
+fn slot_of_is_stable_crc16_mod_slots() {
+    assert_eq!(slot_of(1, b"pk1"), slot_of(1, b"pk1"));
+    let distinct: Vec<u16> = ["a", "b", "c", "d", "e"]
+        .iter()
+        .map(|k| slot_of(1, k.as_bytes()))
+        .collect();
+    assert!(
+        distinct
+            .iter()
+            .collect::<std::collections::HashSet<_>>()
+            .len()
+            >= 3
+    );
 }

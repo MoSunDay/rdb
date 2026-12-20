@@ -301,7 +301,7 @@ fn visible_versions_ordered_native(
     if locked {
         runs.push((cur_pk, cur_raw));
     }
-    runs.retain(|(_, raw)| raw.first().copied() == Some(HEADER_LIVE));
+    runs.retain(|(_, raw)| raw.first().copied().is_some_and(row::is_live_header));
     Ok(runs)
 }
 
@@ -368,7 +368,7 @@ fn visible_versions_intervals(
     Ok(runs
         .into_iter()
         // Tombstones stay invisible: the pk exists but has no live row.
-        .filter(|(_, raw)| raw.first() == Some(&HEADER_LIVE))
+        .filter(|(_, raw)| raw.first().copied().is_some_and(row::is_live_header))
         .collect())
 }
 
@@ -402,7 +402,7 @@ fn visible_versions_walk(
     .map_err(SqlError::from)?;
     let mut out = Vec::with_capacity(newest.len());
     for (pk, (_ts, raw)) in newest {
-        if raw.first() == Some(&HEADER_LIVE) {
+        if raw.first().copied().is_some_and(row::is_live_header) {
             out.push((pk, raw));
         }
     }

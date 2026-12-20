@@ -68,6 +68,7 @@ mod tests {
                 name: "id".to_string(),
                 sql_type: SqlType::Int,
                 nullable: false,
+                default: None,
             }],
             pk: vec!["id".to_string()],
             auto_increment: None,
@@ -76,6 +77,7 @@ mod tests {
             key_model: KeyModel::MySql,
             distribution: None,
             ordered_native: false,
+            base_column_count: None,
         };
         let raw1 = serde_json::to_string(&s1).unwrap();
         assert_eq!(parse_cached(&raw1).unwrap(), s1);

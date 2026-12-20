@@ -23,7 +23,7 @@
 
 use super::SessionInfo;
 use crate::sql::parse::ast::{
-    CompoundQuery, ConflictAction, Expr, InsertSource, Query, QueryBody, Statement, TableRef,
+    CompoundQuery, Expr, InsertSource, Query, QueryBody, Statement, TableRef,
 };
 use crate::sql::storage::schema::Value;
 
@@ -65,10 +65,13 @@ pub(crate) fn substitute(stmt: &mut Statement, sess: &SessionState) {
             // ODKU assignments evaluate in the same statement: a
             // `v = DATABASE()` there needs the literal too, or the
             // session-free evaluator rejects the call.
-            if let ConflictAction::OnDuplicate(assignments) = conflict {
+            if let Some(assignments) = conflict.assignments_mut() {
                 for (_, e) in assignments.iter_mut() {
                     substitute_expr(e, sess);
                 }
+            }
+            if let Some(pred) = conflict.filter_mut() {
+                substitute_expr(pred, sess);
             }
         }
         Statement::Update {
@@ -248,7 +251,7 @@ fn substitute_expr(e: &mut Expr, sess: &SessionState) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sql::parse::parse_statement;
+    use crate::sql::parse::{ast::ConflictAction, parse_statement};
 
     fn sess(db: &str, user: &str, id: i64) -> SessionState {
         SessionState {

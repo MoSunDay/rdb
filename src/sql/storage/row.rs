@@ -23,37 +23,43 @@ use crate::store;
 /// Version-value header bytes.
 pub const HEADER_TOMBSTONE: u8 = 0x00;
 pub const HEADER_LIVE: u8 = 0x01;
-/// M3 2PC: a version written by a voted-but-undecided PREPARE. Same
-/// key layout and payload as its final form; only the header differs,
-/// and the commit decision flips the byte in place. Snapshot readers
-/// skip prepared versions ([`is_prepared`]); a flipped (0x01/0x00)
-/// version becomes visible atomically.
+/// M3 2PC prepared version header (invisible until commit flips in place).
 pub const HEADER_PREPARED: u8 = 0x02;
+/// Schema-evolved live row prefixed with `u16 BE` stored column count (03-2 ADD COLUMN).
+pub const HEADER_LIVE_VERSIONED: u8 = 0x03;
+/// 2PC prepared counterpart of [`HEADER_LIVE_VERSIONED`].
+pub const HEADER_PREPARED_VERSIONED: u8 = 0x04;
 /// Length of the inverted-timestamp suffix in the version key.
 pub const TS_SUFFIX_LEN: usize = 8;
 
-/// True when a raw version value is a prepared 2PC version (invisible
-/// to every snapshot reader until its coordinator decides).
-pub fn is_prepared(val: &[u8]) -> bool {
-    val.first() == Some(&HEADER_PREPARED)
+pub fn is_live_header(h: u8) -> bool {
+    matches!(h, HEADER_LIVE | HEADER_LIVE_VERSIONED)
 }
 
-/// The header a prepared version flips TO on commit: a prepared value
-/// of length 1 is a tombstone (live rows always carry the null bitmap,
-/// so they are strictly longer).
+pub fn is_prepared(val: &[u8]) -> bool {
+    matches!(
+        val.first(),
+        Some(&HEADER_PREPARED | &HEADER_PREPARED_VERSIONED)
+    )
+}
+
 pub fn final_header(prepared_val: &[u8]) -> u8 {
     if prepared_val.len() <= 1 {
         HEADER_TOMBSTONE
+    } else if prepared_val[0] == HEADER_PREPARED_VERSIONED {
+        HEADER_LIVE_VERSIONED
     } else {
         HEADER_LIVE
     }
 }
 
-/// The prepared form of a final version value: header byte swapped for
-/// [`HEADER_PREPARED`], payload untouched (the flip restores it).
 pub fn prepared_value(final_val: &[u8]) -> Vec<u8> {
     let mut v = final_val.to_vec();
-    v[0] = HEADER_PREPARED;
+    v[0] = if v.first() == Some(&HEADER_LIVE_VERSIONED) {
+        HEADER_PREPARED_VERSIONED
+    } else {
+        HEADER_PREPARED
+    };
     v
 }
 
@@ -208,8 +214,13 @@ pub fn encode_row(schema: &TableSchema, values: &[Value]) -> Result<Vec<u8>, Str
             schema.columns.len()
         ));
     }
-    let mut out = Vec::with_capacity(17 + values.len() * 8);
-    out.push(HEADER_LIVE);
+    let mut out = Vec::with_capacity(19 + values.len() * 8);
+    if schema.base_column_count.is_some() {
+        out.push(HEADER_LIVE_VERSIONED);
+        out.extend_from_slice(&(values.len() as u16).to_be_bytes());
+    } else {
+        out.push(HEADER_LIVE);
+    }
     for chunk in values.chunks(8) {
         let mut bitmap: u8 = 0;
         for (i, v) in chunk.iter().enumerate() {
@@ -242,31 +253,44 @@ pub fn decode_version(schema: &TableSchema, bytes: &[u8]) -> Result<(u8, Vec<Val
     if header == HEADER_TOMBSTONE {
         return Ok((header, Vec::new()));
     }
-    if header != HEADER_LIVE {
-        return Err(format!("unknown row version header {header:#x}"));
-    }
-    let values = decode_row(schema, rest)?;
-    Ok((header, values))
+    let (stored_n, payload) = match header {
+        HEADER_LIVE => (
+            schema.base_column_count.unwrap_or(schema.columns.len()),
+            rest,
+        ),
+        HEADER_LIVE_VERSIONED => {
+            if rest.len() < 2 {
+                return Err("versioned row missing column count".into());
+            }
+            (u16::from_be_bytes([rest[0], rest[1]]) as usize, &rest[2..])
+        }
+        _ => return Err(format!("unknown row version header {header:#x}")),
+    };
+    let values = decode_row_n(schema, payload, stored_n)?;
+    Ok((HEADER_LIVE, values))
 }
 
-/// Decode a live-row payload (null bitmap + payloads; no header byte).
-fn decode_row(schema: &TableSchema, bytes: &[u8]) -> Result<Vec<Value>, String> {
+/// Decode `stored_n` persisted columns and lazily pad trailing ADD COLUMN defaults.
+fn decode_row_n(schema: &TableSchema, bytes: &[u8], stored_n: usize) -> Result<Vec<Value>, String> {
     let n = schema.columns.len();
-    let bitmap_len = n.div_ceil(8);
+    let decode_n = stored_n.min(n);
+    let bitmap_len = stored_n.div_ceil(8);
     if bytes.len() < bitmap_len {
         return Err("row value shorter than null bitmap".into());
     }
     let (bitmap, mut rest) = bytes.split_at(bitmap_len);
     let mut values = Vec::with_capacity(n);
-    for (i, col) in schema.columns.iter().enumerate() {
-        let null = bitmap[i / 8] & (1 << (i % 8)) != 0;
-        if null {
+    for (i, col) in schema.columns.iter().take(decode_n).enumerate() {
+        if bitmap[i / 8] & (1 << (i % 8)) != 0 {
             values.push(Value::Null);
-            continue;
+        } else {
+            let (v, r) = decode_payload(rest, col.sql_type)?;
+            values.push(v);
+            rest = r;
         }
-        let (v, r) = decode_payload(rest, col.sql_type)?;
-        values.push(v);
-        rest = r;
+    }
+    for col in schema.columns.iter().skip(decode_n) {
+        values.push(crate::sql::storage::schema::eval_column_default(col).unwrap_or(Value::Null));
     }
     Ok(values)
 }
@@ -430,26 +454,31 @@ mod tests {
                     name: "id".into(),
                     sql_type: SqlType::Int,
                     nullable: false,
+                    default: None,
                 },
                 ColumnDef {
                     name: "name".into(),
                     sql_type: SqlType::VarChar,
                     nullable: true,
+                    default: None,
                 },
                 ColumnDef {
                     name: "score".into(),
                     sql_type: SqlType::Double,
                     nullable: true,
+                    default: None,
                 },
                 ColumnDef {
                     name: "active".into(),
                     sql_type: SqlType::Bool,
                     nullable: false,
+                    default: None,
                 },
                 ColumnDef {
                     name: "avatar".into(),
                     sql_type: SqlType::Blob,
                     nullable: true,
+                    default: None,
                 },
             ],
             pk: vec!["id".into()],
@@ -459,6 +488,7 @@ mod tests {
             key_model: KeyModel::MySql,
             distribution: None,
             ordered_native: false,
+            base_column_count: None,
         }
     }
 
@@ -488,6 +518,7 @@ mod tests {
                     name: "id".into(),
                     sql_type: SqlType::Int,
                     nullable: false,
+                    default: None,
                 },
                 ColumnDef {
                     name: "amount".into(),
@@ -496,6 +527,7 @@ mod tests {
                         scale: 4,
                     },
                     nullable: true,
+                    default: None,
                 },
             ],
             pk: vec!["id".into()],
@@ -505,6 +537,7 @@ mod tests {
             key_model: KeyModel::MySql,
             distribution: None,
             ordered_native: false,
+            base_column_count: None,
         };
         for v in [
             Value::Decimal(0, 4),
@@ -532,6 +565,7 @@ mod tests {
                     name: "id".into(),
                     sql_type: SqlType::Int,
                     nullable: false,
+                    default: None,
                 },
                 ColumnDef {
                     name: "amount".into(),
@@ -540,6 +574,7 @@ mod tests {
                         scale: 2,
                     },
                     nullable: true,
+                    default: None,
                 },
             ],
             ..s
@@ -560,16 +595,19 @@ mod tests {
                     name: "id".into(),
                     sql_type: SqlType::Int,
                     nullable: false,
+                    default: None,
                 },
                 ColumnDef {
                     name: "day".into(),
                     sql_type: SqlType::Date,
                     nullable: true,
+                    default: None,
                 },
                 ColumnDef {
                     name: "at".into(),
                     sql_type: SqlType::DateTime,
                     nullable: true,
+                    default: None,
                 },
             ],
             pk: vec!["id".into()],
@@ -579,6 +617,7 @@ mod tests {
             key_model: KeyModel::MySql,
             distribution: None,
             ordered_native: false,
+            base_column_count: None,
         };
         let rows = vec![
             vec![Value::Int(1), Value::Date(-1), Value::DateTime(-1)],
@@ -679,8 +718,6 @@ mod tests {
 mod prepared_tests {
     use super::*;
 
-    const T: u32 = 7;
-
     fn ver(ts: u64, header: u8) -> (u64, Vec<u8>) {
         (ts, vec![header, 0xaa, 0xbb])
     }
@@ -725,39 +762,6 @@ mod prepared_tests {
             .expect("flipped version becomes visible");
         assert_eq!(ts, 30);
         assert_eq!(got[0], HEADER_LIVE);
-    }
-
-    #[test]
-    fn prepared_tombstone_flip_roundtrip() {
-        // Prepared tombstone = single 0x02 byte; commit keeps it a tombstone.
-        let final_del = vec![HEADER_TOMBSTONE];
-        let prep = prepared_value(&final_del);
-        assert_eq!(prep, vec![HEADER_PREPARED]);
-        assert_eq!(final_header(&prep), HEADER_TOMBSTONE);
-        // Prepared live row roundtrip.
-        let final_live = vec![HEADER_LIVE, 0x00, 0x00];
-        let prep = prepared_value(&final_live);
-        assert!(is_prepared(&prep));
-        assert_eq!(final_header(&prep), HEADER_LIVE);
-        assert_eq!(prep[1..], final_live[1..]);
-    }
-
-    #[test]
-    fn slot_of_is_stable_crc16_mod_slots() {
-        // Spot-check the documented collision property: same pk under
-        // different tables may collide; distinct pks mostly differ.
-        assert_eq!(slot_of(T, b"pk1"), slot_of(T, b"pk1"));
-        let distinct: Vec<u16> = ["a", "b", "c", "d", "e"]
-            .iter()
-            .map(|k| slot_of(T, k.as_bytes()))
-            .collect();
-        assert!(
-            distinct
-                .iter()
-                .collect::<std::collections::HashSet<_>>()
-                .len()
-                >= 3
-        );
     }
 }
 

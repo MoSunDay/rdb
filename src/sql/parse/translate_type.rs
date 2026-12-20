@@ -23,6 +23,7 @@ pub fn translate_column(col: &SqlColumnDef) -> SqlResult<(ColumnSpec, bool, bool
     let mut pk = false;
     let mut unique = false;
     let mut auto_increment = false;
+    let mut default = None;
     for opt in &col.options {
         match &opt.option {
             ColumnOption::Null => nullable = true,
@@ -34,7 +35,11 @@ pub fn translate_column(col: &SqlColumnDef) -> SqlResult<(ColumnSpec, bool, bool
             ColumnOption::Unique(_) => {
                 unique = true;
             }
-            ColumnOption::Default(_) => {} // defaults are client-evaluated in v1
+            ColumnOption::Default(expr) => {
+                default = Some(
+                    crate::sql::parse::translate_sqlite::translate_column_default(expr, sql_type)?,
+                );
+            }
             ColumnOption::Comment(_) => {}
             ColumnOption::DialectSpecific(_)
                 if opt.to_string().eq_ignore_ascii_case("AUTO_INCREMENT") =>
@@ -49,12 +54,23 @@ pub fn translate_column(col: &SqlColumnDef) -> SqlResult<(ColumnSpec, bool, bool
             }
         }
     }
+    if nullable
+        && matches!(
+            default,
+            Some(crate::sql::storage::schema::ColumnDefault::Literal(
+                crate::sql::storage::schema::Value::Null
+            ))
+        )
+    {
+        default = None;
+    }
     Ok((
         ColumnSpec {
             name: col.name.value.clone(),
             sql_type,
             nullable,
             auto_increment,
+            default,
         },
         pk,
         unique,

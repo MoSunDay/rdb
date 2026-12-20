@@ -42,7 +42,7 @@ use rocksdb::WriteBatch;
 
 use crate::sql::index::keys;
 use crate::sql::storage::catalog;
-use crate::sql::storage::row::{parse_version_key, HEADER_PREPARED, HEADER_TOMBSTONE};
+use crate::sql::storage::row::{parse_version_key, HEADER_TOMBSTONE};
 use crate::state::Shared;
 use crate::store::ops;
 use crate::store::Store;
@@ -118,7 +118,7 @@ fn fold_version(
     if ts > wm {
         return None;
     }
-    if val.first() == Some(&HEADER_PREPARED) {
+    if crate::sql::storage::row::is_prepared(val) {
         // An uncommitted 2PC prepared version is invisible to readers and MUST
         // NOT become the anchor; otherwise GC would delete the committed live
         // row underneath an in-flight (or later-aborted) 2PC transaction.
@@ -357,11 +357,13 @@ mod tests {
                     name: "id".into(),
                     sql_type: SqlType::Int,
                     nullable: false,
+                    default: None,
                 },
                 ColumnDef {
                     name: "v".into(),
                     sql_type: SqlType::VarChar,
                     nullable: true,
+                    default: None,
                 },
             ],
             pk: vec!["id".to_string()],
@@ -371,6 +373,7 @@ mod tests {
             key_model: KeyModel::MySql,
             distribution: None,
             ordered_native: false,
+            base_column_count: None,
         }
     }
 

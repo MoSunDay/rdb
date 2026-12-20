@@ -72,7 +72,9 @@ pub fn result_type(name: &str, args: &[Expr], ty: &dyn Fn(&Expr) -> SqlType) -> 
             SqlType::DateTime
         }
         "curdate" | "current_date" => SqlType::Date,
-        "curtime" | "current_time" | "from_unixtime" | "date_format" => SqlType::VarChar,
+        "curtime" | "current_time" | "from_unixtime" | "date_format" | "datetime" => {
+            SqlType::VarChar
+        }
         "date" => SqlType::Date,
         // Date arithmetic mirrors its input shape: Date stays Date
         // (time units promote, unknowable statically), DateTime stays

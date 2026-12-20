@@ -29,15 +29,16 @@ pub fn render_insert(stmt: &Statement, cols: Option<&TableColumns>) -> SqlResult
         columns,
         source,
         conflict,
+        returning,
     } = stmt
     else {
         return Err(engine::turso_unsupported(
             "non-INSERT in the INSERT renderer",
         ));
     };
-    if !matches!(conflict, ConflictAction::Error) {
+    if !matches!(conflict, ConflictAction::Error) || !returning.is_empty() {
         return Err(engine::turso_unsupported(
-            "INSERT with an explicit conflict clause (ON DUPLICATE KEY UPDATE / REPLACE)",
+            "INSERT with an explicit conflict or RETURNING clause",
         ));
     }
     let InsertSource::Values(rows) = source else {
@@ -121,6 +122,7 @@ pub fn render_update(stmt: &Statement, cols: Option<&TableColumns>) -> SqlResult
         filter,
         order_by,
         limit,
+        returning,
     } = stmt
     else {
         return Err(engine::turso_unsupported(
@@ -130,8 +132,8 @@ pub fn render_update(stmt: &Statement, cols: Option<&TableColumns>) -> SqlResult
     if !order_by.is_empty() {
         return Err(engine::turso_unsupported("UPDATE with ORDER BY"));
     }
-    if limit.is_some() {
-        return Err(engine::turso_unsupported("UPDATE with LIMIT"));
+    if limit.is_some() || !returning.is_empty() {
+        return Err(engine::turso_unsupported("UPDATE with LIMIT or RETURNING"));
     }
     let sets = assignments
         .iter()
@@ -158,6 +160,7 @@ pub fn render_delete(stmt: &Statement) -> SqlResult<String> {
         filter,
         order_by,
         limit,
+        ..
     } = stmt
     else {
         return Err(engine::turso_unsupported(

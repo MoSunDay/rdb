@@ -68,15 +68,18 @@ pub enum Statement {
         from: String,
         to: String,
     },
-    /// INSERT (and its MySQL conflict forms REPLACE / ON DUPLICATE KEY
-    /// UPDATE): `columns` is the explicit column list (empty =
-    /// positional over every table column), `source` the row source,
-    /// `conflict` the conflict semantics.
+    /// `ALTER TABLE <table> ADD [COLUMN] [IF NOT EXISTS] <column>` (03-2).
+    AddColumn {
+        table: String,
+        column: ColumnSpec,
+        if_not_exists: bool,
+    },
     Insert {
         table: String,
         columns: Vec<String>,
         source: InsertSource,
         conflict: ConflictAction,
+        returning: Vec<SelectItem>,
     },
     Select(Query),
     Update {
@@ -85,12 +88,14 @@ pub enum Statement {
         filter: Option<Expr>,
         order_by: Vec<OrderKey>,
         limit: Option<LimitValue>,
+        returning: Vec<SelectItem>,
     },
     Delete {
         table: String,
         filter: Option<Expr>,
         order_by: Vec<OrderKey>,
         limit: Option<LimitValue>,
+        returning: Vec<SelectItem>,
     },
     Explain(Box<Statement>),
     Begin,
@@ -173,9 +178,8 @@ pub struct ColumnSpec {
     pub name: String,
     pub sql_type: crate::sql::storage::schema::SqlType,
     pub nullable: bool,
-    /// MySQL `AUTO_INCREMENT`: server-side value allocation on INSERT
-    /// when the column is omitted (or NULL/0 is supplied).
     pub auto_increment: bool,
+    pub default: Option<crate::sql::storage::schema::ColumnDefault>,
 }
 
 /// Row source of an INSERT. `INSERT ... SET c = e` normalizes to one
@@ -193,21 +197,29 @@ pub enum InsertSource {
     Select(Box<CompoundQuery>),
 }
 
-/// Conflict semantics of an INSERT against existing rows.
+/// Action taken when an `ON CONFLICT` target matches an existing row (03-2).
+#[derive(Debug, Clone, PartialEq)]
+pub enum OnConflictDo {
+    DoNothing,
+    DoUpdate {
+        assignments: Vec<(String, Expr)>,
+        filter: Option<Expr>,
+    },
+}
+
+/// Parsed SQLite/Postgres `ON CONFLICT [(cols)] DO NOTHING | DO UPDATE` clause.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OnConflictClause {
+    pub target_columns: Vec<String>,
+    pub action: OnConflictDo,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum ConflictAction {
-    /// Plain INSERT: a pk collision keeps the historical silent
-    /// last-writer-wins upsert (the StarRocks PRIMARY KEY model; see
-    /// `exec::write`), a unique-index collision still rejects 1062.
-    /// ODKU/REPLACE below are the EXPLICIT conflict paths.
     Error,
-    /// `ON DUPLICATE KEY UPDATE assignments`: the first conflicting
-    /// live row (pk first, then unique indexes in column order) takes
-    /// the UPDATE branch; `VALUES(col)` in an assignment (IR:
-    /// [`Expr::InsertValues`]) reads the incoming row's column.
+    Ignore,
     OnDuplicate(Vec<(String, Expr)>),
-    /// `REPLACE INTO`: delete every conflicting row (pk + unique
-    /// hits), then insert the incoming row.
+    OnConflict(OnConflictClause),
     Replace,
 }
 
@@ -256,12 +268,45 @@ impl LimitValue {
 }
 
 impl ConflictAction {
-    /// The assignment list of `ON DUPLICATE KEY UPDATE` (None for the
-    /// plain and REPLACE forms).
     pub fn assignments(&self) -> Option<&[(String, Expr)]> {
         match self {
             ConflictAction::OnDuplicate(a) => Some(a),
-            ConflictAction::Error | ConflictAction::Replace => None,
+            ConflictAction::OnConflict(OnConflictClause {
+                action: OnConflictDo::DoUpdate { assignments, .. },
+                ..
+            }) => Some(assignments),
+            _ => None,
+        }
+    }
+
+    pub fn filter(&self) -> Option<&Expr> {
+        match self {
+            ConflictAction::OnConflict(OnConflictClause {
+                action: OnConflictDo::DoUpdate { filter, .. },
+                ..
+            }) => filter.as_ref(),
+            _ => None,
+        }
+    }
+
+    pub fn assignments_mut(&mut self) -> Option<&mut Vec<(String, Expr)>> {
+        match self {
+            ConflictAction::OnDuplicate(a) => Some(a),
+            ConflictAction::OnConflict(OnConflictClause {
+                action: OnConflictDo::DoUpdate { assignments, .. },
+                ..
+            }) => Some(assignments),
+            _ => None,
+        }
+    }
+
+    pub fn filter_mut(&mut self) -> Option<&mut Expr> {
+        match self {
+            ConflictAction::OnConflict(OnConflictClause {
+                action: OnConflictDo::DoUpdate { filter, .. },
+                ..
+            }) => filter.as_mut(),
+            _ => None,
         }
     }
 }
@@ -583,6 +628,7 @@ impl Statement {
             | Statement::DropIndex { .. }
             | Statement::TruncateTable { .. }
             | Statement::RenameTable { .. }
+            | Statement::AddColumn { .. }
             | Statement::CreateDatabase { .. }
             | Statement::DropDatabase { .. } => "ddl",
             Statement::Select(_) => "select",

@@ -48,6 +48,7 @@ pub async fn insert(
         columns,
         source,
         conflict,
+        returning,
     } = stmt
     else {
         unreachable!("dispatch maps only Insert here");
@@ -64,7 +65,7 @@ pub async fn insert(
                 format!(
                     "columnar table '{table}' is append-only in this version: \
                      {kind} is not supported",
-                    kind = conflict_label(&conflict, &source)
+                    kind = crate::sql::exec::returning::conflict_label(&conflict, &source)
                 ),
             ));
         }
@@ -85,7 +86,7 @@ pub async fn insert(
             ErrorCode::NotSupported,
             format!(
                 "{} is not supported in cluster mode (m2-dml-conflicts decision 1b)",
-                conflict_label(&conflict, &source)
+                crate::sql::exec::returning::conflict_label(&conflict, &source)
             ),
         ));
     }
@@ -105,8 +106,13 @@ pub async fn insert(
                 .await?
         }
     };
+    crate::sql::exec::returning::validate_returning(&schema, &returning)?;
     if cell_rows.is_empty() {
-        return Ok(ExecOutcome::Affected(0));
+        return if !returning.is_empty() {
+            crate::sql::exec::returning::project_returning(&schema, &returning, &[])
+        } else {
+            Ok(ExecOutcome::Affected(0))
+        };
     }
     // AUTO_INCREMENT: the slot survives row building as NULL (the NOT
     // NULL check defers to the allocator); allocation then rewrites it
@@ -132,21 +138,35 @@ pub async fn insert(
         return insert_columnar(shared, sess, &schema, full_rows).await;
     }
     match conflict {
-        ConflictAction::OnDuplicate(assigns) => {
-            upsert::run_odku(shared, sess, &schema, full_rows, &assigns).await
+        ConflictAction::Ignore => {
+            crate::sql::exec::on_conflict::run_ignore(shared, sess, &schema, full_rows, &returning)
+                .await
         }
-        ConflictAction::Replace => upsert::run_replace(shared, sess, &schema, full_rows).await,
-        ConflictAction::Error => plain_insert(shared, sess, &schema, full_rows, n).await,
-    }
-}
-
-/// Human label of an INSERT flavor for reject messages.
-fn conflict_label(conflict: &ConflictAction, source: &InsertSource) -> &'static str {
-    match (conflict, source) {
-        (ConflictAction::Replace, _) => "REPLACE INTO",
-        (ConflictAction::OnDuplicate(_), _) => "ON DUPLICATE KEY UPDATE",
-        (ConflictAction::Error, InsertSource::Select(_)) => "INSERT ... SELECT",
-        (ConflictAction::Error, InsertSource::Values(_)) => "INSERT",
+        ConflictAction::OnConflict(c) => {
+            crate::sql::exec::on_conflict::run_on_conflict(
+                shared, sess, &schema, full_rows, &c, &returning,
+            )
+            .await
+        }
+        ConflictAction::OnDuplicate(a) => {
+            upsert::run_odku(shared, sess, &schema, full_rows, &a, &returning).await
+        }
+        ConflictAction::Replace => {
+            upsert::run_replace(shared, sess, &schema, full_rows, &returning).await
+        }
+        ConflictAction::Error => {
+            let ret = if returning.is_empty() {
+                Vec::new()
+            } else {
+                full_rows.clone()
+            };
+            let out = plain_insert(shared, sess, &schema, full_rows, n).await?;
+            if !returning.is_empty() {
+                crate::sql::exec::returning::project_returning(&schema, &returning, &ret)
+            } else {
+                Ok(out)
+            }
+        }
     }
 }
 
@@ -283,6 +303,7 @@ pub async fn update(
         filter,
         order_by,
         limit,
+        returning,
     } = stmt
     else {
         unreachable!("dispatch maps only Update here");
@@ -296,11 +317,14 @@ pub async fn update(
             ),
         ));
     }
+    crate::sql::exec::returning::validate_returning(&schema, &returning)?;
     let scope = single_table_scope(&schema);
     for (col, e) in &assignments {
         schema.column_index(col).ok_or_else(|| bad_field(col))?;
         scan::check_expr(e, &scope)?;
     }
+    let filter =
+        crate::sql::exec::returning::rewrite_dml_filter(shared, sess, &scope, filter).await?;
     if let Some(f) = &filter {
         scan::check_expr(f, &scope)?;
     }
@@ -314,20 +338,17 @@ pub async fn update(
         sess.txn.as_ref(),
     )
     .await?;
-
-    // Decide writes purely, then either stage them (txn) or hand the
-    // decided rows to the shared batch sink.
     let mut writes: Vec<RowWrite> = Vec::new();
+    let mut returned: Vec<Vec<Value>> = Vec::new();
     let mut any_moved = false;
     for old in &matched {
         let new = apply_assignments(&schema, &scope, old, &assignments)?;
-        if new == *old {
-            continue; // unchanged rows write no version
+        if !returning.is_empty() {
+            returned.push(new.clone());
         }
-        // PK reassignment = tombstone the old pk + insert the new
-        // (any pk column changing moves the row's physical key); the
-        // old side always rides along for index maintenance. The sink
-        // derives the tombstone from `deletes[0].pk != put pk`.
+        if new == *old {
+            continue;
+        }
         let (opk, npk) = (pk_key_of(&schema, old)?, pk_key_of(&schema, &new)?);
         if npk != opk {
             any_moved = true;
@@ -338,17 +359,12 @@ pub async fn update(
         });
     }
     if writes.is_empty() {
-        return Ok(ExecOutcome::Affected(0));
+        return if !returning.is_empty() {
+            crate::sql::exec::returning::project_returning(&schema, &returning, &returned)
+        } else {
+            Ok(ExecOutcome::Affected(0))
+        };
     }
-    // A moved pk may not land on a row OTHER than the one being moved
-    // (MySQL ER 1062). The probe set is the live view FOLDED with
-    // each decided write in statement order: a target vacated earlier
-    // in the same statement is free (MySQL processes rows in retrieval
-    // order), while two rows converging on one target fail loudly on
-    // the second with ER 1062; cross-statement txn collisions are
-    // covered because `visible_live_rows` merges the txn's staged
-    // writes. Gated on "some write moved a pk" so normal UPDATEs pay
-    // no extra visibility scan.
     if any_moved {
         let live = visible_live_rows(shared, &schema, sess.txn.as_ref()).await?;
         let mut pks = live
@@ -367,7 +383,12 @@ pub async fn update(
         }
     }
     let affected = writes.len() as u64;
-    apply_writes(shared, sess, &schema, writes, shared.sql_ts.now(), affected).await
+    let out = apply_writes(shared, sess, &schema, writes, shared.sql_ts.now(), affected).await?;
+    if !returning.is_empty() {
+        crate::sql::exec::returning::project_returning(&schema, &returning, &returned)
+    } else {
+        Ok(out)
+    }
 }
 
 pub async fn delete(
@@ -380,6 +401,7 @@ pub async fn delete(
         filter,
         order_by,
         limit,
+        returning,
     } = stmt
     else {
         unreachable!("dispatch maps only Delete here");
@@ -393,7 +415,10 @@ pub async fn delete(
             ),
         ));
     }
+    crate::sql::exec::returning::validate_returning(&schema, &returning)?;
     let scope = single_table_scope(&schema);
+    let filter =
+        crate::sql::exec::returning::rewrite_dml_filter(shared, sess, &scope, filter).await?;
     if let Some(f) = &filter {
         scan::check_expr(f, &scope)?;
     }
@@ -409,8 +434,17 @@ pub async fn delete(
     .await?;
     let n = matched.len() as u64;
     if n == 0 {
-        return Ok(ExecOutcome::Affected(0));
+        return if !returning.is_empty() {
+            crate::sql::exec::returning::project_returning(&schema, &returning, &[])
+        } else {
+            Ok(ExecOutcome::Affected(0))
+        };
     }
+    let returned = if returning.is_empty() {
+        Vec::new()
+    } else {
+        matched.clone()
+    };
     let mut writes: Vec<RowWrite> = Vec::with_capacity(matched.len());
     for r in matched {
         writes.push(RowWrite {
@@ -418,7 +452,12 @@ pub async fn delete(
             put: None,
         });
     }
-    apply_writes(shared, sess, &schema, writes, shared.sql_ts.now(), n).await
+    let out = apply_writes(shared, sess, &schema, writes, shared.sql_ts.now(), n).await?;
+    if !returning.is_empty() {
+        crate::sql::exec::returning::project_returning(&schema, &returning, &returned)
+    } else {
+        Ok(out)
+    }
 }
 
 fn lookup(shared: &Shared, table: &str) -> SqlResult<TableSchema> {
@@ -458,25 +497,7 @@ pub(crate) fn pk_key_of(schema: &TableSchema, values: &[Value]) -> SqlResult<Vec
     row::pk_encode_row(schema, values).map_err(SqlError::from)
 }
 
-/// ER 1062 for a pk move landing on an occupied pk, in the engine's
-/// duplicate-entry shape `Duplicate entry <pk shown> for key
-/// 'PRIMARY'` (composite pks render their column values joined with
-/// '-'; see `index::dup_entry`).
-pub(crate) fn pk_dup_entry(schema: &TableSchema, row: &[Value]) -> SqlError {
-    let pk = schema.pk_indices();
-    if pk.len() == 1 {
-        return index::dup_entry(&row[pk[0]], "PRIMARY");
-    }
-    let shown = pk
-        .iter()
-        .map(|&i| index::keys::value_display(&row[i]))
-        .collect::<Vec<_>>()
-        .join("-");
-    SqlError::new(
-        ErrorCode::DupEntry,
-        format!("Duplicate entry '{shown}' for key 'PRIMARY'"),
-    )
-}
+pub(crate) use crate::sql::exec::returning::pk_dup_entry;
 
 /// Index-entry ops of one autocommit batch (no-op for indexless tables):
 /// unique constraints are validated BEFORE the caller writes any row,

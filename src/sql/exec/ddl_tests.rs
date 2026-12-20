@@ -10,6 +10,7 @@ fn spec(name: &str, ty: crate::sql::storage::schema::SqlType, nullable: bool) ->
         sql_type: ty,
         nullable,
         auto_increment: false,
+        default: None,
     }
 }
 

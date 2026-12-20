@@ -17,11 +17,13 @@ fn schema(id: u32, name: &str) -> TableSchema {
                 name: "id".into(),
                 sql_type: SqlType::Int,
                 nullable: false,
+                default: None,
             },
             ColumnDef {
                 name: "v".into(),
                 sql_type: SqlType::VarChar,
                 nullable: true,
+                default: None,
             },
         ],
         pk: vec!["id".to_string()],
@@ -31,6 +33,7 @@ fn schema(id: u32, name: &str) -> TableSchema {
         distribution: None,
         ordered_native: false,
         auto_increment: None,
+        base_column_count: None,
     }
 }
 

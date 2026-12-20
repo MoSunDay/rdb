@@ -16,11 +16,13 @@ fn schema(dim: u32) -> TableSchema {
                 name: "id".into(),
                 sql_type: SqlType::Int,
                 nullable: false,
+                default: None,
             },
             ColumnDef {
                 name: "v".into(),
                 sql_type: SqlType::Vector { dim },
                 nullable: true,
+                default: None,
             },
         ],
         pk: vec!["id".into()],
@@ -30,6 +32,7 @@ fn schema(dim: u32) -> TableSchema {
         key_model: KeyModel::MySql,
         distribution: None,
         ordered_native: false,
+        base_column_count: None,
     }
 }
 

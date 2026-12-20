@@ -19,6 +19,7 @@ pub(crate) mod table;
 pub(crate) mod translate;
 pub(crate) mod translate_ddl;
 pub(crate) mod translate_dml;
+pub(crate) mod translate_sqlite;
 pub(crate) mod translate_type;
 pub(crate) mod trim_default;
 mod vector_ddl;

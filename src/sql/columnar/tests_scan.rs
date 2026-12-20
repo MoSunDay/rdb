@@ -10,6 +10,7 @@ fn col(name: &str, sql_type: SqlType, nullable: bool) -> ColumnDef {
         name: name.into(),
         sql_type,
         nullable,
+        default: None,
     }
 }
 
@@ -28,6 +29,7 @@ fn columnar_schema(id: u32) -> TableSchema {
         key_model: KeyModel::MySql,
         distribution: None,
         ordered_native: false,
+        base_column_count: None,
     }
 }
 
@@ -80,6 +82,7 @@ fn decode_segment_rejects_width_mismatch() {
         key_model: KeyModel::MySql,
         distribution: None,
         ordered_native: false,
+        base_column_count: None,
     };
     let err = reader::decode_segment(&file, &three).unwrap_err();
     assert!(err.msg.contains("width mismatch"), "{}", err.msg);

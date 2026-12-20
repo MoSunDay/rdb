@@ -131,6 +131,7 @@ fn build_schema_rejects_vector_pk_and_columnar() {
         sql_type: ty,
         nullable: true,
         auto_increment: false,
+        default: None,
     };
     let int = spec("id", SqlType::Int);
     let vec = spec("v", SqlType::Vector { dim: 2 });

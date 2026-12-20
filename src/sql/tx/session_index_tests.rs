@@ -17,16 +17,19 @@ fn indexed_schema(id: u32, name: &str) -> TableSchema {
                 name: "id".into(),
                 sql_type: SqlType::Int,
                 nullable: false,
+                default: None,
             },
             ColumnDef {
                 name: "v".into(),
                 sql_type: SqlType::VarChar,
                 nullable: true,
+                default: None,
             },
             ColumnDef {
                 name: "n".into(),
                 sql_type: SqlType::Int,
                 nullable: true,
+                default: None,
             },
         ],
         pk: vec!["id".to_string()],
@@ -55,6 +58,7 @@ fn indexed_schema(id: u32, name: &str) -> TableSchema {
                 predicate: None,
             },
         ],
+        base_column_count: None,
     }
 }
 

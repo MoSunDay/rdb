@@ -16,11 +16,13 @@ fn schema(id: u32, name: &str) -> TableSchema {
                 name: "id".into(),
                 sql_type: SqlType::Int,
                 nullable: false,
+                default: None,
             },
             ColumnDef {
                 name: "v".into(),
                 sql_type: SqlType::VarChar,
                 nullable: true,
+                default: None,
             },
         ],
         pk: vec!["id".to_string()],
@@ -30,6 +32,7 @@ fn schema(id: u32, name: &str) -> TableSchema {
         key_model: KeyModel::MySql,
         distribution: None,
         ordered_native: false,
+        base_column_count: None,
     }
 }
 
@@ -162,6 +165,7 @@ async fn materialize_nested_loop_join_with_on() {
             name: "uid".into(),
             sql_type: SqlType::Int,
             nullable: false,
+            default: None,
         }],
         pk: vec!["uid".to_string()],
         auto_increment: None,
@@ -170,6 +174,7 @@ async fn materialize_nested_loop_join_with_on() {
         key_model: KeyModel::MySql,
         distribution: None,
         ordered_native: false,
+        base_column_count: None,
     };
     seed_catalog(&shared, &u);
     seed_catalog(&shared, &o);
@@ -228,6 +233,7 @@ fn resolve_reports_ambiguity() {
         key_model: KeyModel::MySql,
         distribution: None,
         ordered_native: false,
+        base_column_count: None,
     };
     let scope = FromScope {
         sides: vec![table_side(&s, &None), {

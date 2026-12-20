@@ -8,8 +8,6 @@ use sqlparser::ast::{
     CreateTableOptions, Expr as SqlExpr, ObjectName, ObjectNamePart, SqlOption,
     Statement as SqlStatement, TableConstraint,
 };
-use sqlparser::dialect::MySqlDialect;
-use sqlparser::parser::Parser;
 
 use crate::sql::parse::ast::*;
 use crate::sql::parse::error::{ErrorCode, SqlError, SqlResult};
@@ -19,8 +17,7 @@ pub(crate) use crate::sql::parse::translate_type;
 use crate::sql::parse::starrocks::StarRocksModel;
 use crate::sql::storage::schema::{Engine, KeyModel, Value};
 
-/// Parse one SQL string; exactly one statement expected (clients send one).
-/// StarRocks table-model clauses lift out first (see `parse::starrocks`).
+/// Parse one SQL string (MySQL dialect with SQLite fallback).
 pub fn parse_statement(sql: &str) -> SqlResult<Statement> {
     let (text, model) = crate::sql::parse::starrocks::preparse(sql)?;
     // CREATE VECTOR INDEX rewrites into a marker-function CREATE INDEX
@@ -31,8 +28,7 @@ pub fn parse_statement(sql: &str) -> SqlResult<Statement> {
     // cannot take the keyword straight before FROM.
     let text = crate::sql::parse::trim_default::expand(&text);
     let text = crate::sql::parse::index_hint::rewrite(&text);
-    let stmts =
-        Parser::parse_sql(&MySqlDialect {}, &text).map_err(|e| SqlError::parse(e.to_string()))?;
+    let stmts = super::translate_sqlite::parse_mysql_or_sqlite(&text)?;
     match stmts.len() {
         0 => Err(SqlError::parse("empty statement")),
         1 => translate(stmts.into_iter().next().unwrap(), model.as_ref()),
@@ -153,6 +149,7 @@ pub fn placeholder_count(stmt: &Statement) -> usize {
                 .assignments()
                 .map(|a| a.iter().map(|(_, x)| count_expr(x)).sum::<usize>())
                 .unwrap_or(0)
+                + conflict.filter().map(count_expr).unwrap_or(0)
         }
         Statement::Update {
             table: _,
@@ -160,6 +157,7 @@ pub fn placeholder_count(stmt: &Statement) -> usize {
             filter,
             order_by,
             limit,
+            ..
         } => {
             assignments
                 .iter()
@@ -179,6 +177,7 @@ pub fn placeholder_count(stmt: &Statement) -> usize {
             filter,
             order_by,
             limit,
+            ..
         } => {
             filter.as_ref().map(count_expr).unwrap_or(0)
                 + order_by.iter().map(|k| count_expr(&k.expr)).sum::<usize>()
@@ -365,10 +364,13 @@ pub fn bind_placeholders(stmt: &mut Statement, values: &[Value]) -> SqlResult<()
             // ODKU assignment placeholders bind after the row sources
             // (they trail the VALUES/SELECT clause in the statement
             // text -- MySQL positional order).
-            if let ConflictAction::OnDuplicate(assigns) = conflict {
+            if let Some(assigns) = conflict.assignments_mut() {
                 for (_, x) in assigns.iter_mut() {
                     bind(x, &mut next, values);
                 }
+            }
+            if let Some(f) = conflict.filter_mut() {
+                bind(f, &mut next, values);
             }
         }
         Statement::Update {
@@ -377,6 +379,7 @@ pub fn bind_placeholders(stmt: &mut Statement, values: &[Value]) -> SqlResult<()
             filter,
             order_by,
             limit,
+            ..
         } => {
             for (_, x) in assignments {
                 bind(x, &mut next, values);
@@ -394,6 +397,7 @@ pub fn bind_placeholders(stmt: &mut Statement, values: &[Value]) -> SqlResult<()
             filter,
             order_by,
             limit,
+            ..
         } => {
             if let Some(f) = filter.as_mut() {
                 bind(f, &mut next, values);

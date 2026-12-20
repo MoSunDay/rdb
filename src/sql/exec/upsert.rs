@@ -54,16 +54,18 @@ use crate::state::Shared;
 /// THIS statement's decided writes so later incoming rows see earlier
 /// ones (pk -> live row, None = deleted).
 pub(crate) struct ConflictView {
-    read_ts: u64,
+    pub(crate) read_ts: u64,
     rows: BTreeMap<Vec<u8>, Vec<Value>>,
     uniques: Vec<BTreeMap<Vec<u8>, Vec<u8>>>,
-    overlay: BTreeMap<Vec<u8>, Option<Vec<Value>>>,
+    pub(crate) overlay: BTreeMap<Vec<u8>, Option<Vec<Value>>>,
 }
 
 /// (column position, index def) of every UNIQUE index in schema
 /// order -- the one ordering shared by `view.uniques`, conflict
 /// probes and the preemption checks.
-fn unique_indexes(schema: &TableSchema) -> Vec<(usize, &crate::sql::storage::schema::IndexDef)> {
+pub(crate) fn unique_indexes(
+    schema: &TableSchema,
+) -> Vec<(usize, &crate::sql::storage::schema::IndexDef)> {
     schema
         .indexes
         .iter()
@@ -75,7 +77,7 @@ fn unique_indexes(schema: &TableSchema) -> Vec<(usize, &crate::sql::storage::sch
 /// Build the conflict snapshot (see the module doc for the read point).
 /// Fast path: when autocommit OR no unique indexes exist, probe only the exact
 /// incoming PKs and unique keys in O(1) per row instead of scanning the table.
-fn conflict_view(
+pub(crate) fn conflict_view(
     shared: &Shared,
     schema: &TableSchema,
     txn: Option<&Txn>,
@@ -173,7 +175,7 @@ fn conflict_view(
 }
 
 /// Live row at `pk`: this statement's overlay first, then the snapshot.
-fn row_at<'a>(view: &'a ConflictView, pk: &[u8]) -> Option<&'a Vec<Value>> {
+pub(crate) fn row_at<'a>(view: &'a ConflictView, pk: &[u8]) -> Option<&'a Vec<Value>> {
     match view.overlay.get(pk) {
         Some(Some(r)) => Some(r),
         Some(None) => None,
@@ -184,7 +186,7 @@ fn row_at<'a>(view: &'a ConflictView, pk: &[u8]) -> Option<&'a Vec<Value>> {
 /// Owning live pk of one unique value: the map IS the live truth
 /// (`overlay_write` keeps it in step with every decided write), so
 /// this is one lookup -- no overlay scan, no stale snapshot owners.
-fn unique_owner_row(
+pub(crate) fn unique_owner_row(
     view: &ConflictView,
     schema: &TableSchema,
     uidx: usize,
@@ -228,7 +230,11 @@ fn find_conflict(
 /// still owns, then the put row claims its own values under its
 /// (possibly moved) pk. A value freed earlier in the statement is
 /// therefore simply absent -- never a stale owner.
-fn overlay_write(view: &mut ConflictView, schema: &TableSchema, w: &RowWrite) -> SqlResult<()> {
+pub(crate) fn overlay_write(
+    view: &mut ConflictView,
+    schema: &TableSchema,
+    w: &RowWrite,
+) -> SqlResult<()> {
     let indexes = unique_indexes(schema);
     for (pk, row) in &w.deletes {
         for (m, &(_, def)) in view.uniques.iter_mut().zip(&indexes) {
@@ -271,7 +277,9 @@ pub(crate) async fn run_odku(
     schema: &TableSchema,
     incoming: Vec<Vec<Value>>,
     assignments: &[(String, Expr)],
+    returning: &[crate::sql::parse::ast::SelectItem],
 ) -> SqlResult<ExecOutcome> {
+    crate::sql::exec::returning::validate_returning(schema, returning)?;
     // Assignment targets resolve once, before any write (ER 1054).
     for (col, _) in assignments {
         schema.column_index(col).ok_or_else(|| bad_field(col))?;
@@ -356,7 +364,17 @@ pub(crate) async fn run_odku(
         overlay_write(&mut view, schema, writes.last().expect("just pushed"))?;
         affected += 2;
     }
-    apply_writes(shared, sess, schema, writes, read_ts, affected).await
+    let returned: Vec<Vec<Value>> = if returning.is_empty() {
+        Vec::new()
+    } else {
+        writes.iter().filter_map(|w| w.put.clone()).collect()
+    };
+    let out = apply_writes(shared, sess, schema, writes, read_ts, affected).await?;
+    if !returning.is_empty() {
+        crate::sql::exec::returning::project_returning(schema, returning, &returned)
+    } else {
+        Ok(out)
+    }
 }
 
 /// `REPLACE INTO`: per incoming row, delete EVERY conflicting row (pk
@@ -366,7 +384,9 @@ pub(crate) async fn run_replace(
     sess: &mut SqlSession,
     schema: &TableSchema,
     incoming: Vec<Vec<Value>>,
+    returning: &[crate::sql::parse::ast::SelectItem],
 ) -> SqlResult<ExecOutcome> {
+    crate::sql::exec::returning::validate_returning(schema, returning)?;
     let mut view = conflict_view(shared, schema, sess.txn.as_ref(), &incoming)?;
     let read_ts = view.read_ts;
     let mut writes: Vec<RowWrite> = Vec::with_capacity(incoming.len());
@@ -395,7 +415,17 @@ pub(crate) async fn run_replace(
         });
         overlay_write(&mut view, schema, writes.last().expect("just pushed"))?;
     }
-    apply_writes(shared, sess, schema, writes, read_ts, affected).await
+    let returned: Vec<Vec<Value>> = if returning.is_empty() {
+        Vec::new()
+    } else {
+        writes.iter().filter_map(|w| w.put.clone()).collect()
+    };
+    let out = apply_writes(shared, sess, schema, writes, read_ts, affected).await?;
+    if !returning.is_empty() {
+        crate::sql::exec::returning::project_returning(schema, returning, &returned)
+    } else {
+        Ok(out)
+    }
 }
 
 /// Reject a stray `VALUES()` marker reaching the generic evaluator

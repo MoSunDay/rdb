@@ -25,6 +25,7 @@ pub fn eval(name: &str, args: &[Value]) -> Option<SqlResult<Value>> {
         "curdate" | "current_date" => Some(curdate(name, args)),
         "curtime" | "current_time" => Some(curtime(name, args)),
         "date" => Some(date(name, args)),
+        "datetime" => Some(sqlite_datetime(name, args)),
         "year" | "month" | "day" | "dayofmonth" => Some(date_part(name, args)),
         "hour" | "minute" | "second" => Some(time_part(name, args)),
         _ => super::datetime_more::eval(name, args),
@@ -139,3 +140,35 @@ pub(super) fn temporal_value(v: &Value) -> Option<(i64, i64, bool)> {
 #[cfg(test)]
 #[path = "datetime_tests.rs"]
 mod tests;
+
+/// SQLite `datetime('now')` / `datetime(expr)` -> UTC `YYYY-MM-DD HH:MM:SS`.
+fn sqlite_datetime(name: &str, args: &[Value]) -> SqlResult<Value> {
+    if args.is_empty() || args.len() > 2 {
+        return Err(wrong_param_count(name));
+    }
+    match &args[0] {
+        Value::Null => Ok(Value::Null),
+        Value::Str(s) if s.eq_ignore_ascii_case("now") => Ok(Value::Str(
+            crate::sql::storage::schema::format_utc_datetime_now(),
+        )),
+        Value::DateTime(us) => Ok(Value::Str(temporal::format_datetime(
+            (*us / 1_000_000) * 1_000_000,
+        ))),
+        Value::Date(d) => Ok(Value::Str(format!(
+            "{} 00:00:00",
+            temporal::format_date(*d)
+        ))),
+        Value::Str(s) => {
+            if let Some(us) = temporal::parse_datetime(s) {
+                Ok(Value::Str(temporal::format_datetime(
+                    (us / 1_000_000) * 1_000_000,
+                )))
+            } else if let Some(d) = temporal::parse_date(s) {
+                Ok(Value::Str(format!("{} 00:00:00", temporal::format_date(d))))
+            } else {
+                Ok(Value::Null)
+            }
+        }
+        _ => Ok(Value::Null),
+    }
+}

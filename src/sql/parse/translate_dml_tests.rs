@@ -255,6 +255,22 @@ fn update_delete_order_by_and_limit_placeholders_count_and_bind() {
 
 #[test]
 fn sqlite_upsert_and_row_alias_reject() {
-    let err = parse_statement("INSERT OR REPLACE INTO t (a) VALUES (1)").expect_err("or");
+    let stmt = parse_statement("INSERT OR REPLACE INTO t (a) VALUES (1)").expect("or replace");
+    assert!(matches!(
+        stmt,
+        Statement::Insert {
+            conflict: ConflictAction::Replace,
+            ..
+        }
+    ));
+    let stmt2 = parse_statement("INSERT OR IGNORE INTO t (a) VALUES (1)").expect("or ignore");
+    assert!(matches!(
+        stmt2,
+        Statement::Insert {
+            conflict: ConflictAction::Ignore,
+            ..
+        }
+    ));
+    let err = parse_statement("INSERT OR ABORT INTO t (a) VALUES (1)").expect_err("or abort");
     assert_eq!(err.code, ErrorCode::NotSupported, "{err}");
 }

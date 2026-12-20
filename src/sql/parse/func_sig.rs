@@ -32,6 +32,7 @@ fn signature(name: &str) -> Option<Sig> {
         // Clock functions: the optional fsp argument parses (ignored).
         "now" | "current_timestamp" | "sysdate" | "localtime" | "localtimestamp" => (0, 1),
         "curdate" | "current_date" | "curtime" | "current_time" => (0, 1),
+        "datetime" => (1, 2),
         // LAST_INSERT_ID(): 0 or 1 argument (the value form sets it).
         "last_insert_id" => (0, 1),
         // Session scalar functions (M4): bound per execution by

@@ -83,7 +83,11 @@ pub(crate) fn build_row_values(
     }
     let mut out = Vec::with_capacity(schema.columns.len());
     for (i, col) in schema.columns.iter().enumerate() {
-        let v = coerce(slots[i].take().unwrap_or(Value::Null), col.sql_type)?;
+        let raw = match slots[i].take() {
+            Some(v) => v,
+            None => crate::sql::storage::schema::eval_column_default(col).unwrap_or(Value::Null),
+        };
+        let v = coerce(raw, col.sql_type)?;
         if Some(i) != ai {
             check_not_null(&v, &col.name, col.nullable)?;
         }

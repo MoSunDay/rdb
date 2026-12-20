@@ -16,6 +16,7 @@ fn spec(name: &str, ty: SqlType, nullable: bool) -> ColumnSpec {
         sql_type: ty,
         nullable,
         auto_increment: false,
+        default: None,
     }
 }
 

@@ -32,6 +32,7 @@ mod sql_query_semantics_e2e;
 mod sql_rename_gc_e2e;
 mod sql_restart_e2e;
 mod sql_setop_cluster_e2e;
+mod sql_sqlite_dml_e2e;
 mod sql_subquery_e2e;
 mod sql_txn_e2e;
 mod sql_types_e2e;
