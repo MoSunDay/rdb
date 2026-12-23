@@ -5,7 +5,7 @@
 //! hits zero -- an empty zset does not exist). Removals never add
 //! members, so no blocking reader is woken.
 
-use rocksdb::WriteBatch;
+use crate::store::WriteBatch;
 
 use crate::command::hash_cmd::{arity, parse_i64};
 use crate::command::list_cmd::clamp_range;

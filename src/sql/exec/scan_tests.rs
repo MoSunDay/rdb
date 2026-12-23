@@ -56,7 +56,7 @@ fn put_version(shared: &Shared, s: &TableSchema, pk: i64, ts: u64, row: Option<V
         Some(values) => row::encode_row(s, &values).unwrap(),
         None => row::encode_tombstone(),
     };
-    let mut batch = rocksdb::WriteBatch::default();
+    let mut batch = crate::store::WriteBatch::default();
     batch.put(k, v);
     ops::batch_write(&shared.store, batch).unwrap();
 }

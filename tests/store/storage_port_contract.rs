@@ -5,8 +5,6 @@
 //! and `ClusterRuntimePort::NativeCluster` onto `orkv-cluster` with ZERO changes
 //! to the contract assertions below.
 
-use std::sync::Arc;
-
 use serde_json::json;
 use tempfile::TempDir;
 
@@ -23,24 +21,26 @@ use rdb::storage_port::types::{
     SearchDoc,
 };
 use rdb::storage_port::{
-    backend_kind, create_checkpoint, from_legacy_store, kv_delete, kv_delete_range, kv_get,
-    kv_mget, kv_put, kv_scan_prefix, kv_scan_range, kv_scan_reverse, kv_write_batch,
-    sql_latest_row_version, sql_put_index_entry, sql_put_row_version, sql_scan_index_prefix,
-    sql_scan_table_versions, tx_begin, tx_commit, tx_delete, tx_delete_range, tx_get, tx_put,
-    tx_rollback_to, tx_savepoint, StoragePort,
+    backend_kind, create_checkpoint, kv_delete, kv_delete_range, kv_get, kv_mget, kv_put,
+    kv_scan_prefix, kv_scan_range, kv_scan_reverse, kv_write_batch, sql_latest_row_version,
+    sql_put_index_entry, sql_put_row_version, sql_scan_index_prefix, sql_scan_table_versions,
+    tx_begin, tx_commit, tx_delete, tx_delete_range, tx_get, tx_put, tx_rollback_to, tx_savepoint,
+    StoragePort,
 };
-use rdb::store;
 
-/// Single backend factory: Stage 2 (`06-1`) switches this factory to `StoragePort::Orkv`.
+/// Single backend factory: Stage 2 (`06-1`) switched to native `StoragePort::Orkv`.
 fn open_contract_port() -> (TempDir, StoragePort) {
     let dir = tempfile::tempdir().expect("tempdir");
-    let st = store::open(dir.path().join("db").to_str().unwrap()).expect("open store");
-    (dir, from_legacy_store(Arc::new(st)))
+    let port = rdb::storage_port::open_orkv_port(&dir.path().join("db")).expect("open orkv port");
+    assert_eq!(
+        backend_kind(&port),
+        rdb::storage_port::types::PortBackendKind::Orkv
+    );
+    (dir, port)
 }
 
 fn reopen_checkpoint_port(ckpt_dir: &std::path::Path) -> StoragePort {
-    let st = store::open(ckpt_dir.to_str().unwrap()).expect("reopen checkpoint store");
-    from_legacy_store(Arc::new(st))
+    rdb::storage_port::open_orkv_port(ckpt_dir).expect("reopen orkv checkpoint")
 }
 
 #[test]

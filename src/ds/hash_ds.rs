@@ -12,7 +12,7 @@
 //! hash's fields uses the per-kind bounds of [`fields_range`]; a family-wide
 //! span would swallow other keys' fields (kind byte sorts first).
 
-use rocksdb::WriteBatch;
+use crate::store::WriteBatch;
 
 use crate::ds::codec::{self, HASH_FAMILY, KIND_HASH_FLD, KIND_HASH_META};
 use crate::ds::expire;

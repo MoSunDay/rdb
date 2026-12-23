@@ -23,7 +23,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use rocksdb::WriteBatch;
+use crate::store::WriteBatch;
 
 use super::{dup_entry, entries_for_row, IndexOps, IndexRef, RowSide};
 use crate::sql::parse::error::{SqlError, SqlResult};

@@ -190,7 +190,7 @@ fn dbsize_counts_live_roots_only() {
     // An already-due envelope is lazily expired: never counted.
     let ghost = codec::data_key(b"70/", codec::KIND_STRING_TTL, b"ghost");
     ops::batch_write(&shared.store, {
-        let mut b = rocksdb::WriteBatch::default();
+        let mut b = crate::store::WriteBatch::default();
         b.put(&ghost, codec::encode_envelope(1, b"v"));
         b
     })
@@ -239,7 +239,7 @@ fn flushdb_wipes_user_keys_preserves_control_plane() {
     );
     call(&shared, |ctx| Box::pin(keys::expire(ctx)), &[b"k", b"100"]);
     crate::store::set(&shared.store, b"12/", b"other", b"v").expect("cross-slot put");
-    let mut mass = rocksdb::WriteBatch::default();
+    let mut mass = crate::store::WriteBatch::default();
     for i in 0..(FLUSH_PAGE + 64) {
         mass.put(codec::string_key(b"70/", format!("m{i}").as_bytes()), b"v");
     }
@@ -254,7 +254,7 @@ fn flushdb_wipes_user_keys_preserves_control_plane() {
     };
     let raft_meta = b"raft-state/term".to_vec();
     ops::batch_write(&shared.store, {
-        let mut b = rocksdb::WriteBatch::default();
+        let mut b = crate::store::WriteBatch::default();
         b.put(&segment, b"meta");
         b.put(&raft_meta, b"1");
         b

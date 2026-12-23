@@ -94,7 +94,7 @@ fn all_stopword_phrase_matches_keyword_raw_bytes() {
         stopwords: vec![b"the".to_vec(), b"of".to_vec()],
         ..Default::default()
     };
-    let mut batch = rocksdb::WriteBatch::default();
+    let mut batch = crate::store::WriteBatch::default();
     crate::search::ft_index::put_meta(&mut batch, b"pfx", b"idx", &meta);
     crate::store::ops::batch_write(&shared.store, batch).unwrap();
     let (rec, numvals, positions) =

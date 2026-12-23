@@ -7,7 +7,7 @@
 //! and number edits live in `json_str`, array edits in `json_arr`,
 //! object reads in `json_obj`.
 
-use rocksdb::WriteBatch;
+use crate::store::WriteBatch;
 use serde_json::Value;
 
 use crate::command::hash_cmd::{arity, WRONGTYPE};

@@ -4,7 +4,7 @@ use crate::sql::columnar::Registry;
 use crate::sql::tx::floor;
 use crate::store::ops;
 
-use rocksdb::WriteBatch;
+use crate::store::WriteBatch;
 
 /// Lightest faithful scaffolding (same shape as the `floor` tests):
 /// a real RocksDB `Store` on a tempdir, no raft/catalog around it.

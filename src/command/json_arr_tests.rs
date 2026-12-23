@@ -167,7 +167,7 @@ fn ttl_interplay_lazy_purge() {
     let (_g, s) = shared_for("127.0.0.1:40713");
     call(&s, "json.set", &[b"k", b".", b"{\"a\":1}"]);
     // Plant a document whose deadline is already due; reads purge it.
-    let mut batch = rocksdb::WriteBatch::default();
+    let mut batch = crate::store::WriteBatch::default();
     crate::ds::json_ds::write_doc(&mut batch, PREFIX, b"k", 0, 1, b"[9]");
     crate::store::ops::batch_write(&s.store, batch).expect("batch");
     assert_eq!(call(&s, "json.get", &[b"k"]), b"$-1\r\n".to_vec());

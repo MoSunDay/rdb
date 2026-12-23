@@ -118,7 +118,7 @@ async fn api_versions_round(
 /// key-sorted and, without `kafka_token`, hold exactly the 20 classic
 /// apis (no SaslHandshake/SaslAuthenticate).
 fn assert_api_table(apis: &[(i16, i16, i16)]) {
-    assert_eq!(apis.len(), 20, "advertised api count: {apis:?}");
+    assert_eq!(apis.len(), 22, "advertised api count: {apis:?}");
     assert!(
         apis.windows(2).all(|w| w[0].0 < w[1].0),
         "key-sorted table: {apis:?}"

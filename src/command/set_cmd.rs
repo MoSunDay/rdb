@@ -4,7 +4,7 @@
 //! their STORE twins) lives in `setops_cmd`; SMOVE stays here because it
 //! is a member move, not set algebra.
 
-use rocksdb::WriteBatch;
+use crate::store::WriteBatch;
 
 use crate::command::hash_cmd::{arity, parse_i64, WRONGTYPE};
 use crate::command::{keys_core, Ctx};

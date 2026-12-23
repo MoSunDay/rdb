@@ -34,7 +34,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use rocksdb::WriteBatch;
+use crate::store::WriteBatch;
 
 use super::meta::{self, SegmentMeta, SegmentState};
 use super::{registry_of, writer, Registry};

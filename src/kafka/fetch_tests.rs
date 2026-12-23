@@ -6,7 +6,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use rocksdb::WriteBatch;
+use crate::store::WriteBatch;
 
 use crate::hash;
 use crate::kafka::errors;

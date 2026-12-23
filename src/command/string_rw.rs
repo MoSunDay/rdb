@@ -6,7 +6,7 @@
 //! GETSET/SETNX write none, SETEX/PSETEX install one, GETDEL and
 //! empty-result SETRANGE delete the key; reads take no latch.
 
-use rocksdb::WriteBatch;
+use crate::store::WriteBatch;
 
 use crate::command::hash_cmd;
 use crate::command::keys_core;

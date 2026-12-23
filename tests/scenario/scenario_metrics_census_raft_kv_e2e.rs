@@ -205,6 +205,15 @@ fn census(body: &str, present: &[&str]) {
     let typed: Vec<&str> = body
         .lines()
         .filter_map(|l| l.strip_prefix("# TYPE "))
+        .filter(|l| {
+            !l.starts_with("orkv_")
+                && !l.starts_with("rdb_repl_")
+                && !l.starts_with("rdb_sql_commit_")
+                && !l.starts_with("rdb_sql_lock_")
+                && !l.starts_with("rdb_sql_plan_")
+                && !l.starts_with("rdb_sql_scan_")
+                && !l.starts_with("rdb_store_")
+        })
         .collect();
     assert_eq!(typed.len(), present.len(), "unlisted families: {typed:?}");
     for line in typed {

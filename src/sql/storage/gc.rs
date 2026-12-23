@@ -38,7 +38,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
-use rocksdb::WriteBatch;
+use crate::store::WriteBatch;
 
 use crate::sql::index::keys;
 use crate::sql::storage::catalog;

@@ -414,8 +414,10 @@ async fn probe_all_nine_protocols_and_control(
     assert_eq!(parsed["ok"], serde_json::Value::Bool(true));
     let dest_dir = parsed["dest_dir"].as_str().expect("dest_dir string");
     assert!(
-        Path::new(dest_dir).join("CURRENT").exists(),
-        "checkpoint CURRENT missing at {dest_dir}"
+        Path::new(dest_dir).join("wal").is_dir()
+            || Path::new(dest_dir).join("MANIFEST").exists()
+            || Path::new(dest_dir).join("CURRENT").exists(),
+        "checkpoint manifest missing at {dest_dir}"
     );
     s.alive("protocol and control probes");
 }

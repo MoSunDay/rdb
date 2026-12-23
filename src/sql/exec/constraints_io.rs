@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use rocksdb::WriteBatch;
+use crate::store::WriteBatch;
 
 use crate::sql::exec::expr::eq_values;
 use crate::sql::exec::scan;
@@ -38,10 +38,52 @@ pub(crate) fn find_matching_child_rows(
     let best_idx = find_fk_index(child_schema, fk_col_indices);
     if let Some((idx_def, prefix_len)) = best_idx {
         let mut pks: BTreeSet<Vec<u8>> = BTreeSet::new();
-        for tuple in parent_tuples {
-            let prefix_vals = &tuple[..prefix_len];
-            for pk in lookup_pks_by_prefix(&shared.store, child_schema, idx_def, prefix_vals)? {
-                pks.insert(pk);
+        if parent_tuples.len() > 1
+            && !idx_def.unique
+            && !idx_def.uses_composite_codec()
+            && prefix_len == 1
+        {
+            if let Some(col_pos) = child_schema.column_index(&idx_def.column) {
+                let col_ty = child_schema.columns[col_pos].sql_type;
+                let mut prefixes: Vec<Vec<u8>> = Vec::with_capacity(parent_tuples.len());
+                for tuple in parent_tuples {
+                    if !matches!(tuple[0], Value::Null) {
+                        let ck = keys::col_key_of(&tuple[0]).map_err(SqlError::from)?;
+                        prefixes.push(keys::secondary_value_prefix_for(
+                            child_schema,
+                            col_pos as u32,
+                            &ck,
+                        ));
+                    }
+                }
+                prefixes.sort();
+                prefixes.dedup();
+                if let (Some(first), Some(last)) = (prefixes.first(), prefixes.last()) {
+                    let upper = crate::store::key_upper_bound(last).unwrap_or_default();
+                    let wanted: std::collections::HashSet<Vec<u8>> = parent_tuples
+                        .iter()
+                        .filter(|t| !matches!(t[0], Value::Null))
+                        .filter_map(|t| keys::col_key_of(&t[0]).ok())
+                        .collect();
+                    ops::for_each_range(&shared.store, first, &upper, &mut |k, _| {
+                        if let Some((_, _, _, tail)) = keys::parse_index_key(k) {
+                            if let Some((ck, pk)) = keys::split_tail(&tail, col_ty) {
+                                if wanted.contains(ck) {
+                                    pks.insert(pk.to_vec());
+                                }
+                            }
+                        }
+                        true
+                    })
+                    .map_err(SqlError::from)?;
+                }
+            }
+        } else {
+            for tuple in parent_tuples {
+                let prefix_vals = &tuple[..prefix_len];
+                for pk in lookup_pks_by_prefix(&shared.store, child_schema, idx_def, prefix_vals)? {
+                    pks.insert(pk);
+                }
             }
         }
         let mut by_pk: BTreeMap<Vec<u8>, Vec<Value>> = BTreeMap::new();
@@ -137,20 +179,14 @@ pub(crate) fn lookup_pks_by_prefix(
     let mut pks = Vec::new();
     if def.unique {
         let prefix = keys::unique_key_for(schema, ns_id, &encoded);
-        ops::for_each_from(store, &prefix, false, &mut |k, v| {
-            if !k.starts_with(&prefix) {
-                return false;
-            }
+        ops::for_each_prefix(store, std::slice::from_ref(&prefix), &mut |_, v| {
             pks.push(v.to_vec());
             true
         })
         .map_err(SqlError::from)?;
     } else {
         let prefix = keys::secondary_value_prefix_for(schema, ns_id, &encoded);
-        ops::for_each_from(store, &prefix, false, &mut |k, _| {
-            if !k.starts_with(&prefix) {
-                return false;
-            }
+        ops::for_each_prefix(store, std::slice::from_ref(&prefix), &mut |k, _| {
             if let Some((_, _, _, tail)) = keys::parse_index_key(k) {
                 if let Ok((_, rest)) = composite::decode_composite_values(schema, &cols, &tail) {
                     pks.push(rest.to_vec());

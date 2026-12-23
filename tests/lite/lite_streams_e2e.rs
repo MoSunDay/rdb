@@ -142,7 +142,7 @@ fn xtrim_maxlen_zero_never_deletes_neighbours() {
         idle_ms: 0,
     };
     let mkey = rdb::lite::model::meta_key(&prefix, b"t/q1");
-    let mut wb = rocksdb::WriteBatch::default();
+    let mut wb = rdb::store::WriteBatch::default();
     wb.put(&mkey, rdb::lite::model::encode_meta_at(&corrupted, 0));
     rdb::store::ops::batch_write(&shared.store, wb).unwrap();
     assert_eq!(

@@ -7,7 +7,7 @@
 
 use std::collections::HashMap;
 
-use rocksdb::WriteBatch;
+use crate::store::WriteBatch;
 
 use crate::command::hash_cmd::arity;
 use crate::command::keys_core;

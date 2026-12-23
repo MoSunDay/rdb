@@ -16,7 +16,7 @@
 
 use std::sync::Arc;
 
-use rocksdb::WriteBatch;
+use crate::store::WriteBatch;
 
 use crate::sql::dist;
 use crate::sql::exec::expr::{coerce, eval};

@@ -201,7 +201,7 @@ fn escaped_nul_key_and_plain_sibling_survive_scan_and_gc() {
         let pk_key = pk_encode_row(&s, &values).unwrap();
         let key = version_key(&s, row_slot(&s, &pk_key), &pk_key, ts);
         let val = encode_row(&s, &values).unwrap();
-        let mut batch = rocksdb::WriteBatch::default();
+        let mut batch = crate::store::WriteBatch::default();
         batch.put(key, val);
         crate::store::ops::batch_write(&shared.store, batch).unwrap();
     };

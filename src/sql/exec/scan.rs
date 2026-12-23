@@ -9,10 +9,12 @@
 //! segment files (`columnar::reader::scan_local`) plus the txn's
 //! staged appends.
 
+#[path = "scan_pk.rs"]
+mod scan_pk;
+
 use std::collections::BTreeMap;
 
 use crate::sql::exec::expr::{cmp_values, eval, truthy, ColumnScope};
-use crate::sql::index;
 use crate::sql::parse::ast::{Expr, JoinKind, TableRef};
 use crate::sql::parse::error::{ErrorCode, SqlError, SqlResult};
 use crate::sql::plan;
@@ -306,18 +308,12 @@ fn visible_versions_ordered_native(
     Ok(runs)
 }
 
-const INTERVAL_WALK_MIN_KEYS: u64 = 65_536;
+pub(super) const INTERVAL_WALK_MIN_KEYS: u64 = 65_536;
 
 /// RocksDB's approximate live-key count (default MAX: an unavailable
 /// property must not silently pick the isolation-losing path).
-fn keyspace_estimate(store: &Store) -> u64 {
-    store
-        .db
-        .property_value("rocksdb.estimate-num-keys")
-        .ok()
-        .flatten()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(u64::MAX)
+pub(super) fn keyspace_estimate(store: &Store) -> u64 {
+    crate::store::size(store)
 }
 
 /// Interval variant: one table's versions live in at most 16384
@@ -432,22 +428,7 @@ pub fn band_rows(
 /// Live rows of exactly these pks (sorted, deduped) visible at
 /// `read_ts` -- the IndexLookup row fetch. Stale index entries and
 /// tombstoned/absent pks simply yield no row.
-pub(crate) fn rows_by_pks(
-    store: &Store,
-    schema: &TableSchema,
-    pks: &[Vec<u8>],
-    read_ts: u64,
-) -> SqlResult<Vec<Vec<Value>>> {
-    let mut rows = Vec::with_capacity(pks.len());
-    for pk in pks {
-        if let Some(values) =
-            index::visible_row_at_pk(store, schema, pk, read_ts).map_err(SqlError::from)?
-        {
-            rows.push(values);
-        }
-    }
-    Ok(rows)
-}
+pub(crate) use scan_pk::rows_by_pks;
 
 /// Materialize a whole FROM clause at `read_ts`: single-table scan or
 /// nested-loop join (cross join when ON is absent). An open txn's

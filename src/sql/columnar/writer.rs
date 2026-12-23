@@ -9,7 +9,7 @@ use std::io::Write;
 use std::path::Path;
 use std::sync::Arc;
 
-use rocksdb::WriteBatch;
+use crate::store::WriteBatch;
 
 use crate::conf::Config;
 use crate::sql::columnar::encode;

@@ -11,7 +11,7 @@
 //! OPPORTUNISTIC (`latch::try_lock`): a mid-command stream is skipped
 //! one round, never parked on.
 
-use rocksdb::WriteBatch;
+use crate::store::WriteBatch;
 
 use crate::ds::{codec, expire, latch, wait};
 use crate::monitor;

@@ -23,7 +23,7 @@
 //! ascending-physical; `len = l_count + r_count`. Pops prefer their own
 //! side and only touch the far side when theirs is empty.
 
-use rocksdb::WriteBatch;
+use crate::store::WriteBatch;
 
 use crate::ds::codec::{self, KIND_LIST_L, KIND_LIST_META, KIND_LIST_R, LIST_FAMILY};
 use crate::ds::expire;

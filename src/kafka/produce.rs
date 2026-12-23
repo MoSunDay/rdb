@@ -30,7 +30,7 @@
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
-use rocksdb::WriteBatch;
+use crate::store::WriteBatch;
 
 use crate::ds::{expire, latch, wait};
 use crate::kafka::errors;

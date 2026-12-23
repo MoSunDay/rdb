@@ -134,7 +134,7 @@ pub async fn xack(ctx: &mut Ctx<'_>) {
             .ok()
             .flatten()
             {
-                let mut batch = rocksdb::WriteBatch::default();
+                let mut batch = crate::store::WriteBatch::default();
                 if advanced {
                     batch.put(
                         model::group_key(&prefix, &stream, group.as_slice()),

@@ -320,7 +320,11 @@ async fn do_main() {
         spawn_backup_listener(&conf, &topo, &raft_state, &collector, &cluster_ts);
     }
 
-    let store = match boot::open_store(&conf.store_path, &conf.bind) {
+    let store_backend: String = standalone_opts
+        .as_ref()
+        .map(|b| b.opts.storage_backend.clone())
+        .unwrap_or_else(|| rdb::store::default_backend_name().to_string());
+    let store = match boot::open_store_with_backend(&conf.store_path, &conf.bind, &store_backend) {
         Ok(s) => Arc::new(s),
         Err(e) => {
             eprintln!("start store failed: {e}");
@@ -343,6 +347,7 @@ async fn do_main() {
         migrate_busy: Arc::new(std::sync::atomic::AtomicBool::new(false)),
     });
     *http_store_slot.write().unwrap() = Some(Arc::clone(&store));
+    monitor::attach_store(&shared.monitor, Arc::clone(&store));
     shared.sql_ts.enable_cluster(cluster_ts);
     boot::recover_sql_floor(&shared);
     boot::spawn_background_sweeps(&shared);

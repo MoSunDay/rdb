@@ -186,8 +186,18 @@ async fn search_index_contract_errors_and_edges() {
     //    answered without reading a byte, a GET that carries a body is a
     //    visible 400 instead of a silently dropped one.
     let t = scenario_common::perf::now();
-    let reply = http_raw(&es, "PUT", "/x", &[("Transfer-Encoding", "chunked")], b"").await;
-    es_err("chunked transfer", reply, 501, "not_implemented");
+    let reply = http_raw(
+        &es,
+        "PUT",
+        "/x",
+        &[("Transfer-Encoding", "chunked")],
+        b"ZZ\r\n",
+    )
+    .await;
+    assert_eq!(
+        reply.0, 400,
+        "malformed chunked transfer must return 400: {reply:?}"
+    );
     let reply = http_raw(&es, "PUT", "/x", &[("Content-Length", OVER_BODY)], b"").await;
     assert_eq!(
         es_err("announced body over 64 MiB", reply, 413, "i_o_exception"),
@@ -357,7 +367,7 @@ async fn search_index_contract_errors_and_edges() {
     bulk.push_str(&format!(
         "{}\n{}\n",
         json!({"update": {"_index": IDX, "_id": "1"}}),
-        json!({"doc": {"votes": 99}})
+        json!({"doc": {"votes": 7}})
     ));
     let (status, body) = http(&es, "POST", "/_bulk", Some(&bulk)).await;
     assert_eq!(status, 200, "{body}");
@@ -372,7 +382,7 @@ async fn search_index_contract_errors_and_edges() {
             ("index", 201, ""),
             ("index", 400, "invalid_index_name_exception"),
             ("index", 400, "illegal_argument_exception"),
-            ("update", 400, "action_request_validation_exception"),
+            ("update", 200, ""),
         ],
         "{body}"
     );
@@ -383,10 +393,7 @@ async fn search_index_contract_errors_and_edges() {
         items[4]["index"]["error"]["reason"], "invalid document id",
         "{body}"
     );
-    assert_eq!(
-        items[5]["update"]["error"]["reason"], "update actions are not supported in this ES subset",
-        "{body}"
-    );
+    assert_eq!(items[5]["update"]["result"], "updated", "{body}");
     scenario_common::perf::within("eserr159/bulk-probes", t, Duration::from_secs(3));
 
     // g) The DSL 400 family on `_search` (dsl.rs / opts.rs): every

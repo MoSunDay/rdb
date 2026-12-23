@@ -299,30 +299,24 @@ async fn missing_floor_key_boot_scan_recovers_the_clock() {
     node.kill_now();
     let store_dir = node.dir.join(&node.resp); // data_path(store_path, bind)
     assert!(
-        store_dir.join("CURRENT").is_file(),
-        "expected a RocksDB store at {}",
+        store_dir.join("wal").is_dir()
+            || store_dir.join("MANIFEST").is_file()
+            || store_dir.join("CURRENT").is_file(),
+        "expected a persisted store at {}",
         store_dir.display()
     );
     {
-        let mut opts = rocksdb::Options::default();
-        opts.create_if_missing(true);
-        let db = rocksdb::DB::open(&opts, store_dir.to_str().unwrap()).expect("open store");
-        let mut wo = rocksdb::WriteOptions::default();
-        wo.set_sync(true);
-        let mut batch = rocksdb::WriteBatch::default();
+        let db = rdb::store::open(store_dir.to_str().unwrap()).expect("open store");
+        let mut batch = rdb::store::WriteBatch::default();
         batch.delete(rdb::sql::tx::floor::FLOOR_KEY);
         let mut stripe_prefix = Vec::from(rdb::sql::tx::floor::FLOOR_KEY);
         stripe_prefix.push(b':');
-        for item in db.prefix_iterator(&stripe_prefix) {
-            let (k, _) = item.expect("scan stripe floor keys");
-            if !k.starts_with(&stripe_prefix) {
-                break;
-            }
+        for (k, _) in rdb::store::iter_prefix(&db, &stripe_prefix) {
             batch.delete(k);
         }
-        db.write_opt(batch, &wo).expect("delete floor keys");
+        rdb::store::batch_write(&db, batch).expect("delete floor keys");
         assert!(
-            db.get(rdb::sql::tx::floor::FLOOR_KEY)
+            rdb::store::get_physical(&db, rdb::sql::tx::floor::FLOOR_KEY)
                 .expect("get floor key")
                 .is_none(),
             "floor key must be gone before the restart"
@@ -364,11 +358,8 @@ async fn missing_floor_key_boot_scan_recovers_the_clock() {
     // further write dependencies and read the key back directly.
     node.kill_now();
     {
-        let mut opts = rocksdb::Options::default();
-        opts.create_if_missing(true);
-        let db = rocksdb::DB::open(&opts, store_dir.to_str().unwrap()).expect("reopen store");
-        let raw = db
-            .get(rdb::sql::tx::floor::FLOOR_KEY)
+        let db = rdb::store::open(store_dir.to_str().unwrap()).expect("reopen store");
+        let raw = rdb::store::get_physical(&db, rdb::sql::tx::floor::FLOOR_KEY)
             .expect("get floor key")
             .expect("scan branch must stamp the floor key");
         let stamped = u64::from_be_bytes(raw[..8].try_into().expect("8-byte floor"));

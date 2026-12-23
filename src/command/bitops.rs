@@ -23,7 +23,7 @@
 //!   applies to sources only); an empty result deletes the destination.
 //!   Destination and sources must share one slot (CROSSSLOT otherwise).
 
-use rocksdb::WriteBatch;
+use crate::store::WriteBatch;
 
 use crate::command::hash_cmd::{self, parse_i64};
 use crate::command::keys_core;

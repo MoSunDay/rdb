@@ -101,7 +101,7 @@ mod tests {
         let h0 = value_hash(&sh.store, p, k);
 
         // raw string
-        sh.store.db.put(codec::string_key(p, k), b"v").unwrap();
+        crate::store::set(&sh.store, b"", &(codec::string_key(p, k)), b"v").unwrap();
         let h1 = value_hash(&sh.store, p, k);
         assert_ne!(h0, h1);
 
@@ -109,46 +109,54 @@ mod tests {
         assert_eq!(h1, value_hash(&sh.store, p, k));
 
         // string TTL envelope (family root)
-        sh.store
-            .db
-            .put(codec::data_key(p, KIND_STRING_TTL, k), b"meta")
-            .unwrap();
+        crate::store::set(
+            &sh.store,
+            b"",
+            &(codec::data_key(p, KIND_STRING_TTL, k)),
+            b"meta",
+        )
+        .unwrap();
         let h2 = value_hash(&sh.store, p, k);
         assert_ne!(h1, h2);
 
         // hash meta + element
-        sh.store
-            .db
-            .put(codec::data_key(p, KIND_HASH_META, k), b"m")
-            .unwrap();
-        sh.store
-            .db
-            .put(codec::elem_key(p, KIND_HASH_FLD, k, b"f"), b"1")
-            .unwrap();
+        crate::store::set(
+            &sh.store,
+            b"",
+            &(codec::data_key(p, KIND_HASH_META, k)),
+            b"m",
+        )
+        .unwrap();
+        crate::store::set(
+            &sh.store,
+            b"",
+            &(codec::elem_key(p, KIND_HASH_FLD, k, b"f")),
+            b"1",
+        )
+        .unwrap();
         let h3 = value_hash(&sh.store, p, k);
         assert_ne!(h2, h3);
 
         // unrelated keyspace bytes do not affect the hash
-        sh.store
-            .db
-            .put(codec::elem_key(p, KIND_ZSET_MEMBER, b"other", b"m"), b"x")
-            .unwrap();
+        crate::store::set(
+            &sh.store,
+            b"",
+            &(codec::elem_key(p, KIND_ZSET_MEMBER, b"other", b"m")),
+            b"x",
+        )
+        .unwrap();
         assert_eq!(h3, value_hash(&sh.store, p, k));
 
         // deleting back to empty restores the original absent-state hash
-        sh.store.db.delete(codec::string_key(p, k)).unwrap();
-        sh.store
-            .db
-            .delete(codec::data_key(p, KIND_STRING_TTL, k))
-            .unwrap();
-        sh.store
-            .db
-            .delete(codec::data_key(p, KIND_HASH_META, k))
-            .unwrap();
-        sh.store
-            .db
-            .delete(codec::elem_key(p, KIND_HASH_FLD, k, b"f"))
-            .unwrap();
+        crate::store::del(&sh.store, b"", &(codec::string_key(p, k))).unwrap();
+        crate::store::del(&sh.store, b"", &(codec::data_key(p, KIND_STRING_TTL, k))).unwrap();
+        crate::store::del(&sh.store, b"", &(codec::data_key(p, KIND_HASH_META, k))).unwrap();
+        crate::store::del(
+            &sh.store,
+            b"",
+            &(codec::elem_key(p, KIND_HASH_FLD, k, b"f")),
+        )
+        .unwrap();
         assert_eq!(h0, value_hash(&sh.store, p, k));
     }
 
@@ -162,18 +170,23 @@ mod tests {
         // SEARCH family records (FT.* data) are user data too: an ANN
         // posting element under the key must move the fingerprint, or
         // FT.* writes cannot dirty a MULTI/EXEC transaction.
-        sh.store
-            .db
-            .put(codec::elem_key(p, codec::KIND_ANN_POSTING, k, b"d1"), b"q")
-            .unwrap();
+        crate::store::set(
+            &sh.store,
+            b"",
+            &(codec::elem_key(p, codec::KIND_ANN_POSTING, k, b"d1")),
+            b"q",
+        )
+        .unwrap();
         let h1 = value_hash(&sh.store, p, k);
         assert_ne!(h0, h1);
 
         // deleting the record restores the absent-state hash
-        sh.store
-            .db
-            .delete(codec::elem_key(p, codec::KIND_ANN_POSTING, k, b"d1"))
-            .unwrap();
+        crate::store::del(
+            &sh.store,
+            b"",
+            &(codec::elem_key(p, codec::KIND_ANN_POSTING, k, b"d1")),
+        )
+        .unwrap();
         assert_eq!(h0, value_hash(&sh.store, p, k));
     }
 }

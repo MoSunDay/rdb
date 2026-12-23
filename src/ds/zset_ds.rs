@@ -20,7 +20,7 @@
 //! out (a +inf score's suffix starts `FF..FF` exactly like the naive
 //! upper bound `[0xFF; 8]`, which is why bounds are not used here).
 
-use rocksdb::WriteBatch;
+use crate::store::WriteBatch;
 
 use crate::ds::codec::{self, KIND_ZSET_MEMBER, KIND_ZSET_META, KIND_ZSET_SCORE, ZSET_FAMILY};
 use crate::ds::expire;

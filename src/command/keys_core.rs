@@ -12,7 +12,7 @@
 use std::borrow::Cow;
 use std::sync::Arc;
 
-use rocksdb::WriteBatch;
+use crate::store::WriteBatch;
 
 use crate::ds::codec;
 use crate::ds::expire;

@@ -4,7 +4,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use rdb::rcache::{http::StoreSlot, RdbRaft};
-use rdb::{sql, state};
+#[cfg(feature = "turso-engine")]
+use rdb::sql;
+use rdb::state;
 
 async fn flush_lite_offsets(shared: &Arc<state::Shared>) {
     const BOUND: Duration = Duration::from_secs(5);

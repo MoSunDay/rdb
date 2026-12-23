@@ -172,7 +172,7 @@ fn id_from_key(base: &[u8], k: &[u8]) -> Option<EntryId> {
 mod tests {
     use super::*;
     use crate::hash;
-    use rocksdb::WriteBatch;
+    use crate::store::WriteBatch;
 
     /// In-process store (the `state` testutil fixture).
     fn shared() -> crate::state::Shared {

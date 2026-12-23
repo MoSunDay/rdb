@@ -20,7 +20,7 @@
 //! in-flight batch, and the group watermark rewind (delivered ->
 //! committed on restart) redelivers anything not acked: at-least-once.
 
-use rocksdb::WriteBatch;
+use crate::store::WriteBatch;
 use serde::{Deserialize, Serialize};
 
 use crate::ds::codec::{self, KIND_STREAM_PEND};
@@ -174,7 +174,7 @@ pub fn decode_consumer(raw: &[u8]) -> Option<ConsumerState> {
 /// resurrect a collected member.
 pub fn touch_seen(
     shared: &crate::state::Shared,
-    batch: &mut rocksdb::WriteBatch,
+    batch: &mut crate::store::WriteBatch,
     prefix: &[u8],
     stream: &[u8],
     group: &[u8],

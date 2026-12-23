@@ -18,7 +18,7 @@
 
 use std::sync::Arc;
 
-use rocksdb::WriteBatch;
+use crate::store::WriteBatch;
 
 use crate::command::keys_core;
 use crate::ds::{expire, latch, wait};

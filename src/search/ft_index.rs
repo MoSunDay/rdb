@@ -7,7 +7,7 @@
 //! Callers hold the index-key latch across build+commit (the command
 //! layer's job, same contract as every typed family).
 
-use rocksdb::WriteBatch;
+use crate::store::WriteBatch;
 
 use crate::ds::codec::{encode_envelope, SEARCH_FAMILY};
 use crate::ds::expire;

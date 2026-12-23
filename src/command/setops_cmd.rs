@@ -13,7 +13,7 @@
 
 use std::collections::HashSet;
 
-use rocksdb::WriteBatch;
+use crate::store::WriteBatch;
 
 use crate::command::hash_cmd::{arity, parse_i64, WRONGTYPE};
 use crate::command::set_cmd::set_state;

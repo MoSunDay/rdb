@@ -19,8 +19,26 @@ required-features = ["full"]
 # `full` = the rdb server stack (default); `store` = embedder-only slice
 # exposing just the RocksDB KV layer. `store` is deliberately independent
 # of `full` (`default-features = false, features = ["store"]`).
-default = ["full", "turso-engine"]
+default = ["full", "turso-engine", "backend-orkv"]
+# Default multi-model pure-Rust storage kernel (ORkv).
+backend-orkv = [
+    "dep:orkv",
+    "dep:orkv-core",
+    "dep:orkv-lsm",
+    "dep:orkv-wal",
+    "dep:orkv-tx",
+    "dep:orkv-log",
+    "dep:orkv-jsonb",
+    "dep:orkv-search",
+    "dep:orkv-columnar",
+    "dep:orkv-cluster",
+    "dep:orkv-rdb-compat",
+    "dep:parking_lot",
+]
+# Optional legacy RocksDB comparison backend (retired from default in 06-1).
+backend-rocksdb = ["dep:rocksdb"]
 full = [
+    "backend-orkv",
     "dep:async-trait",
     "dep:futures",
     "dep:jieba-rs",
@@ -40,7 +58,7 @@ full = [
 # Stage-1 quarantine feature for legacy Redis 16,384-slot routing/migration.
 # Stage 2 (06-2) removes this from default/full after switching to orkv-cluster.
 legacy-slot-cluster = []
-store = []
+store = ["backend-orkv"]
 # Embedded turso engine (pure-Rust SQLite-compatible, tursodatabase/turso).
 # Runtime-gated by conf `turso_engine` + `turso_db_dir`; pinned pre-1.0
 # version on purpose (R1 in plans/2026-11-09-turso-engine).
@@ -57,7 +75,20 @@ kafka-codecs = [
 ]
 
 [dependencies]
-rocksdb = "0.24"
+bytes = "1"
+orkv = { path = "/root/orkv/crates/orkv", optional = true }
+orkv-core = { path = "/root/orkv/crates/orkv-core", optional = true }
+orkv-lsm = { path = "/root/orkv/crates/orkv-lsm", optional = true }
+orkv-wal = { path = "/root/orkv/crates/orkv-wal", optional = true }
+orkv-tx = { path = "/root/orkv/crates/orkv-tx", optional = true }
+orkv-log = { path = "/root/orkv/crates/orkv-log", optional = true }
+orkv-jsonb = { path = "/root/orkv/crates/orkv-jsonb", optional = true }
+orkv-search = { path = "/root/orkv/crates/orkv-search", optional = true }
+orkv-columnar = { path = "/root/orkv/crates/orkv-columnar", optional = true }
+orkv-cluster = { path = "/root/orkv/crates/orkv-cluster", optional = true }
+orkv-rdb-compat = { path = "/root/orkv/crates/orkv-rdb-compat", optional = true }
+parking_lot = { version = "0.12", optional = true }
+rocksdb = { version = "0.24", optional = true }
 tokio = { version = "1", features = ["full"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }

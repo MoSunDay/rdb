@@ -244,7 +244,7 @@ mod tests {
         put_raw(&shared, b"user", b"v");
         let meta = codec::data_key(P, codec::KIND_ZSET_META, b"z");
         crate::store::ops::batch_write(&shared.store, {
-            let mut b = rocksdb::WriteBatch::default();
+            let mut b = crate::store::WriteBatch::default();
             b.put(&meta, codec::encode_envelope(0, b"m"));
             b.put(codec::elem_key(P, codec::KIND_ZSET_MEMBER, b"z", b"s"), b"");
             b.put(codec::expire_index_key(P, 5, &meta), b"");
@@ -267,7 +267,7 @@ mod tests {
         put_raw(&shared, b"str", b"v");
         let meta = codec::data_key(P, codec::KIND_ZSET_META, b"z");
         crate::store::ops::batch_write(&shared.store, {
-            let mut b = rocksdb::WriteBatch::default();
+            let mut b = crate::store::WriteBatch::default();
             b.put(&meta, codec::encode_envelope(0, b"m"));
             b
         })

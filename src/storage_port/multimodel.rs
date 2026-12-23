@@ -1,23 +1,22 @@
 //! Multi-model ports aligned with `orkv-log`, `orkv-jsonb`, `orkv-search`, and
-//! `orkv-columnar` (02-2).
-//!
-//! Provides a stable, slot-free protocol contract today over `StoragePort` that
-//! switches directly to ORkv native sub-engines in Stage 2 (`06-1`) with zero
-//! protocol-layer rewrites.
+//! `orkv-columnar` (02-2 -> 06-1 ORkv native dispatch).
 
 use serde_json::Value as JsonValue;
 
+#[cfg(feature = "backend-rocksdb")]
 use super::keyspace::{
-    log_bounds_key, log_entry_key, log_partition_prefix, parse_log_offset, CF_JSON_IDX, CF_MQ_META,
-    CF_SYS, NAMESPACE_COLUMNAR, NAMESPACE_JSON, NAMESPACE_MQ_META, NAMESPACE_SEARCH,
+    log_bounds_key, log_entry_key, log_partition_prefix, parse_log_offset, CF_JSON_IDX,
+    NAMESPACE_JSON,
 };
-use super::types::{
-    batch_delete_range, batch_put, new_batch, LogAppendInput, LogBounds, LogRecord, PortError,
-    PortResult, SearchDoc,
+use super::keyspace::{
+    CF_MQ_META, CF_SYS, NAMESPACE_COLUMNAR, NAMESPACE_MQ_META, NAMESPACE_SEARCH,
 };
-use super::{
-    kv_delete, kv_get, kv_put, kv_scan_prefix, kv_scan_range, kv_write_batch, StoragePort,
-};
+#[cfg(feature = "backend-rocksdb")]
+use super::types::{batch_delete_range, batch_put, new_batch};
+use super::types::{LogAppendInput, LogBounds, LogRecord, PortError, PortResult, SearchDoc};
+use super::{kv_delete, kv_get, kv_put, kv_scan_prefix, StoragePort};
+#[cfg(feature = "backend-rocksdb")]
+use super::{kv_scan_range, kv_write_batch};
 
 // ---------------------------------------------------------------------------
 // Log Port (unified segmented log for Kafka, RabbitMQ AMQP, and Redis Streams)
@@ -25,21 +24,25 @@ use super::{
 
 /// Read current `[earliest_offset, next_offset)` monotonic physical bounds.
 pub fn log_bounds(port: &StoragePort, topic: &str, partition: u32) -> PortResult<LogBounds> {
-    let key = log_bounds_key(topic, partition);
-    match kv_get(port, CF_MQ_META, &key)? {
-        Some(raw) if raw.len() == 16 => {
-            let earliest = u64::from_be_bytes(raw[0..8].try_into().unwrap());
-            let next = u64::from_be_bytes(raw[8..16].try_into().unwrap());
-            Ok(LogBounds {
-                earliest_offset: earliest,
-                next_offset: next,
-            })
+    match port {
+        #[cfg(feature = "backend-orkv")]
+        StoragePort::Orkv(h) => super::orkv_multimodel::log_bounds(h, topic, partition),
+        #[cfg(feature = "backend-rocksdb")]
+        StoragePort::LegacyRocks(_) => {
+            let key = log_bounds_key(topic, partition);
+            match kv_get(port, CF_MQ_META, &key)? {
+                Some(raw) if raw.len() == 16 => Ok(LogBounds {
+                    earliest_offset: u64::from_be_bytes(raw[0..8].try_into().unwrap()),
+                    next_offset: u64::from_be_bytes(raw[8..16].try_into().unwrap()),
+                }),
+                Some(_) => Err(PortError::Corruption("invalid log bounds payload".into())),
+                None => Ok(LogBounds::default()),
+            }
         }
-        Some(_) => Err(PortError::Corruption("invalid log bounds payload".into())),
-        None => Ok(LogBounds::default()),
     }
 }
 
+#[cfg(feature = "backend-rocksdb")]
 fn encode_bounds(b: LogBounds) -> Vec<u8> {
     let mut out = Vec::with_capacity(16);
     out.extend_from_slice(&b.earliest_offset.to_be_bytes());
@@ -48,46 +51,52 @@ fn encode_bounds(b: LogBounds) -> Vec<u8> {
 }
 
 /// Append a batch of records assigning strict monotonic physical offsets.
-/// Returns the first assigned offset (`base_offset`).
 pub fn log_append(
     port: &StoragePort,
     topic: &str,
     partition: u32,
     entries: &[LogAppendInput],
 ) -> PortResult<u64> {
-    let mut bounds = log_bounds(port, topic, partition)?;
-    let base = bounds.next_offset;
-    if entries.is_empty() {
-        return Ok(base);
+    match port {
+        #[cfg(feature = "backend-orkv")]
+        StoragePort::Orkv(h) => super::orkv_multimodel::log_append(h, topic, partition, entries),
+        #[cfg(feature = "backend-rocksdb")]
+        StoragePort::LegacyRocks(_) => {
+            let mut bounds = log_bounds(port, topic, partition)?;
+            let base = bounds.next_offset;
+            if entries.is_empty() {
+                return Ok(base);
+            }
+            let mut wb = new_batch();
+            for (i, input) in entries.iter().enumerate() {
+                let offset = base + i as u64;
+                let rec = LogRecord {
+                    offset,
+                    ts_ms: input.ts_ms,
+                    flags: input.flags,
+                    key: input.key.clone(),
+                    value: input.value.clone(),
+                    headers: input.headers.clone(),
+                };
+                let bytes = serde_json::to_vec(&rec).map_err(|e| PortError::Io(e.to_string()))?;
+                batch_put(
+                    &mut wb,
+                    CF_MQ_META,
+                    log_entry_key(topic, partition, offset),
+                    bytes,
+                );
+            }
+            bounds.next_offset = base + entries.len() as u64;
+            batch_put(
+                &mut wb,
+                CF_MQ_META,
+                log_bounds_key(topic, partition),
+                encode_bounds(bounds),
+            );
+            kv_write_batch(port, wb)?;
+            Ok(base)
+        }
     }
-    let mut wb = new_batch();
-    for (i, input) in entries.iter().enumerate() {
-        let offset = base + i as u64;
-        let rec = LogRecord {
-            offset,
-            ts_ms: input.ts_ms,
-            flags: input.flags,
-            key: input.key.clone(),
-            value: input.value.clone(),
-            headers: input.headers.clone(),
-        };
-        let bytes = serde_json::to_vec(&rec).map_err(|e| PortError::Io(e.to_string()))?;
-        batch_put(
-            &mut wb,
-            CF_MQ_META,
-            log_entry_key(topic, partition, offset),
-            bytes,
-        );
-    }
-    bounds.next_offset = base + entries.len() as u64;
-    batch_put(
-        &mut wb,
-        CF_MQ_META,
-        log_bounds_key(topic, partition),
-        encode_bounds(bounds),
-    );
-    kv_write_batch(port, wb)?;
-    Ok(base)
 }
 
 /// Fetch up to `max_records` starting at monotonic `start_offset`.
@@ -98,24 +107,33 @@ pub fn log_fetch(
     start_offset: u64,
     max_records: usize,
 ) -> PortResult<Vec<LogRecord>> {
-    let bounds = log_bounds(port, topic, partition)?;
-    let lo_off = start_offset.max(bounds.earliest_offset);
-    if lo_off >= bounds.next_offset || max_records == 0 {
-        return Ok(Vec::new());
-    }
-    let pfx = log_partition_prefix(topic, partition);
-    let lo = log_entry_key(topic, partition, lo_off);
-    let hi = log_entry_key(topic, partition, bounds.next_offset);
-    let raw = kv_scan_range(port, CF_MQ_META, &lo, &hi, max_records)?;
-    let mut out = Vec::with_capacity(raw.len());
-    for (k, v) in raw {
-        if parse_log_offset(&pfx, &k).is_some() {
-            let rec: LogRecord =
-                serde_json::from_slice(&v).map_err(|e| PortError::Corruption(e.to_string()))?;
-            out.push(rec);
+    match port {
+        #[cfg(feature = "backend-orkv")]
+        StoragePort::Orkv(h) => {
+            super::orkv_multimodel::log_fetch(h, topic, partition, start_offset, max_records)
+        }
+        #[cfg(feature = "backend-rocksdb")]
+        StoragePort::LegacyRocks(_) => {
+            let bounds = log_bounds(port, topic, partition)?;
+            let lo_off = start_offset.max(bounds.earliest_offset);
+            if lo_off >= bounds.next_offset || max_records == 0 {
+                return Ok(Vec::new());
+            }
+            let pfx = log_partition_prefix(topic, partition);
+            let lo = log_entry_key(topic, partition, lo_off);
+            let hi = log_entry_key(topic, partition, bounds.next_offset);
+            let raw = kv_scan_range(port, CF_MQ_META, &lo, &hi, max_records)?;
+            let mut out = Vec::with_capacity(raw.len());
+            for (k, v) in raw {
+                if parse_log_offset(&pfx, &k).is_some() {
+                    let rec: LogRecord = serde_json::from_slice(&v)
+                        .map_err(|e| PortError::Corruption(e.to_string()))?;
+                    out.push(rec);
+                }
+            }
+            Ok(out)
         }
     }
-    Ok(out)
 }
 
 /// Advance the partition's low-watermark to `before_offset` (`DeleteRecords`)
@@ -126,24 +144,33 @@ pub fn log_truncate_before(
     partition: u32,
     before_offset: u64,
 ) -> PortResult<LogBounds> {
-    let mut bounds = log_bounds(port, topic, partition)?;
-    let target = before_offset.min(bounds.next_offset);
-    if target <= bounds.earliest_offset {
-        return Ok(bounds);
+    match port {
+        #[cfg(feature = "backend-orkv")]
+        StoragePort::Orkv(h) => {
+            super::orkv_multimodel::log_truncate_before(h, topic, partition, before_offset)
+        }
+        #[cfg(feature = "backend-rocksdb")]
+        StoragePort::LegacyRocks(_) => {
+            let mut bounds = log_bounds(port, topic, partition)?;
+            let target = before_offset.min(bounds.next_offset);
+            if target <= bounds.earliest_offset {
+                return Ok(bounds);
+            }
+            let lo = log_entry_key(topic, partition, bounds.earliest_offset);
+            let hi = log_entry_key(topic, partition, target);
+            bounds.earliest_offset = target;
+            let mut wb = new_batch();
+            batch_delete_range(&mut wb, CF_MQ_META, lo, hi);
+            batch_put(
+                &mut wb,
+                CF_MQ_META,
+                log_bounds_key(topic, partition),
+                encode_bounds(bounds),
+            );
+            kv_write_batch(port, wb)?;
+            Ok(bounds)
+        }
     }
-    let lo = log_entry_key(topic, partition, bounds.earliest_offset);
-    let hi = log_entry_key(topic, partition, target);
-    bounds.earliest_offset = target;
-    let mut wb = new_batch();
-    batch_delete_range(&mut wb, CF_MQ_META, lo, hi);
-    batch_put(
-        &mut wb,
-        CF_MQ_META,
-        log_bounds_key(topic, partition),
-        encode_bounds(bounds),
-    );
-    kv_write_batch(port, wb)?;
-    Ok(bounds)
 }
 
 fn mq_meta_scoped(namespace: &str, key: &[u8]) -> Vec<u8> {
@@ -177,9 +204,10 @@ pub fn mq_meta_scan(port: &StoragePort, ns: &str) -> PortResult<Vec<(Vec<u8>, Ve
 }
 
 // ---------------------------------------------------------------------------
-// Jsonb Port (aligned with `orkv::{orkv_json_put, orkv_json_get}`)
+// Jsonb Port (`orkv-jsonb` ORJB02/ORJB03 natively under `StoragePort::Orkv`)
 // ---------------------------------------------------------------------------
 
+#[cfg(feature = "backend-rocksdb")]
 fn json_doc_key(collection: &str, doc_id: &str) -> Vec<u8> {
     let mut k = Vec::with_capacity(3 + collection.len() + doc_id.len());
     k.push(NAMESPACE_JSON);
@@ -195,8 +223,16 @@ pub fn json_put(
     doc_id: &str,
     doc: &JsonValue,
 ) -> PortResult<()> {
-    let bytes = serde_json::to_vec(doc).map_err(|e| PortError::InvalidArgument(e.to_string()))?;
-    kv_put(port, CF_JSON_IDX, &json_doc_key(collection, doc_id), &bytes)
+    match port {
+        #[cfg(feature = "backend-orkv")]
+        StoragePort::Orkv(h) => super::orkv_multimodel::json_put(h, collection, doc_id, doc),
+        #[cfg(feature = "backend-rocksdb")]
+        StoragePort::LegacyRocks(_) => {
+            let bytes =
+                serde_json::to_vec(doc).map_err(|e| PortError::InvalidArgument(e.to_string()))?;
+            kv_put(port, CF_JSON_IDX, &json_doc_key(collection, doc_id), &bytes)
+        }
+    }
 }
 
 pub fn json_get(
@@ -204,48 +240,71 @@ pub fn json_get(
     collection: &str,
     doc_id: &str,
 ) -> PortResult<Option<JsonValue>> {
-    match kv_get(port, CF_JSON_IDX, &json_doc_key(collection, doc_id))? {
-        Some(raw) => serde_json::from_slice(&raw)
-            .map(Some)
-            .map_err(|e| PortError::Corruption(e.to_string())),
-        None => Ok(None),
+    match port {
+        #[cfg(feature = "backend-orkv")]
+        StoragePort::Orkv(h) => super::orkv_multimodel::json_get(h, collection, doc_id),
+        #[cfg(feature = "backend-rocksdb")]
+        StoragePort::LegacyRocks(_) => {
+            match kv_get(port, CF_JSON_IDX, &json_doc_key(collection, doc_id))? {
+                Some(raw) => serde_json::from_slice(&raw)
+                    .map(Some)
+                    .map_err(|e| PortError::Corruption(e.to_string())),
+                None => Ok(None),
+            }
+        }
     }
 }
 
 pub fn json_delete(port: &StoragePort, collection: &str, doc_id: &str) -> PortResult<()> {
-    kv_delete(port, CF_JSON_IDX, &json_doc_key(collection, doc_id))
+    match port {
+        #[cfg(feature = "backend-orkv")]
+        StoragePort::Orkv(h) => super::orkv_multimodel::json_delete(h, collection, doc_id),
+        #[cfg(feature = "backend-rocksdb")]
+        StoragePort::LegacyRocks(_) => {
+            kv_delete(port, CF_JSON_IDX, &json_doc_key(collection, doc_id))
+        }
+    }
 }
 
-/// Extract a simple dot path (`$.a.b`) from a stored JSON document.
+/// Extract a JSONPath (`$.a.b`) from a stored JSONB document.
 pub fn json_extract_path(
     port: &StoragePort,
     collection: &str,
     doc_id: &str,
     path: &str,
 ) -> PortResult<Option<JsonValue>> {
-    let Some(doc) = json_get(port, collection, doc_id)? else {
-        return Ok(None);
-    };
-    let trimmed = path.strip_prefix('$').unwrap_or(path);
-    let trimmed = trimmed.strip_prefix('.').unwrap_or(trimmed);
-    if trimmed.is_empty() {
-        return Ok(Some(doc));
-    }
-    let mut cur = &doc;
-    for seg in trimmed.split('.') {
-        match cur {
-            JsonValue::Object(map) => match map.get(seg) {
-                Some(v) => cur = v,
-                None => return Ok(None),
-            },
-            _ => return Ok(None),
+    match port {
+        #[cfg(feature = "backend-orkv")]
+        StoragePort::Orkv(h) => {
+            super::orkv_multimodel::json_extract_path(h, collection, doc_id, path)
+        }
+        #[cfg(feature = "backend-rocksdb")]
+        StoragePort::LegacyRocks(_) => {
+            let Some(doc) = json_get(port, collection, doc_id)? else {
+                return Ok(None);
+            };
+            let trimmed = path.strip_prefix('$').unwrap_or(path);
+            let trimmed = trimmed.strip_prefix('.').unwrap_or(trimmed);
+            if trimmed.is_empty() {
+                return Ok(Some(doc));
+            }
+            let mut cur = &doc;
+            for seg in trimmed.split('.') {
+                match cur {
+                    JsonValue::Object(map) => match map.get(seg) {
+                        Some(v) => cur = v,
+                        None => return Ok(None),
+                    },
+                    _ => return Ok(None),
+                }
+            }
+            Ok(Some(cur.clone()))
         }
     }
-    Ok(Some(cur.clone()))
 }
 
 // ---------------------------------------------------------------------------
-// Search Port & Columnar Port (seams for `orkv-search` & `orkv-columnar`)
+// Search Port & Columnar Port (envelope catalog + native ORkv sub-engines)
 // ---------------------------------------------------------------------------
 
 fn search_doc_key(index: &str, doc_id: &str) -> Vec<u8> {

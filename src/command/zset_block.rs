@@ -14,7 +14,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use rocksdb::WriteBatch;
+use crate::store::WriteBatch;
 
 use crate::command::hash_cmd::{arity, WRONGTYPE};
 use crate::command::list_block::{parse_timeout, MAX_SLICE_MS};

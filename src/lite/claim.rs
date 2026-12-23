@@ -158,7 +158,7 @@ pub(crate) fn claimed_state(
 /// (restarts keep XINFO CONSUMERS whole; claims feed the idle-GC clock).
 pub(crate) fn register_consumer(
     ctx: &Ctx<'_>,
-    batch: &mut rocksdb::WriteBatch,
+    batch: &mut crate::store::WriteBatch,
     prefix: &[u8],
     stream: &[u8],
     group: &[u8],
@@ -316,7 +316,7 @@ pub async fn xclaim(ctx: &mut Ctx<'_>) {
             ids.clear();
         }
     }
-    let mut batch = rocksdb::WriteBatch::default();
+    let mut batch = crate::store::WriteBatch::default();
     register_consumer(ctx, &mut batch, &prefix, &stream, &group, &consumer, now);
     let mut frames: Vec<entries::Entry> = Vec::new();
     let mut claimed_ids: Vec<EntryId> = Vec::new();

@@ -2,7 +2,7 @@
 //! (control-plane records preserved), serialized against the lite
 //! offset flusher so no orphan stream-group records survive the wipe.
 
-use rocksdb::WriteBatch;
+use crate::store::WriteBatch;
 
 use crate::command::keyspace_role::{record_role, RecordRole, FLUSH_PAGE};
 use crate::command::string;

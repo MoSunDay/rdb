@@ -18,7 +18,7 @@
 //! AHEAD (timestamps are not dense), so stamping the batch's max ts is
 //! enough.
 
-use rocksdb::WriteBatch;
+use crate::store::WriteBatch;
 
 use crate::sql::columnar;
 use crate::sql::storage::row;

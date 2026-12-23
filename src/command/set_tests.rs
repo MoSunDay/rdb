@@ -436,7 +436,7 @@ fn spop_corrupt_empty_members_fails() {
     let (_g, s) = shared_for("127.0.0.1:40323");
     assert_eq!(int_of(&call(&s, "sadd", &[b"k", b"a"])), 1);
     // Drop the physical member record only; meta keeps count=1.
-    let mut batch = rocksdb::WriteBatch::default();
+    let mut batch = crate::store::WriteBatch::default();
     batch.delete(crate::ds::set_ds::member_key(PREFIX, b"k", b"a"));
     crate::store::ops::batch_write(&s.store, batch).expect("raw delete");
     assert_eq!(int_of(&call(&s, "scard", &[b"k"])), 1);

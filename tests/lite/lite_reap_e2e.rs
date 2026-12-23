@@ -82,7 +82,7 @@ fn lazy_idle_purge_invalidates_offset_cache_and_sweep_kills_orphans() {
     // passed validation when the reap happened and wrote the group
     // record onto the reaped family. Plant that orphan directly ----
     let prefix = rdb::hash::slot_with_prefix(b"s").1;
-    let mut batch = rocksdb::WriteBatch::default();
+    let mut batch = rdb::store::WriteBatch::default();
     batch.put(
         rdb::lite::model::group_key(&prefix, b"s/qr", b"g1"),
         rdb::lite::model::encode_group(&rdb::lite::model::GroupPayload {

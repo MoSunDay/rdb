@@ -4,7 +4,7 @@
 //! pop core is factored into `pop_core` (latch held by the caller) so
 //! LMPOP (list_mpop) can drive it over several candidate keys.
 
-use rocksdb::WriteBatch;
+use crate::store::WriteBatch;
 
 use crate::command::hash_cmd::{arity, parse_i64, WRONGTYPE};
 use crate::command::list_cmd::{commit_list, list_state, pop_one, ListState};

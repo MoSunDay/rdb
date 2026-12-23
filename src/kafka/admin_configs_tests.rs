@@ -7,7 +7,7 @@
 use crate::kafka::admin_configs::{handle_describe_configs, handle_offset_for_leader_epoch};
 use crate::kafka::frame::put_i8;
 
-use rocksdb::WriteBatch;
+use crate::store::WriteBatch;
 
 use crate::hash;
 use crate::kafka::errors;

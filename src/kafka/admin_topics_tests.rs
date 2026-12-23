@@ -5,7 +5,7 @@
 //! OffsetForLeaderEpoch constant answer, and the produce auto-create
 //! switch.
 
-use rocksdb::WriteBatch;
+use crate::store::WriteBatch;
 
 use crate::hash;
 use crate::kafka::admin_topics::{

@@ -6,7 +6,7 @@
 //! latch. Pops, LREM/LTRIM live in `list_ops`; LINSERT/LPOS/LMOVE in
 //! `list_move`; the blocking variants in `list_block`.
 
-use rocksdb::WriteBatch;
+use crate::store::WriteBatch;
 
 use crate::command::hash_cmd::{arity, parse_i64, WRONGTYPE};
 use crate::command::{keys_core, Ctx};

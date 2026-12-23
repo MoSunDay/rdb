@@ -16,11 +16,19 @@ pub const TOPOLOGY_KEY: &str = "cluster_slots_stable_instances";
 
 /// Open the store for one listener (Go `newDB`: `filepath.Join(path, bind)`).
 pub fn open_store(store_path: &str, bind: &str) -> Result<store::Store, String> {
+    open_store_with_backend(store_path, bind, store::default_backend_name())
+}
+
+pub fn open_store_with_backend(
+    store_path: &str,
+    bind: &str,
+    backend: &str,
+) -> Result<store::Store, String> {
     let path = store::data_path(store_path, bind);
     let path_str = path
         .to_str()
         .ok_or_else(|| format!("non-UTF8 store path: {}", path.display()))?;
-    store::open(path_str)
+    store::open_named_backend(path_str, backend)
 }
 
 /// Replay the persisted SQL timestamp floor into `shared.sql_ts`, falling back
@@ -33,7 +41,7 @@ pub fn recover_sql_floor(shared: &state::Shared) {
         sql::tx::floor::scan_max_ts(&shared.store)
     };
     if key_floor == 0 && floor > 0 {
-        let mut batch = rocksdb::WriteBatch::default();
+        let mut batch = rdb::store::WriteBatch::default();
         sql::tx::floor::stamp(&mut batch, floor);
         if let Err(e) = store::ops::batch_write(&shared.store, batch) {
             eprintln!("sql ts: boot floor stamp after scan failed: {e}");

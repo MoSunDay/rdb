@@ -2,7 +2,7 @@
 //! LPOS (match scan with RANK/COUNT/MAXLEN) and LMOVE/RPOPLPUSH (pop
 //! off one key, push onto another, ONE fsync for both; same-slot only).
 
-use rocksdb::WriteBatch;
+use crate::store::WriteBatch;
 
 use crate::command::hash_cmd::{arity, parse_i64, WRONGTYPE};
 use crate::command::list_cmd::{

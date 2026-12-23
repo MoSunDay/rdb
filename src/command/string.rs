@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use rocksdb::WriteBatch;
+use crate::store::WriteBatch;
 
 use crate::command::hash_cmd;
 use crate::command::keys_core::{self, KeyState};

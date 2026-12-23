@@ -29,7 +29,7 @@ pub use lazy::{purge_if_expired, purge_if_expired_arc, read_enveloped};
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use rocksdb::WriteBatch;
+use crate::store::WriteBatch;
 
 use crate::ds::codec::{self, CodecFamily};
 

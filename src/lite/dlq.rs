@@ -14,7 +14,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::Ordering;
 
-use rocksdb::WriteBatch;
+use crate::store::WriteBatch;
 
 use crate::ds::{codec, wait};
 use crate::state;

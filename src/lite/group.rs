@@ -5,7 +5,7 @@
 //! (`$` = only new messages). The group record (kind 0x0E) carries the
 //! committed watermark that survives crashes.
 
-use rocksdb::WriteBatch;
+use crate::store::WriteBatch;
 
 use crate::command::Ctx;
 use crate::ds::{latch, wait};

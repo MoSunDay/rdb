@@ -249,7 +249,11 @@ pub(crate) async fn run_no_raft(
         eprintln!("{e}");
         std::process::exit(1);
     }
-    let st = match crate::boot::open_store(&conf.store_path, &conf.bind) {
+    let st = match crate::boot::open_store_with_backend(
+        &conf.store_path,
+        &conf.bind,
+        &boot.opts.storage_backend,
+    ) {
         Ok(s) => Arc::new(s),
         Err(e) => {
             eprintln!("start store failed: {e}");
@@ -267,6 +271,7 @@ pub(crate) async fn run_no_raft(
     }
     let raft_state = Arc::new(RwLock::new(raft));
     let topo = Arc::new(RwLock::new(topology::refresh(&conf.bind)));
+    monitor::attach_store(&collector, Arc::clone(&st));
     rdb::monitor_sql::set_repl_status(&collector.sql_storage, "standalone_no_raft", 0, 0);
 
     let shared = Arc::new(state::Shared {
@@ -350,9 +355,11 @@ async fn spawn_no_raft_control(
                 let (path, query) = target.split_once('?').unwrap_or((target, ""));
                 let params = rdb::rcache::http::parse_query(query);
                 let (status, body) = match path {
-                    "/healthz" => {
-                        store::backup::route_healthz(true, &backend, "standalone_no_raft")
-                    }
+                    "/healthz" => store::backup::route_healthz_store(
+                        Some(&st),
+                        &backend,
+                        "standalone_no_raft",
+                    ),
                     "/readyz" => {
                         let wm = sql::tx::floor::recover(&st);
                         store::backup::route_readyz(
@@ -365,6 +372,9 @@ async fn spawn_no_raft_control(
                     }
                     "/admin/backup" => {
                         store::backup::route_admin_backup(Some(&st), method, &head, &token, &params)
+                    }
+                    "/admin/scrub" => {
+                        store::backup::route_admin_scrub(Some(&st), method, &head, &token, &params)
                     }
                     _ => ("404 Not Found", "404 page not found\n".to_string()),
                 };

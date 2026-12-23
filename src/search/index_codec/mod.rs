@@ -396,7 +396,7 @@ fn kind_range(prefix: &[u8], kind: u8, index: &[u8]) -> (Vec<u8>, Vec<u8>) {
 /// Batch entries wiping the whole search family (all seven kinds) and
 /// the TTL index entry; used by FT.DROP and lazy purge.
 pub fn delete_family_entries(
-    batch: &mut rocksdb::WriteBatch,
+    batch: &mut crate::store::WriteBatch,
     prefix: &[u8],
     index: &[u8],
     expire_ms: u64,

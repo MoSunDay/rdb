@@ -169,7 +169,7 @@ mod tests {
     use crate::kafka::frame::put_i8;
     use crate::state;
     use crate::store::ops;
-    use rocksdb::WriteBatch;
+    use crate::store::WriteBatch;
 
     use crate::lite::model;
 

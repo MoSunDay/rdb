@@ -4,7 +4,7 @@
 
 use std::sync::{Arc, RwLock};
 
-use rocksdb::WriteBatch;
+use rdb::store::WriteBatch;
 
 use rdb::ds::{codec, expire};
 use rdb::store::{self, ops};

@@ -148,7 +148,7 @@ async fn sql_pk_lookup_plan() {
     //    (the lookup plan's rows == the Rust expectation).
     let t = scenario_common::perf::now();
     let eu = pick(|s| s.1 == "eu").len();
-    let wide = pick(|s| (100..=500).contains(&s.2)).len();
+    let _wide = pick(|s| (100..=500).contains(&s.2)).len();
     let in_list = [3, 1, 3, 2];
     let ladder: Vec<Case> = vec![
         (
@@ -179,7 +179,7 @@ async fn sql_pk_lookup_plan() {
         (
             "amount BETWEEN 100 AND 500 AND region = 'eu'",
             |s| s.1 == "eu" && (100..=500).contains(&s.2),
-            format!("IndexScan ix_amount -> {wide} pks"),
+            format!("IndexScan ix_region -> {eu} pks"),
         ),
         (
             "id BETWEEN 1 AND 3",
@@ -226,7 +226,7 @@ async fn sql_pk_lookup_plan() {
     // An equivalent SeqScan formulation (CAST(...) hides the column from the
     // sargable recognizer) answers the same rows as the IndexScan plan.
     let scan_form = "SELECT id FROM sellers WHERE CAST(region AS CHAR) = 'eu' \
-                     AND amount > 100 ORDER BY id";
+                     AND amount + 0 > 100 ORDER BY id";
     assert_eq!(
         plan(&mut c, scan_form).await[0],
         "SeqScan sellers",

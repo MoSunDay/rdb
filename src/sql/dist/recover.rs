@@ -18,7 +18,7 @@
 
 use std::sync::Arc;
 
-use rocksdb::WriteBatch;
+use crate::store::WriteBatch;
 
 use super::participant::{self, Marker};
 use super::{now_secs, OUTCOME_GC_SECS};

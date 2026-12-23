@@ -39,7 +39,7 @@ pub struct CheckpointMeta {
 /// the `spawn_blocking` placement). Returns the `ckpt_<now_ms>` id.
 /// `retention == 0` keeps the built-in default of 2.
 pub fn publish_checkpoint(
-    db: &rocksdb::DB,
+    store: &Arc<crate::store::Store>,
     root: &Path,
     bucket: &str,
     node: &str,
@@ -49,7 +49,7 @@ pub fn publish_checkpoint(
     let ts = now_ms();
     let id = format!("ckpt_{ts}");
     let staging = root.join(".staging").join(format!("ckpt-{ts}"));
-    if let Err(e) = publish_inner(db, root, bucket, node, source_db_path, &id, ts, &staging) {
+    if let Err(e) = publish_inner(store, root, bucket, node, source_db_path, &id, ts, &staging) {
         let _ = fs::remove_dir_all(&staging); // best-effort cleanup
         return Err(e);
     }
@@ -59,7 +59,7 @@ pub fn publish_checkpoint(
 
 #[allow(clippy::too_many_arguments)] // explicit checkpoint inputs beat a param struct
 fn publish_inner(
-    db: &rocksdb::DB,
+    store: &Arc<crate::store::Store>,
     root: &Path,
     bucket: &str,
     node: &str,
@@ -76,9 +76,8 @@ fn publish_inner(
     if let Some(parent) = staging.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("create staging parent: {e}"))?;
     }
-    rocksdb::checkpoint::Checkpoint::new(db)
-        .map_err(|e| format!("open checkpoint: {e}"))?
-        .create_checkpoint(staging.to_str().ok_or("staging path not utf-8")?)
+    let port = crate::storage_port::from_store(Arc::clone(store));
+    crate::storage_port::create_checkpoint(&port, staging)
         .map_err(|e| format!("create checkpoint: {e}"))?;
     let store = object::open(root).map_err(|e| format!("open object store: {e}"))?;
     // Collect first, then upload: the live LOG / LOG.old.* files of
@@ -208,7 +207,7 @@ pub fn spawn_publisher(shared: Arc<crate::state::Shared>) {
             let (root, bucket, node, source) =
                 (root.clone(), bucket.clone(), node.clone(), source.clone());
             match tokio::task::spawn_blocking(move || {
-                publish_checkpoint(&db.db, &root, &bucket, &node, &source, retention)
+                publish_checkpoint(&db, &root, &bucket, &node, &source, retention)
             })
             .await
             {
@@ -232,17 +231,20 @@ mod tests {
     fn publish_roundtrip_and_retention() {
         let dir = tempfile::tempdir().expect("tempdir");
         let db_path = dir.path().join("db");
-        let store = crate::store::rocksdb::open(db_path.to_str().unwrap()).expect("open db");
+        let store =
+            Arc::new(crate::store::rocksdb::open(db_path.to_str().unwrap()).expect("open db"));
         for i in 0..5 {
-            store
-                .db
-                .put(format!("k{i}"), format!("value-{i}"))
-                .map_err(|e| e.to_string())
-                .unwrap();
+            crate::store::set(
+                &store,
+                b"",
+                format!("k{i}").as_bytes(),
+                format!("value-{i}").as_bytes(),
+            )
+            .unwrap();
         }
         let root = dir.path().join("objroot");
 
-        let id1 = publish_checkpoint(&store.db, &root, "bkt", "node-a", "/fake/source", 0)
+        let id1 = publish_checkpoint(&store, &root, "bkt", "node-a", "/fake/source", 0)
             .expect("first publish");
         assert!(id1.starts_with("ckpt_"), "{id1}");
         let set = root.join("bkt/rocksdb/node-a").join(&id1);
@@ -271,7 +273,7 @@ mod tests {
 
         // Second publish with retention=1 keeps only the newest set.
         std::thread::sleep(Duration::from_millis(5)); // distinct ckpt id
-        let id2 = publish_checkpoint(&store.db, &root, "bkt", "node-a", "/fake/source", 1)
+        let id2 = publish_checkpoint(&store, &root, "bkt", "node-a", "/fake/source", 1)
             .expect("second publish");
         let mut left: Vec<String> = fs::read_dir(root.join("bkt/rocksdb/node-a"))
             .expect("list ckpts")

@@ -8,7 +8,7 @@
 
 use std::sync::Arc;
 
-use rocksdb::WriteBatch;
+use crate::store::WriteBatch;
 
 use crate::sql::columnar::meta::{self, SegmentMeta, SegmentState};
 use crate::sql::columnar::registry_of;

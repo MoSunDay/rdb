@@ -213,10 +213,7 @@ pub fn lookup_pks(
     }
     let prefix = keys::secondary_value_prefix_for(schema, col_pos as u32, &ck);
     let mut pks = Vec::new();
-    ops::for_each_from(store, &prefix, false, &mut |key, _| {
-        if !key.starts_with(&prefix) {
-            return false;
-        }
+    ops::for_each_prefix(store, std::slice::from_ref(&prefix), &mut |key, _| {
         // Entry keys under the prefix are exactly this (value, pks...) set.
         if let Some((_, _, _, tail)) = keys::parse_index_key(key) {
             if let Some((_, pk)) = keys::split_tail(&tail, col_ty(schema, col_pos)) {
@@ -298,10 +295,7 @@ pub fn visible_row_at_pk(
 ) -> Result<Option<Vec<Value>>, String> {
     let prefix = row::version_prefix_for(schema, pk_key);
     let mut visible: Option<Vec<u8>> = None;
-    ops::for_each_from(store, &prefix, false, &mut |key, val| {
-        if !key.starts_with(&prefix) {
-            return false;
-        }
+    ops::for_each_prefix(store, std::slice::from_ref(&prefix), &mut |key, val| {
         if let Some((_, _, _, ts)) = row::parse_version_key(key) {
             if ts <= read_ts && !row::is_prepared(val) {
                 visible = Some(val.to_vec());
@@ -372,7 +366,7 @@ pub fn drop_entries_page_of_kind(
         return Ok((0, Vec::new()));
     }
     let n = dead.len();
-    let mut batch = rocksdb::WriteBatch::default();
+    let mut batch = crate::store::WriteBatch::default();
     for k in &dead {
         batch.delete(k);
     }
@@ -433,7 +427,7 @@ pub async fn drop_entries_of_kind_for(
     })?;
     let n = dead.len();
     if n > 0 {
-        let mut batch = rocksdb::WriteBatch::default();
+        let mut batch = crate::store::WriteBatch::default();
         for k in &dead {
             batch.delete(k);
         }

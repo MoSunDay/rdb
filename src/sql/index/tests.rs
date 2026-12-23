@@ -93,7 +93,7 @@ fn insert_ops<'r>(
 }
 
 fn put_rows(shared: &Shared, s: &TableSchema, ts: u64, rows: &[Vec<Value>]) {
-    let mut batch = rocksdb::WriteBatch::default();
+    let mut batch = crate::store::WriteBatch::default();
     for r in rows {
         let pk_key = row::pk_encode_row(s, r).unwrap();
         batch.put(
@@ -119,7 +119,7 @@ fn seed(shared: &Shared, s: &TableSchema, ts: u64, rows: &[Vec<Value>]) {
             ops.extend(insert_ops(s, &index, pk, r));
         }
     }
-    let mut batch = rocksdb::WriteBatch::default();
+    let mut batch = crate::store::WriteBatch::default();
     maintain::apply_ops(&mut batch, ops);
     ops::batch_write(&shared.store, batch).unwrap();
 }

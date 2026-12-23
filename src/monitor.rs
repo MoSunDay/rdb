@@ -42,6 +42,7 @@ pub struct Collector {
     /// Kafka wire front: per-api request latency (labels: api).
     pub kafka_api_latency: HistogramVec,
     pub sql_storage: crate::monitor_sql::SqlStorageMetrics,
+    pub store_slot: std::sync::RwLock<Option<Arc<crate::store::Store>>>,
     registry: Registry,
 }
 
@@ -186,6 +187,7 @@ pub fn new_collector() -> Collector {
         sql_tx_total,
         kafka_api_latency,
         sql_storage,
+        store_slot: std::sync::RwLock::new(None),
         registry,
     }
 }
@@ -264,12 +266,38 @@ pub fn refresh_state_gauge(c: &Collector, label: &str) {
     c.raft_status.with_label_values(&[label]).set(1.0);
 }
 
+/// Attach the live storage engine so `/metrics` merges `orkv_prometheus_metrics`.
+pub fn attach_store(c: &Collector, store: Arc<crate::store::Store>) {
+    *c.store_slot
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(store);
+}
+
 pub fn encode(c: &Collector) -> Result<String, String> {
     let mut buf = Vec::new();
     TextEncoder::new()
         .encode(&c.registry.gather(), &mut buf)
         .map_err(|e| e.to_string())?;
-    String::from_utf8(buf).map_err(|e| e.to_string())
+    let mut out = String::from_utf8(buf).map_err(|e| e.to_string())?;
+    #[cfg(feature = "backend-orkv")]
+    {
+        let guard = c
+            .store_slot
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(st) = guard.as_ref() {
+            if let Some(db) = crate::store::as_orkv_db(st) {
+                let extra = orkv::orkv_prometheus_metrics(db);
+                if !extra.is_empty() {
+                    if !out.ends_with('\n') {
+                        out.push('\n');
+                    }
+                    out.push_str(&extra);
+                }
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// Tiny HTTP/1.1 endpoint: GET /metrics -> 200 + text body, anything else 404.

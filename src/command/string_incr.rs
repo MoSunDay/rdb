@@ -8,7 +8,7 @@
 //! `state.expire_ms()`, so a STRING_TTL envelope stays enveloped and a
 //! raw record stays raw.
 
-use rocksdb::WriteBatch;
+use crate::store::WriteBatch;
 
 use crate::command::hash_cmd;
 use crate::command::keys_core;

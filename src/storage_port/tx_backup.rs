@@ -5,20 +5,30 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use super::keyspace::CfId;
-use super::types::{
-    batch_delete, batch_delete_range, batch_put, new_batch, BackupSummary, PortError, PortResult,
-};
-use super::{kv_get, kv_write_batch, StoragePort};
+#[cfg(feature = "backend-rocksdb")]
+use super::kv_write_batch;
+#[cfg(feature = "backend-rocksdb")]
+use super::types::{batch_delete, batch_delete_range, batch_put, new_batch};
+use super::types::{BackupSummary, PortError, PortResult};
+use super::{kv_get, StoragePort};
 
-type TxOverlayMap = BTreeMap<(CfId, Vec<u8>), Option<Vec<u8>>>;
+pub(crate) type TxOverlayMap = BTreeMap<(CfId, Vec<u8>), Option<Vec<u8>>>;
+pub(crate) type TxRangeDels = Vec<(CfId, Vec<u8>, Vec<u8>)>;
 
 /// Plain-data snapshot transaction buffer with Read-Your-Writes and savepoints.
 #[derive(Debug, Clone)]
 pub struct PortTxn {
     pub read_ts: u64,
     writes: TxOverlayMap,
-    range_dels: Vec<(CfId, Vec<u8>, Vec<u8>)>,
+    range_dels: TxRangeDels,
     savepoints: Vec<(String, TxOverlayMap, usize)>,
+}
+
+impl PortTxn {
+    #[cfg(feature = "backend-orkv")]
+    pub(crate) fn into_parts(self) -> (TxRangeDels, TxOverlayMap) {
+        (self.range_dels, self.writes)
+    }
 }
 
 pub fn tx_begin(read_ts: u64) -> PortTxn {
@@ -83,20 +93,27 @@ pub fn tx_rollback_to(txn: &mut PortTxn, name: &str) -> PortResult<()> {
 }
 
 pub fn tx_commit(port: &StoragePort, txn: PortTxn) -> PortResult<()> {
-    let mut b = new_batch();
-    for (cf, start, end) in txn.range_dels {
-        batch_delete_range(&mut b, cf, start, end);
-    }
-    for ((cf, key), val) in txn.writes {
-        match val {
-            Some(v) => batch_put(&mut b, cf, key, v),
-            None => batch_delete(&mut b, cf, key),
+    match port {
+        #[cfg(feature = "backend-orkv")]
+        StoragePort::Orkv(h) => super::orkv_adapter::commit_port_txn(h, txn),
+        #[cfg(feature = "backend-rocksdb")]
+        StoragePort::LegacyRocks(_) => {
+            let mut b = new_batch();
+            for (cf, start, end) in txn.range_dels {
+                batch_delete_range(&mut b, cf, start, end);
+            }
+            for ((cf, key), val) in txn.writes {
+                match val {
+                    Some(v) => batch_put(&mut b, cf, key, v),
+                    None => batch_delete(&mut b, cf, key),
+                }
+            }
+            kv_write_batch(port, b)
         }
     }
-    kv_write_batch(port, b)
 }
 
-/// Online hot-backup checkpoint (RocksDB Checkpoint today -> ORkv O(1) hardlink in 06-1).
+/// Online hot-backup checkpoint (O(1) hard-link `orkv_checkpoint` by default).
 pub fn create_checkpoint(port: &StoragePort, dest_dir: &Path) -> PortResult<BackupSummary> {
     if dest_dir.exists() {
         return Err(PortError::InvalidArgument(format!(
@@ -105,12 +122,20 @@ pub fn create_checkpoint(port: &StoragePort, dest_dir: &Path) -> PortResult<Back
         )));
     }
     match port {
+        #[cfg(feature = "backend-orkv")]
+        StoragePort::Orkv(h) => super::orkv_adapter::create_checkpoint(h, dest_dir),
+        #[cfg(feature = "backend-rocksdb")]
         StoragePort::LegacyRocks(store) => {
-            let cp = rocksdb::checkpoint::Checkpoint::new(&store.db)
+            let crate::store::Store::LegacyRocks(rs) = store.as_ref() else {
+                return Err(PortError::InvalidArgument(
+                    "expected LegacyRocks store".into(),
+                ));
+            };
+            let cp = rocksdb::checkpoint::Checkpoint::new(&rs.db)
                 .map_err(|e| PortError::Io(e.to_string()))?;
             cp.create_checkpoint(dest_dir)
                 .map_err(|e| PortError::Io(e.to_string()))?;
-            let last_seq = store.db.latest_sequence_number();
+            let last_seq = rs.db.latest_sequence_number();
             let mut file_count = 0usize;
             let mut total_bytes = 0u64;
             for entry in std::fs::read_dir(dest_dir).map_err(|e| PortError::Io(e.to_string()))? {
@@ -139,13 +164,13 @@ mod tests {
     use super::*;
     use crate::storage_port::keyspace::CF_KV;
     use crate::storage_port::{
-        from_legacy_store, kv_mget, kv_put, sql_put_row_version, sql_scan_table_versions,
+        from_store, kv_mget, kv_put, sql_put_row_version, sql_scan_table_versions,
     };
 
     fn test_port() -> (tempfile::TempDir, StoragePort) {
         let dir = tempfile::tempdir().expect("tempdir");
         let st = crate::store::open(dir.path().join("db").to_str().unwrap()).expect("open");
-        (dir, from_legacy_store(Arc::new(st)))
+        (dir, from_store(Arc::new(st)))
     }
 
     #[test]
@@ -186,7 +211,7 @@ mod tests {
         let ckpt = dir.path().join("snap");
         let summary = create_checkpoint(&port, &ckpt).unwrap();
         assert!(summary.file_count >= 1);
-        let reopened = from_legacy_store(Arc::new(
+        let reopened = from_store(Arc::new(
             crate::store::open(ckpt.to_str().unwrap()).unwrap(),
         ));
         assert_eq!(

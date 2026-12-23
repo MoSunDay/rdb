@@ -17,7 +17,7 @@
 //! step (old_expire -> new_expire, the `write_meta` maintenance pattern)
 //! and [`delete_family`] wipes record + index in one family range.
 
-use rocksdb::WriteBatch;
+use crate::store::WriteBatch;
 
 use crate::ds::codec::{self, JSON_FAMILY, KIND_JSON};
 use crate::ds::expire;

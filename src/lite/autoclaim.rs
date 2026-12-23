@@ -122,7 +122,7 @@ pub async fn xautoclaim(ctx: &mut Ctx<'_>) {
         None
     };
     let mut epoch = 0u64;
-    let mut batch = rocksdb::WriteBatch::default();
+    let mut batch = crate::store::WriteBatch::default();
     register_consumer(ctx, &mut batch, &prefix, &stream, &group, &consumer, now);
     let budget = count.saturating_mul(SCAN_BUDGET_FACTOR);
     let (mut scanned, mut claimed) = (0u64, 0u64);

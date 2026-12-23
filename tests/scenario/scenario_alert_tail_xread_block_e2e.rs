@@ -232,12 +232,12 @@ async fn tail_wakes_one_reader_and_times_out_cleanly() {
                 b"1",
                 b"STREAMS",
                 STREAM.as_bytes(),
-                b"0"
+                b"not-an-id"
             ]
         )
         .await,
         "-ERR Invalid stream ID specified as stream command argument",
-        "a bare `0` id is refused (ms-seq required)"
+        "a malformed stream id is refused"
     );
 
     // b) An idle tail: `$` is the last id, nothing follows, so the

@@ -14,7 +14,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::RwLock;
 
-use rocksdb::WriteBatch;
+use crate::store::WriteBatch;
 
 use super::model::{self, EntryId};
 

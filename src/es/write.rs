@@ -10,8 +10,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::store::WriteBatch;
 use md5::{Digest, Md5};
-use rocksdb::WriteBatch;
 
 use crate::cluster_port::legacy_guard::{self, LegacyKeyRoute};
 use crate::command::keys_core;

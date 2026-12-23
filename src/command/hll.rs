@@ -6,7 +6,7 @@
 //! Redis. Multi-key `PFCOUNT`/`PFMERGE` use `setops::require_same_slot_for`
 //! (zero `CROSSSLOT` in `OrderedNative` mode).
 
-use rocksdb::WriteBatch;
+use crate::store::WriteBatch;
 
 use crate::command::hash_cmd::{arity, WRONGTYPE};
 use crate::command::keys_core::{self, KeyState};

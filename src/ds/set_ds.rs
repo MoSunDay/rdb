@@ -11,7 +11,7 @@
 //! set uses the per-kind bounds of [`members_range`] so other keys'
 //! members never leak in (the kind byte sorts before the key bytes).
 
-use rocksdb::WriteBatch;
+use crate::store::WriteBatch;
 
 use crate::ds::codec::{self, KIND_SET_MEMBER, KIND_SET_META, SET_FAMILY};
 use crate::ds::expire;

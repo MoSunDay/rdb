@@ -9,7 +9,7 @@
 
 use std::sync::Arc;
 
-use rocksdb::WriteBatch;
+use crate::store::WriteBatch;
 
 use crate::ds::codec::{self, CodecFamily, KIND_STRING_TTL};
 use crate::store::ops;

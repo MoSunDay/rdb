@@ -198,7 +198,10 @@ async fn bulk_upsert_create_conflicts_and_msm() {
     );
     let (status, v) = es(&es_addr, "POST", &format!("/{INDEX}/_bulk"), Some(&scoped)).await;
     assert_eq!(status, 200, "{v}");
-    assert_eq!(v["errors"], true, "the update action flips the flag: {v}");
+    assert_eq!(
+        v["errors"], false,
+        "supported bulk update succeeds cleanly: {v}"
+    );
     let items = v["items"].as_array().expect("items");
     assert_eq!(items.len(), 5, "{v}");
     let item = |i: usize, action: &str| -> (i64, Option<&str>) {
@@ -209,12 +212,8 @@ async fn bulk_upsert_create_conflicts_and_msm() {
     assert_eq!(item(0, "index"), (201, Some("created")), "{v}");
     assert_eq!(
         item(1, "update"),
-        (400, None),
-        "update is a per-item error: {v}"
-    );
-    assert_eq!(
-        items[1]["update"]["error"]["type"], "action_request_validation_exception",
-        "{v}"
+        (200, Some("updated")),
+        "update action applies partial doc patch (04-2): {v}"
     );
     assert_eq!(
         item(2, "delete"),

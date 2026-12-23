@@ -3,7 +3,7 @@
 //! and `RESTORE`, the target side. Admin-plane orchestration lives in
 //! [`super::task`]; dispatch in [`super::handle`].
 
-use rocksdb::WriteBatch;
+use crate::store::WriteBatch;
 
 use crate::command::keys_core;
 use crate::command::Ctx;

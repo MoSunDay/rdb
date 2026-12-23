@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use rocksdb::WriteBatch;
+use crate::store::WriteBatch;
 use serde::{Deserialize, Serialize};
 
 use crate::cluster_port::{self, ClusterMode, WriteFenceResult};

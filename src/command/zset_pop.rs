@@ -6,7 +6,7 @@
 
 use std::collections::VecDeque;
 
-use rocksdb::WriteBatch;
+use crate::store::WriteBatch;
 
 use crate::command::hash_cmd::{arity, parse_i64, WRONGTYPE};
 use crate::command::zset_util::{append_score, commit_zset, write_meta_of, zset_state, ZSetState};

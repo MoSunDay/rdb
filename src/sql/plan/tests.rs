@@ -65,7 +65,7 @@ fn shared() -> Shared {
 
 fn seed(shared: &Shared, rows: &[(i64, &str)]) {
     let s = schema();
-    let mut batch = rocksdb::WriteBatch::default();
+    let mut batch = crate::store::WriteBatch::default();
     for (i, (id, v)) in rows.iter().enumerate() {
         let values = vec![Value::Int(*id), Value::Str(v.to_string()), Value::Int(*id)];
         let pk = crate::sql::storage::row::pk_encode(&Value::Int(*id)).unwrap();
@@ -223,7 +223,7 @@ fn in_between_and_wide_fallback() {
     }
     let sh2 = shared();
     // entries for the n-column index (col pos 2)
-    let mut batch = rocksdb::WriteBatch::default();
+    let mut batch = crate::store::WriteBatch::default();
     for (id, _) in &many {
         let values = vec![Value::Int(*id), Value::Str("x".into()), Value::Int(*id)];
         let pk_key = pk(*id);

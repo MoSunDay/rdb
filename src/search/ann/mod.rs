@@ -18,7 +18,7 @@ mod partition;
 pub use kmeans::{nearest, train};
 pub use partition::{assign, docid_of_key, partition_add, partition_remove};
 
-use rocksdb::WriteBatch;
+use crate::store::WriteBatch;
 
 use crate::store::{ops, Store};
 
@@ -257,21 +257,24 @@ mod tests {
             scale: cal.scale.clone(),
             members: vec![1, 0],
         };
-        sh.store
-            .db
-            .put(centroid_key(prefix, index, field), encode_centroids(&table))
-            .unwrap();
+        crate::store::set(
+            &sh.store,
+            b"",
+            &centroid_key(prefix, index, field),
+            &encode_centroids(&table),
+        )
+        .unwrap();
         let entry = SqEntry {
             docid: b"d1".to_vec(),
             q: quant::encode(&cal, &[0.0, 0.0]),
         };
-        sh.store
-            .db
-            .put(
-                ann_posting_key(prefix, index, field, 0),
-                encode_partition(dim, &[entry]),
-            )
-            .unwrap();
+        crate::store::set(
+            &sh.store,
+            b"",
+            &ann_posting_key(prefix, index, field, 0),
+            &encode_partition(dim, &[entry]),
+        )
+        .unwrap();
         let rec = crate::search::index_codec::DocRecord {
             doclen: 1,
             terms: Vec::new(),
@@ -279,13 +282,13 @@ mod tests {
             vector: vec![0.0, 0.0],
             doc: Vec::new(),
         };
-        sh.store
-            .db
-            .put(
-                doc_key(prefix, index, b"d1"),
-                crate::search::index_codec::encode_doc(&rec),
-            )
-            .unwrap();
+        crate::store::set(
+            &sh.store,
+            b"",
+            &doc_key(prefix, index, b"d1"),
+            &crate::search::index_codec::encode_doc(&rec),
+        )
+        .unwrap();
 
         let hits = knn(store, prefix, index, field, dim, &[0.0, 0.0], 1, 1).unwrap();
         assert_eq!(hits, vec![(b"d1".to_vec(), 0.0)]);

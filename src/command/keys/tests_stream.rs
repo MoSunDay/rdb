@@ -40,7 +40,7 @@ fn call(
 /// Seed one live stream (meta + one entry) under its parent slot.
 fn seed_stream(shared: &Shared, stream: &[u8]) {
     let prefix = parent(stream);
-    let mut batch = rocksdb::WriteBatch::default();
+    let mut batch = crate::store::WriteBatch::default();
     batch.put(
         model::meta_key(&prefix, stream),
         model::encode_meta_at(

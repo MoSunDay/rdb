@@ -3,7 +3,7 @@
 //! fsync per command (`list_cmd::commit_list` shape); a list left empty
 //! is deleted.
 
-use rocksdb::WriteBatch;
+use crate::store::WriteBatch;
 
 use crate::command::hash_cmd::{arity, parse_i64, WRONGTYPE};
 use crate::command::list_cmd::{clamp_range, commit_list, list_state, ListState};

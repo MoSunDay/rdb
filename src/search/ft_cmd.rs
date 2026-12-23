@@ -5,7 +5,7 @@
 //! `keys_core`, read-modify-write sequences hold the index-key
 //! latch, mutations land in ONE batched fsync.
 
-use rocksdb::WriteBatch;
+use crate::store::WriteBatch;
 use serde_json::Value;
 
 use crate::command::hash_cmd::{arity, WRONGTYPE};

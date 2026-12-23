@@ -56,7 +56,7 @@ pub(crate) fn parse_args(args: &[String]) -> Result<StandaloneOpts, String> {
         hrana_port: None,
         pg_port: None,
         amqp_port: None,
-        storage_backend: "legacy_rocks".to_string(),
+        storage_backend: rdb::store::default_backend_name().to_string(),
         disable_legacy_raft: false,
     };
     let mut i = 0;

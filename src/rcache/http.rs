@@ -167,29 +167,42 @@ async fn handle_conn(
     let params = parse_query(query);
     let (status, body) = match path {
         "/healthz" => {
-            let ready = store
+            let guard = store
                 .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .is_some();
-            crate::store::backup::route_healthz(ready, "legacy_rocks", "cluster")
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let bk = guard
+                .as_ref()
+                .map(|s| crate::store::backend_name(s))
+                .unwrap_or_else(crate::store::default_backend_name);
+            crate::store::backup::route_healthz_store(guard.as_ref(), bk, "cluster")
         }
         "/readyz" => {
             let guard = store
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let bk = guard
+                .as_ref()
+                .map(|s| crate::store::backend_name(s))
+                .unwrap_or_else(crate::store::default_backend_name);
             let m = raft.metrics().borrow().clone();
             let epoch = m.current_term;
             let wm = guard
                 .as_ref()
                 .map(|s| crate::sql::tx::floor::recover(s))
                 .unwrap_or(0);
-            crate::store::backup::route_readyz(guard.as_ref(), "legacy_rocks", "cluster", epoch, wm)
+            crate::store::backup::route_readyz(guard.as_ref(), bk, "cluster", epoch, wm)
         }
         "/admin/backup" => {
             let guard = store
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             crate::store::backup::route_admin_backup(guard.as_ref(), method, &head, token, &params)
+        }
+        "/admin/scrub" => {
+            let guard = store
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            crate::store::backup::route_admin_scrub(guard.as_ref(), method, &head, token, &params)
         }
         "/get" => ("200 OK", do_get(kv, token, &params)),
         "/join" => do_join(raft, mux, token, &params).await,

@@ -5,7 +5,7 @@
 //! per-key latch. Whole-hash reads (HGETALL/HKEYS/HVALS), HSCAN and
 //! HRANDFIELD live in `hash_scan`.
 
-use rocksdb::WriteBatch;
+use crate::store::WriteBatch;
 
 use crate::command::{keys_core, Ctx};
 use crate::ds::codec::{self, KIND_HASH_META};

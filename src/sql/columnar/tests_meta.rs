@@ -212,7 +212,7 @@ fn rebuild_and_registry_of_recover_metas_from_store() {
     let shared = testutil::shared_with(testutil::test_config());
     let live = fixture_meta(3, 77, SegmentState::Live);
     let prepared = fixture_meta(3, 78, SegmentState::Prepared);
-    let mut batch = rocksdb::WriteBatch::default();
+    let mut batch = crate::store::WriteBatch::default();
     for m in [&live, &prepared] {
         batch.put(meta_key(m.table_id, m.segment_id), encode_meta(m).unwrap());
     }

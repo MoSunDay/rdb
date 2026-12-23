@@ -4,7 +4,7 @@
 
 use std::sync::atomic::Ordering;
 
-use rocksdb::WriteBatch;
+use crate::store::WriteBatch;
 
 use crate::command::Ctx;
 use crate::ds::{expire, latch, wait};

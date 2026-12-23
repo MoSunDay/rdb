@@ -90,6 +90,7 @@ fn expected_rows() -> Vec<Vec<MVal>> {
 /// Copy every checkpoint file except the completion marker and the s3
 /// sidecars into `data_dir`; returns the number of files restored.
 fn restore_files(ckpt_dir: &Path, data_dir: &Path) -> usize {
+    std::fs::create_dir_all(data_dir).expect("mkdir restore dir");
     let mut restored = 0usize;
     for entry in std::fs::read_dir(ckpt_dir)
         .expect("read ckpt dir")
@@ -97,10 +98,15 @@ fn restore_files(ckpt_dir: &Path, data_dir: &Path) -> usize {
     {
         let name = entry.file_name().to_string_lossy().into_owned();
         if name == "meta.json" || name.ends_with(".s3meta.json") {
-            continue; // completion marker + s3 sidecars are not RocksDB state
+            continue;
         }
-        std::fs::copy(entry.path(), data_dir.join(&name)).expect("restore ckpt file");
-        restored += 1;
+        let target = data_dir.join(&name);
+        if entry.path().is_dir() {
+            restored += restore_files(&entry.path(), &target);
+        } else {
+            std::fs::copy(entry.path(), &target).expect("restore ckpt file");
+            restored += 1;
+        }
     }
     restored
 }

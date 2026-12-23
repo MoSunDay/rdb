@@ -2,7 +2,7 @@
 //! calibration) and the per-partition quantized posting entries, plus
 //! the incremental membership ops FT.ADD/FT.DEL drive between builds.
 
-use rocksdb::WriteBatch;
+use crate::store::WriteBatch;
 
 use crate::ds::codec::{decode_data_key, encode_count};
 use crate::store::{ops, Store};

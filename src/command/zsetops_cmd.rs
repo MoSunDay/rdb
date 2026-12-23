@@ -13,7 +13,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use rocksdb::WriteBatch;
+use crate::store::WriteBatch;
 
 use crate::command::hash_cmd::{arity, parse_f64, parse_i64, WRONGTYPE};
 use crate::command::zset_util::{collect_scored, commit_zset, zset_state, ZSetState};

@@ -325,7 +325,7 @@ async fn failed_first_join_is_retried_on_restart() {
     );
     let raft_dir = joiner.dir.join(&joiner.resp).join("raft");
     assert!(
-        raft_dir.join("CURRENT").is_file(),
+        raft_dir.join("wal").is_dir() || raft_dir.join("MANIFEST").is_file() || raft_dir.join("CURRENT").is_file(),
         "precondition: the failed attempt already left a created raft dir with a CURRENT marker\n{}",
         joiner.ctx()
     );

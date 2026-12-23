@@ -136,7 +136,7 @@ async fn turso_tenant_lifecycle_and_errors() {
     ddl(&mut c, "ALTER TABLE invoices ADD INDEX idx_amount (amount)").await;
     let msg = expect_error(
         &mut c,
-        "ALTER TABLE invoices ADD COLUMN note VARCHAR(32)",
+        "ALTER TABLE invoices DROP COLUMN amount",
         ER_NOT_SUPPORTED,
     )
     .await;

@@ -3,7 +3,7 @@
 //! through. Kept apart from the command handlers so the read/pop/range
 //! modules import one focused module instead of reaching into ZADD's.
 
-use rocksdb::WriteBatch;
+use crate::store::WriteBatch;
 
 use crate::command::hash_cmd::WRONGTYPE;
 use crate::command::{keys_core, Ctx};

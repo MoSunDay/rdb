@@ -203,10 +203,13 @@ mod tests {
         for w in &conn.watches {
             assert_eq!(watch::value_hash(&sh.store, &w.prefix, &w.key), w.hash);
         }
-        sh.store
-            .db
-            .put(crate::lite::model::meta_key(&parent, &name), b"m")
-            .unwrap();
+        crate::store::set(
+            &sh.store,
+            b"",
+            &crate::lite::model::meta_key(&parent, &name),
+            b"m",
+        )
+        .unwrap();
         let stream_entry = conn
             .watches
             .iter()
@@ -218,10 +221,13 @@ mod tests {
             "an XADD under the parent slot dirties the transaction"
         );
         // An ordinary key write under the routed slot dirties it too.
-        sh.store
-            .db
-            .put(crate::ds::codec::string_key(&routed, &name), b"x")
-            .unwrap();
+        crate::store::set(
+            &sh.store,
+            b"",
+            &crate::ds::codec::string_key(&routed, &name),
+            b"x",
+        )
+        .unwrap();
         let routed_entry = conn
             .watches
             .iter()

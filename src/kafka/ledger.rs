@@ -121,7 +121,7 @@ struct Payload {
 
 /// Put rows into `batch` (the caller owns the latch + the write). Each
 /// row carries its own slot prefix (parent-derived).
-pub fn put_rows(batch: &mut rocksdb::WriteBatch, rows: &[LedgerRow]) {
+pub fn put_rows(batch: &mut crate::store::WriteBatch, rows: &[LedgerRow]) {
     for r in rows {
         let p = Payload {
             committed_ordinal: r.committed_ordinal,
@@ -264,7 +264,7 @@ mod tests {
         let shared = crate::state::testutil::shared_with(crate::state::testutil::test_config());
         let store = shared.store.clone();
         let pfx = prefix(b"t/p0");
-        let mut batch = rocksdb::WriteBatch::default();
+        let mut batch = crate::store::WriteBatch::default();
         put_rows(
             &mut batch,
             &[LedgerRow {
@@ -297,7 +297,7 @@ mod tests {
         // Empty window (also a never-created stream).
         assert!(!has_rows(&store, &pfx, b"t/p0").unwrap());
         // One row anywhere in the window flips the probe.
-        let mut batch = rocksdb::WriteBatch::default();
+        let mut batch = crate::store::WriteBatch::default();
         put_rows(
             &mut batch,
             &[LedgerRow {

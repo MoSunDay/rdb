@@ -65,7 +65,7 @@ fn type_exists_and_del_roundtrip() {
     // Multi-key EXISTS/DEL need same-slot keys, hence the {x} tag.
     let meta = crate::ds::codec::data_key(PREFIX, crate::ds::codec::KIND_HASH_META, b"{x}h");
     crate::store::ops::batch_write(&s.store, {
-        let mut b = rocksdb::WriteBatch::default();
+        let mut b = crate::store::WriteBatch::default();
         b.put(&meta, crate::ds::codec::encode_envelope(0, b"1"));
         b
     })
@@ -631,7 +631,7 @@ fn rename_stream_moves_offset_ledger() {
     let (_g, s) = shared_for("127.0.0.1:40234");
     let prefix = crate::hash::slot_with_prefix(b"t").1;
     let (src, dst, group) = (b"t/q0".as_slice(), b"t/q9".as_slice(), b"g1".as_slice());
-    let mut batch = rocksdb::WriteBatch::default();
+    let mut batch = crate::store::WriteBatch::default();
     batch.put(
         crate::lite::model::meta_key(&prefix, src),
         crate::lite::model::encode_meta_at(

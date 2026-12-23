@@ -23,7 +23,7 @@ use std::collections::BTreeMap;
 use std::ops::Range;
 use std::sync::Arc;
 
-use rocksdb::WriteBatch;
+use crate::store::WriteBatch;
 
 use crate::sql::parse::error::{ErrorCode, SqlError, SqlResult};
 use crate::sql::storage::catalog;
@@ -368,16 +368,13 @@ pub(crate) fn newest_version_ts(
 }
 
 fn newest_version_ts_at_prefix(store: &Store, prefix: &[u8]) -> Result<Option<u64>, String> {
-    let mut found: Option<u64> = None;
-    ops::for_each_from(store, prefix, false, &mut |key, _| {
-        if key.starts_with(prefix) {
-            if let Some((_, _, _, ts)) = row::parse_version_key(key) {
-                found = Some(ts);
-            }
-        }
-        false // first matching key IS the newest; stop either way
-    })?;
-    Ok(found)
+    let Some(key) = ops::first_key_from(store, prefix)? else {
+        return Ok(None);
+    };
+    if !key.starts_with(prefix) {
+        return Ok(None);
+    }
+    Ok(row::parse_version_key(&key).map(|(_, _, _, ts)| ts))
 }
 
 /// Schemas of every table the write set touches, by table id.

@@ -14,7 +14,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use rocksdb::WriteBatch;
+use crate::store::WriteBatch;
 use serde::{Deserialize, Serialize};
 
 use super::proto::{Entry, EntryKind, Outcome, WireOp};

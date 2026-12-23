@@ -1,8 +1,8 @@
-//! Multi-model, slot-free `StoragePort` boundary (02-2).
+//! Multi-model, slot-free `StoragePort` boundary (02-2 -> 06-1 ORkv cutover).
 //!
-//! Static enum dispatch (`LegacyRocks` today; `Orkv` in Stage 2 `06-1`) keeps
-//! zero virtual-dispatch overhead on the hot path while exposing all 8 ports
-//! aligned 1:1 with `/root/orkv`:
+//! Static enum dispatch (`Orkv` by default in Stage 2; optional `LegacyRocks`
+//! behind `--features backend-rocksdb`) keeps zero virtual-dispatch overhead on
+//! the hot path while exposing all 8 ports aligned 1:1 with `/root/orkv`:
 //! `KvPort`, `SqlStorePort`, `TxPort`, `LogPort`, `JsonbPort`, `SearchPort`,
 //! `ColumnarPort`, and `BackupPort`.
 
@@ -10,24 +10,37 @@ pub mod keyspace;
 pub mod multimodel;
 #[cfg(test)]
 mod multimodel_tests;
+#[cfg(feature = "backend-orkv")]
+pub mod orkv_adapter;
+#[cfg(feature = "backend-orkv")]
+pub mod orkv_multimodel;
 #[cfg(feature = "full")]
 pub mod redis_port;
 pub mod tx_backup;
 pub mod types;
 
+#[cfg(feature = "backend-orkv")]
+use std::path::Path;
 use std::sync::Arc;
 
-use rocksdb::WriteBatch;
-
-use crate::store::{ops, Store};
+#[cfg(feature = "backend-rocksdb")]
+use crate::store::ops;
+use crate::store::Store;
+#[cfg(feature = "backend-rocksdb")]
+use crate::store::WriteBatch;
+#[cfg(feature = "backend-rocksdb")]
+use keyspace::{cf_scoped_key, prefix_upper_bound, strip_cf_scope};
 use keyspace::{
-    cf_scoped_key, ordered_index_key, ordered_index_prefix, ordered_pk_prefix, ordered_row_key,
-    ordered_table_prefix, parse_ordered_row_key, prefix_upper_bound, strip_cf_scope, CfId,
-    CF_SQL_IDX, CF_SQL_ROW,
+    ordered_index_key, ordered_index_prefix, ordered_pk_prefix, ordered_row_key,
+    ordered_table_prefix, parse_ordered_row_key, CfId, CF_SQL_IDX, CF_SQL_ROW,
 };
+#[cfg(feature = "backend-rocksdb")]
+use types::PortError;
+#[cfg(feature = "backend-rocksdb")]
+use types::WriteOp;
 use types::{
-    batch_delete, batch_delete_range, batch_put, new_batch, PortBackendKind, PortError, PortResult,
-    PortWriteBatch, SqlRowEntry, WriteOp,
+    batch_delete, batch_delete_range, batch_put, new_batch, PortBackendKind, PortResult,
+    PortWriteBatch, SqlRowEntry,
 };
 
 pub use tx_backup::{
@@ -38,17 +51,46 @@ pub use tx_backup::{
 /// Unified storage port (static enum — zero `dyn` overhead).
 #[derive(Clone)]
 pub enum StoragePort {
-    /// Transitional RocksDB-backed adapter scoped by CF prefix bytes.
+    /// Native ORkv multi-model backend (default in Stage 2 `06-1`).
+    #[cfg(feature = "backend-orkv")]
+    Orkv(orkv_adapter::OrkvHandle),
+    /// Optional legacy RocksDB adapter (`--features backend-rocksdb`).
+    #[cfg(feature = "backend-rocksdb")]
     LegacyRocks(Arc<Store>),
 }
 
-/// Construct a transitional `StoragePort` over an existing `Store`.
+/// Construct a `StoragePort` matching the active backend of `store`.
+pub fn from_store(store: Arc<Store>) -> StoragePort {
+    match store.as_ref() {
+        #[cfg(feature = "backend-orkv")]
+        Store::Orkv(_) => StoragePort::Orkv(orkv_adapter::OrkvHandle::ViaStore(store)),
+        #[cfg(feature = "backend-rocksdb")]
+        Store::LegacyRocks(_) => StoragePort::LegacyRocks(store),
+    }
+}
+
+/// Backwards-compatible alias forwarding to [`from_store`].
 pub fn from_legacy_store(store: Arc<Store>) -> StoragePort {
-    StoragePort::LegacyRocks(store)
+    from_store(store)
+}
+
+/// Open a standalone ORkv database directly as a `StoragePort::Orkv`.
+#[cfg(feature = "backend-orkv")]
+pub fn open_orkv_port(dir: &Path) -> PortResult<StoragePort> {
+    orkv_adapter::open_orkv_handle(dir).map(StoragePort::Orkv)
+}
+
+/// Wrap an already-open `Arc<orkv::OrkvDb>` directly as a `StoragePort::Orkv`.
+#[cfg(feature = "backend-orkv")]
+pub fn from_orkv_db(db: Arc<orkv::OrkvDb>) -> StoragePort {
+    StoragePort::Orkv(orkv_adapter::OrkvHandle::Direct(db))
 }
 
 pub fn backend_kind(port: &StoragePort) -> PortBackendKind {
     match port {
+        #[cfg(feature = "backend-orkv")]
+        StoragePort::Orkv(_) => PortBackendKind::Orkv,
+        #[cfg(feature = "backend-rocksdb")]
         StoragePort::LegacyRocks(_) => PortBackendKind::LegacyRocks,
     }
 }
@@ -59,6 +101,9 @@ pub fn backend_kind(port: &StoragePort) -> PortBackendKind {
 
 pub fn kv_get(port: &StoragePort, cf: CfId, key: &[u8]) -> PortResult<Option<Vec<u8>>> {
     match port {
+        #[cfg(feature = "backend-orkv")]
+        StoragePort::Orkv(h) => orkv_adapter::kv_get(h, cf, key),
+        #[cfg(feature = "backend-rocksdb")]
         StoragePort::LegacyRocks(store) => {
             let phys = cf_scoped_key(cf, key);
             ops::get_physical(store, &phys).map_err(PortError::from)
@@ -80,14 +125,12 @@ pub fn kv_delete(port: &StoragePort, cf: CfId, key: &[u8]) -> PortResult<()> {
 
 pub fn kv_mget(port: &StoragePort, cf: CfId, keys: &[&[u8]]) -> PortResult<Vec<Option<Vec<u8>>>> {
     match port {
+        #[cfg(feature = "backend-orkv")]
+        StoragePort::Orkv(h) => orkv_adapter::kv_mget(h, cf, keys),
+        #[cfg(feature = "backend-rocksdb")]
         StoragePort::LegacyRocks(store) => {
             let phys: Vec<Vec<u8>> = keys.iter().map(|k| cf_scoped_key(cf, k)).collect();
-            let raw = store.db.multi_get(&phys);
-            let mut out = Vec::with_capacity(raw.len());
-            for item in raw {
-                out.push(item.map_err(|e| PortError::Io(e.to_string()))?);
-            }
-            Ok(out)
+            crate::store::multi_get_physical(store, &phys).map_err(PortError::Io)
         }
     }
 }
@@ -99,6 +142,9 @@ pub fn kv_scan_prefix(
     limit: usize,
 ) -> PortResult<Vec<(Vec<u8>, Vec<u8>)>> {
     match port {
+        #[cfg(feature = "backend-orkv")]
+        StoragePort::Orkv(h) => orkv_adapter::kv_scan_prefix(h, cf, prefix, limit),
+        #[cfg(feature = "backend-rocksdb")]
         StoragePort::LegacyRocks(store) => {
             let phys_pfx = cf_scoped_key(cf, prefix);
             let mut out = Vec::new();
@@ -125,6 +171,9 @@ pub fn kv_scan_range(
     limit: usize,
 ) -> PortResult<Vec<(Vec<u8>, Vec<u8>)>> {
     match port {
+        #[cfg(feature = "backend-orkv")]
+        StoragePort::Orkv(h) => orkv_adapter::kv_scan_range(h, cf, start, end, limit),
+        #[cfg(feature = "backend-rocksdb")]
         StoragePort::LegacyRocks(store) => {
             let phys_lo = cf_scoped_key(cf, start);
             let phys_hi = cf_scoped_key(cf, end);
@@ -151,6 +200,9 @@ pub fn kv_scan_reverse(
     limit: usize,
 ) -> PortResult<Vec<(Vec<u8>, Vec<u8>)>> {
     match port {
+        #[cfg(feature = "backend-orkv")]
+        StoragePort::Orkv(h) => orkv_adapter::kv_scan_reverse(h, cf, prefix, limit),
+        #[cfg(feature = "backend-rocksdb")]
         StoragePort::LegacyRocks(store) => {
             let phys_pfx = cf_scoped_key(cf, prefix);
             let Some(upper) = prefix_upper_bound(&phys_pfx) else {
@@ -178,6 +230,7 @@ pub fn kv_delete_range(port: &StoragePort, cf: CfId, start: &[u8], end: &[u8]) -
     kv_write_batch(port, b)
 }
 
+#[cfg(feature = "backend-rocksdb")]
 fn translate_legacy_batch(batch: PortWriteBatch) -> WriteBatch {
     let mut wb = WriteBatch::default();
     for op in batch.ops {
@@ -197,6 +250,9 @@ pub fn kv_write_batch(port: &StoragePort, batch: PortWriteBatch) -> PortResult<(
         return Ok(());
     }
     match port {
+        #[cfg(feature = "backend-orkv")]
+        StoragePort::Orkv(h) => orkv_adapter::kv_write_batch(h, batch),
+        #[cfg(feature = "backend-rocksdb")]
         StoragePort::LegacyRocks(store) => {
             let wb = translate_legacy_batch(batch);
             ops::batch_write(store, wb).map_err(PortError::from)
@@ -209,6 +265,9 @@ pub async fn kv_write_batch_async(port: &StoragePort, batch: PortWriteBatch) -> 
         return Ok(());
     }
     match port {
+        #[cfg(feature = "backend-orkv")]
+        StoragePort::Orkv(h) => orkv_adapter::kv_write_batch_async(h.clone(), batch).await,
+        #[cfg(feature = "backend-rocksdb")]
         StoragePort::LegacyRocks(store) => {
             let wb = translate_legacy_batch(batch);
             ops::batch_write_async(Arc::clone(store), wb)

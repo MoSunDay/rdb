@@ -3,7 +3,7 @@
 //! full v2 request round against an in-process store (base_offset,
 //! field pairs landing, meta len, acks=0 no-response).
 
-use rocksdb::WriteBatch;
+use crate::store::WriteBatch;
 
 use crate::hash;
 use crate::kafka::errors;

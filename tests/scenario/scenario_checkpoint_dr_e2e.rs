@@ -129,19 +129,25 @@ async fn checkpoint_snapshot_restores_the_store_after_total_loss() {
 
     // d) Restore: copy every checkpoint file except the marker back
     //    into the data dir (same path the store opened from).
-    let mut restored = 0usize;
-    for entry in std::fs::read_dir(&ckpt_dir)
-        .expect("read ckpt dir")
-        .flatten()
-    {
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        if name == "meta.json" || name.ends_with(".s3meta.json") {
-            continue; // completion marker + s3 sidecars are not RocksDB state
+    fn copy_ckpt_tree(src: &std::path::Path, dst: &std::path::Path, restored: &mut usize) {
+        std::fs::create_dir_all(dst).expect("mkdir restore dir");
+        for entry in std::fs::read_dir(src).expect("read ckpt dir").flatten() {
+            let name = entry.file_name();
+            let name_s = name.to_string_lossy();
+            if name_s == "meta.json" || name_s.ends_with(".s3meta.json") {
+                continue;
+            }
+            let target = dst.join(&name);
+            if entry.path().is_dir() {
+                copy_ckpt_tree(&entry.path(), &target, restored);
+            } else {
+                std::fs::copy(entry.path(), &target).expect("restore ckpt file");
+                *restored += 1;
+            }
         }
-        std::fs::copy(entry.path(), data_dir.join(name.as_ref())).expect("restore ckpt file");
-        restored += 1;
     }
+    let mut restored = 0usize;
+    copy_ckpt_tree(&ckpt_dir, &data_dir, &mut restored);
     assert!(
         restored >= 2,
         "a real file set, not just the marker: {restored} files"

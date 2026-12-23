@@ -6,7 +6,7 @@
 //! batched fsync under the per-key latch. Attributes (VSETATTR/VGETATTR)
 //! live in `vectorset_attr`, similarity search (VSIM) in `vectorset_sim`.
 
-use rocksdb::WriteBatch;
+use crate::store::WriteBatch;
 
 use crate::command::hash_cmd::{arity, parse_f64, WRONGTYPE};
 use crate::command::zset_util::eq_ignore_case;

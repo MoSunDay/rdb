@@ -6,7 +6,7 @@
 //! of the family: keys resolve via `keys_core::resolve`, writes land in
 //! ONE batched fsync under the per-key latch.
 
-use rocksdb::WriteBatch;
+use crate::store::WriteBatch;
 
 use crate::command::hash_cmd::{arity, WRONGTYPE};
 use crate::command::vectorset_cmd::{vectorset_state, VectorSetState};

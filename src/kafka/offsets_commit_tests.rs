@@ -4,7 +4,7 @@
 //! the ledger, negative-offset rejection, and the OffsetFetch v0/v7
 //! bodies (incl. the null-topics "all commits" walk).
 
-use rocksdb::WriteBatch;
+use crate::store::WriteBatch;
 
 use crate::kafka::errors;
 use crate::kafka::frame::{

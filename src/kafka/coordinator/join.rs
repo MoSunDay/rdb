@@ -463,7 +463,7 @@ mod tests {
         let stream = b"t/p0".to_vec();
         let (slot, prefix) = crate::hash::slot_with_prefix(&stream);
         let _ = slot;
-        let mut batch = rocksdb::WriteBatch::default();
+        let mut batch = crate::store::WriteBatch::default();
         crate::kafka::ledger::put_rows(
             &mut batch,
             &[crate::kafka::ledger::LedgerRow {

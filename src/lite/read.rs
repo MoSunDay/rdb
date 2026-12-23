@@ -354,7 +354,7 @@ async fn deliver_new(
         }
         drop(guards); // stale set: re-peek and re-lock
     }
-    let mut batch = rocksdb::WriteBatch::default();
+    let mut batch = crate::store::WriteBatch::default();
     let mut results = Vec::new();
     let mut total: u64 = 0;
     let mut dlq_count: u64 = 0;

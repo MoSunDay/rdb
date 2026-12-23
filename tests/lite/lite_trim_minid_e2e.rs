@@ -187,7 +187,7 @@ fn kafka_ledger_guard_blocks_xtrim_and_xdel() {
     // front does: under the PARENT-derived slot prefix, keyed by the
     // full stream name + "/group".
     let prefix = rdb::hash::slot_with_prefix(b"t").1;
-    let mut batch = rocksdb::WriteBatch::default();
+    let mut batch = rdb::store::WriteBatch::default();
     rdb::kafka::ledger::put_rows(
         &mut batch,
         &[rdb::kafka::ledger::LedgerRow {
@@ -223,7 +223,7 @@ fn kafka_ledger_guard_blocks_xtrim_and_xdel() {
 
     // Clearing the ledger row (what a group delete / stream purge does
     // through the family-fold path) releases the guard.
-    let mut batch = rocksdb::WriteBatch::default();
+    let mut batch = rdb::store::WriteBatch::default();
     batch.delete(rdb::kafka::ledger::ledger_key(&prefix, s, b"g1"));
     rdb::store::ops::batch_write(&shared.store, batch).expect("ledger clear");
     assert_eq!(xtrim(&shared, s, &[b"MAXLEN", b"=", b"1"]), ":2");
@@ -236,7 +236,7 @@ fn kafka_ledger_guard_blocks_xtrim_and_xdel() {
 fn ledger_row(shared: &Shared, stream: &[u8], group: &[u8], ordinal: u64) {
     let parent = stream.split(|&b| b == b'/').next().unwrap_or_default();
     let prefix = rdb::hash::slot_with_prefix(parent).1;
-    let mut batch = rocksdb::WriteBatch::default();
+    let mut batch = rdb::store::WriteBatch::default();
     rdb::kafka::ledger::put_rows(
         &mut batch,
         &[rdb::kafka::ledger::LedgerRow {

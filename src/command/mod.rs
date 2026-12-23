@@ -90,7 +90,7 @@ impl<'a> Ctx<'a> {
     /// handlers write through this method (never `ops::batch_write_async`
     /// directly) so the write is visible to the implicit-UNWATCH rule and,
     /// during EXEC replays, is covered by the transaction's latches.
-    pub async fn commit(&mut self, batch: rocksdb::WriteBatch) -> Result<(), String> {
+    pub async fn commit(&mut self, batch: crate::store::WriteBatch) -> Result<(), String> {
         self.wrote = true;
         crate::store::ops::batch_write_async(std::sync::Arc::clone(&self.shared.store), batch).await
     }

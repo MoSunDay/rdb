@@ -1,10 +1,9 @@
-//! Raft log store on RocksDB (Rust port of Go `internal/rcache` storage).
+//! Raft log store backed by ORkv (Stage 2 `06-1`, retiring legacy RocksDB).
 //!
-//! Layout under the data dir (Go `StorePath + "/" + Bind + "/raft"`):
-//! RocksDB column families `logs` (entries keyed by big-endian u64 index)
-//! and `store` (vote, last-purged log id, snapshot meta), plus
-//! `snapshots/` holding at most one file, like Go's
-//! `raft.NewFileSnapshotStore(dir, 1, ...)`.
+//! Layout under the data dir (`StorePath + "/" + Bind + "/raft"`):
+//! ORkv column families `CF_MQ_META` (log entries keyed by big-endian u64 index)
+//! and `CF_SYS` (vote, last-purged log id, committed log id, snapshot meta), plus
+//! `snapshots/` holding at most one file, matching Go's `NewFileSnapshotStore(dir, 1)`.
 #![allow(clippy::result_large_err)]
 
 use std::fmt::Debug;
@@ -13,12 +12,19 @@ use std::ops::{Bound, RangeBounds};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use bytes::Bytes;
 use openraft::storage::{LogFlushed, LogState, RaftLogStorage};
 use openraft::{
     AnyError, Entry, ErrorSubject, ErrorVerb, LogId, OptionalSend, RaftLogReader, SnapshotMeta,
     StorageError, StorageIOError, Vote,
 };
-use rocksdb::{ColumnFamily, ColumnFamilyDescriptor, Direction, IteratorMode, Options, DB};
+use orkv::{
+    default_orkv_config, open_orkv, orkv_config_with_sync, orkv_delete, orkv_delete_range,
+    orkv_flush, orkv_get_vec, orkv_put, orkv_scan, orkv_write_batch, OrkvDb, SyncPolicy,
+    CF_MQ_META, CF_SYS,
+};
+use orkv_lsm::{batch_delete_range, batch_put, new_write_batch};
+use orkv_wal::wal_flush_buf;
 
 use crate::rcache::{Node, NodeId, TypeConfig};
 
@@ -30,20 +36,16 @@ pub use store_snapshot::StoredSnapshot;
 type StorageResult<T> = Result<T, StorageError<NodeId>>;
 type Meta = SnapshotMeta<NodeId, Node>;
 
-/// Column families: log entries (big-endian u64 index keys) / stable state.
-const CF_LOGS: &str = "logs";
-const CF_STORE: &str = "store";
-
 const KEY_VOTE: &[u8] = b"vote";
 const KEY_LAST_PURGED: &[u8] = b"last_purged_log_id";
 const KEY_COMMITTED: &[u8] = b"committed_log_id";
 const KEY_SNAPSHOT_META: &[u8] = b"snapshot_meta";
 
-/// Raft log store. Cheap to clone: the RocksDB handle is shared via `Arc`,
+/// Raft log store. Cheap to clone: the ORkv handle is shared via `Arc`,
 /// and a clone is what `RaftLogStorage::get_log_reader` hands out.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct LogStore {
-    db: Arc<DB>,
+    db: Arc<OrkvDb>,
     /// `<data_dir>/snapshots`; retention is 1, like the Go original.
     snapshot_dir: PathBuf,
     /// Serializes concurrent `save_snapshot` calls so `.tmp` staging and retention
@@ -51,7 +53,15 @@ pub struct LogStore {
     pub(super) snap_mu: Arc<Mutex<()>>,
 }
 
-/// Big-endian index encoding so RocksDB key order matches log order.
+impl Debug for LogStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LogStore")
+            .field("snapshot_dir", &self.snapshot_dir)
+            .finish()
+    }
+}
+
+/// Big-endian index encoding so key order matches log order.
 fn id_to_bin(id: u64) -> [u8; 8] {
     id.to_be_bytes()
 }
@@ -69,17 +79,11 @@ fn io_err(subject: ErrorSubject<NodeId>, verb: ErrorVerb, e: AnyError) -> Storag
     }
 }
 
-/// Open (or create) the raft storage under `data_dir`. The caller computes
-/// `data_dir`; nothing here knows about StorePath/Bind.
+/// Open (or create) the raft storage under `data_dir`.
 pub fn open<P: AsRef<Path>>(data_dir: P) -> StorageResult<LogStore> {
     let data_dir = data_dir.as_ref();
-    let mut db_opts = Options::default();
-    db_opts.create_if_missing(true);
-    db_opts.create_missing_column_families(true);
-
-    let logs = ColumnFamilyDescriptor::new(CF_LOGS, Options::default());
-    let stable = ColumnFamilyDescriptor::new(CF_STORE, Options::default());
-    let db = DB::open_cf_descriptors(&db_opts, data_dir, vec![logs, stable])
+    let cfg = orkv_config_with_sync(default_orkv_config(), SyncPolicy::NoSync);
+    let db = open_orkv(data_dir, cfg)
         .map_err(|e| io_err(ErrorSubject::Store, ErrorVerb::Read, AnyError::new(&e)))?;
 
     let snapshot_dir = data_dir.join("snapshots");
@@ -99,36 +103,27 @@ pub fn open<P: AsRef<Path>>(data_dir: P) -> StorageResult<LogStore> {
 }
 
 impl LogStore {
-    fn logs(&self) -> &ColumnFamily {
-        self.db.cf_handle(CF_LOGS).unwrap()
+    /// Flush user-space WAL buffer to OS page cache (survives SIGKILL without
+    /// blocking openraft heartbeats on per-entry fsync).
+    fn flush_wal_os(&self, subject: ErrorSubject<NodeId>, verb: ErrorVerb) -> StorageResult<()> {
+        wal_flush_buf(&self.db.lsm.wal).map_err(|e| io_err(subject, verb, AnyError::new(&e)))
     }
 
-    fn store(&self) -> &ColumnFamily {
-        self.db.cf_handle(CF_STORE).unwrap()
-    }
-
-    /// Fsync the RocksDB WAL. Only vote and snapshot meta are fsynced; log
-    /// appends and the committed pointer rely on the OS-page-cache-backed
-    /// WAL (survive process crash, not power loss). Deviation from Go's
-    /// bolt-store sync-every-write, required because openraft 0.9.25 bounds
-    /// replication RPCs by heartbeat_interval; fsync here is 30-350ms.
+    /// Persist active MemTable/WAL durably for critical Raft state transitions
+    /// (vote and snapshot meta).
     fn flush(&self, subject: ErrorSubject<NodeId>, verb: ErrorVerb) -> StorageResult<()> {
-        self.db
-            .flush_wal(true)
-            .map_err(|e| io_err(subject, verb, AnyError::new(&e)))
+        orkv_flush(&self.db).map_err(|e| io_err(subject, verb, AnyError::new(&e)))?;
+        Ok(())
     }
 
-    /// Read a JSON value from the stable CF. Three distinct outcomes:
-    /// RocksDB error -> `Err`; key absent -> `Ok(None)` (truly absent);
-    /// key present but corrupt JSON -> `Err`. Swallowing the third case as
-    /// `Ok(None)` would e.g. silently drop a persisted vote and let the
-    /// node vote again in the same term (Raft safety violation).
+    /// Read a JSON value from the stable CF (`CF_SYS`).
+    /// Corrupt JSON surfaces as `Err` (never silently downgraded to `Ok(None)`).
     fn get_cf_json<T: serde::de::DeserializeOwned>(
         &self,
         key: &[u8],
         err: impl FnOnce(AnyError) -> StorageError<NodeId>,
     ) -> StorageResult<Option<T>> {
-        let val = match self.db.get_cf(self.store(), key) {
+        let val = match orkv_get_vec(&self.db, CF_SYS, key) {
             Err(e) => return Err(err(AnyError::new(&e))),
             Ok(None) => return Ok(None),
             Ok(Some(v)) => v,
@@ -142,54 +137,62 @@ impl LogStore {
         &self,
         key: &[u8],
         val: &T,
-        err: impl FnOnce(&rocksdb::Error) -> StorageIOError<NodeId>,
+        err: impl FnOnce(&orkv::OrkvError) -> StorageIOError<NodeId>,
     ) -> StorageResult<()> {
-        self.db
-            .put_cf(self.store(), key, serde_json::to_vec(val).unwrap())
-            .map_err(|e| err(&e))?;
+        let bytes = serde_json::to_vec(val).unwrap();
+        orkv_put(&self.db, CF_SYS, key, &bytes).map_err(|e| err(&e))?;
         Ok(())
     }
 
-    /// Write log entries atomically in a single `WriteBatch` and fsync the WAL;
-    /// shared by [`RaftLogStorage::append`] and tests.
+    /// Write log entries atomically in a single ORkv `LsmWriteBatch`.
     fn append_(&self, entries: impl IntoIterator<Item = Entry<TypeConfig>>) -> StorageResult<()> {
-        let mut batch = rocksdb::WriteBatch::default();
-        let logs = self.logs();
+        let mut batch = new_write_batch();
         let mut count = 0usize;
         for entry in entries {
             let bytes = serde_json::to_vec(&entry).map_err(|e| StorageIOError::write_logs(&e))?;
-            batch.put_cf(logs, id_to_bin(entry.log_id.index), bytes);
+            batch_put(
+                &mut batch,
+                CF_MQ_META,
+                id_to_bin(entry.log_id.index).to_vec(),
+                Bytes::from(bytes),
+            );
             count += 1;
         }
         if count == 0 {
             return Ok(());
         }
-        self.db
-            .write(batch)
-            .map_err(|e| StorageIOError::write_logs(&e))?;
-        self.flush(ErrorSubject::Logs, ErrorVerb::Write)
+        orkv_write_batch(&self.db, batch, None).map_err(|e| StorageIOError::write_logs(&e))?;
+        self.flush_wal_os(ErrorSubject::Logs, ErrorVerb::Write)
     }
 
     fn truncate_(&self, log_id: LogId<NodeId>) -> StorageResult<()> {
-        self.db
-            .delete_range_cf(self.logs(), id_to_bin(log_id.index), id_to_bin(u64::MAX))
-            .map_err(|e| StorageIOError::write_logs(&e))?;
-        self.flush(ErrorSubject::Logs, ErrorVerb::Write)
+        orkv_delete_range(
+            &self.db,
+            CF_MQ_META,
+            &id_to_bin(log_id.index),
+            Some(&id_to_bin(u64::MAX)),
+        )
+        .map_err(|e| StorageIOError::write_logs(&e))?;
+        self.flush_wal_os(ErrorSubject::Logs, ErrorVerb::Write)
     }
 
     fn purge_(&self, log_id: LogId<NodeId>) -> StorageResult<()> {
-        let mut batch = rocksdb::WriteBatch::default();
+        let mut batch = new_write_batch();
         let purged_bytes = serde_json::to_vec(&log_id).map_err(|e| StorageIOError::write(&e))?;
-        batch.put_cf(self.store(), KEY_LAST_PURGED, purged_bytes);
-        batch.delete_range_cf(
-            self.logs(),
-            id_to_bin(0),
-            id_to_bin(log_id.index.saturating_add(1)),
+        batch_put(
+            &mut batch,
+            CF_SYS,
+            KEY_LAST_PURGED.to_vec(),
+            Bytes::from(purged_bytes),
         );
-        self.db
-            .write(batch)
-            .map_err(|e| StorageIOError::write_logs(&e))?;
-        self.flush(ErrorSubject::Logs, ErrorVerb::Write)
+        batch_delete_range(
+            &mut batch,
+            CF_MQ_META,
+            id_to_bin(0).to_vec(),
+            Some(id_to_bin(log_id.index.saturating_add(1)).to_vec()),
+        );
+        orkv_write_batch(&self.db, batch, None).map_err(|e| StorageIOError::write_logs(&e))?;
+        self.flush_wal_os(ErrorSubject::Logs, ErrorVerb::Write)
     }
 }
 
@@ -200,20 +203,38 @@ impl RaftLogReader<TypeConfig> for LogStore {
     ) -> StorageResult<Vec<Entry<TypeConfig>>> {
         let start = match range.start_bound() {
             Bound::Included(x) => id_to_bin(*x),
-            Bound::Excluded(x) => id_to_bin(*x + 1),
+            Bound::Excluded(x) => id_to_bin(x.saturating_add(1)),
             Bound::Unbounded => id_to_bin(0),
         };
-        self.db
-            .iterator_cf(self.logs(), IteratorMode::From(&start, Direction::Forward))
-            .map(|res| {
-                let (id, val) = res.map_err(|e| StorageIOError::read_logs(&e))?;
-                let entry: Entry<TypeConfig> =
-                    serde_json::from_slice(&val).map_err(|e| StorageIOError::read_logs(&e))?;
-                Ok((bin_to_id(&id), entry))
-            })
-            .take_while(|res| matches!(res, Ok((id, _)) if range.contains(id)))
-            .map(|res| res.map(|(_, entry)| entry))
-            .collect()
+        let end = match range.end_bound() {
+            Bound::Included(x) => x.checked_add(1).map(id_to_bin),
+            Bound::Excluded(x) => Some(id_to_bin(*x)),
+            Bound::Unbounded => None,
+        };
+        let rows = orkv_scan(
+            &self.db,
+            CF_MQ_META,
+            Some(&start),
+            end.as_ref().map(|b| b.as_slice()),
+            None,
+            false,
+            0,
+        )
+        .map_err(|e| StorageIOError::read_logs(&e))?;
+        let mut out = Vec::with_capacity(rows.len());
+        for (id, val) in rows {
+            if id.len() != 8 {
+                continue;
+            }
+            let idx = bin_to_id(&id);
+            if !range.contains(&idx) {
+                break;
+            }
+            let entry: Entry<TypeConfig> =
+                serde_json::from_slice(&val).map_err(|e| StorageIOError::read_logs(&e))?;
+            out.push(entry);
+        }
+        Ok(out)
     }
 }
 
@@ -221,26 +242,23 @@ impl RaftLogStorage<TypeConfig> for LogStore {
     type LogReader = Self;
 
     async fn get_log_state(&mut self) -> StorageResult<LogState<TypeConfig>> {
-        let mut iter = self.db.iterator_cf(self.logs(), IteratorMode::End);
-        let last = match iter.next() {
-            Some(res) => {
-                let (_, ent) = res.map_err(|e| StorageIOError::read_logs(&e))?;
-                Some(
-                    serde_json::from_slice::<Entry<TypeConfig>>(&ent)
-                        .map_err(|e| StorageIOError::read_logs(&e))?
-                        .log_id,
-                )
+        let rows = orkv_scan(&self.db, CF_MQ_META, None, None, None, true, 1)
+            .map_err(|e| StorageIOError::read_logs(&e))?;
+        let last = match rows.into_iter().next() {
+            Some((_, val)) => {
+                let entry: Entry<TypeConfig> =
+                    serde_json::from_slice(&val).map_err(|e| StorageIOError::read_logs(&e))?;
+                Some(entry.log_id)
             }
             None => None,
         };
-        drop(iter);
-
-        let last_purged_log_id = self.get_cf_json(KEY_LAST_PURGED, |e| {
-            io_err(ErrorSubject::Store, ErrorVerb::Read, e)
+        let last_purged = self.get_cf_json::<LogId<NodeId>>(KEY_LAST_PURGED, |e| {
+            io_err(ErrorSubject::Logs, ErrorVerb::Read, e)
         })?;
+        let last_log_id = last.or(last_purged);
         Ok(LogState {
-            last_purged_log_id,
-            last_log_id: last.or(last_purged_log_id),
+            last_purged_log_id: last_purged,
+            last_log_id,
         })
     }
 
@@ -263,24 +281,26 @@ impl RaftLogStorage<TypeConfig> for LogStore {
         self.get_cf_json(KEY_VOTE, |e| io_err(ErrorSubject::Vote, ErrorVerb::Read, e))
     }
 
-    /// Persist the committed log id; openraft rebuilds `committed` from it
-    /// on restart/leadership rebuild (the trait default persists nothing,
-    /// which breaks follower catch-up state — the reference rocksdb example
-    /// persists it too).
     async fn save_committed(&mut self, committed: Option<LogId<NodeId>>) -> StorageResult<()> {
-        self.put_cf_json(KEY_COMMITTED, &committed, |e| StorageIOError::write(e))
+        let store = self.clone();
+        tokio::task::spawn_blocking(move || {
+            match committed {
+                Some(id) => store.put_cf_json(KEY_COMMITTED, &id, |e| StorageIOError::write(e))?,
+                None => {
+                    let _ = orkv_delete(&store.db, CF_SYS, KEY_COMMITTED)
+                        .map_err(|e| StorageIOError::write(&e))?;
+                }
+            }
+            store.flush_wal_os(ErrorSubject::Store, ErrorVerb::Write)
+        })
+        .await
+        .map_err(|e| io_err(ErrorSubject::Store, ErrorVerb::Write, AnyError::new(&e)))?
     }
 
     async fn read_committed(&mut self) -> StorageResult<Option<LogId<NodeId>>> {
-        // The committed pointer is persisted as an Option (`null` when
-        // cleared by save_committed(None)), so a key holding `null` is a
-        // legal value, not corruption: deserialize the full Option and
-        // flatten; only genuinely corrupt bytes surface as Err.
-        Ok(self
-            .get_cf_json::<Option<LogId<NodeId>>>(KEY_COMMITTED, |e| {
-                io_err(ErrorSubject::Store, ErrorVerb::Read, e)
-            })?
-            .flatten())
+        self.get_cf_json(KEY_COMMITTED, |e| {
+            io_err(ErrorSubject::Store, ErrorVerb::Read, e)
+        })
     }
 
     async fn append<I>(&mut self, entries: I, callback: LogFlushed<TypeConfig>) -> StorageResult<()>
@@ -288,16 +308,20 @@ impl RaftLogStorage<TypeConfig> for LogStore {
         I: IntoIterator<Item = Entry<TypeConfig>> + OptionalSend,
         I::IntoIter: OptionalSend,
     {
-        let entries: Vec<_> = entries.into_iter().collect();
+        let entries: Vec<Entry<TypeConfig>> = entries.into_iter().collect();
         let store = self.clone();
-        tokio::task::spawn_blocking(move || store.append_(entries))
+        let res = tokio::task::spawn_blocking(move || store.append_(entries))
             .await
-            .map_err(|e| io_err(ErrorSubject::Logs, ErrorVerb::Write, AnyError::new(&e)))??;
-        callback.log_io_completed(Ok(()));
-        Ok(())
+            .map_err(|e| io_err(ErrorSubject::Logs, ErrorVerb::Write, AnyError::new(&e)))?;
+        match res {
+            Ok(()) => {
+                callback.log_io_completed(Ok(()));
+                Ok(())
+            }
+            Err(e) => Err(e),
+        }
     }
 
-    /// Delete logs from `log_id.index`, inclusive, to the end.
     async fn truncate(&mut self, log_id: LogId<NodeId>) -> StorageResult<()> {
         let store = self.clone();
         tokio::task::spawn_blocking(move || store.truncate_(log_id))
@@ -305,7 +329,6 @@ impl RaftLogStorage<TypeConfig> for LogStore {
             .map_err(|e| io_err(ErrorSubject::Logs, ErrorVerb::Write, AnyError::new(&e)))?
     }
 
-    /// Delete logs from the start up to `log_id.index`, inclusive.
     async fn purge(&mut self, log_id: LogId<NodeId>) -> StorageResult<()> {
         let store = self.clone();
         tokio::task::spawn_blocking(move || store.purge_(log_id))
@@ -348,28 +371,17 @@ mod tests {
         assert_eq!(store.read_vote().await.unwrap(), Some(vote));
     }
 
-    /// A vote key holding garbage must be a hard error, not "no vote":
-    /// `Ok(None)` would let the node grant a conflicting vote in the same
-    /// term (Raft safety violation).
     #[tokio::test]
     async fn corrupted_vote_is_error_not_absent() {
         let (_dir, mut store) = open_tmp();
-        store
-            .db
-            .put_cf(store.store(), KEY_VOTE, b"not-json")
-            .unwrap();
+        orkv_put(&store.db, CF_SYS, KEY_VOTE, b"not-json").unwrap();
         assert!(store.read_vote().await.is_err());
     }
 
-    /// Same for snapshot meta: corrupt JSON must surface, not read as
-    /// "no snapshot" (which would resurrect purged logs as fresh).
     #[tokio::test]
     async fn corrupted_snapshot_meta_is_error_not_absent() {
         let (_dir, store) = open_tmp();
-        store
-            .db
-            .put_cf(store.store(), KEY_SNAPSHOT_META, b"not-json")
-            .unwrap();
+        orkv_put(&store.db, CF_SYS, KEY_SNAPSHOT_META, b"not-json").unwrap();
         assert!(store.load_snapshot().is_err());
     }
 
@@ -399,10 +411,10 @@ mod tests {
         assert_eq!(state.last_log_id.unwrap().index, 5);
         assert_eq!(state.last_purged_log_id, None);
 
-        store.truncate(test_entry(4, 1).log_id).await.unwrap(); // drop [4, +oo)
+        store.truncate(test_entry(4, 1).log_id).await.unwrap();
         assert_eq!(indexes(&mut store).await, vec![0, 1, 2, 3]);
 
-        store.purge(test_entry(1, 1).log_id).await.unwrap(); // drop [0, 1]
+        store.purge(test_entry(1, 1).log_id).await.unwrap();
         assert_eq!(indexes(&mut store).await, vec![2, 3]);
         let state = store.get_log_state().await.unwrap();
         assert_eq!(state.last_purged_log_id.unwrap().index, 1);
@@ -420,7 +432,6 @@ mod tests {
         store.save_snapshot(&meta(1), br#"{"a":"1"}"#).unwrap();
         store.save_snapshot(&meta(2), br#"{"a":"2"}"#).unwrap();
 
-        // retention 1: only the latest file survives
         let files: Vec<_> = fs::read_dir(dir.path().join("snapshots"))
             .unwrap()
             .map(|e| e.unwrap().file_name().into_string().unwrap())

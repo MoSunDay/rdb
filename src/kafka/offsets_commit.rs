@@ -132,7 +132,7 @@ pub async fn handle_offset_commit(
         topics_out.push((name, parts_out));
     }
     if !rows.is_empty() {
-        let mut batch = rocksdb::WriteBatch::default();
+        let mut batch = crate::store::WriteBatch::default();
         ledger::put_rows(&mut batch, &rows);
         ops::batch_write_async(Arc::clone(&shared.store), batch)
             .await

@@ -19,7 +19,7 @@
 //! search is a brute-force scan over those records -- no HNSW index is
 //! kept (documented deviation, see COMPAT.md).
 
-use rocksdb::WriteBatch;
+use crate::store::WriteBatch;
 
 use crate::ds::codec::{self, KIND_VECTORSET_ELEM, KIND_VECTORSET_META, VECTORSET_FAMILY};
 use crate::ds::expire;

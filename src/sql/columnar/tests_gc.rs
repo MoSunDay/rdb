@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use rocksdb::WriteBatch;
+use crate::store::WriteBatch;
 
 use super::commit::PendingSegment;
 use super::gc::{self, SweepStats, ORPHAN_MIN_AGE};

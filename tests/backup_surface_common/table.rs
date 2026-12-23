@@ -316,5 +316,10 @@ pub fn table() -> Vec<Row> {
         ),
         ("watch", &[b"WATCH", b"sk"], Pred::Exact(b"+OK")),
         ("unwatch", &[b"UNWATCH"], Pred::Exact(b"+OK")),
+        // -- RESP3 / connection / HLL reads (04-1) --
+        ("auth", &[b"AUTH", b"wrong"], Pred::OwnErr("WRONGPASS")),
+        ("client", &[b"CLIENT", b"ID"], Pred::Starts(b':')),
+        ("hello", &[b"HELLO", b"2"], Pred::Starts(b'*')),
+        ("pfcount", &[b"PFCOUNT", b"hll_absent"], Pred::Exact(b":0")),
     ]
 }

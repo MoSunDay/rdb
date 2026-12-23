@@ -10,7 +10,7 @@
 
 use std::collections::HashSet;
 
-use rocksdb::WriteBatch;
+use crate::store::WriteBatch;
 
 use crate::command::keys_core::{self, KeyState};
 use crate::ds::codec::{self, KIND_SET_META};
