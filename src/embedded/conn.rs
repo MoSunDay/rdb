@@ -75,6 +75,30 @@ impl EmbeddedConn {
         conn_execute_batch(self, sql).await
     }
 
+    /// Direct zero-parse bulk INSERT bypassing SQL parsing & binding (`10-5` T17).
+    pub async fn bulk_insert_rows(
+        &self,
+        table: &str,
+        cols: &[String],
+        rows: Vec<Vec<EmbeddedValue>>,
+    ) -> Result<u64, EmbeddedError> {
+        if self.db.read_only {
+            return Err(EmbeddedError::ReadOnly(
+                "write statement refused on read-only embedded database".to_string(),
+            ));
+        }
+        let sql_rows: Vec<Vec<Value>> = rows
+            .into_iter()
+            .map(|r| r.iter().map(to_sql_value).collect())
+            .collect();
+        let mut sess = self.sess.lock().await;
+        let n = exec::write::insert_rows_direct(&self.db.shared, &mut sess, table, cols, sql_rows)
+            .await
+            .map_err(|e| map_sql_error(&e))?;
+        self.last_changes.store(n, Ordering::Relaxed);
+        Ok(n)
+    }
+
     /// Execute a row-producing query (`SELECT` / `RETURNING` / `PRAGMA` / `SHOW`).
     pub async fn query(
         &self,

@@ -26,6 +26,7 @@ pub use endpoint::{
 pub use hrana_client::PipelineStmtResult;
 #[cfg(unix)]
 pub use rdb::embedded::UdsServerGuard as RdbUdsGuard;
+pub use rdb::store::SyncMode;
 pub use types::{params_from_iter, FromRdbValue, IntoParams, RdbError, RdbRow, RdbRows, RdbValue};
 
 /// Construct positional SQL parameters ergonomically (`params![1, "alice", 3.5]`),

@@ -1,10 +1,18 @@
-//! AMQP 0-9-1 broker runtime state, channel lifecycle, and topology orchestration (04-4).
+//! AMQP 0-9-1 broker runtime state, channel lifecycle, and topology
+//! orchestration (`04-4` & `10-5` T19: fine-grained per-`(vhost, queue)` locks
+//! via `DashMap<(String, String), Arc<Mutex<QueueBucket>>>` and `RwLock<RoutingState>`).
+//!
+//! Strict deadlock-free lock hierarchy:
+//! 1. `routing: RwLock<RoutingState>` — acquired standalone, NEVER held across queue/channel locks.
+//! 2. `QueueBucket` (`Mutex`) — acquired for one `(vhost, queue)` at a time.
+//! 3. `ChannelRuntime` (`Mutex`) — leaf lock, NEVER acquires `routing` or `QueueBucket`.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use dashmap::DashMap;
 use tokio::sync::mpsc::UnboundedSender;
 
 use super::broker_deliver::requeue_items;
@@ -73,29 +81,55 @@ pub struct ChannelRuntime {
     pub tx_settles: Vec<SettleOp>,
 }
 
+/// Per-`(vhost, queue)` independently locked message queue & consumer registry.
 #[derive(Default)]
-pub struct BrokerState {
-    pub routing: RoutingState,
-    pub queues: BTreeMap<(String, String), VecDeque<StoredMessage>>,
-    pub consumers: BTreeMap<(String, String), Vec<ConsumerSub>>,
-    pub rr_cursor: BTreeMap<(String, String), usize>,
-    pub channels: BTreeMap<(u64, u16), ChannelRuntime>,
-    pub tag_seq: u64,
+pub struct QueueBucket {
+    pub msgs: VecDeque<StoredMessage>,
+    pub consumers: Vec<ConsumerSub>,
+    pub rr_cursor: usize,
 }
 
-/// Shared AMQP broker runtime (one per listener process).
+/// Shared sharded AMQP broker runtime (one per listener process).
 pub struct AmqpRuntime {
-    pub inner: Mutex<BrokerState>,
+    pub routing: RwLock<RoutingState>,
+    pub queues: DashMap<(String, String), Arc<Mutex<QueueBucket>>>,
+    pub channels: DashMap<(u64, u16), Arc<Mutex<ChannelRuntime>>>,
+    pub tag_seq: AtomicU64,
     pub port: StoragePort,
     pub conn_seq: AtomicU64,
 }
 
-static RUNTIME_SLOT: std::sync::RwLock<Option<Weak<AmqpRuntime>>> = std::sync::RwLock::new(None);
+static RUNTIME_SLOT: RwLock<Option<Weak<AmqpRuntime>>> = RwLock::new(None);
 
 pub fn publish_runtime(rt: &Arc<AmqpRuntime>) {
     *RUNTIME_SLOT
         .write()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::downgrade(rt));
+}
+
+/// Get or create the per-queue lock bucket for `(vhost, queue)`.
+pub(super) fn queue_bucket(rt: &AmqpRuntime, vhost: &str, queue: &str) -> Arc<Mutex<QueueBucket>> {
+    let key = (vhost.to_string(), queue.to_string());
+    if let Some(b) = rt.queues.get(&key) {
+        return Arc::clone(b.value());
+    }
+    Arc::clone(
+        rt.queues
+            .entry(key)
+            .or_insert_with(|| Arc::new(Mutex::new(QueueBucket::default())))
+            .value(),
+    )
+}
+
+/// Look up an existing per-queue lock bucket without creating one.
+pub(super) fn get_queue_bucket(
+    rt: &AmqpRuntime,
+    vhost: &str,
+    queue: &str,
+) -> Option<Arc<Mutex<QueueBucket>>> {
+    rt.queues
+        .get(&(vhost.to_string(), queue.to_string()))
+        .map(|e| Arc::clone(e.value()))
 }
 
 /// Reload durable AMQP topology and unacked persistent messages from `StoragePort`
@@ -108,7 +142,7 @@ pub fn reload_published_runtime() {
         .and_then(Weak::upgrade);
     let Some(rt) = rt else { return };
     let routing = routing::load_persisted(&rt.port);
-    let mut queues = BTreeMap::new();
+    let mut recovered = Vec::new();
     for ((vhost, qname), qmeta) in &routing.queues {
         let mut msgs = VecDeque::new();
         if qmeta.durable {
@@ -116,14 +150,22 @@ pub fn reload_published_runtime() {
                 msgs.push_back(m);
             }
         }
-        queues.insert((vhost.clone(), qname.clone()), msgs);
+        recovered.push(((vhost.clone(), qname.clone()), msgs));
     }
-    let mut st = rt
-        .inner
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    st.routing = routing;
-    st.queues = queues;
+    *rt.routing
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = routing;
+    rt.queues.clear();
+    for (k, msgs) in recovered {
+        rt.queues.insert(
+            k,
+            Arc::new(Mutex::new(QueueBucket {
+                msgs,
+                consumers: Vec::new(),
+                rr_cursor: 0,
+            })),
+        );
+    }
 }
 
 /// Enforce `ClusterRuntimePort` write leadership fence for AMQP mutations (`06-2`).
@@ -168,7 +210,7 @@ pub fn now_ms() -> u64 {
 /// Construct a broker runtime and recover durable exchanges, queues, bindings & messages.
 pub fn new_runtime(port: StoragePort) -> Arc<AmqpRuntime> {
     let routing = routing::load_persisted(&port);
-    let mut queues = BTreeMap::new();
+    let queues = DashMap::new();
     for ((vhost, qname), qmeta) in &routing.queues {
         let mut msgs = VecDeque::new();
         if qmeta.durable {
@@ -176,14 +218,20 @@ pub fn new_runtime(port: StoragePort) -> Arc<AmqpRuntime> {
                 msgs.push_back(m);
             }
         }
-        queues.insert((vhost.clone(), qname.clone()), msgs);
+        queues.insert(
+            (vhost.clone(), qname.clone()),
+            Arc::new(Mutex::new(QueueBucket {
+                msgs,
+                consumers: Vec::new(),
+                rr_cursor: 0,
+            })),
+        );
     }
     Arc::new(AmqpRuntime {
-        inner: Mutex::new(BrokerState {
-            routing,
-            queues,
-            ..Default::default()
-        }),
+        routing: RwLock::new(routing),
+        queues,
+        channels: DashMap::new(),
+        tag_seq: AtomicU64::new(0),
         port,
         conn_seq: AtomicU64::new(1),
     })
@@ -197,16 +245,21 @@ pub fn clear_all_state(port: &StoragePort) {
         .as_ref()
         .and_then(Weak::upgrade)
     {
-        let mut st = rt
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        st.routing = RoutingState::default();
-        routing::ensure_vhost_defaults(&mut st.routing, "/");
-        st.queues.clear();
-        st.consumers.clear();
-        st.rr_cursor.clear();
-        for ch in st.channels.values_mut() {
+        {
+            let mut r = rt
+                .routing
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *r = RoutingState::default();
+            routing::ensure_vhost_defaults(&mut r, "/");
+        }
+        rt.queues.clear();
+        let ch_arcs: Vec<Arc<Mutex<ChannelRuntime>>> =
+            rt.channels.iter().map(|e| Arc::clone(e.value())).collect();
+        for ch_arc in ch_arcs {
+            let mut ch = ch_arc
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             ch.unacked.clear();
             ch.tx_publishes.clear();
             ch.tx_settles.clear();
@@ -219,14 +272,16 @@ pub fn next_conn_id(rt: &AmqpRuntime) -> u64 {
 }
 
 pub fn open_channel(rt: &AmqpRuntime, conn_id: u64, channel: u16, vhost: &str, frame_max: u32) {
-    let mut st = rt
-        .inner
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    routing::ensure_vhost_defaults(&mut st.routing, vhost);
-    st.channels.insert(
+    {
+        let mut r = rt
+            .routing
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        routing::ensure_vhost_defaults(&mut r, vhost);
+    }
+    rt.channels.insert(
         (conn_id, channel),
-        ChannelRuntime {
+        Arc::new(Mutex::new(ChannelRuntime {
             vhost: vhost.to_string(),
             frame_max,
             prefetch_count: 0,
@@ -239,57 +294,75 @@ pub fn open_channel(rt: &AmqpRuntime, conn_id: u64, channel: u16, vhost: &str, f
             unacked: BTreeMap::new(),
             tx_publishes: Vec::new(),
             tx_settles: Vec::new(),
-        },
+        })),
     );
 }
 
 pub fn close_channel(rt: &AmqpRuntime, conn_id: u64, channel: u16) {
-    let mut st = rt
-        .inner
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    for subs in st.consumers.values_mut() {
-        subs.retain(|c| !(c.conn_id == conn_id && c.channel == channel));
+    let q_arcs: Vec<Arc<Mutex<QueueBucket>>> =
+        rt.queues.iter().map(|e| Arc::clone(e.value())).collect();
+    for q_arc in q_arcs {
+        let mut qb = q_arc
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        qb.consumers
+            .retain(|c| !(c.conn_id == conn_id && c.channel == channel));
     }
-    if let Some(ch) = st.channels.remove(&(conn_id, channel)) {
-        let items: Vec<UnackedItem> = ch.unacked.into_values().collect();
-        requeue_items(&mut st, &rt.port, items);
+    if let Some((_, ch_arc)) = rt.channels.remove(&(conn_id, channel)) {
+        let items: Vec<UnackedItem> = {
+            let mut ch = ch_arc
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            std::mem::take(&mut ch.unacked).into_values().collect()
+        };
+        requeue_items(rt, items);
     }
 }
 
 /// Clean up all channels, consumers, unacked messages, and exclusive queues on TCP drop.
 pub fn cleanup_connection(rt: &AmqpRuntime, conn_id: u64) {
-    let mut st = rt
-        .inner
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    for subs in st.consumers.values_mut() {
-        subs.retain(|c| c.conn_id != conn_id);
+    let q_arcs: Vec<Arc<Mutex<QueueBucket>>> =
+        rt.queues.iter().map(|e| Arc::clone(e.value())).collect();
+    for q_arc in q_arcs {
+        let mut qb = q_arc
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        qb.consumers.retain(|c| c.conn_id != conn_id);
     }
-    let ch_keys: Vec<(u64, u16)> = st
+    let ch_keys: Vec<(u64, u16)> = rt
         .channels
-        .keys()
-        .copied()
+        .iter()
+        .map(|e| *e.key())
         .filter(|(cid, _)| *cid == conn_id)
         .collect();
     let mut items = Vec::new();
     for k in ch_keys {
-        if let Some(ch) = st.channels.remove(&k) {
-            items.extend(ch.unacked.into_values());
+        if let Some((_, ch_arc)) = rt.channels.remove(&k) {
+            let mut ch = ch_arc
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            items.extend(std::mem::take(&mut ch.unacked).into_values());
         }
     }
-    requeue_items(&mut st, &rt.port, items);
-    let owned_queues: Vec<(String, String)> = st
-        .routing
-        .queues
-        .iter()
-        .filter(|(_, q)| q.owner_conn == Some(conn_id))
-        .map(|(k, _)| k.clone())
-        .collect();
+    requeue_items(rt, items);
+    let owned_queues: Vec<(String, String)> = {
+        let mut r = rt
+            .routing
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let owned: Vec<(String, String)> = r
+            .queues
+            .iter()
+            .filter(|(_, q)| q.owner_conn == Some(conn_id))
+            .map(|(k, _)| k.clone())
+            .collect();
+        for (vh, qn) in &owned {
+            routing::remove_queue_meta(&mut r, &rt.port, vh, qn);
+        }
+        owned
+    };
     for (vh, qn) in owned_queues {
-        routing::remove_queue_meta(&mut st.routing, &rt.port, &vh, &qn);
-        st.queues.remove(&(vh.clone(), qn.clone()));
-        st.consumers.remove(&(vh.clone(), qn.clone()));
+        rt.queues.remove(&(vh.clone(), qn.clone()));
         broker_store::delete_queue_log(&rt.port, &vh, &qn);
     }
 }

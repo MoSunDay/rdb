@@ -2,9 +2,13 @@
 //! bounds, and canonical ordered SHA-256 digests across source SQLite and target
 //! `rdb`, rendering both JSON and Markdown reconciliation reports.
 
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
 use rdb_sql_client::{RdbConnection, RdbDatabase, RdbValue};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
+use tokio::sync::Semaphore;
 
 use crate::export::{open_table_cursor, quote_ident};
 use crate::schema::{ExportPlan, TableSchemaPlan};
@@ -74,6 +78,138 @@ pub async fn verify_streaming(
         mismatched_tables: mismatched,
         fk_violations,
         passed,
+    })
+}
+
+/// Parallel multi-table SHA-256 verification (`10-5` T17): verifies up to 4 tables
+/// concurrently and hashes each table's SQLite source (blocking thread) in
+/// parallel with its `rdb` target scan.
+pub async fn verify_streaming_parallel(
+    source_path: &Path,
+    plan: &ExportPlan,
+    target: &RdbDatabase,
+    source_label: &str,
+    target_label: &str,
+    batch_size: usize,
+    fk_violations: u64,
+) -> Result<MigrateReport, String> {
+    let sem = Arc::new(Semaphore::new(4));
+    let mut handles = Vec::with_capacity(plan.tables.len());
+    for (idx, tbl) in plan.tables.iter().cloned().enumerate() {
+        let sem_c = Arc::clone(&sem);
+        let src_p = PathBuf::from(source_path);
+        let db_c = target.clone();
+        handles.push(tokio::spawn(async move {
+            let _permit = sem_c
+                .acquire_owned()
+                .await
+                .map_err(|e| format!("verify semaphore closed: {e}"))?;
+            let rep = verify_one_table_parallel(src_p, &db_c, tbl, batch_size).await?;
+            Ok::<(usize, TableVerifyReport), String>((idx, rep))
+        }));
+    }
+    let mut indexed = Vec::with_capacity(plan.tables.len());
+    for h in handles {
+        indexed.push(
+            h.await
+                .map_err(|e| format!("verify worker panicked: {e}"))??,
+        );
+    }
+    indexed.sort_by_key(|(idx, _)| *idx);
+    let mut reports = Vec::with_capacity(indexed.len());
+    let mut total_src = 0u64;
+    let mut total_dst = 0u64;
+    let mut mismatched = 0usize;
+    for (_, rep) in indexed {
+        total_src += rep.source_rows;
+        total_dst += rep.target_rows;
+        if !rep.matched {
+            mismatched += 1;
+        }
+        reports.push(rep);
+    }
+    let passed = mismatched == 0 && fk_violations == 0;
+    Ok(MigrateReport {
+        source: source_label.to_string(),
+        target: target_label.to_string(),
+        tables: reports,
+        total_source_rows: total_src,
+        total_target_rows: total_dst,
+        mismatched_tables: mismatched,
+        fk_violations,
+        passed,
+    })
+}
+
+async fn verify_one_table_parallel(
+    source_path: PathBuf,
+    target: &RdbDatabase,
+    tbl: TableSchemaPlan,
+    batch_size: usize,
+) -> Result<TableVerifyReport, String> {
+    let real_flags: Vec<bool> = tbl
+        .columns
+        .iter()
+        .map(|c| {
+            let up = c.decl_type.to_ascii_uppercase();
+            up.contains("REAL") || up.contains("DOUBLE") || up.contains("FLOAT")
+        })
+        .collect();
+    let pk_idx = tbl
+        .pk_cols
+        .first()
+        .and_then(|pk| tbl.columns.iter().position(|c| c.name == *pk));
+
+    let tbl_src = tbl.clone();
+    let flags_src = real_flags.clone();
+    let src_task = tokio::task::spawn_blocking(move || {
+        let src_db = crate::sqlite_ro::open_readonly(&source_path)?;
+        let mut src_hasher = Sha256::new();
+        let mut src_rows = 0u64;
+        let mut pk_min: Option<String> = None;
+        let mut pk_max: Option<String> = None;
+        let mut cur = open_table_cursor(&src_db, &tbl_src)?;
+        loop {
+            let batch = next_batch(&mut cur, batch_size)?;
+            if batch.is_empty() {
+                break;
+            }
+            for row in &batch {
+                hash_canonical_row(&mut src_hasher, row, &flags_src);
+                if let Some(i) = pk_idx {
+                    let s = format_pk_bound(&row[i]);
+                    if pk_min.is_none() {
+                        pk_min = Some(s.clone());
+                    }
+                    pk_max = Some(s);
+                }
+                src_rows += 1;
+            }
+        }
+        let src_sha = hex::encode(src_hasher.finalize());
+        Ok::<(u64, Option<String>, Option<String>, String), String>((
+            src_rows, pk_min, pk_max, src_sha,
+        ))
+    });
+
+    let conn = target
+        .connect()
+        .map_err(|e| format!("verify {} connect: {e}", tbl.name))?;
+    let dst_fut = hash_target_table(&conn, &tbl, &real_flags, batch_size.max(25_000));
+    let (src_joined, dst_res) = tokio::join!(src_task, dst_fut);
+    let (src_rows, pk_min, pk_max, src_sha) =
+        src_joined.map_err(|e| format!("source verify thread panicked: {e}"))??;
+    let (dst_rows, dst_sha) = dst_res?;
+    let matched = src_rows == dst_rows && src_sha == dst_sha;
+    Ok(TableVerifyReport {
+        table: tbl.name,
+        source_rows: src_rows,
+        target_rows: dst_rows,
+        pk_min,
+        pk_max,
+        source_sha256: src_sha,
+        target_sha256: dst_sha,
+        matched,
     })
 }
 

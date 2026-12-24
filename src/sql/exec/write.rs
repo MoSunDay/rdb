@@ -153,6 +153,64 @@ pub async fn insert(
     }
 }
 
+/// Direct zero-parse bulk INSERT bypassing SQL string formatting, `sqlparser`,
+/// placeholder rewriting, and expression evaluation (`10-5` T17).
+pub async fn insert_rows_direct(
+    shared: &Shared,
+    sess: &mut SqlSession,
+    table: &str,
+    cols: &[String],
+    rows: Vec<Vec<Value>>,
+) -> SqlResult<u64> {
+    if rows.is_empty() {
+        return Ok(0);
+    }
+    let schema = lookup_txn(shared, sess.txn.as_ref(), table)?;
+    let col_positions: Vec<usize> = if cols.is_empty() {
+        (0..schema.columns.len()).collect()
+    } else {
+        let mut pos = Vec::with_capacity(cols.len());
+        for c in cols {
+            pos.push(schema.column_index(c).ok_or_else(|| bad_field(c))?);
+        }
+        pos
+    };
+    let ncols = schema.columns.len();
+    let n = rows.len() as u64;
+    let mut full_rows = Vec::with_capacity(rows.len());
+    for raw in rows {
+        if raw.len() != col_positions.len() {
+            return Err(SqlError::new(
+                ErrorCode::WrongValueCount,
+                format!(
+                    "Column count doesn't match value count ({} != {})",
+                    col_positions.len(),
+                    raw.len()
+                ),
+            ));
+        }
+        let mut out = vec![Value::Null; ncols];
+        for (&pos, val) in col_positions.iter().zip(raw) {
+            let def = &schema.columns[pos];
+            let coerced = coerce(val, def.sql_type)?;
+            check_not_null(&coerced, &def.name, def.nullable)?;
+            out[pos] = coerced;
+        }
+        for (idx, def) in schema.columns.iter().enumerate() {
+            if matches!(out[idx], Value::Null) {
+                if let Some(d) = crate::sql::storage::schema::eval_column_default(def) {
+                    out[idx] = coerce(d, def.sql_type)?;
+                } else {
+                    check_not_null(&out[idx], &def.name, def.nullable)?;
+                }
+            }
+        }
+        full_rows.push(out);
+    }
+    let _ = plain_insert(shared, sess, &schema, full_rows, n).await?;
+    Ok(n)
+}
+
 /// Plain INSERT (no explicit conflict clause; `strict_pk` rejects PK collisions).
 async fn plain_insert(
     shared: &Shared,

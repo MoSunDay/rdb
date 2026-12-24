@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 use std::io::{self, Read};
 
+use bytes::{BufMut, BytesMut};
 use md5::{Digest, Md5};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
@@ -326,6 +327,74 @@ pub async fn write_error<W: AsyncWrite + Unpin>(
     }
     buf.push(0);
     write_frame(w, b'E', &buf).await
+}
+
+/// Reusable `BytesMut` chunk flush threshold (`10-5` T18).
+pub const PG_OUT_FLUSH_THRESHOLD: usize = 32 * 1024;
+
+/// Append a `RowDescription ('T')` frame into reusable `buf` (zero intermediate Vec).
+pub fn push_row_description(buf: &mut BytesMut, cols: &[PgColDesc]) {
+    let start = buf.len();
+    buf.put_u8(b'T');
+    buf.put_u32(0);
+    buf.put_i16(cols.len() as i16);
+    for c in cols {
+        buf.extend_from_slice(c.name.as_bytes());
+        buf.put_u8(0);
+        buf.put_i32(0);
+        buf.put_i16(0);
+        buf.put_i32(c.oid);
+        buf.put_i16(c.type_len);
+        buf.put_i32(-1);
+        buf.put_i16(c.format);
+    }
+    let frame_len = (buf.len() - start - 1) as u32;
+    buf[start + 1..start + 5].copy_from_slice(&frame_len.to_be_bytes());
+}
+
+/// Append one `DataRow ('D')` frame directly into reusable `buf` without allocating
+/// per-row frame or cell-list `Vec`s (`10-5` T18).
+pub fn push_data_row(buf: &mut BytesMut, row: &[crate::sql::storage::schema::Value], fmts: &[i16]) {
+    let start = buf.len();
+    buf.put_u8(b'D');
+    buf.put_u32(0);
+    buf.put_i16(row.len() as i16);
+    for (i, val) in row.iter().enumerate() {
+        let fmt = super::params::result_fmt_for(fmts, i);
+        match super::types::encode_pg_value(val, fmt) {
+            None => buf.put_i32(-1),
+            Some(bytes) => {
+                buf.put_i32(bytes.len() as i32);
+                buf.extend_from_slice(&bytes);
+            }
+        }
+    }
+    let frame_len = (buf.len() - start - 1) as u32;
+    buf[start + 1..start + 5].copy_from_slice(&frame_len.to_be_bytes());
+}
+
+/// Append a `CommandComplete ('C')` frame directly into reusable `buf`.
+pub fn push_command_complete(buf: &mut BytesMut, tag: &str) {
+    let len = (4 + tag.len() + 1) as u32;
+    buf.put_u8(b'C');
+    buf.put_u32(len);
+    buf.extend_from_slice(tag.as_bytes());
+    buf.put_u8(0);
+}
+
+/// Append a `PortalSuspended ('s')` frame directly into reusable `buf`.
+pub fn push_portal_suspended(buf: &mut BytesMut) {
+    buf.put_u8(b's');
+    buf.put_u32(4);
+}
+
+/// Flush accumulated frames from `buf` to `w`, preserving allocated capacity.
+pub async fn flush_out_buf<W: AsyncWrite + Unpin>(w: &mut W, buf: &mut BytesMut) -> io::Result<()> {
+    if !buf.is_empty() {
+        w.write_all(buf).await?;
+        buf.clear();
+    }
+    Ok(())
 }
 
 async fn write_frame<W: AsyncWrite + Unpin>(w: &mut W, tag: u8, payload: &[u8]) -> io::Result<()> {

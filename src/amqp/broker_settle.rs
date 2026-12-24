@@ -1,16 +1,21 @@
-//! AMQP 0-9-1 consumer registration, Basic.Get, Ack/Nack/Reject, Recover & Tx commit/rollback (04-4).
+//! AMQP 0-9-1 consumer registration, Basic.Get, Ack/Nack/Reject, Recover & Tx
+//! commit/rollback (`04-4` & `10-5` T19: per-queue sharded locks + O(touched)
+//! settlement dispatch).
 
 use std::collections::BTreeSet;
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
 
 use tokio::sync::mpsc::UnboundedSender;
 
-use super::broker::{AmqpRuntime, BrokerState, ConsumerSub, SettleOp, UnackedItem};
+use super::broker::{
+    get_queue_bucket, queue_bucket, AmqpRuntime, ConsumerSub, SettleOp, UnackedItem,
+};
 use super::broker_deliver::{
     dead_letter_message, dispatch_queue, execute_publish, requeue_items, sweep_expired,
 };
 use super::broker_store::{self, StoredMessage};
 use super::{chan_err, AmqpError, REPLY_NOT_FOUND, REPLY_PRECONDITION_FAILED};
-use crate::storage_port::StoragePort;
 
 /// One `Basic.Get` result (`None` = `Basic.GetEmpty`).
 #[derive(Clone, Debug)]
@@ -33,12 +38,13 @@ pub fn register_consumer(
     frame_max: u32,
     tx: UnboundedSender<Vec<u8>>,
 ) -> Result<String, AmqpError> {
-    let mut st = rt
-        .inner
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let key = (vhost.to_string(), queue.to_string());
-    if !st.routing.queues.contains_key(&key) {
+    let exists = rt
+        .routing
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .queues
+        .contains_key(&(vhost.to_string(), queue.to_string()));
+    if !exists {
         return Err(chan_err(
             REPLY_NOT_FOUND,
             format!("no queue '{queue}'"),
@@ -47,12 +53,16 @@ pub fn register_consumer(
         ));
     }
     let tag = if req_tag.is_empty() {
-        st.tag_seq += 1;
-        format!("amq.ctag-{}", st.tag_seq)
+        let seq = rt.tag_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        format!("amq.ctag-{seq}")
     } else {
         req_tag.to_string()
     };
-    st.consumers.entry(key).or_default().push(ConsumerSub {
+    let bucket = queue_bucket(rt, vhost, queue);
+    let mut qb = bucket
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    qb.consumers.push(ConsumerSub {
         conn_id,
         channel,
         consumer_tag: tag.clone(),
@@ -64,20 +74,18 @@ pub fn register_consumer(
 }
 
 pub fn dispatch_consumer_queue(rt: &AmqpRuntime, vhost: &str, queue: &str) {
-    let mut st = rt
-        .inner
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    dispatch_queue(&mut st, &rt.port, vhost, queue);
+    dispatch_queue(rt, vhost, queue);
 }
 
 pub fn cancel_consumer(rt: &AmqpRuntime, conn_id: u64, channel: u16, tag: &str) {
-    let mut st = rt
-        .inner
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    for subs in st.consumers.values_mut() {
-        subs.retain(|c| !(c.conn_id == conn_id && c.channel == channel && c.consumer_tag == tag));
+    let q_arcs: Vec<Arc<std::sync::Mutex<super::broker::QueueBucket>>> =
+        rt.queues.iter().map(|e| Arc::clone(e.value())).collect();
+    for q_arc in q_arcs {
+        let mut qb = q_arc
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        qb.consumers
+            .retain(|c| !(c.conn_id == conn_id && c.channel == channel && c.consumer_tag == tag));
     }
 }
 
@@ -89,12 +97,13 @@ pub fn basic_get(
     queue: &str,
     no_ack: bool,
 ) -> Result<Option<GetOutcome>, AmqpError> {
-    let mut st = rt
-        .inner
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let key = (vhost.to_string(), queue.to_string());
-    if !st.routing.queues.contains_key(&key) {
+    let exists = rt
+        .routing
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .queues
+        .contains_key(&(vhost.to_string(), queue.to_string()));
+    if !exists {
         return Err(chan_err(
             REPLY_NOT_FOUND,
             format!("no queue '{queue}'"),
@@ -102,16 +111,29 @@ pub fn basic_get(
             70,
         ));
     }
-    sweep_expired(&mut st, &rt.port, vhost, queue);
-    let Some(msg) = st.queues.get_mut(&key).and_then(|q| q.pop_front()) else {
+    sweep_expired(rt, vhost, queue);
+    let Some(bucket) = get_queue_bucket(rt, vhost, queue) else {
         return Ok(None);
     };
-    let remaining = st.queues.get(&key).map_or(0, |q| q.len() as u32);
+    let (msg, remaining) = {
+        let mut qb = bucket
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(msg) = qb.msgs.pop_front() else {
+            return Ok(None);
+        };
+        let rem = qb.msgs.len() as u32;
+        (msg, rem)
+    };
+    let ch_arc = rt
+        .channels
+        .get(&(conn_id, channel))
+        .map(|e| Arc::clone(e.value()))
+        .ok_or_else(|| chan_err(REPLY_NOT_FOUND, "channel closed", 60, 70))?;
     let dtag = {
-        let ch = st
-            .channels
-            .get_mut(&(conn_id, channel))
-            .ok_or_else(|| chan_err(REPLY_NOT_FOUND, "channel closed", 60, 70))?;
+        let mut ch = ch_arc
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let dtag = ch.next_delivery_tag;
         ch.next_delivery_tag += 1;
         if no_ack {
@@ -144,26 +166,24 @@ pub fn basic_ack(
     delivery_tag: u64,
     multiple: bool,
 ) -> Result<(), AmqpError> {
-    let mut st = rt
-        .inner
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if st
+    if let Some(ch_arc) = rt
         .channels
         .get(&(conn_id, channel))
-        .is_some_and(|c| c.tx_mode)
+        .map(|e| Arc::clone(e.value()))
     {
-        if let Some(ch) = st.channels.get_mut(&(conn_id, channel)) {
+        let mut ch = ch_arc
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if ch.tx_mode {
             ch.tx_settles.push(SettleOp::Ack {
                 tag: delivery_tag,
                 multiple,
             });
+            return Ok(());
         }
-        return Ok(());
     }
     apply_settle(
-        &mut st,
-        &rt.port,
+        rt,
         conn_id,
         channel,
         delivery_tag,
@@ -183,27 +203,25 @@ pub fn basic_nack_or_reject(
     requeue: bool,
     method_id: u16,
 ) -> Result<(), AmqpError> {
-    let mut st = rt
-        .inner
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if st
+    if let Some(ch_arc) = rt
         .channels
         .get(&(conn_id, channel))
-        .is_some_and(|c| c.tx_mode)
+        .map(|e| Arc::clone(e.value()))
     {
-        if let Some(ch) = st.channels.get_mut(&(conn_id, channel)) {
+        let mut ch = ch_arc
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if ch.tx_mode {
             ch.tx_settles.push(SettleOp::Nack {
                 tag: delivery_tag,
                 multiple,
                 requeue,
             });
+            return Ok(());
         }
-        return Ok(());
     }
     apply_settle(
-        &mut st,
-        &rt.port,
+        rt,
         conn_id,
         channel,
         delivery_tag,
@@ -215,28 +233,30 @@ pub fn basic_nack_or_reject(
 }
 
 pub fn basic_recover(rt: &AmqpRuntime, conn_id: u64, channel: u16) {
-    let mut st = rt
-        .inner
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let items: Vec<UnackedItem> = st
+    let items: Vec<UnackedItem> = rt
         .channels
-        .get_mut(&(conn_id, channel))
-        .map(|ch| std::mem::take(&mut ch.unacked).into_values().collect())
+        .get(&(conn_id, channel))
+        .map(|entry| {
+            let mut ch = entry
+                .value()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            std::mem::take(&mut ch.unacked).into_values().collect()
+        })
         .unwrap_or_default();
-    requeue_items(&mut st, &rt.port, items);
+    requeue_items(rt, items);
 }
 
 pub fn tx_commit(rt: &AmqpRuntime, conn_id: u64, channel: u16) -> Result<(), AmqpError> {
-    let mut st = rt
-        .inner
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let ch_arc = rt
+        .channels
+        .get(&(conn_id, channel))
+        .map(|e| Arc::clone(e.value()))
+        .ok_or_else(|| chan_err(REPLY_NOT_FOUND, "channel closed", 90, 20))?;
     let (vhost, pubs, settles) = {
-        let ch = st
-            .channels
-            .get_mut(&(conn_id, channel))
-            .ok_or_else(|| chan_err(REPLY_NOT_FOUND, "channel closed", 90, 20))?;
+        let mut ch = ch_arc
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if !ch.tx_mode {
             return Err(chan_err(
                 REPLY_PRECONDITION_FAILED,
@@ -252,23 +272,19 @@ pub fn tx_commit(rt: &AmqpRuntime, conn_id: u64, channel: u16) -> Result<(), Amq
         )
     };
     for p in pubs {
-        let _ = execute_publish(&mut st, &rt.port, &vhost, p, 0)?;
+        let _ = execute_publish(rt, &vhost, p, 0)?;
     }
     for s in settles {
         match s {
             SettleOp::Ack { tag, multiple } => {
-                apply_settle(
-                    &mut st, &rt.port, conn_id, channel, tag, multiple, true, false, 80,
-                )?;
+                apply_settle(rt, conn_id, channel, tag, multiple, true, false, 80)?;
             }
             SettleOp::Nack {
                 tag,
                 multiple,
                 requeue,
             } => {
-                apply_settle(
-                    &mut st, &rt.port, conn_id, channel, tag, multiple, false, requeue, 120,
-                )?;
+                apply_settle(rt, conn_id, channel, tag, multiple, false, requeue, 120)?;
             }
         }
     }
@@ -276,14 +292,14 @@ pub fn tx_commit(rt: &AmqpRuntime, conn_id: u64, channel: u16) -> Result<(), Amq
 }
 
 pub fn tx_rollback(rt: &AmqpRuntime, conn_id: u64, channel: u16) -> Result<(), AmqpError> {
-    let mut st = rt
-        .inner
+    let ch_arc = rt
+        .channels
+        .get(&(conn_id, channel))
+        .map(|e| Arc::clone(e.value()))
+        .ok_or_else(|| chan_err(REPLY_NOT_FOUND, "channel closed", 90, 30))?;
+    let mut ch = ch_arc
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let ch = st
-        .channels
-        .get_mut(&(conn_id, channel))
-        .ok_or_else(|| chan_err(REPLY_NOT_FOUND, "channel closed", 90, 30))?;
     if !ch.tx_mode {
         return Err(chan_err(
             REPLY_PRECONDITION_FAILED,
@@ -299,8 +315,7 @@ pub fn tx_rollback(rt: &AmqpRuntime, conn_id: u64, channel: u16) -> Result<(), A
 
 #[allow(clippy::too_many_arguments)]
 fn apply_settle(
-    st: &mut BrokerState,
-    port: &StoragePort,
+    rt: &AmqpRuntime,
     conn_id: u64,
     channel: u16,
     delivery_tag: u64,
@@ -309,11 +324,15 @@ fn apply_settle(
     requeue: bool,
     method_id: u16,
 ) -> Result<(), AmqpError> {
+    let ch_arc = rt
+        .channels
+        .get(&(conn_id, channel))
+        .map(|e| Arc::clone(e.value()))
+        .ok_or_else(|| chan_err(REPLY_NOT_FOUND, "channel closed", 60, method_id))?;
     let settled: Vec<UnackedItem> = {
-        let ch = st
-            .channels
-            .get_mut(&(conn_id, channel))
-            .ok_or_else(|| chan_err(REPLY_NOT_FOUND, "channel closed", 60, method_id))?;
+        let mut ch = ch_arc
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let tags: Vec<u64> = if multiple {
             if delivery_tag == 0 {
                 ch.unacked.keys().copied().collect()
@@ -352,36 +371,34 @@ fn apply_settle(
         touched.insert((item.vhost.clone(), item.queue.clone()));
         if is_ack {
             if let Some(off) = item.msg.log_offset {
-                broker_store::mark_acked(port, &item.vhost, &item.queue, off);
+                broker_store::mark_acked(&rt.port, &item.vhost, &item.queue, off);
             }
         } else if requeue {
             let mut m = item.msg;
             m.redelivered = true;
-            st.queues
-                .entry((item.vhost, item.queue))
-                .or_default()
-                .push_front(m);
+            let bucket = queue_bucket(rt, &item.vhost, &item.queue);
+            let mut qb = bucket
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            qb.msgs.push_front(m);
         } else {
             if let Some(off) = item.msg.log_offset {
-                broker_store::mark_acked(port, &item.vhost, &item.queue, off);
+                broker_store::mark_acked(&rt.port, &item.vhost, &item.queue, off);
             }
-            if let Some(qmeta) = st
+            let qmeta = rt
                 .routing
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .queues
                 .get(&(item.vhost.clone(), item.queue.clone()))
-                .cloned()
-            {
-                dead_letter_message(st, port, &item.vhost, &qmeta, item.msg, "rejected", 0);
+                .cloned();
+            if let Some(qmeta) = qmeta {
+                dead_letter_message(rt, &item.vhost, &qmeta, item.msg, "rejected", 0);
             }
         }
     }
-    let all_q: Vec<(String, String)> = st.consumers.keys().cloned().collect();
-    for (vh, qn) in all_q {
-        if touched.contains(&(vh.clone(), qn.clone()))
-            || st.consumers.contains_key(&(vh.clone(), qn.clone()))
-        {
-            dispatch_queue(st, port, &vh, &qn);
-        }
+    for (vh, qn) in touched {
+        dispatch_queue(rt, &vh, &qn);
     }
     Ok(())
 }

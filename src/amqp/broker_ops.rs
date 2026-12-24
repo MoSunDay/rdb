@@ -1,8 +1,8 @@
-//! AMQP 0-9-1 Exchange/Queue/QoS/Confirm/Tx broker operations (04-4).
+//! AMQP 0-9-1 Exchange/Queue/QoS/Confirm/Tx broker operations (`04-4` & `10-5` T19).
 
-use std::collections::VecDeque;
+use std::sync::Arc;
 
-use super::broker::{enforce_amqp_write_fence, AmqpRuntime};
+use super::broker::{enforce_amqp_write_fence, get_queue_bucket, queue_bucket, AmqpRuntime};
 use super::broker_deliver::dispatch_queue;
 use super::broker_store;
 use super::codec::FieldTable;
@@ -25,12 +25,12 @@ pub fn declare_exchange(
     if !passive {
         enforce_amqp_write_fence(&rt.port, name.as_bytes(), 40, 10)?;
     }
-    let mut st = rt
-        .inner
-        .lock()
+    let mut r = rt
+        .routing
+        .write()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     routing::declare_exchange(
-        &mut st.routing,
+        &mut r,
         &rt.port,
         vhost,
         name,
@@ -48,11 +48,11 @@ pub fn delete_exchange(
     name: &str,
     if_unused: bool,
 ) -> Result<(), AmqpError> {
-    let mut st = rt
-        .inner
-        .lock()
+    let mut r = rt
+        .routing
+        .write()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    routing::delete_exchange(&mut st.routing, &rt.port, vhost, name, if_unused)
+    routing::delete_exchange(&mut r, &rt.port, vhost, name, if_unused)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -67,42 +67,41 @@ pub fn declare_queue(
     conn_id: u64,
     arguments: &FieldTable,
 ) -> Result<(QueueMeta, u32, u32), AmqpError> {
-    let mut st = rt
-        .inner
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if !name.is_empty() {
-        if let Some(existing) = st
+    let meta = {
+        let mut r = rt
             .routing
-            .queues
-            .get(&(vhost.to_string(), name.to_string()))
-        {
-            if existing.exclusive && existing.owner_conn.is_some_and(|o| o != conn_id) {
-                return Err(chan_err(
-                    REPLY_RESOURCE_LOCKED,
-                    "exclusive queue owned by another connection",
-                    50,
-                    10,
-                ));
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !name.is_empty() {
+            if let Some(existing) = r.queues.get(&(vhost.to_string(), name.to_string())) {
+                if existing.exclusive && existing.owner_conn.is_some_and(|o| o != conn_id) {
+                    return Err(chan_err(
+                        REPLY_RESOURCE_LOCKED,
+                        "exclusive queue owned by another connection",
+                        50,
+                        10,
+                    ));
+                }
             }
         }
-    }
-    let meta = routing::declare_queue(
-        &mut st.routing,
-        &rt.port,
-        vhost,
-        name,
-        passive,
-        durable,
-        exclusive,
-        auto_delete,
-        conn_id,
-        arguments,
-    )?;
-    let key = (vhost.to_string(), meta.name.clone());
-    let msgs = st.queues.entry(key.clone()).or_default().len() as u32;
-    let consumers = st.consumers.get(&key).map_or(0, Vec::len) as u32;
-    Ok((meta, msgs, consumers))
+        routing::declare_queue(
+            &mut r,
+            &rt.port,
+            vhost,
+            name,
+            passive,
+            durable,
+            exclusive,
+            auto_delete,
+            conn_id,
+            arguments,
+        )?
+    };
+    let bucket = queue_bucket(rt, vhost, &meta.name);
+    let qb = bucket
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    Ok((meta, qb.msgs.len() as u32, qb.consumers.len() as u32))
 }
 
 pub fn bind_queue(
@@ -113,12 +112,12 @@ pub fn bind_queue(
     routing_key: &str,
     arguments: &FieldTable,
 ) -> Result<(), AmqpError> {
-    let mut st = rt
-        .inner
-        .lock()
+    let mut r = rt
+        .routing
+        .write()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     routing::bind_queue(
-        &mut st.routing,
+        &mut r,
         &rt.port,
         vhost,
         queue,
@@ -136,12 +135,12 @@ pub fn unbind_queue(
     routing_key: &str,
     arguments: &FieldTable,
 ) -> Result<(), AmqpError> {
-    let mut st = rt
-        .inner
-        .lock()
+    let mut r = rt
+        .routing
+        .write()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     routing::unbind_queue(
-        &mut st.routing,
+        &mut r,
         &rt.port,
         vhost,
         queue,
@@ -152,12 +151,13 @@ pub fn unbind_queue(
 }
 
 pub fn purge_queue(rt: &AmqpRuntime, vhost: &str, queue: &str) -> Result<u32, AmqpError> {
-    let mut st = rt
-        .inner
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let key = (vhost.to_string(), queue.to_string());
-    if !st.routing.queues.contains_key(&key) {
+    let exists = rt
+        .routing
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .queues
+        .contains_key(&(vhost.to_string(), queue.to_string()));
+    if !exists {
         return Err(chan_err(
             REPLY_NOT_FOUND,
             format!("no queue '{queue}'"),
@@ -165,11 +165,16 @@ pub fn purge_queue(rt: &AmqpRuntime, vhost: &str, queue: &str) -> Result<u32, Am
             30,
         ));
     }
-    let count = st.queues.get_mut(&key).map_or(0, |q| {
-        let n = q.len() as u32;
-        q.clear();
+    let count = if let Some(bucket) = get_queue_bucket(rt, vhost, queue) {
+        let mut qb = bucket
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let n = qb.msgs.len() as u32;
+        qb.msgs.clear();
         n
-    });
+    } else {
+        0
+    };
     broker_store::purge_queue_log(&rt.port, vhost, queue);
     Ok(count)
 }
@@ -181,16 +186,24 @@ pub fn delete_queue(
     if_unused: bool,
     if_empty: bool,
 ) -> Result<u32, AmqpError> {
-    let mut st = rt
-        .inner
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let key = (vhost.to_string(), queue.to_string());
-    if !st.routing.queues.contains_key(&key) {
+    let exists = rt
+        .routing
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .queues
+        .contains_key(&key);
+    if !exists {
         return Ok(0);
     }
-    let consumers = st.consumers.get(&key).map_or(0, Vec::len);
-    let msgs = st.queues.get(&key).map_or(0, VecDeque::len);
+    let (consumers, msgs) = if let Some(bucket) = get_queue_bucket(rt, vhost, queue) {
+        let qb = bucket
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        (qb.consumers.len(), qb.msgs.len())
+    } else {
+        (0, 0)
+    };
     if if_unused && consumers > 0 {
         return Err(chan_err(
             REPLY_PRECONDITION_FAILED,
@@ -207,51 +220,64 @@ pub fn delete_queue(
             40,
         ));
     }
-    routing::remove_queue_meta(&mut st.routing, &rt.port, vhost, queue);
-    st.queues.remove(&key);
-    st.consumers.remove(&key);
-    st.rr_cursor.remove(&key);
+    {
+        let mut r = rt
+            .routing
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        routing::remove_queue_meta(&mut r, &rt.port, vhost, queue);
+    }
+    rt.queues.remove(&key);
     broker_store::delete_queue_log(&rt.port, vhost, queue);
     Ok(msgs as u32)
 }
 
 pub fn set_qos(rt: &AmqpRuntime, conn_id: u64, channel: u16, prefetch: u16, global: bool) {
-    let mut st = rt
-        .inner
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(ch) = st.channels.get_mut(&(conn_id, channel)) {
+    if let Some(ch_arc) = rt
+        .channels
+        .get(&(conn_id, channel))
+        .map(|e| Arc::clone(e.value()))
+    {
+        let mut ch = ch_arc
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         ch.prefetch_count = prefetch;
         ch.prefetch_global = global;
     }
-    let qkeys: Vec<(String, String)> = st.consumers.keys().cloned().collect();
+    let qkeys: Vec<(String, String)> = rt.queues.iter().map(|e| e.key().clone()).collect();
     for (vh, qn) in qkeys {
-        dispatch_queue(&mut st, &rt.port, &vh, &qn);
+        dispatch_queue(rt, &vh, &qn);
     }
 }
 
 pub fn set_flow(rt: &AmqpRuntime, conn_id: u64, channel: u16, active: bool) {
-    let mut st = rt
-        .inner
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(ch) = st.channels.get_mut(&(conn_id, channel)) {
+    if let Some(ch_arc) = rt
+        .channels
+        .get(&(conn_id, channel))
+        .map(|e| Arc::clone(e.value()))
+    {
+        let mut ch = ch_arc
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         ch.flow_active = active;
     }
     if active {
-        let qkeys: Vec<(String, String)> = st.consumers.keys().cloned().collect();
+        let qkeys: Vec<(String, String)> = rt.queues.iter().map(|e| e.key().clone()).collect();
         for (vh, qn) in qkeys {
-            dispatch_queue(&mut st, &rt.port, &vh, &qn);
+            dispatch_queue(rt, &vh, &qn);
         }
     }
 }
 
 pub fn confirm_select(rt: &AmqpRuntime, conn_id: u64, channel: u16) -> Result<(), AmqpError> {
-    let mut st = rt
-        .inner
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(ch) = st.channels.get_mut(&(conn_id, channel)) {
+    if let Some(ch_arc) = rt
+        .channels
+        .get(&(conn_id, channel))
+        .map(|e| Arc::clone(e.value()))
+    {
+        let mut ch = ch_arc
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if ch.tx_mode {
             return Err(chan_err(
                 REPLY_PRECONDITION_FAILED,
@@ -266,11 +292,14 @@ pub fn confirm_select(rt: &AmqpRuntime, conn_id: u64, channel: u16) -> Result<()
 }
 
 pub fn tx_select(rt: &AmqpRuntime, conn_id: u64, channel: u16) -> Result<(), AmqpError> {
-    let mut st = rt
-        .inner
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(ch) = st.channels.get_mut(&(conn_id, channel)) {
+    if let Some(ch_arc) = rt
+        .channels
+        .get(&(conn_id, channel))
+        .map(|e| Arc::clone(e.value()))
+    {
+        let mut ch = ch_arc
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if ch.confirm_mode {
             return Err(chan_err(
                 REPLY_PRECONDITION_FAILED,

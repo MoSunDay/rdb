@@ -248,24 +248,62 @@ pub(crate) fn check_strict_pk_insert(
     full_rows: &[Vec<Value>],
     read_ts: u64,
 ) -> SqlResult<()> {
-    let mut seen = std::collections::BTreeSet::new();
-    for v in full_rows {
+    let mut seen = std::collections::HashSet::with_capacity(full_rows.len());
+    let mut disk_checks: Vec<(usize, Vec<u8>)> = Vec::with_capacity(full_rows.len());
+    for (idx, v) in full_rows.iter().enumerate() {
         let pk = crate::sql::exec::write::pk_key_of(schema, v)?;
-        let exists = if let Some(t) = txn {
-            match t.writes.get(&(schema.id, pk.clone())) {
-                Some(crate::sql::tx::TxnWrite::Row(_)) => true,
-                Some(_) => false,
-                None => crate::sql::index::visible_row_at_pk(&shared.store, schema, &pk, read_ts)
-                    .map_err(crate::sql::parse::error::SqlError::from)?
-                    .is_some(),
-            }
-        } else {
-            crate::sql::index::visible_row_at_pk(&shared.store, schema, &pk, read_ts)
-                .map_err(crate::sql::parse::error::SqlError::from)?
-                .is_some()
-        };
-        if !seen.insert(pk) || exists {
+        if !seen.insert(pk.clone()) {
             return Err(pk_dup_entry(schema, v));
+        }
+        if let Some(t) = txn {
+            match t.writes.get(&(schema.id, pk.clone())) {
+                Some(crate::sql::tx::TxnWrite::Row(_)) => return Err(pk_dup_entry(schema, v)),
+                Some(_) => continue,
+                None => {}
+            }
+        }
+        disk_checks.push((idx, pk));
+    }
+    if disk_checks.is_empty() {
+        return Ok(());
+    }
+    if schema.ordered_native && disk_checks.len() > 1 {
+        for chunk in disk_checks.chunks(512) {
+            let latest_keys: Vec<Vec<u8>> = chunk
+                .iter()
+                .map(|(_, pk)| crate::sql::storage::latest::latest_key(schema.id, pk))
+                .collect();
+            let fetched = crate::store::multi_get_physical(&shared.store, &latest_keys)
+                .map_err(crate::sql::parse::error::SqlError::from)?;
+            for ((idx, pk), raw_opt) in chunk.iter().zip(fetched) {
+                if let Some(raw) = raw_opt {
+                    if let Some((ts, ver)) = crate::sql::storage::latest::decode_shadow(&raw) {
+                        if ts <= read_ts {
+                            if ver.first().copied()
+                                != Some(crate::sql::storage::row::HEADER_TOMBSTONE)
+                            {
+                                return Err(pk_dup_entry(schema, &full_rows[*idx]));
+                            }
+                            continue;
+                        }
+                    }
+                    if crate::sql::index::visible_row_at_pk(&shared.store, schema, pk, read_ts)
+                        .map_err(crate::sql::parse::error::SqlError::from)?
+                        .is_some()
+                    {
+                        return Err(pk_dup_entry(schema, &full_rows[*idx]));
+                    }
+                }
+            }
+        }
+        return Ok(());
+    }
+    for (idx, pk) in disk_checks {
+        if crate::sql::index::visible_row_at_pk(&shared.store, schema, &pk, read_ts)
+            .map_err(crate::sql::parse::error::SqlError::from)?
+            .is_some()
+        {
+            return Err(pk_dup_entry(schema, &full_rows[idx]));
         }
     }
     Ok(())

@@ -7,7 +7,62 @@
 //! never appear here. Columnar tables have no pk ordering: rows come
 //! back in segment order, insertion order within a segment.
 
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, OnceLock};
+
 use crate::sql::columnar::decode;
+
+const SEGMENT_CACHE_CAP: usize = 64;
+
+type SegmentKey = (PathBuf, u32, u64);
+type CachedRows = Arc<Vec<Vec<Value>>>;
+
+#[derive(Default)]
+struct SegmentCache {
+    entries: HashMap<SegmentKey, (CachedRows, u64)>,
+    clock: u64,
+}
+
+static SEGMENT_CACHE: OnceLock<Mutex<SegmentCache>> = OnceLock::new();
+
+fn seg_cache() -> &'static Mutex<SegmentCache> {
+    SEGMENT_CACHE.get_or_init(|| Mutex::new(SegmentCache::default()))
+}
+
+fn cache_get(key: &(PathBuf, u32, u64)) -> Option<Arc<Vec<Vec<Value>>>> {
+    let mut guard = seg_cache()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let c = &mut *guard;
+    let next_tick = c.clock.wrapping_add(1);
+    if let Some((rows, tick)) = c.entries.get_mut(key) {
+        c.clock = next_tick;
+        *tick = next_tick;
+        return Some(Arc::clone(rows));
+    }
+    None
+}
+
+fn cache_put(key: (PathBuf, u32, u64), rows: Arc<Vec<Vec<Value>>>) {
+    let mut guard = seg_cache()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let c = &mut *guard;
+    c.clock = c.clock.wrapping_add(1);
+    let tick = c.clock;
+    if !c.entries.contains_key(&key) && c.entries.len() >= SEGMENT_CACHE_CAP {
+        if let Some(evict) = c
+            .entries
+            .iter()
+            .min_by_key(|(_, (_, t))| *t)
+            .map(|(k, _)| k.clone())
+        {
+            c.entries.remove(&evict);
+        }
+    }
+    c.entries.insert(key, (rows, tick));
+}
 use crate::sql::columnar::meta::SegmentState;
 use crate::sql::columnar::registry_of;
 use crate::sql::columnar::writer;
@@ -84,13 +139,21 @@ pub fn scan_local(
     let dir = writer::columnar_dir(&shared.conf);
     let mut rows = Vec::new();
     for m in &metas {
-        let bytes = std::fs::read(dir.join(&m.file)).map_err(|e| {
+        let seg_path = dir.join(&m.file);
+        let cache_key = (seg_path.clone(), m.table_id, m.segment_id);
+        if let Some(cached) = cache_get(&cache_key) {
+            rows.extend(cached.iter().cloned());
+            continue;
+        }
+        let bytes = std::fs::read(&seg_path).map_err(|e| {
             SqlError::new(
                 ErrorCode::Unknown,
                 format!("columnar segment {}: {e}", m.file),
             )
         })?;
-        rows.extend(decode_segment(&bytes, schema)?);
+        let decoded = Arc::new(decode_segment(&bytes, schema)?);
+        cache_put(cache_key, Arc::clone(&decoded));
+        rows.extend(decoded.iter().cloned());
     }
     if let Some(ov) = overlay {
         rows.extend(ov.iter().cloned());
@@ -134,7 +197,13 @@ pub async fn scan_local_async(
     let dir = writer::columnar_dir(&shared.conf);
     let mut rows = Vec::new();
     for m in &metas {
-        let bytes = tokio::fs::read(dir.join(&m.file)).await.map_err(|e| {
+        let seg_path = dir.join(&m.file);
+        let cache_key = (seg_path.clone(), m.table_id, m.segment_id);
+        if let Some(cached) = cache_get(&cache_key) {
+            rows.extend(cached.iter().cloned());
+            continue;
+        }
+        let bytes = tokio::fs::read(&seg_path).await.map_err(|e| {
             SqlError::new(
                 ErrorCode::Unknown,
                 format!("columnar segment {}: {e}", m.file),
@@ -150,7 +219,9 @@ pub async fn scan_local_async(
         } else {
             decode_segment(&bytes, schema)?
         };
-        rows.extend(decoded);
+        let arc = Arc::new(decoded);
+        cache_put(cache_key, Arc::clone(&arc));
+        rows.extend(arc.iter().cloned());
     }
     if let Some(ov) = overlay {
         rows.extend(ov.iter().cloned());

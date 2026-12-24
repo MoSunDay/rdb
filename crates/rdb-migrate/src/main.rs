@@ -99,7 +99,16 @@ async fn main() {
             std::process::exit(2);
         }
     };
-    let db = match RdbDatabase::open(endpoint) {
+    let db = match endpoint {
+        rdb_sql_client::RdbEndpoint::Embedded {
+            path,
+            read_only: false,
+        } if !cli.verify_only => {
+            RdbDatabase::open_local_with_sync(path, rdb_sql_client::SyncMode::Normal)
+        }
+        other => RdbDatabase::open(other),
+    };
+    let db = match db {
         Ok(d) => d,
         Err(e) => {
             eprintln!("open target failed: {e}");

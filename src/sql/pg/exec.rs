@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::io;
 use std::sync::Arc;
 
+use bytes::BytesMut;
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 
 use crate::sql::exec::{self, ColMeta, ExecOutcome, SessionInfo, SqlSession};
@@ -17,10 +18,11 @@ use crate::state::Shared;
 
 use super::extended::{handle_bind, handle_close, handle_describe, handle_execute, handle_parse};
 use super::params::{result_fmt_for, RewrittenPgSql};
-use super::types::{command_tag, encode_pg_value, sql_error_to_sqlstate, sql_type_to_pg};
+use super::types::{command_tag, sql_error_to_sqlstate, sql_type_to_pg};
 use super::wire::{
-    read_cstr, write_command_complete, write_data_row, write_empty_query, write_error,
-    write_ready_for_query, write_row_description, ClientMsg, PgColDesc,
+    flush_out_buf, push_command_complete, push_data_row, push_row_description, read_cstr,
+    write_command_complete, write_empty_query, write_error, write_ready_for_query, ClientMsg,
+    PgColDesc, PG_OUT_FLUSH_THRESHOLD,
 };
 
 /// Parsed prepared statement stored on one PG connection.
@@ -56,6 +58,7 @@ pub struct PgConnState {
     pub skip_until_sync: bool,
     pub stmts: HashMap<String, PreparedStmt>,
     pub portals: HashMap<String, BoundPortal>,
+    pub out_buf: BytesMut,
 }
 
 /// RAII guard guaranteeing uncommitted MVCC snapshots and row latches are
@@ -87,6 +90,7 @@ pub fn new_conn_state(user: &str, peer_host: &str, conn_id: i64) -> PgConnState 
         skip_until_sync: false,
         stmts: HashMap::new(),
         portals: HashMap::new(),
+        out_buf: BytesMut::with_capacity(8192),
     }
 }
 
@@ -166,14 +170,16 @@ async fn handle_simple_query<W: AsyncWrite + Unpin>(
         match run_parsed_sql(shared, state, &sql, &[]).await {
             Ok((stmt, ExecOutcome::Rows { columns, rows })) => {
                 let descs = col_metas_to_pg(&columns, &[]);
-                write_row_description(w, &descs).await?;
+                push_row_description(&mut state.out_buf, &descs);
                 for row in &rows {
-                    let cells: Vec<Option<Vec<u8>>> =
-                        row.iter().map(|v| encode_pg_value(v, 0)).collect();
-                    write_data_row(w, &cells).await?;
+                    push_data_row(&mut state.out_buf, row, &[]);
+                    if state.out_buf.len() >= PG_OUT_FLUSH_THRESHOLD {
+                        flush_out_buf(w, &mut state.out_buf).await?;
+                    }
                 }
                 let tag = command_tag(&stmt, rows.len() as u64);
-                write_command_complete(w, &tag).await?;
+                push_command_complete(&mut state.out_buf, &tag);
+                flush_out_buf(w, &mut state.out_buf).await?;
             }
             Ok((stmt, ExecOutcome::Affected(n))) => {
                 write_command_complete(w, &command_tag(&stmt, n)).await?;

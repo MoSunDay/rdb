@@ -18,9 +18,11 @@ use std::path::PathBuf;
 use rdb_sql_client::RdbDatabase;
 
 pub use export::{check_offline_snapshot, inspect_source, DEFAULT_BATCH_SIZE};
-pub use import::{import_streaming, ImportStats};
+pub use import::{import_streaming, import_streaming_parallel, ImportStats};
 pub use schema::{ExportPlan, ForeignKeySpec, IndexPlan, TableSchemaPlan, TriggerPlan};
-pub use verify::{render_markdown, verify_streaming, MigrateReport, TableVerifyReport};
+pub use verify::{
+    render_markdown, verify_streaming, verify_streaming_parallel, MigrateReport, TableVerifyReport,
+};
 
 /// Configuration for one end-to-end migration + verification run.
 #[derive(Debug, Clone)]
@@ -39,16 +41,17 @@ pub async fn run_migration(
 ) -> Result<MigrateReport, String> {
     check_offline_snapshot(&opts.source)?;
     let (src_db, plan) = inspect_source(&opts.source)?;
+    drop(src_db);
     let batch_size = opts.batch_size.max(1);
     let fk_violations = if opts.verify_only {
         0
     } else {
-        import_streaming(&src_db, &plan, target, batch_size)
+        import_streaming_parallel(&opts.source, &plan, target, batch_size)
             .await?
             .fk_violations
     };
-    verify_streaming(
-        &src_db,
+    verify_streaming_parallel(
+        &opts.source,
         &plan,
         target,
         &opts.source.display().to_string(),

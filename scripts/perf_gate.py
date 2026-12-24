@@ -260,6 +260,45 @@ def evaluate_gates(
     return failures
 
 
+OPT10_THRESHOLDS: Dict[str, Any] = {
+    "count_212k_max_ms": 200.0,
+    "wide_scan_mem_drop_min_pct": 60.0,
+    "mget_500pk_min_speedup_x": 5.0,
+    "join_like_150k_min_speedup_x": 3.0,
+    "ast_cache_parse_drop_min_pct": 85.0,
+    "write_8way_normal_min_tps": 500.0,
+    "hrana_pipeline_min_speedup_x": 3.0,
+    "hrana_p95_drop_min_pct": 50.0,
+    "migrate_244mb_max_s": 30.0,
+    "verify_244mb_max_s": 3.0,
+    "amqp_8q_min_speedup_x": 2.5,
+}
+
+
+def evaluate_opt10_gates(metrics: Dict[str, Any]) -> List[str]:
+    failures: List[str] = []
+    checks = [
+        ("count_212k_ms", "<=", OPT10_THRESHOLDS["count_212k_max_ms"]),
+        ("wide_scan_mem_drop_pct", ">=", OPT10_THRESHOLDS["wide_scan_mem_drop_min_pct"]),
+        ("mget_500pk_speedup_x", ">=", OPT10_THRESHOLDS["mget_500pk_min_speedup_x"]),
+        ("join_like_150k_speedup_x", ">=", OPT10_THRESHOLDS["join_like_150k_min_speedup_x"]),
+        ("ast_cache_parse_drop_pct", ">=", OPT10_THRESHOLDS["ast_cache_parse_drop_min_pct"]),
+        ("write_8way_normal_tps", ">=", OPT10_THRESHOLDS["write_8way_normal_min_tps"]),
+        ("hrana_pipeline_speedup_x", ">=", OPT10_THRESHOLDS["hrana_pipeline_min_speedup_x"]),
+        ("hrana_p95_drop_pct", ">=", OPT10_THRESHOLDS["hrana_p95_drop_min_pct"]),
+        ("migrate_244mb_s", "<=", OPT10_THRESHOLDS["migrate_244mb_max_s"]),
+        ("verify_244mb_s", "<=", OPT10_THRESHOLDS["verify_244mb_max_s"]),
+        ("amqp_8q_speedup_x", ">=", OPT10_THRESHOLDS["amqp_8q_min_speedup_x"]),
+    ]
+    for key, op, limit in checks:
+        if key not in metrics:
+            continue
+        val = float(metrics[key])
+        if (op == "<=" and val > limit) or (op == ">=" and val < limit):
+            failures.append(f"opt10.{key}={val} failed gate {op} {limit}")
+    return failures
+
+
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="rdb + ORkv standalone/embedded/HA perf gate")
     p.add_argument("--rdb-bin", default="target/release/rdb")
@@ -272,6 +311,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--extra-rdb-arg", action="append", default=[])
     p.add_argument("--min-qps", action="append", default=[])
     p.add_argument("--skip-turso", action="store_true")
+    p.add_argument("--opt10-json", default="", help="Optional Initiative-10 metrics JSON to gate")
     p.add_argument("--out", default="", help="Optional JSON output path")
     return p.parse_args()
 
@@ -304,6 +344,9 @@ def main() -> int:
             args.clients, args.duration, args.rows, args.extra_rdb_arg,
         )
         failures = evaluate_gates(standalone, embedded, ha, min_qps, args.skip_turso)
+        if args.opt10_json:
+            opt10_metrics = json.loads(Path(args.opt10_json).read_text(encoding="utf-8"))
+            failures.extend(evaluate_opt10_gates(opt10_metrics))
         report = {
             "ok": not failures,
             "clients": args.clients,

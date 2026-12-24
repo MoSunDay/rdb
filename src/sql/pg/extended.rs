@@ -18,13 +18,11 @@ use super::exec::{
 use super::params::{
     bind_pg_values, infer_describe_cols, result_fmt_for, rewrite_pg_sql, stmt_returns_rows,
 };
-use super::types::{
-    command_tag, decode_pg_param, encode_pg_value, sql_error_to_sqlstate, OID_TEXT,
-};
+use super::types::{command_tag, decode_pg_param, sql_error_to_sqlstate, OID_TEXT};
 use super::wire::{
-    read_cstr, write_bind_complete, write_close_complete, write_command_complete, write_data_row,
-    write_no_data, write_param_description, write_parse_complete, write_portal_suspended,
-    write_row_description,
+    flush_out_buf, push_command_complete, push_data_row, push_portal_suspended, read_cstr,
+    write_bind_complete, write_close_complete, write_command_complete, write_no_data,
+    write_param_description, write_parse_complete, write_row_description, PG_OUT_FLUSH_THRESHOLD,
 };
 
 const MAX_PREPARED: usize = 256;
@@ -239,12 +237,10 @@ pub async fn handle_execute<W: AsyncWrite + Unpin>(
     };
     let end = cached.rows.len().min(cached.cursor.saturating_add(limit));
     for row in &cached.rows[cached.cursor..end] {
-        let cells: Vec<Option<Vec<u8>>> = row
-            .iter()
-            .enumerate()
-            .map(|(i, v)| encode_pg_value(v, result_fmt_for(&portal.result_fmts, i)))
-            .collect();
-        write_data_row(w, &cells).await.map_err(io_err)?;
+        push_data_row(&mut state.out_buf, row, &portal.result_fmts);
+        if state.out_buf.len() >= PG_OUT_FLUSH_THRESHOLD {
+            flush_out_buf(w, &mut state.out_buf).await.map_err(io_err)?;
+        }
     }
     if end < cached.rows.len() {
         if let Some(p) = state.portals.get_mut(name) {
@@ -253,13 +249,14 @@ pub async fn handle_execute<W: AsyncWrite + Unpin>(
                 ..cached
             });
         }
-        write_portal_suspended(w).await.map_err(io_err)
+        push_portal_suspended(&mut state.out_buf);
     } else {
         if let Some(p) = state.portals.get_mut(name) {
             p.cached_rows = None;
         }
-        write_command_complete(w, &cached.tag).await.map_err(io_err)
+        push_command_complete(&mut state.out_buf, &cached.tag);
     }
+    flush_out_buf(w, &mut state.out_buf).await.map_err(io_err)
 }
 
 /// Handle `Close ('C')` for Statement (`'S'`) or Portal (`'P'`).

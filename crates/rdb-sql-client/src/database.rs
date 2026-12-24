@@ -90,6 +90,25 @@ impl RdbDatabase {
         Self::open(RdbEndpoint::Memory)
     }
 
+    /// Open a local embedded database with an explicit WAL [`rdb::store::SyncMode`] (`10-5` T17).
+    pub fn open_local_with_sync(
+        path: impl AsRef<Path>,
+        sync_mode: rdb::store::SyncMode,
+    ) -> Result<Self, RdbError> {
+        let opts = EmbeddedOpts {
+            synchronous: sync_mode,
+            ..Default::default()
+        };
+        Ok(Self {
+            inner: DbBackend::Embedded(EmbeddedDb::open(path, opts)?),
+        })
+    }
+
+    /// True when backed by an in-process [`EmbeddedDb`] (vs remote UDS/Cluster Hrana).
+    pub fn is_embedded(&self) -> bool {
+        matches!(self.inner, DbBackend::Embedded(_))
+    }
+
     /// Open using `RDB_DATABASE_URL` (falling back to `TURSO_DATABASE_URL`).
     pub fn open_from_env() -> Result<Self, RdbError> {
         Self::open(from_env()?)
@@ -341,6 +360,51 @@ impl RdbConnection {
                     last_changes.store(last.affected, Ordering::Relaxed);
                 }
                 Ok(out.results)
+            }
+        }
+    }
+
+    /// Bulk-insert pre-typed rows directly into `table` (`10-5` T17):
+    /// uses zero-parse `EmbeddedConn::bulk_insert_rows` on Embedded targets,
+    /// and multi-row chunks on Remote Hrana targets.
+    pub async fn bulk_insert_rows(
+        &self,
+        table: &str,
+        cols: &[String],
+        rows: Vec<Vec<RdbValue>>,
+    ) -> Result<u64, RdbError> {
+        if rows.is_empty() {
+            return Ok(0);
+        }
+        match &self.inner {
+            ConnBackend::Embedded(c) => {
+                let ev: Vec<Vec<EmbeddedValue>> = rows
+                    .into_iter()
+                    .map(|r| r.iter().map(to_embedded_value).collect())
+                    .collect();
+                c.bulk_insert_rows(table, cols, ev)
+                    .await
+                    .map_err(Into::into)
+            }
+            ConnBackend::Remote { .. } => {
+                let cols_sql = cols
+                    .iter()
+                    .map(|c| format!("\"{}\"", c.replace('"', "\"\"")))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let tbl_q = format!("\"{}\"", table.replace('"', "\"\""));
+                let row_ph = format!("({})", vec!["?"; cols.len()].join(", "));
+                let mut total = 0u64;
+                for chunk in rows.chunks(250) {
+                    let values_clause = vec![row_ph.as_str(); chunk.len()].join(", ");
+                    let sql = format!("INSERT INTO {tbl_q} ({cols_sql}) VALUES {values_clause}");
+                    let mut params = Vec::with_capacity(chunk.len() * cols.len());
+                    for r in chunk {
+                        params.extend(r.iter().cloned());
+                    }
+                    total += self.execute(&sql, params).await?;
+                }
+                Ok(total)
             }
         }
     }

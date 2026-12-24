@@ -1,19 +1,20 @@
-//! AMQP 0-9-1 publish, consume, QoS dispatch, Ack/Nack/Reject, DLX, TTL & Tx engine (04-4).
+//! AMQP 0-9-1 publish routing, TTL/DLX dead-lettering, requeue, and QoS-aware
+//! push delivery (`04-4` & `10-5` T19: per-`(vhost, queue)` fine-grained locks).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
+use std::sync::Arc;
 
 use super::broker::{
-    enforce_amqp_write_fence, now_ms, AmqpRuntime, BrokerState, PublishInput, UnackedItem,
+    enforce_amqp_write_fence, get_queue_bucket, now_ms, queue_bucket, AmqpRuntime, PublishInput,
+    UnackedItem,
 };
 use super::broker_store::{self, StoredMessage};
 use super::codec::{encode_body_frames, encode_header_frame, FieldTable, FieldValue};
 use super::methods_enc::encode_basic_deliver;
-use super::routing;
+use super::routing::{self, QueueMeta};
 use super::{chan_err, AmqpError, REPLY_INTERNAL_ERROR, REPLY_NOT_FOUND};
-use crate::storage_port::StoragePort;
 
-/// Result of `Basic.Publish` (used by `serve.rs` to emit `Basic.Return` & Publisher Confirm).
-#[derive(Clone, Debug)]
+/// Outcome of `Basic.Publish` (mandatory return + optional Publisher Confirm tag).
 pub struct PublishOutcome {
     pub returned: bool,
     pub confirm_tag: Option<u64>,
@@ -26,15 +27,15 @@ pub fn publish_message(
     input: PublishInput,
 ) -> Result<PublishOutcome, AmqpError> {
     enforce_amqp_write_fence(&rt.port, input.routing_key.as_bytes(), 60, 40)?;
-    let mut st = rt
-        .inner
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let (vhost, tx_mode, confirm_tag) = {
-        let ch = st
-            .channels
-            .get_mut(&(conn_id, channel))
-            .ok_or_else(|| chan_err(REPLY_NOT_FOUND, "channel closed", 60, 40))?;
+    let ch_arc = rt
+        .channels
+        .get(&(conn_id, channel))
+        .map(|e| Arc::clone(e.value()))
+        .ok_or_else(|| chan_err(REPLY_NOT_FOUND, "channel closed", 60, 40))?;
+    let (vhost, confirm_tag) = {
+        let mut ch = ch_arc
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if ch.tx_mode {
             ch.tx_publishes.push(input);
             return Ok(PublishOutcome {
@@ -48,10 +49,9 @@ pub fn publish_message(
         } else {
             None
         };
-        (ch.vhost.clone(), ch.tx_mode, ctag)
+        (ch.vhost.clone(), ctag)
     };
-    let _ = tx_mode;
-    let returned = execute_publish(&mut st, &rt.port, &vhost, input, 0)?;
+    let returned = execute_publish(rt, &vhost, input, 0)?;
     Ok(PublishOutcome {
         returned,
         confirm_tag,
@@ -59,20 +59,37 @@ pub fn publish_message(
 }
 
 pub(super) fn execute_publish(
-    st: &mut BrokerState,
-    port: &StoragePort,
+    rt: &AmqpRuntime,
     vhost: &str,
     input: PublishInput,
     dlx_depth: u8,
 ) -> Result<bool, AmqpError> {
-    let targets = routing::route_message(
-        &st.routing,
-        vhost,
-        &input.exchange,
-        &input.routing_key,
-        input.props.headers.as_ref(),
-    )?;
-    if targets.is_empty() {
+    let target_metas: Vec<(String, QueueMeta)> = {
+        let r = rt
+            .routing
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let targets = routing::route_message(
+            &r,
+            vhost,
+            &input.exchange,
+            &input.routing_key,
+            input.props.headers.as_ref(),
+        )?;
+        if targets.is_empty() {
+            return Ok(input.mandatory);
+        }
+        targets
+            .into_iter()
+            .filter_map(|qn| {
+                r.queues
+                    .get(&(vhost.to_string(), qn.clone()))
+                    .cloned()
+                    .map(|m| (qn, m))
+            })
+            .collect()
+    };
+    if target_metas.is_empty() {
         return Ok(input.mandatory);
     }
     let now = now_ms();
@@ -81,32 +98,24 @@ pub(super) fn execute_publish(
         .expiration
         .as_deref()
         .and_then(|s| s.parse::<u64>().ok());
-    for qname in targets {
-        enqueue_into_queue(st, port, vhost, &qname, &input, now, msg_ttl, dlx_depth)?;
-        dispatch_queue(st, port, vhost, &qname);
+    for (qname, qmeta) in target_metas {
+        enqueue_into_queue(rt, vhost, &qname, &qmeta, &input, now, msg_ttl, dlx_depth)?;
+        dispatch_queue(rt, vhost, &qname);
     }
     Ok(false)
 }
 
 #[allow(clippy::too_many_arguments)]
 fn enqueue_into_queue(
-    st: &mut BrokerState,
-    port: &StoragePort,
+    rt: &AmqpRuntime,
     vhost: &str,
     qname: &str,
+    qmeta: &QueueMeta,
     input: &PublishInput,
     now: u64,
     msg_ttl: Option<u64>,
     dlx_depth: u8,
 ) -> Result<(), AmqpError> {
-    let Some(qmeta) = st
-        .routing
-        .queues
-        .get(&(vhost.to_string(), qname.to_string()))
-        .cloned()
-    else {
-        return Ok(());
-    };
     let eff_ttl = match (qmeta.message_ttl_ms, msg_ttl) {
         (Some(a), Some(b)) => Some(a.min(b)),
         (a, b) => a.or(b),
@@ -122,35 +131,39 @@ fn enqueue_into_queue(
         expires_ms: eff_ttl.map(|t| now.saturating_add(t)),
     };
     if qmeta.durable && msg.props.delivery_mode == Some(2) {
-        let off = broker_store::persist_message(port, vhost, qname, &msg)
+        let off = broker_store::persist_message(&rt.port, vhost, qname, &msg)
             .map_err(|e| chan_err(REPLY_INTERNAL_ERROR, format!("persist failed: {e}"), 60, 40))?;
         msg.log_offset = Some(off);
     }
-    let key = (vhost.to_string(), qname.to_string());
-    let q = st.queues.entry(key).or_default();
-    q.push_back(msg);
-    if let Some(cap) = qmeta.max_length {
-        let mut evicted = Vec::new();
-        while q.len() > cap {
-            if let Some(old) = q.pop_front() {
-                evicted.push(old);
+    let bucket = queue_bucket(rt, vhost, qname);
+    let evicted = {
+        let mut qb = bucket
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        qb.msgs.push_back(msg);
+        let mut ev = Vec::new();
+        if let Some(cap) = qmeta.max_length {
+            while qb.msgs.len() > cap {
+                if let Some(old) = qb.msgs.pop_front() {
+                    ev.push(old);
+                }
             }
         }
-        for old in evicted {
-            if let Some(off) = old.log_offset {
-                broker_store::mark_acked(port, vhost, qname, off);
-            }
-            dead_letter_message(st, port, vhost, &qmeta, old, "maxlen", dlx_depth);
+        ev
+    };
+    for old in evicted {
+        if let Some(off) = old.log_offset {
+            broker_store::mark_acked(&rt.port, vhost, qname, off);
         }
+        dead_letter_message(rt, vhost, qmeta, old, "maxlen", dlx_depth);
     }
     Ok(())
 }
 
 pub(super) fn dead_letter_message(
-    st: &mut BrokerState,
-    port: &StoragePort,
+    rt: &AmqpRuntime,
     vhost: &str,
-    qmeta: &routing::QueueMeta,
+    qmeta: &QueueMeta,
     mut msg: StoredMessage,
     reason: &str,
     dlx_depth: u8,
@@ -165,7 +178,7 @@ pub(super) fn dead_letter_message(
         .dlrk
         .clone()
         .unwrap_or_else(|| msg.routing_key.clone());
-    msg.props.expiration = None; // Clear original per-message TTL per RabbitMQ DLX spec.
+    msg.props.expiration = None;
     let hdrs = msg.props.headers.get_or_insert_with(FieldTable::new);
     hdrs.insert(
         "x-first-death-queue".into(),
@@ -180,8 +193,7 @@ pub(super) fn dead_letter_message(
         FieldValue::LongString(msg.exchange.as_bytes().to_vec()),
     );
     let _ = execute_publish(
-        st,
-        port,
+        rt,
         vhost,
         PublishInput {
             exchange: dlx.to_string(),
@@ -194,71 +206,92 @@ pub(super) fn dead_letter_message(
     );
 }
 
-pub(super) fn sweep_expired(st: &mut BrokerState, port: &StoragePort, vhost: &str, qname: &str) {
-    let key = (vhost.to_string(), qname.to_string());
-    let Some(qmeta) = st.routing.queues.get(&key).cloned() else {
+pub(super) fn sweep_expired(rt: &AmqpRuntime, vhost: &str, qname: &str) {
+    let qmeta = rt
+        .routing
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .queues
+        .get(&(vhost.to_string(), qname.to_string()))
+        .cloned();
+    let Some(qmeta) = qmeta else { return };
+    let Some(bucket) = get_queue_bucket(rt, vhost, qname) else {
         return;
     };
     let now = now_ms();
-    let mut expired = Vec::new();
-    if let Some(q) = st.queues.get_mut(&key) {
-        let mut kept = std::collections::VecDeque::with_capacity(q.len());
-        while let Some(m) = q.pop_front() {
-            if m.expires_ms.is_some_and(|exp| now >= exp) {
-                expired.push(m);
+    let expired = {
+        let mut qb = bucket
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut exp = Vec::new();
+        let mut kept = VecDeque::with_capacity(qb.msgs.len());
+        while let Some(m) = qb.msgs.pop_front() {
+            if m.expires_ms.is_some_and(|e| now >= e) {
+                exp.push(m);
             } else {
                 kept.push_back(m);
             }
         }
-        *q = kept;
-    }
+        qb.msgs = kept;
+        exp
+    };
     for m in expired {
         if let Some(off) = m.log_offset {
-            broker_store::mark_acked(port, vhost, qname, off);
+            broker_store::mark_acked(&rt.port, vhost, qname, off);
         }
-        dead_letter_message(st, port, vhost, &qmeta, m, "expired", 0);
+        dead_letter_message(rt, vhost, &qmeta, m, "expired", 0);
     }
 }
 
-pub fn requeue_items(st: &mut BrokerState, port: &StoragePort, items: Vec<UnackedItem>) {
+pub fn requeue_items(rt: &AmqpRuntime, items: Vec<UnackedItem>) {
     let mut touched = BTreeSet::new();
     for item in items.into_iter().rev() {
         let mut m = item.msg;
         m.redelivered = true;
         touched.insert((item.vhost.clone(), item.queue.clone()));
-        if let Some(q) = st.queues.get_mut(&(item.vhost, item.queue)) {
-            q.push_front(m);
+        if let Some(bucket) = get_queue_bucket(rt, &item.vhost, &item.queue) {
+            let mut qb = bucket
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            qb.msgs.push_front(m);
         }
     }
     for (vh, qn) in touched {
-        dispatch_queue(st, port, &vh, &qn);
+        dispatch_queue(rt, &vh, &qn);
     }
 }
 
-/// Push ready messages from `(vhost, queue)` to eligible consumers respecting `Basic.Qos`.
-pub fn dispatch_queue(st: &mut BrokerState, port: &StoragePort, vhost: &str, queue: &str) {
-    sweep_expired(st, port, vhost, queue);
-    let key = (vhost.to_string(), queue.to_string());
+/// Push ready messages from `(vhost, queue)` to eligible consumers respecting
+/// `Basic.Qos` under ONLY this queue's `QueueBucket` lock.
+pub fn dispatch_queue(rt: &AmqpRuntime, vhost: &str, queue: &str) {
+    sweep_expired(rt, vhost, queue);
+    let Some(bucket) = get_queue_bucket(rt, vhost, queue) else {
+        return;
+    };
+    let mut qb = bucket
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     loop {
-        if st.queues.get(&key).is_none_or(|q| q.is_empty()) {
+        if qb.msgs.is_empty() || qb.consumers.is_empty() {
             break;
         }
-        let n_subs = st.consumers.get(&key).map_or(0, Vec::len);
-        if n_subs == 0 {
-            break;
-        }
-        let start = st.rr_cursor.get(&key).copied().unwrap_or(0) % n_subs;
+        let n_subs = qb.consumers.len();
+        let start = qb.rr_cursor % n_subs;
         let mut picked = None;
         for step in 0..n_subs {
             let idx = (start + step) % n_subs;
-            let sub = &st.consumers[&key][idx];
+            let sub = &qb.consumers[idx];
             if sub.tx.is_closed() {
                 continue;
             }
-            let eligible = st
+            let eligible = rt
                 .channels
                 .get(&(sub.conn_id, sub.channel))
-                .is_some_and(|ch| {
+                .is_some_and(|entry| {
+                    let ch = entry
+                        .value()
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
                     ch.flow_active
                         && (ch.prefetch_count == 0 || ch.unacked.len() < ch.prefetch_count as usize)
                 });
@@ -270,20 +303,27 @@ pub fn dispatch_queue(st: &mut BrokerState, port: &StoragePort, vhost: &str, que
         let Some((idx, sub)) = picked else {
             break;
         };
-        let Some(msg) = st.queues.get_mut(&key).and_then(|q| q.pop_front()) else {
+        let Some(msg) = qb.msgs.pop_front() else {
             break;
         };
-        st.rr_cursor.insert(key.clone(), (idx + 1) % n_subs);
+        qb.rr_cursor = (idx + 1) % n_subs;
+        let ch_arc = rt
+            .channels
+            .get(&(sub.conn_id, sub.channel))
+            .map(|e| Arc::clone(e.value()));
+        let Some(ch_arc) = ch_arc else {
+            qb.msgs.push_front(msg);
+            continue;
+        };
         let dtag = {
-            let Some(ch) = st.channels.get_mut(&(sub.conn_id, sub.channel)) else {
-                st.queues.get_mut(&key).unwrap().push_front(msg);
-                continue;
-            };
+            let mut ch = ch_arc
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let dtag = ch.next_delivery_tag;
             ch.next_delivery_tag += 1;
             if sub.no_ack {
                 if let Some(off) = msg.log_offset {
-                    broker_store::mark_acked(port, vhost, queue, off);
+                    broker_store::mark_acked(&rt.port, vhost, queue, off);
                 }
             } else {
                 ch.unacked.insert(
@@ -316,16 +356,15 @@ pub fn dispatch_queue(st: &mut BrokerState, port: &StoragePort, vhost: &str, que
         }
         if sub.tx.send(wire).is_err() {
             if !sub.no_ack {
-                if let Some(ch) = st.channels.get_mut(&(sub.conn_id, sub.channel)) {
-                    ch.unacked.remove(&dtag);
-                }
+                let mut ch = ch_arc
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                ch.unacked.remove(&dtag);
             }
             let mut m = msg;
             m.redelivered = true;
-            st.queues.get_mut(&key).unwrap().push_front(m);
-            if let Some(subs) = st.consumers.get_mut(&key) {
-                subs.retain(|c| !c.tx.is_closed());
-            }
+            qb.msgs.push_front(m);
+            qb.consumers.retain(|c| !c.tx.is_closed());
         }
     }
 }
