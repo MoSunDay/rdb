@@ -95,6 +95,7 @@ pub struct RaftState {
     pub apply_tx: Option<tokio::sync::mpsc::Sender<ApplyReq>>,
     /// Durable local catalog store sink for `rdb::embedded` (zero Raft threads).
     pub local_sink: Option<Arc<store::Store>>,
+    pub sql_seq_floors: Arc<parking_lot::Mutex<std::collections::HashMap<String, i64>>>,
 }
 
 /// Go cacheManager.Get: missing key -> "". Live reads go through the FSM
@@ -308,6 +309,7 @@ pub fn stub_raft(conf: &conf::Config) -> RaftState {
         live_kv: None,
         apply_tx: None,
         local_sink: None,
+        sql_seq_floors: Arc::new(parking_lot::Mutex::new(std::collections::HashMap::new())),
     };
     refresh_stub_stats(&mut state);
     state

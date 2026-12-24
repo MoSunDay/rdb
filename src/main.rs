@@ -243,6 +243,7 @@ async fn do_main() {
         live_kv: Some(node.kv.clone()),
         apply_tx: Some(apply_tx),
         local_sink: None,
+        sql_seq_floors: Arc::new(parking_lot::Mutex::new(std::collections::HashMap::new())),
     }));
     let topo = Arc::new(RwLock::new(topology::empty()));
     {

@@ -66,7 +66,7 @@ pub fn build_export_plan(db: &SqliteRoDb) -> Result<ExportPlan, String> {
     let raw_tables = query_all(
         db,
         "SELECT name, sql FROM sqlite_master \
-         WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND sql IS NOT NULL \
+         WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '__turso_%' AND sql IS NOT NULL \
          ORDER BY name ASC",
     )?;
     let mut tables = Vec::with_capacity(raw_tables.len());
@@ -204,16 +204,58 @@ pub fn topo_sort_tables(tables: Vec<TableSchemaPlan>) -> Vec<TableSchemaPlan> {
 /// Adapt SQLite `CREATE TABLE` DDL idioms for `rdb` (rewrites
 /// `INTEGER PRIMARY KEY AUTOINCREMENT` -> `BIGINT AUTO_INCREMENT PRIMARY KEY`).
 pub fn adapt_sqlite_ddl(ddl: &str) -> String {
-    let lower = ddl.to_ascii_lowercase();
+    let quoted = convert_double_quoted_idents(ddl);
+    let lower = quoted.to_ascii_lowercase();
     let needle = "integer primary key autoincrement";
     if let Some(pos) = lower.find(needle) {
-        let mut out = String::with_capacity(ddl.len() + 8);
-        out.push_str(&ddl[..pos]);
+        let mut out = String::with_capacity(quoted.len() + 8);
+        out.push_str(&quoted[..pos]);
         out.push_str("BIGINT AUTO_INCREMENT PRIMARY KEY");
-        out.push_str(&ddl[pos + needle.len()..]);
+        out.push_str(&quoted[pos + needle.len()..]);
         return out;
     }
-    ddl.to_string()
+    quoted
+}
+
+fn convert_double_quoted_idents(sql: &str) -> String {
+    let mut out = String::with_capacity(sql.len());
+    let mut chars = sql.chars().peekable();
+    let mut in_single = false;
+    while let Some(c) = chars.next() {
+        if in_single {
+            out.push(c);
+            if c == '\'' {
+                if chars.peek() == Some(&'\'') {
+                    out.push(chars.next().unwrap());
+                } else {
+                    in_single = false;
+                }
+            }
+            continue;
+        }
+        if c == '\'' {
+            in_single = true;
+            out.push(c);
+        } else if c == '"' {
+            out.push('`');
+            while let Some(ic) = chars.next() {
+                if ic == '"' {
+                    if chars.peek() == Some(&'"') {
+                        chars.next();
+                        out.push('"');
+                    } else {
+                        break;
+                    }
+                } else {
+                    out.push(ic);
+                }
+            }
+            out.push('`');
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 fn read_table_cols(db: &SqliteRoDb, table: &str) -> Result<Vec<ColSpec>, String> {

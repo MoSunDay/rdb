@@ -205,19 +205,20 @@ pub fn allocate_in_txn(
     ai: usize,
     zero_triggers_auto: bool,
 ) -> (Vec<Vec<Value>>, Option<i64>) {
-    let (floor, prev_hwm) = match txn.staged_sequences.get(table) {
-        Some(&(n, h)) => (n, h),
-        None => {
-            let guard = shared.raft.read().unwrap();
-            let f = catalog::sequence_next_state(&guard, table);
-            let hwm_key = format!("sql_sequence_hwm/{table}");
-            let h = state::raft_get(&guard, &hwm_key)
-                .parse::<i64>()
-                .unwrap_or(0);
-            (f, h)
-        }
-    };
+    let guard = shared.raft.read().unwrap();
+    let disk_floor = catalog::sequence_next_state(&guard, table);
+    let hwm_key = format!("sql_sequence_hwm/{table}");
+    let disk_hwm = state::raft_get(&guard, &hwm_key).parse::<i64>().unwrap_or(0);
+    let (staged_next, staged_hwm) = txn.staged_sequences.get(table).copied().unwrap_or((0, 0));
+    let mut floors = guard.sql_seq_floors.lock();
+    let entry = floors.entry(table.to_string()).or_insert(disk_floor);
+    let floor = (*entry).max(disk_floor).max(staged_next);
     let walk = assign_with_zero_mode(&mut rows, ai, floor, zero_triggers_auto);
+    let new_next = walk.next.max(floor);
+    *entry = new_next;
+    drop(floors);
+    drop(guard);
+
     let max_in_rows = rows
         .iter()
         .filter_map(|r| match r.get(ai) {
@@ -226,9 +227,9 @@ pub fn allocate_in_txn(
         })
         .max()
         .unwrap_or(0);
-    let new_next = walk.next.max(floor);
+    let prev_hwm = disk_hwm.max(staged_hwm);
     let new_hwm = prev_hwm.max(max_in_rows);
-    if new_next > floor || new_hwm > prev_hwm || txn.staged_sequences.contains_key(table) {
+    if new_next > disk_floor || new_hwm > disk_hwm || txn.staged_sequences.contains_key(table) {
         txn.staged_sequences
             .insert(table.to_string(), (new_next, new_hwm));
     }

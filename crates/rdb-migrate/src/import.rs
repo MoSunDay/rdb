@@ -183,9 +183,18 @@ async fn bump_sequence_via_rollback(
         quote_ident(&tbl.name),
         cols.join(", ")
     );
+    let del_sql = format!(
+        "DELETE FROM {} WHERE {} = ?1",
+        quote_ident(&tbl.name),
+        quote_ident(auto_col)
+    );
     let tx = conn.transaction().await.map_err(|e| e.to_string())?;
-    let _ = tx.execute(&sql, params).await;
-    let _ = tx.rollback().await;
+    if tx.execute(&sql, params).await.is_ok() {
+        let _ = tx.execute(&del_sql, vec![RdbValue::Integer(seq_val)]).await;
+        let _ = tx.commit().await;
+    } else {
+        let _ = tx.rollback().await;
+    }
     Ok(())
 }
 
