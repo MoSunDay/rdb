@@ -3,13 +3,14 @@
 
 use std::collections::HashMap;
 use std::io;
+use std::sync::Arc;
 
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 
 use crate::sql::exec::{self, ColMeta, ExecOutcome, SessionInfo, SqlSession};
 use crate::sql::hrana::params::split_sql_sequence;
 use crate::sql::parse::ast::Statement;
-use crate::sql::parse::{bind_placeholders, parse_statement, placeholder_count};
+use crate::sql::parse::{ast_cache, bind_placeholders, placeholder_count};
 use crate::sql::storage::schema::Value;
 use crate::sql::tx::{self, Oracle};
 use crate::state::Shared;
@@ -26,7 +27,7 @@ use super::wire::{
 #[derive(Debug, Clone)]
 pub struct PreparedStmt {
     pub rewritten: RewrittenPgSql,
-    pub parsed_template: Statement,
+    pub parsed_template: Arc<Statement>,
     pub param_oids: Vec<i32>,
 }
 
@@ -125,7 +126,7 @@ pub async fn dispatch_msg<W: AsyncWrite + Unpin>(
         return Ok(true);
     }
     let res = match msg.tag {
-        b'P' => handle_parse(state, &msg.payload, w).await,
+        b'P' => handle_parse(shared, state, &msg.payload, w).await,
         b'B' => handle_bind(state, &msg.payload, w).await,
         b'D' => handle_describe(shared, state, &msg.payload, w).await,
         b'E' => handle_execute(shared, state, &msg.payload, w).await,
@@ -198,16 +199,11 @@ pub async fn run_parsed_sql(
     bound: &[Value],
 ) -> Result<(Statement, ExecOutcome), (&'static str, String)> {
     let normalized = normalize_pg_stmt(sql);
-    let mut parsed = parse_statement(normalized).map_err(|e| {
-        mark_txn_failed(state);
-        (sql_error_to_sqlstate(&e), e.msg)
-    })?;
-    if !bound.is_empty() || placeholder_count(&parsed) > 0 {
-        bind_placeholders(&mut parsed, bound).map_err(|e| {
+    let parsed = ast_cache::parse_and_bind(crate::state::sql_ast_cache(shared), normalized, bound)
+        .map_err(|e| {
             mark_txn_failed(state);
             (sql_error_to_sqlstate(&e), e.msg)
         })?;
-    }
     execute_with_tx_state(shared, state, parsed).await
 }
 
@@ -218,7 +214,7 @@ pub async fn run_bound_stmt(
     stmt: &PreparedStmt,
     bound: &[Value],
 ) -> Result<(Statement, ExecOutcome), (&'static str, String)> {
-    let mut parsed = stmt.parsed_template.clone();
+    let mut parsed = (*stmt.parsed_template).clone();
     if !bound.is_empty() || placeholder_count(&parsed) > 0 {
         bind_placeholders(&mut parsed, bound).map_err(|e| {
             mark_txn_failed(state);

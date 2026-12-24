@@ -4,6 +4,7 @@
 //! `?` parameters of prepared statements before execution.
 
 pub mod ast;
+pub mod ast_cache;
 pub mod error;
 pub(crate) mod expr;
 pub(crate) mod func_forms;

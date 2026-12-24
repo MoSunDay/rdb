@@ -382,7 +382,7 @@ async fn dispatch(
         Statement::Begin => {
             // MySQL semantics: BEGIN implicitly commits any open txn.
             if let Some(txn) = sess.txn.take() {
-                tx::commit(shared, txn).await?;
+                tx::commit_with_sync(shared, txn, sess.pragmas.synchronous).await?;
             }
             // Pin the snapshot to the cluster's latest applied ts (a
             // follower's own block lease can lag the raft cursor).
@@ -392,7 +392,7 @@ async fn dispatch(
         }
         Statement::Commit => match sess.txn.take() {
             Some(txn) => {
-                tx::commit(shared, txn).await?;
+                tx::commit_with_sync(shared, txn, sess.pragmas.synchronous).await?;
                 Ok(ExecOutcome::Ok)
             }
             None => Ok(ExecOutcome::Ok),

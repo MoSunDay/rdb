@@ -14,6 +14,7 @@ pub mod value;
 mod embedded_tests;
 
 pub use crate::storage_port::types::BackupSummary;
+pub use crate::store::SyncMode;
 pub use conn::EmbeddedConn;
 #[cfg(unix)]
 pub use db::UdsServerGuard;

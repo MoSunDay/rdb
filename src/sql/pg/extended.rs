@@ -8,7 +8,7 @@ use tokio::io::AsyncWrite;
 
 use crate::sql::exec::ExecOutcome;
 use crate::sql::parse::ast::Statement;
-use crate::sql::parse::parse_statement;
+use crate::sql::parse::ast_cache;
 use crate::state::Shared;
 
 use super::exec::{
@@ -32,6 +32,7 @@ const MAX_PORTALS: usize = 256;
 
 /// Handle `Parse ('P')`: validate and cache a prepared statement template.
 pub async fn handle_parse<W: AsyncWrite + Unpin>(
+    shared: &Shared,
     state: &mut PgConnState,
     payload: &[u8],
     w: &mut W,
@@ -57,7 +58,9 @@ pub async fn handle_parse<W: AsyncWrite + Unpin>(
     let normalized = normalize_pg_stmt(query);
     let rewritten = rewrite_pg_sql(normalized).map_err(|m| ("42601", m))?;
     let parsed_template =
-        parse_statement(&rewritten.sql).map_err(|e| (sql_error_to_sqlstate(&e), e.msg))?;
+        ast_cache::get_or_parse(crate::state::sql_ast_cache(shared), &rewritten.sql)
+            .map_err(|e| (sql_error_to_sqlstate(&e), e.msg))?
+            .stmt;
     if oids.len() < rewritten.max_param {
         oids.resize(rewritten.max_param, 0);
     }
@@ -166,7 +169,7 @@ pub async fn handle_describe<W: AsyncWrite + Unpin>(
                 return write_no_data(w).await.map_err(io_err);
             }
             if matches!(
-                portal.stmt.parsed_template,
+                portal.stmt.parsed_template.as_ref(),
                 Statement::Select(_) | Statement::SelectCompound(_)
             ) {
                 let (stmt, out) =

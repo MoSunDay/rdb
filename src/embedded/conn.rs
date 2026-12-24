@@ -10,7 +10,8 @@ use tokio::sync::Mutex;
 use crate::sql::exec::{self, ExecOutcome, SessionInfo, SqlSession};
 use crate::sql::hrana::params::{rewrite_params, split_sql_sequence};
 use crate::sql::parse::ast::Statement;
-use crate::sql::parse::{bind_placeholders, parse_statement, placeholder_count};
+use crate::sql::parse::ast_cache::{self, AstCache};
+use crate::sql::parse::bind_placeholders;
 use crate::sql::pg::params::{bind_pg_values, rewrite_pg_sql};
 use crate::sql::storage::schema::Value;
 use crate::sql::tx;
@@ -27,14 +28,11 @@ static NEXT_CONN_ID: AtomicI64 = AtomicI64::new(1);
 /// Independent embedded SQL connection. Each connection holds its own
 /// [`SqlSession`] so concurrent connections execute parallel MVCC transactions
 /// without sharing any database-wide transaction lock.
-const AST_CACHE_CAP: usize = 64;
-
 pub struct EmbeddedConn {
     pub(crate) db: EmbeddedDb,
     pub(crate) sess: Arc<Mutex<SqlSession>>,
     pub(crate) last_insert_id: AtomicI64,
     pub(crate) last_changes: AtomicU64,
-    pub(crate) ast_cache: std::sync::Mutex<Vec<(String, Statement, usize)>>,
 }
 
 impl Drop for EmbeddedConn {
@@ -50,7 +48,7 @@ impl Drop for EmbeddedConn {
 impl EmbeddedConn {
     pub(crate) fn new(db: EmbeddedDb) -> Self {
         let conn_id = NEXT_CONN_ID.fetch_add(1, Ordering::Relaxed);
-        let sess = SqlSession {
+        let mut sess = SqlSession {
             info: SessionInfo {
                 user: "embedded@local".to_string(),
                 connection_id: conn_id,
@@ -58,12 +56,12 @@ impl EmbeddedConn {
             strict_pk: true,
             ..Default::default()
         };
+        sess.pragmas.synchronous = crate::store::open_sync_mode(&db.shared.store).as_pragma_level();
         Self {
             db,
             sess: Arc::new(Mutex::new(sess)),
             last_insert_id: AtomicI64::new(0),
             last_changes: AtomicU64::new(0),
-            ast_cache: std::sync::Mutex::new(Vec::new()),
         }
     }
 
@@ -151,7 +149,7 @@ pub async fn conn_run(
     if conn.db.is_secondary {
         refresh_reader(&conn.db)?;
     }
-    let parsed = parse_and_bind_cached(&conn.ast_cache, sql, params)?;
+    let parsed = parse_and_bind_cached(crate::state::sql_ast_cache(&conn.db.shared), sql, params)?;
     if conn.db.read_only && !is_read_only_stmt(&parsed) {
         return Err(EmbeddedError::ReadOnly(
             "write statement refused on read-only embedded database".to_string(),
@@ -223,36 +221,8 @@ pub async fn conn_execute_batch(conn: &EmbeddedConn, sql: &str) -> Result<(), Em
     Ok(())
 }
 
-fn lookup_or_parse_ast(
-    cache: &std::sync::Mutex<Vec<(String, Statement, usize)>>,
-    rewritten: &str,
-) -> Result<(Statement, usize), EmbeddedError> {
-    {
-        let guard = cache
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some((_, stmt, ph)) = guard.iter().find(|(k, _, _)| k == rewritten) {
-            return Ok((stmt.clone(), *ph));
-        }
-    }
-    let stmt = parse_statement(rewritten).map_err(|e| map_sql_error(&e))?;
-    let ph = placeholder_count(&stmt);
-    if rewritten.len() <= 512 {
-        let mut guard = cache
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !guard.iter().any(|(k, _, _)| k == rewritten) {
-            if guard.len() >= AST_CACHE_CAP {
-                guard.remove(0);
-            }
-            guard.push((rewritten.to_string(), stmt.clone(), ph));
-        }
-    }
-    Ok((stmt, ph))
-}
-
 fn parse_and_bind_cached(
-    cache: &std::sync::Mutex<Vec<(String, Statement, usize)>>,
+    cache: &AstCache,
     sql: &str,
     params: &[EmbeddedValue],
 ) -> Result<Statement, EmbeddedError> {
@@ -262,9 +232,9 @@ fn parse_and_bind_cached(
             .iter()
             .any(|b| matches!(b, b'?' | b'$' | b':' | b'@'))
     {
-        let (stmt, ph) = lookup_or_parse_ast(cache, sql)?;
-        if ph == 0 {
-            return Ok(stmt);
+        let cached = ast_cache::get_or_parse(cache, sql).map_err(|e| map_sql_error(&e))?;
+        if cached.placeholders == 0 {
+            return Ok((*cached.stmt).clone());
         }
     }
     let vals: Vec<Value> = params.iter().map(to_sql_value).collect();
@@ -275,8 +245,9 @@ fn parse_and_bind_cached(
     } else {
         rewrite_params(sql, &vals, &[]).map_err(EmbeddedError::InvalidArgument)?
     };
-    let (mut stmt, ph) = lookup_or_parse_ast(cache, &rewritten)?;
-    if !bound.is_empty() || ph > 0 {
+    let cached = ast_cache::get_or_parse(cache, &rewritten).map_err(|e| map_sql_error(&e))?;
+    let mut stmt = (*cached.stmt).clone();
+    if !bound.is_empty() || cached.placeholders > 0 {
         bind_placeholders(&mut stmt, &bound).map_err(|e| map_sql_error(&e))?;
     }
     Ok(stmt)

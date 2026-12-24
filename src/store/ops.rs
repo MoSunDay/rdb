@@ -47,6 +47,16 @@ pub async fn batch_write_async(store: Arc<Store>, batch: WriteBatch) -> Result<(
         .map_err(|e| e.to_string())?
 }
 
+/// SQL commit twin honoring `PRAGMA synchronous` (`0=OFF, 1=NORMAL, 2+=FULL`)
+/// with Group-Commit batch coalescing (`10-3` T10).
+pub async fn batch_write_sql_async(
+    store: Arc<Store>,
+    batch: WriteBatch,
+    sync_level: i64,
+) -> Result<usize, String> {
+    super::group_commit::commit_sql_batch(store, batch, sync_level).await
+}
+
 /// Fire-and-forget twin of [`batch_write`] for lazy-expiry purges.
 pub fn spawn_batch_write(store: Arc<Store>, batch: WriteBatch) {
     tokio::task::spawn_blocking(move || {

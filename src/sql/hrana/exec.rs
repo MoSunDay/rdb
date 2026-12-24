@@ -6,7 +6,7 @@ use std::time::Instant;
 
 use crate::sql::exec;
 use crate::sql::parse::ast::Statement;
-use crate::sql::parse::{bind_placeholders, parse_statement, placeholder_count};
+use crate::sql::parse::ast_cache;
 use crate::sql::storage::schema::Value;
 use crate::state::Shared;
 
@@ -104,7 +104,7 @@ async fn run_stream_req(
                 Err(error) => StreamResult::Error { error },
             }
         }
-        StreamReq::Describe { sql, sql_id } => match exec_describe(sess, sql, sql_id) {
+        StreamReq::Describe { sql, sql_id } => match exec_describe(shared, sess, sql, sql_id) {
             Ok(result) => StreamResult::Ok {
                 response: StreamResp::Describe { result },
             },
@@ -157,10 +157,8 @@ async fn exec_stmt(
         .collect();
     let (rewritten, bound) =
         rewrite_params(&raw_sql, &args, &named).map_err(|m| hrana_err("SQL_INPUT_ERROR", &m))?;
-    let mut parsed = parse_statement(&rewritten).map_err(|e| sql_error_to_hrana(&e))?;
-    if !bound.is_empty() || placeholder_count(&parsed) > 0 {
-        bind_placeholders(&mut parsed, &bound).map_err(|e| sql_error_to_hrana(&e))?;
-    }
+    let parsed = ast_cache::parse_and_bind(crate::state::sql_ast_cache(shared), &rewritten, &bound)
+        .map_err(|e| sql_error_to_hrana(&e))?;
     let is_insert = matches!(parsed, Statement::Insert { .. });
     let prev_last_id = sess.sql_sess.last_insert_id;
     let outcome = exec::execute(shared, &mut sess.sql_sess, parsed)
@@ -242,7 +240,9 @@ async fn exec_sequence(
 ) -> Result<(), HranaError> {
     let raw_sql = resolve_sql(&sess.stored_sqls, sql, sql_id)?;
     for part in split_sql_sequence(&raw_sql) {
-        let parsed = parse_statement(&part).map_err(|e| sql_error_to_hrana(&e))?;
+        let cached = ast_cache::get_or_parse(crate::state::sql_ast_cache(shared), &part)
+            .map_err(|e| sql_error_to_hrana(&e))?;
+        let parsed = (*cached.stmt).clone();
         exec::execute(shared, &mut sess.sql_sess, parsed)
             .await
             .map_err(|e| sql_error_to_hrana(&e))?;
@@ -251,6 +251,7 @@ async fn exec_sequence(
 }
 
 fn exec_describe(
+    shared: &Shared,
     sess: &BatonSession,
     sql: Option<String>,
     sql_id: Option<i32>,
@@ -265,7 +266,8 @@ fn exec_describe(
         .collect();
     let (rewritten, _) = rewrite_params(&raw_sql, &dummy_args, &dummy_named)
         .map_err(|m| hrana_err("SQL_INPUT_ERROR", &m))?;
-    let parsed = parse_statement(&rewritten).map_err(|e| sql_error_to_hrana(&e))?;
+    let cached = ast_cache::get_or_parse(crate::state::sql_ast_cache(shared), &rewritten)
+        .map_err(|e| sql_error_to_hrana(&e))?;
     Ok(DescribeResult {
         params: param_names
             .into_iter()
@@ -273,10 +275,10 @@ fn exec_describe(
             .collect(),
         cols: Vec::new(),
         is_explain: matches!(
-            parsed,
+            cached.stmt.as_ref(),
             Statement::Explain(_) | Statement::ExplainQueryPlan(_)
         ),
-        is_readonly: is_readonly_stmt(&parsed),
+        is_readonly: is_readonly_stmt(&cached.stmt),
     })
 }
 

@@ -11,8 +11,8 @@ pub mod ts;
 
 pub use global::ClusterTs;
 pub use session::{
-    begin, commit, conflict_check, merge_rows, release_savepoint, rollback, rollback_to, savepoint,
-    stage_append, stage_delete, stage_delete_with_old, stage_upsert, stage_upsert_with_old,
-    unknown_savepoint, Savepoint, Txn, TxnKey, TxnWrite,
+    begin, commit, commit_with_sync, conflict_check, merge_rows, release_savepoint, rollback,
+    rollback_to, savepoint, stage_append, stage_delete, stage_delete_with_old, stage_upsert,
+    stage_upsert_with_old, unknown_savepoint, Savepoint, Txn, TxnKey, TxnWrite,
 };
 pub use ts::Oracle;

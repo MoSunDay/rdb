@@ -48,6 +48,8 @@ pub struct Oracle {
     committed_hi: AtomicU64,
     /// Wakes commits that finished out-of-order once `committed_hi` advances past their `end_ts`.
     horizon_notify: tokio::sync::Notify,
+    /// Shared 16-shard LRU SQL AST cache (T09), scoped to one `Shared` instance.
+    ast_cache: crate::sql::parse::ast_cache::AstCache,
 }
 
 /// RAII handle that releases an in-flight commit timestamp on drop and advances
@@ -102,7 +104,13 @@ impl Oracle {
             in_flight_count: AtomicUsize::new(0),
             committed_hi: AtomicU64::new(0),
             horizon_notify: tokio::sync::Notify::new(),
+            ast_cache: crate::sql::parse::ast_cache::AstCache::default(),
         }
+    }
+
+    /// Shared sharded LRU SQL AST cache scoped to this `Shared` instance.
+    pub fn ast_cache(&self) -> &crate::sql::parse::ast_cache::AstCache {
+        &self.ast_cache
     }
 
     /// Sharded per-key commit latch table (never hold across remote RPCs).

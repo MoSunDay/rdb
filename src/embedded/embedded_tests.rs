@@ -111,3 +111,191 @@ async fn embedded_open_reopen_reader_backup_and_concurrent_mvcc() {
         assert_eq!(row.values[0], EmbeddedValue::Integer(17));
     }
 }
+
+#[tokio::test]
+async fn t09_t12_shared_ast_cache_sync_modes_and_batched_fk_check() {
+    let dir = std::env::temp_dir().join(format!(
+        "rdb-t09-t12-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // 1. Default strict FULL synchronous mode + shared AST cache across short connections
+    let db = EmbeddedDb::open(&dir, EmbeddedOpts::default()).expect("open default FULL");
+    let c0 = db.connect();
+    let sync_row = c0
+        .query_row("PRAGMA synchronous", &[])
+        .await
+        .expect("pragma sync");
+    assert_eq!(sync_row.values.first(), Some(&EmbeddedValue::Integer(2)));
+
+    c0.execute(
+        "CREATE TABLE parents (id BIGINT PRIMARY KEY, name TEXT NOT NULL)",
+        &[],
+    )
+    .await
+    .unwrap();
+    c0.execute(
+        "CREATE TABLE children (id BIGINT PRIMARY KEY, pid BIGINT NOT NULL REFERENCES parents(id), score BIGINT NOT NULL CHECK (score >= 0))",
+        &[],
+    )
+    .await
+    .unwrap();
+    c0.execute(
+        "INSERT INTO parents (id, name) VALUES (1, 'p1'), (2, 'p2')",
+        &[],
+    )
+    .await
+    .unwrap();
+
+    // T09: 20 fresh short-lived connections share the exact same AstCache entry
+    let (h0, m0) =
+        crate::sql::parse::ast_cache::cache_stats(crate::state::sql_ast_cache(&db.shared));
+    for i in 0..20 {
+        let short_conn = db.connect();
+        let r = short_conn
+            .query_row(
+                "SELECT name FROM parents WHERE id = ?",
+                &[EmbeddedValue::Integer((i % 2) + 1)],
+            )
+            .await
+            .unwrap();
+        assert!(!r.values.is_empty());
+    }
+    let (h1, m1) =
+        crate::sql::parse::ast_cache::cache_stats(crate::state::sql_ast_cache(&db.shared));
+    assert_eq!(
+        m1 - m0,
+        1,
+        "short-lived connections must parse template once"
+    );
+    assert!(
+        h1 - h0 >= 19,
+        "short-lived connections must hit shared AST cache"
+    );
+
+    // T12: multi-row INSERT with batched FK & CHECK validation
+    let mut vals = Vec::new();
+    for i in 1..=64 {
+        vals.push(format!("({i}, {}, {})", (i % 2) + 1, i * 10));
+    }
+    let bulk_sql = format!(
+        "INSERT INTO children (id, pid, score) VALUES {}",
+        vals.join(", ")
+    );
+    c0.execute(&bulk_sql, &[])
+        .await
+        .expect("valid bulk FK+CHECK");
+    assert!(
+        c0.execute(
+            "INSERT INTO children (id, pid, score) VALUES (900, 1, 5), (901, 999, 5)",
+            &[]
+        )
+        .await
+        .is_err(),
+        "missing parent FK in multi-row batch must fail"
+    );
+    assert!(
+        c0.execute(
+            "INSERT INTO children (id, pid, score) VALUES (902, 1, 5), (903, 1, -1)",
+            &[]
+        )
+        .await
+        .is_err(),
+        "CHECK violation in multi-row batch must fail"
+    );
+
+    // T10: PRAGMA synchronous = NORMAL coalesces 8 concurrent writers safely
+    let mut handles = Vec::new();
+    for w in 0..8i64 {
+        let db_c = db.clone();
+        handles.push(tokio::spawn(async move {
+            let conn = db_c.connect();
+            conn.execute("PRAGMA synchronous = NORMAL", &[])
+                .await
+                .unwrap();
+            for j in 0..5i64 {
+                let id = 1000 + w * 100 + j;
+                conn.execute(
+                    "INSERT INTO children (id, pid, score) VALUES (?, 1, ?)",
+                    &[EmbeddedValue::Integer(id), EmbeddedValue::Integer(j)],
+                )
+                .await
+                .unwrap();
+            }
+        }));
+    }
+    for h in handles {
+        h.await.unwrap();
+    }
+    drop(c0);
+    drop(db);
+
+    // Reopen with SyncMode::Normal and verify 100% persistence of all 64 + 40 rows
+    let db2 = EmbeddedDb::open(
+        &dir,
+        EmbeddedOpts {
+            synchronous: crate::store::SyncMode::Normal,
+            ..Default::default()
+        },
+    )
+    .expect("reopen SyncMode::Normal");
+    let c2 = db2.connect();
+    let sync2 = c2.query_row("PRAGMA synchronous", &[]).await.unwrap();
+    assert_eq!(sync2.values.first(), Some(&EmbeddedValue::Integer(1)));
+    let cnt = c2
+        .query_row("SELECT COUNT(*) FROM children", &[])
+        .await
+        .unwrap();
+    assert_eq!(cnt.values.first(), Some(&EmbeddedValue::Integer(104)));
+    drop(c2);
+    drop(db2);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn sync_mode_normal_50_restart_persistence_stress() {
+    let dir = std::env::temp_dir().join(format!(
+        "rdb-normal-50-restart-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let opts = EmbeddedOpts {
+        synchronous: crate::store::SyncMode::Normal,
+        ..Default::default()
+    };
+    {
+        let db = EmbeddedDb::open(&dir, opts.clone()).expect("init open");
+        let c = db.connect();
+        c.execute(
+            "CREATE TABLE restarts (id BIGINT PRIMARY KEY, round BIGINT NOT NULL)",
+            &[],
+        )
+        .await
+        .unwrap();
+    }
+    for round in 1..=50i64 {
+        let db = EmbeddedDb::open(&dir, opts.clone()).expect("reopen round");
+        let c = db.connect();
+        c.execute(
+            "INSERT INTO restarts (id, round) VALUES (?, ?)",
+            &[EmbeddedValue::Integer(round), EmbeddedValue::Integer(round)],
+        )
+        .await
+        .unwrap();
+        let cnt = c
+            .query_row("SELECT COUNT(*) FROM restarts", &[])
+            .await
+            .unwrap();
+        assert_eq!(cnt.values.first(), Some(&EmbeddedValue::Integer(round)));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

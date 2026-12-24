@@ -18,7 +18,9 @@ use orkv_lsm::{
 };
 use orkv_rdb_compat as compat;
 
-use super::batch::{into_lsm_batch, into_orkv_batch, WriteBatch};
+use super::batch::{into_lsm_batch, WriteBatch};
+use super::group_commit::GroupCommitCoalescer;
+use super::rocksdb::SyncMode;
 
 #[path = "orkv_scan.rs"]
 mod scan;
@@ -72,6 +74,8 @@ pub(super) enum OrkvInner {
 pub struct OrkvStore {
     pub(super) inner: OrkvInner,
     path: PathBuf,
+    open_sync: SyncMode,
+    coalescer: Arc<GroupCommitCoalescer>,
     has_dispatch: AtomicBool,
     write_dispatch: RwLock<Option<WriteDispatchFn>>,
 }
@@ -82,13 +86,35 @@ const _: fn() = || {
 };
 
 pub fn open(path: &str) -> Result<OrkvStore, String> {
-    let store = compat::open(path)?;
+    open_with_sync(path, SyncMode::Full)
+}
+
+pub fn open_with_sync(path: &str, sync: SyncMode) -> Result<OrkvStore, String> {
+    let policy = match sync {
+        SyncMode::Full => orkv_core::SyncPolicy::GroupCommitSync,
+        SyncMode::Normal => orkv_core::SyncPolicy::PeriodicMs(100),
+        SyncMode::Off => orkv_core::SyncPolicy::NoSync,
+    };
+    let cfg = orkv::orkv_config_with_sync(rdb_compat_config(), policy);
+    let store = compat::open_with_config(path, cfg)?;
     Ok(OrkvStore {
         inner: OrkvInner::ReadWrite(SerializedDrop::new(Box::new(store))),
         path: PathBuf::from(path),
+        open_sync: sync,
+        coalescer: Arc::new(GroupCommitCoalescer::default()),
         has_dispatch: AtomicBool::new(false),
         write_dispatch: RwLock::new(None),
     })
+}
+
+#[inline]
+pub fn open_sync_mode(store: &OrkvStore) -> SyncMode {
+    store.open_sync
+}
+
+#[inline]
+pub(super) fn group_commit_coalescer(store: &OrkvStore) -> Arc<GroupCommitCoalescer> {
+    Arc::clone(&store.coalescer)
 }
 
 pub fn open_read_only(path: &str) -> Result<OrkvStore, String> {
@@ -97,6 +123,8 @@ pub fn open_read_only(path: &str) -> Result<OrkvStore, String> {
     Ok(OrkvStore {
         inner: OrkvInner::ReadOnly(SerializedDrop::new(RwLock::new(Arc::new(lsm)))),
         path: PathBuf::from(path),
+        open_sync: SyncMode::Full,
+        coalescer: Arc::new(GroupCommitCoalescer::default()),
         has_dispatch: AtomicBool::new(false),
         write_dispatch: RwLock::new(None),
     })
@@ -346,15 +374,23 @@ pub fn delete_range(store: &OrkvStore, lower: &[u8], upper: &[u8]) -> Result<(),
 }
 
 pub fn batch_write(store: &OrkvStore, batch: WriteBatch) -> Result<(), String> {
+    if batch.is_empty() {
+        return Ok(());
+    }
+    let route = batch.first_routing_key().map(|k| k.to_vec());
+    let lsm_wb = into_lsm_batch(batch);
     if store.has_dispatch.load(Ordering::Acquire) {
-        let lsm_wb = into_lsm_batch(batch);
-        if let Some(res) = dispatch_lsm_batch(store, lsm_wb, None) {
+        if let Some(res) = dispatch_lsm_batch(store, lsm_wb, route.as_deref()) {
             return res.map(|_| ());
         }
         return Err("write dispatcher detached during commit".to_string());
     }
     match &store.inner {
-        OrkvInner::ReadWrite(s) => compat::batch_write(s, into_orkv_batch(batch)),
+        OrkvInner::ReadWrite(s) => {
+            orkv::orkv_write_batch(compat::inner_db(s), lsm_wb, route.as_deref())
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        }
         OrkvInner::ReadOnly(_) => Err(ro_err()),
     }
 }

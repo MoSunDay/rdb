@@ -29,6 +29,7 @@ static TEMP_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
 pub struct EmbeddedOpts {
     pub read_only: bool,
     pub keyspace_layout: KeyspaceLayout,
+    pub synchronous: store::SyncMode,
 }
 
 impl Default for EmbeddedOpts {
@@ -36,6 +37,7 @@ impl Default for EmbeddedOpts {
         Self {
             read_only: false,
             keyspace_layout: KeyspaceLayout::OrderedNative,
+            synchronous: store::SyncMode::Full,
         }
     }
 }
@@ -195,7 +197,8 @@ pub fn open(path: impl AsRef<Path>, opts: EmbeddedOpts) -> Result<EmbeddedDb, Em
     std::fs::create_dir_all(dir)
         .map_err(|e| EmbeddedError::Io(format!("mkdir {}: {e}", dir.display())))?;
     let path_str = dir.to_string_lossy().into_owned();
-    let st = Arc::new(store::open(&path_str).map_err(EmbeddedError::Io)?);
+    let st =
+        Arc::new(store::open_with_sync(&path_str, opts.synchronous).map_err(EmbeddedError::Io)?);
     let shared = build_embedded_shared(st, &path_str, opts.keyspace_layout, false);
     Ok(EmbeddedDb {
         shared,

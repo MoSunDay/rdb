@@ -3,7 +3,7 @@
 //! and `BEFORE`/`AFTER` trigger execution inside a single atomic transaction.
 
 use crate::sql::exec::constraints::{
-    cascade_deletes, validate_checks, validate_fks_on_put, validate_parent_updates,
+    cascade_deletes, validate_checks_batch, validate_fks_on_put, validate_parent_updates,
 };
 use crate::sql::exec::constraints_io::apply_multi_table_writes;
 use crate::sql::exec::trigger::{fire_triggers, has_triggers_for};
@@ -37,7 +37,7 @@ pub(crate) async fn apply_with_integrity_and_triggers(
         match run {
             Ok(out) => {
                 if let Some(t) = sess.txn.take() {
-                    tx::commit(shared, t).await?;
+                    tx::commit_with_sync(shared, t, sess.pragmas.synchronous).await?;
                 }
                 return Ok(Some(out));
             }
@@ -144,11 +144,7 @@ fn validate_all_constraints(
     writes: &[RowWrite],
     read_ts: u64,
 ) -> SqlResult<()> {
-    for w in writes {
-        if let Some(put) = &w.put {
-            validate_checks(schema, put)?;
-        }
-    }
+    validate_checks_batch(shared, schema, writes)?;
     validate_fks_on_put(shared, sess, schema, writes, read_ts)?;
     validate_parent_updates(shared, sess, schema, writes, read_ts)?;
     Ok(())

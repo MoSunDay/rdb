@@ -37,7 +37,7 @@ impl Default for PragmaSettings {
         Self {
             foreign_keys: true,
             journal_mode: "wal".to_string(),
-            synchronous: 1,
+            synchronous: 2,
             busy_timeout: 5000,
             cache_size: -2000,
             temp_store: 0,

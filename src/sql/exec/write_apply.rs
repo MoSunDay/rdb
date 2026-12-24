@@ -284,14 +284,19 @@ pub(crate) async fn apply_writes_raw(
     };
     maintain::apply_ops(&mut batch, idx);
     let batch_bytes = batch.size_in_bytes();
-    ops::batch_write_async(Arc::clone(&shared.store), batch)
-        .await
-        .map_err(SqlError::from)?;
+    let wave_sz =
+        ops::batch_write_sql_async(Arc::clone(&shared.store), batch, sess.pragmas.synchronous)
+            .await
+            .map_err(SqlError::from)?;
     drop(_write_guard);
     if let Some(hg) = horizon_guard {
         hg.finish_and_await_visible().await;
     }
-    crate::monitor_sql::observe_group_commit(&shared.monitor.sql_storage, 1, batch_bytes);
+    crate::monitor_sql::observe_group_commit(
+        &shared.monitor.sql_storage,
+        wave_sz.max(1),
+        batch_bytes,
+    );
     crate::monitor_sql::observe_commit(
         &shared.monitor.sql_storage,
         commit_t0.elapsed().as_secs_f64(),

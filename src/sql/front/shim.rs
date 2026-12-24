@@ -24,7 +24,7 @@ use crate::sql::exec::{self, ExecOutcome, SqlSession};
 use crate::sql::front::{auth, conv, conv_bin, vars};
 use crate::sql::parse::ast::Statement;
 use crate::sql::parse::error::SqlResult;
-use crate::sql::parse::{bind_placeholders, parse_statement, placeholder_count};
+use crate::sql::parse::{ast_cache, bind_placeholders};
 use crate::state::Shared;
 
 /// Auth plugin this frontend offers (the only one it can verify).
@@ -228,8 +228,11 @@ where
             .await?;
             return Ok(());
         }
-        let stmt = match parse_statement(query.trim()) {
-            Ok(s) => s,
+        let cached = match ast_cache::get_or_parse(
+            crate::state::sql_ast_cache(&self.shared),
+            query.trim(),
+        ) {
+            Ok(c) => c,
             Err(e) => {
                 info.error(e.kind(), e.msg.as_bytes()).await?;
                 return Ok(());
@@ -239,7 +242,7 @@ where
         // the intermediary options, and MySQL does not offer USE to
         // the prepared-statement protocol either; admitting it here
         // would bypass the 1049 database check on EXECUTE.
-        if matches!(stmt, Statement::Use(_)) {
+        if matches!(cached.stmt.as_ref(), Statement::Use(_)) {
             info.error(
                 ErrorKind::ER_NOT_SUPPORTED_YET,
                 b"USE is not supported in the prepared statement protocol",
@@ -250,9 +253,9 @@ where
         // Output columns are unknown until EXECUTE (they depend on the
         // projection); the protocol allows an empty prepare-time list,
         // the execute response carries the real column set.
-        let params = conv::placeholder_columns(placeholder_count(&stmt));
+        let params = conv::placeholder_columns(cached.placeholders);
         let id = self.alloc_stmt_id();
-        self.prepared.insert(id, stmt);
+        self.prepared.insert(id, (*cached.stmt).clone());
         info.reply(
             id,
             params.iter(),
@@ -368,8 +371,9 @@ async fn run_statement(
             false,
         );
     }
-    match parse_statement(trimmed) {
-        Ok(stmt) => {
+    match ast_cache::get_or_parse(crate::state::sql_ast_cache(shared), trimmed) {
+        Ok(cached) => {
+            let stmt = (*cached.stmt).clone();
             let is_insert = matches!(stmt, Statement::Insert { .. });
             (exec::execute(shared, sess, stmt).await, is_insert)
         }

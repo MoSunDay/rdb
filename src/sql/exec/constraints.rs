@@ -50,8 +50,56 @@ pub(crate) fn validate_checks(schema: &TableSchema, candidate: &[Value]) -> SqlR
     Ok(())
 }
 
-/// Validate all `FOREIGN KEY` constraints on `schema` for every `put` row in `writes`.
-/// Skips NULL child FK values (`MATCH SIMPLE`) and honors `PRAGMA foreign_keys`.
+/// Batch-validate every `CHECK` constraint across all `put` rows in `writes`
+/// (`10-3` T12): builds `FromScope` ONCE and resolves CHECK ASTs ONCE via the
+/// shared `AstCache` instead of reparsing per row.
+pub(crate) fn validate_checks_batch(
+    shared: &Shared,
+    schema: &TableSchema,
+    writes: &[RowWrite],
+) -> SqlResult<()> {
+    if schema.checks.is_empty() || writes.iter().all(|w| w.put.is_none()) {
+        return Ok(());
+    }
+    let scope = single_table_scope(schema);
+    let cache = crate::state::sql_ast_cache(shared);
+    let mut parsed_checks = Vec::with_capacity(schema.checks.len());
+    for chk in &schema.checks {
+        let probe_sql = format!("SELECT ({})", chk.expr_sql);
+        let cached = crate::sql::parse::ast_cache::get_or_parse(cache, &probe_sql)?;
+        let crate::sql::parse::ast::Statement::Select(q) = cached.stmt.as_ref() else {
+            return Err(SqlError::parse(format!(
+                "invalid CHECK expression '{}'",
+                chk.expr_sql
+            )));
+        };
+        let Some(crate::sql::parse::ast::SelectItem::Expr { expr, .. }) = q.items.first() else {
+            return Err(SqlError::parse(format!(
+                "empty CHECK expression '{}'",
+                chk.expr_sql
+            )));
+        };
+        let label = chk.name.as_deref().unwrap_or(&chk.expr_sql);
+        parsed_checks.push((label, expr.clone()));
+    }
+    for w in writes {
+        let Some(candidate) = &w.put else { continue };
+        for (label, expr) in &parsed_checks {
+            let res = eval(expr, &scope, candidate)?;
+            if matches!(res, Value::Bool(false) | Value::Int(0)) {
+                return Err(SqlError::new(
+                    ErrorCode::CheckConstraintViolated,
+                    format!("CHECK constraint failed: {label}"),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Validate all `FOREIGN KEY` constraints on `schema` for every `put` row in `writes`
+/// (`10-3` T12: deduplicates parent keys across multi-row batches and verifies
+/// `ordered_native` parent PKs in batched `multi_get_physical` calls).
 pub(crate) fn validate_fks_on_put(
     shared: &Shared,
     sess: &SqlSession,
@@ -81,39 +129,138 @@ pub(crate) fn validate_fks_on_put(
         };
         let parent_indices = col_indices(&parent, &parent_cols)?;
         let self_ref = parent.name.eq_ignore_ascii_case(&schema.name);
+        let fk_err = || {
+            SqlError::new(
+                ErrorCode::NoReferencedRow,
+                format!(
+                    "Cannot add or update a child row: a foreign key constraint fails (`{}` REFERENCES `{}` ({}))",
+                    schema.name,
+                    parent.name,
+                    parent_cols.join(", ")
+                ),
+            )
+        };
 
+        let in_batch_parents: Option<HashSet<Vec<u8>>> = if self_ref {
+            let mut set = HashSet::with_capacity(writes.len());
+            for w in writes {
+                if let Some(put) = &w.put {
+                    let pvals: Vec<Value> =
+                        parent_indices.iter().map(|&i| put[i].clone()).collect();
+                    if let Some(k) = encode_fk_dedup_key(&pvals) {
+                        set.insert(k);
+                    }
+                }
+            }
+            Some(set)
+        } else {
+            None
+        };
+
+        let mut seen_keys: HashSet<Vec<u8>> = HashSet::new();
+        let mut unique_tuples: Vec<Vec<Value>> = Vec::new();
         for w in writes {
             let Some(put) = &w.put else { continue };
             let vals: Vec<Value> = child_indices.iter().map(|&i| put[i].clone()).collect();
             if vals.iter().any(|v| matches!(v, Value::Null)) {
                 continue; // SQL MATCH SIMPLE: any NULL bypasses FK check.
             }
-            // Self-referential insert/batch: a row inserted in THIS same batch satisfies the FK!
-            if self_ref && in_batch_has_parent(writes, &parent_indices, &vals)? {
+            if let Some(k) = encode_fk_dedup_key(&vals) {
+                if in_batch_parents.as_ref().is_some_and(|s| s.contains(&k)) {
+                    continue;
+                }
+                if !seen_keys.insert(k) {
+                    continue;
+                }
+            } else if self_ref && in_batch_has_parent(writes, &parent_indices, &vals)? {
                 continue;
             }
+            unique_tuples.push(vals);
+        }
+        if unique_tuples.is_empty() {
+            continue;
+        }
+
+        let is_pk = parent_cols.len() == parent.pk.len()
+            && parent_cols
+                .iter()
+                .zip(parent.pk.iter())
+                .all(|(a, b)| a.eq_ignore_ascii_case(b));
+        if is_pk && parent.ordered_native {
+            let mut probe_row = vec![Value::Null; parent.columns.len()];
+            let mut disk_pks: Vec<Vec<u8>> = Vec::with_capacity(unique_tuples.len());
+            for vals in &unique_tuples {
+                for (&pi, v) in parent_indices.iter().zip(vals.iter()) {
+                    probe_row[pi] = v.clone();
+                }
+                let pk = crate::sql::storage::row::pk_encode_row(&parent, &probe_row)
+                    .map_err(SqlError::from)?;
+                if let Some(txn) = sess.txn.as_ref() {
+                    if let Some(w) = txn.writes.get(&(parent.id, pk.clone())) {
+                        if matches!(w, crate::sql::tx::TxnWrite::Row(_)) {
+                            continue;
+                        }
+                        return Err(fk_err());
+                    }
+                }
+                disk_pks.push(pk);
+            }
+            for chunk in disk_pks.chunks(512) {
+                let latest_keys: Vec<Vec<u8>> = chunk
+                    .iter()
+                    .map(|pk| crate::sql::storage::latest::latest_key(parent.id, pk))
+                    .collect();
+                let fetched = crate::store::multi_get_physical(&shared.store, &latest_keys)
+                    .map_err(SqlError::from)?;
+                for (pk, raw_opt) in chunk.iter().zip(fetched) {
+                    if let Some(raw) = raw_opt {
+                        if let Some((ts, ver)) = crate::sql::storage::latest::decode_shadow(&raw) {
+                            if ts <= read_ts {
+                                if ver.first().copied()
+                                    == Some(crate::sql::storage::row::HEADER_TOMBSTONE)
+                                {
+                                    return Err(fk_err());
+                                }
+                                continue;
+                            }
+                        }
+                    }
+                    if crate::sql::index::visible_row_at_pk(&shared.store, &parent, pk, read_ts)
+                        .map_err(SqlError::from)?
+                        .is_none()
+                    {
+                        return Err(fk_err());
+                    }
+                }
+            }
+            continue;
+        }
+
+        for vals in &unique_tuples {
             if !parent_key_exists(
                 shared,
                 sess,
                 &parent,
                 &parent_cols,
                 &parent_indices,
-                &vals,
+                vals,
                 read_ts,
             )? {
-                return Err(SqlError::new(
-                    ErrorCode::NoReferencedRow,
-                    format!(
-                        "Cannot add or update a child row: a foreign key constraint fails (`{}` REFERENCES `{}` ({}))",
-                        schema.name,
-                        parent.name,
-                        parent_cols.join(", ")
-                    ),
-                ));
+                return Err(fk_err());
             }
         }
     }
     Ok(())
+}
+
+fn encode_fk_dedup_key(vals: &[Value]) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(vals.len() * 12);
+    for v in vals {
+        let part = crate::sql::index::keys::col_key_of(v).ok()?;
+        out.extend_from_slice(&(part.len() as u32).to_be_bytes());
+        out.extend_from_slice(&part);
+    }
+    Some(out)
 }
 
 /// Compute cascaded child-table writes (`ON DELETE CASCADE`, `ON DELETE SET NULL`,

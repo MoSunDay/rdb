@@ -14,6 +14,39 @@ compile_error!(
     "at least one storage backend feature (`backend-orkv` or `backend-rocksdb`) must be enabled"
 );
 
+/// WAL durability policy mapping SQLite `PRAGMA synchronous` (`10-3` T10).
+/// Defaults strictly to [`SyncMode::Full`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SyncMode {
+    /// Strict per-commit WAL sync (`ORkv SyncPolicy::GroupCommitSync`, `PRAGMA synchronous = FULL`).
+    #[default]
+    Full,
+    /// SQLite WAL `NORMAL` semantics (`ORkv SyncPolicy::PeriodicMs(100)`): crash-safe against process exit.
+    Normal,
+    /// Buffered WAL without fsync (`ORkv SyncPolicy::NoSync`, `PRAGMA synchronous = OFF`).
+    Off,
+}
+
+impl SyncMode {
+    #[inline]
+    pub const fn from_pragma_level(level: i64) -> Self {
+        match level {
+            0 => Self::Off,
+            1 => Self::Normal,
+            _ => Self::Full,
+        }
+    }
+
+    #[inline]
+    pub const fn as_pragma_level(self) -> i64 {
+        match self {
+            Self::Off => 0,
+            Self::Normal => 1,
+            Self::Full => 2,
+        }
+    }
+}
+
 /// Unified storage handle: ORkv by default; optional RocksDB when `backend-rocksdb` is compiled.
 pub enum Store {
     #[cfg(feature = "backend-orkv")]
@@ -46,9 +79,40 @@ pub const fn default_backend_name() -> &'static str {
     }
 }
 
-/// Open (or create) a store at `path` using the default backend (`ORkv`).
+/// Open (or create) a store at `path` using the default backend (`ORkv`, strict `SyncMode::Full`).
 pub fn open(path: &str) -> Result<Store, String> {
     open_with_backend(path, default_backend_kind())
+}
+
+/// Open (or create) a store at `path` with an explicit WAL [`SyncMode`] (`10-3` T10).
+pub fn open_with_sync(path: &str, sync: SyncMode) -> Result<Store, String> {
+    match default_backend_kind() {
+        PortBackendKind::Orkv => {
+            #[cfg(feature = "backend-orkv")]
+            {
+                super::orkv_store::open_with_sync(path, sync).map(Store::Orkv)
+            }
+            #[cfg(not(feature = "backend-orkv"))]
+            {
+                let _ = (path, sync);
+                Err("backend-orkv feature is not compiled into this binary".to_string())
+            }
+        }
+        PortBackendKind::LegacyRocks => {
+            let _ = sync;
+            open_with_backend(path, PortBackendKind::LegacyRocks)
+        }
+    }
+}
+
+/// Return the WAL [`SyncMode`] with which `store` was opened.
+pub fn open_sync_mode(store: &Store) -> SyncMode {
+    match store {
+        #[cfg(feature = "backend-orkv")]
+        Store::Orkv(s) => super::orkv_store::open_sync_mode(s),
+        #[cfg(feature = "backend-rocksdb")]
+        Store::LegacyRocks(_) => SyncMode::Full,
+    }
 }
 
 /// Open (or create) a store at `path` with an explicit backend selector.

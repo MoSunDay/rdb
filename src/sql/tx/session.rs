@@ -441,7 +441,12 @@ pub fn build_commit_batch(
 /// exit path; a failed commit leaves nothing behind (the caller dropped
 /// the buffer by handing it over).
 pub async fn commit(shared: &Shared, txn: Txn) -> SqlResult<()> {
-    let out = commit_inner(shared, &txn).await;
+    commit_with_sync(shared, txn, 2).await
+}
+
+/// Commit `txn` honoring session `PRAGMA synchronous` (`0=OFF, 1=NORMAL, 2+=FULL`).
+pub async fn commit_with_sync(shared: &Shared, txn: Txn, sync_level: i64) -> SqlResult<()> {
+    let out = commit_inner(shared, &txn, sync_level).await;
     shared.sql_ts.unregister_snapshot(txn.read_ts);
     // Every exit path releases the txn's row latches (success,
     // conflict, io error): a failed commit must not strand locks.
@@ -449,7 +454,7 @@ pub async fn commit(shared: &Shared, txn: Txn) -> SqlResult<()> {
     out
 }
 
-async fn commit_inner(shared: &Shared, txn: &Txn) -> SqlResult<()> {
+async fn commit_inner(shared: &Shared, txn: &Txn, sync_level: i64) -> SqlResult<()> {
     if txn.writes.is_empty()
         && txn.appends.is_empty()
         && txn.staged_ddl.is_empty()
@@ -615,7 +620,7 @@ async fn commit_inner(shared: &Shared, txn: &Txn) -> SqlResult<()> {
         .map_err(|e| SqlError::from(e.to_string()))??;
         drop(_write_guard);
         shared.sql_ts.await_visible(target_ts).await;
-        bytes
+        (bytes, 1usize)
     } else {
         // Rows and columnar appends share ONE ts range and publish in one
         // atomic batch: rows take the head, one ts per columnar table's
@@ -638,14 +643,15 @@ async fn commit_inner(shared: &Shared, txn: &Txn) -> SqlResult<()> {
         }
         floor::stamp_stripe(&mut batch, stripes.first().copied(), ts.end - 1);
         let bytes = batch.size_in_bytes();
-        ops::batch_write_async(Arc::clone(&shared.store), batch)
+        let wave_sz = ops::batch_write_sql_async(Arc::clone(&shared.store), batch, sync_level)
             .await
             .map_err(SqlError::from)?;
         drop(_write_guard);
         horizon_guard.finish_and_await_visible().await;
-        bytes
+        (bytes, wave_sz.max(1))
     };
-    crate::monitor_sql::observe_group_commit(&shared.monitor.sql_storage, 1, batch_bytes);
+    let (batch_bytes, wave_sz) = batch_bytes;
+    crate::monitor_sql::observe_group_commit(&shared.monitor.sql_storage, wave_sz, batch_bytes);
     crate::monitor_sql::observe_commit(
         &shared.monitor.sql_storage,
         commit_t0.elapsed().as_secs_f64(),

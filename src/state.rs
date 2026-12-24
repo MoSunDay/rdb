@@ -437,6 +437,12 @@ pub fn hydrate_local_catalog(shared: &Shared) {
     crate::amqp::broker::reload_published_runtime();
 }
 
+/// Shared 16-shard LRU SQL AST cache scoped to `shared` (`10-3` T09).
+#[inline]
+pub fn sql_ast_cache(shared: &Shared) -> &crate::sql::parse::ast_cache::AstCache {
+    shared.sql_ts.ast_cache()
+}
+
 /// Construct the slot-free cluster runtime handle for `shared` (02-3 / 06-2).
 pub fn cluster_runtime(shared: &Shared) -> crate::cluster_port::ClusterRuntimePort {
     #[cfg(feature = "backend-orkv")]

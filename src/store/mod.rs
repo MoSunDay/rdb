@@ -3,6 +3,7 @@
 
 pub mod backup;
 pub mod batch;
+pub mod group_commit;
 pub mod ops;
 #[cfg(feature = "backend-orkv")]
 pub mod orkv_store;
