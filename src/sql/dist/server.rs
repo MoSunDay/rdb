@@ -212,7 +212,8 @@ async fn dispatch(req: &Req, shared: &Shared) -> Resp {
         Req::ScanColumnar { table_id, read_ts } => {
             // Same read-only rationale as ScanBand: segment files are
             // immutable once published, so no mutex is needed.
-            let res = crate::sql::columnar::reader::table_rows(shared, *table_id, *read_ts);
+            let res =
+                crate::sql::columnar::reader::table_rows_async(shared, *table_id, *read_ts).await;
             match res {
                 Ok(rows) => Resp::ColumnarRows {
                     rows,

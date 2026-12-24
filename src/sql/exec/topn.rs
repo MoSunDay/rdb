@@ -210,7 +210,7 @@ pub async fn materialize_query(
         let overlay = txn
             .and_then(|t| t.appends.get(&schema.name))
             .map(|v| v.as_slice());
-        crate::sql::columnar::reader::scan_local(shared, &schema, read_ts, overlay)?
+        crate::sql::columnar::reader::scan_local_async(shared, &schema, read_ts, overlay).await?
     } else {
         let has_staged_ddl = txn.is_some_and(|t| {
             t.staged_schemas

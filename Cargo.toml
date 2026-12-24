@@ -96,6 +96,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 md-5 = "0.10"
 hex = "0.4"
+getrandom = "0.2"
 # Heavy, non-store dependencies below are optional and pulled in by `full`.
 prometheus = { version = "0.13", optional = true }
 openraft = { version = "=0.9.25", features = ["serde", "storage-v2"], optional = true }

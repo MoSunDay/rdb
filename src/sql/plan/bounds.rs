@@ -60,9 +60,22 @@ pub fn match_order_direction(
 }
 
 pub fn compute_early_limit(q: &Query) -> Option<usize> {
+    if q.distinct || !q.group_by.is_empty() || q.having.is_some() || query_has_agg(q) {
+        return None;
+    }
     let lim = limit_u64(q.limit.as_ref()?).ok()? as usize;
     let off = limit_u64(&q.offset).ok()? as usize;
     Some(off.saturating_add(lim))
+}
+
+fn query_has_agg(q: &Query) -> bool {
+    q.items.iter().any(|item| match item {
+        SelectItem::Wildcard => false,
+        SelectItem::Expr { expr, .. } => crate::sql::exec::agg::has_agg(expr),
+    }) || q
+        .order_by
+        .iter()
+        .any(|k| crate::sql::exec::agg::has_agg(&k.expr))
 }
 
 pub fn where_fully_covered(

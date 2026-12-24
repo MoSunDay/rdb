@@ -113,3 +113,66 @@ pub fn table_rows(shared: &Shared, table_id: u32, read_ts: u64) -> SqlResult<Vec
     }
     scan_local(shared, &schema, read_ts, None)
 }
+
+const COLUMNAR_BLOCKING_DECODE_THRESHOLD: usize = 256 * 1024;
+
+/// Non-blocking async scan of locally visible columnar segments at `read_ts`.
+/// Uses `tokio::fs::read` and offloads large segment decodes to the blocking pool
+/// so tokio worker threads are never stalled.
+pub async fn scan_local_async(
+    shared: &Shared,
+    schema: &TableSchema,
+    read_ts: u64,
+    overlay: Option<&[Vec<Value>]>,
+) -> SqlResult<Vec<Vec<Value>>> {
+    let mut metas: Vec<_> = registry_of(shared)
+        .segments(schema.id)
+        .into_iter()
+        .filter(|m| m.state == SegmentState::Live && m.commit_ts <= read_ts)
+        .collect();
+    metas.sort_by_key(|m| (m.commit_ts, m.segment_id));
+    let dir = writer::columnar_dir(&shared.conf);
+    let mut rows = Vec::new();
+    for m in &metas {
+        let bytes = tokio::fs::read(dir.join(&m.file)).await.map_err(|e| {
+            SqlError::new(
+                ErrorCode::Unknown,
+                format!("columnar segment {}: {e}", m.file),
+            )
+        })?;
+        let decoded = if bytes.len() >= COLUMNAR_BLOCKING_DECODE_THRESHOLD {
+            let schema_owned = schema.clone();
+            tokio::task::spawn_blocking(move || decode_segment(&bytes, &schema_owned))
+                .await
+                .map_err(|e| {
+                    SqlError::new(ErrorCode::Unknown, format!("columnar decode join: {e}"))
+                })??
+        } else {
+            decode_segment(&bytes, schema)?
+        };
+        rows.extend(decoded);
+    }
+    if let Some(ov) = overlay {
+        rows.extend(ov.iter().cloned());
+    }
+    Ok(rows)
+}
+
+/// Async participant-side answer to `ScanColumnar`.
+pub async fn table_rows_async(
+    shared: &Shared,
+    table_id: u32,
+    read_ts: u64,
+) -> SqlResult<Vec<Vec<Value>>> {
+    let schema = catalog::list_tables(shared)
+        .into_iter()
+        .find(|s| s.id == table_id)
+        .ok_or_else(|| SqlError::new(ErrorCode::Unknown, format!("table id {table_id} unknown")))?;
+    if !schema.engine.is_columnar() {
+        return Err(SqlError::new(
+            ErrorCode::NotSupported,
+            format!("table '{}' is not columnar", schema.name),
+        ));
+    }
+    scan_local_async(shared, &schema, read_ts, None).await
+}

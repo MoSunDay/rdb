@@ -4,6 +4,7 @@ use crate::sql::parse::ast::Statement;
 use crate::sql::parse::parse_statement;
 use crate::sql::storage::catalog;
 use crate::state::testutil;
+use crate::store::ops;
 
 /// Fresh stub engine with table `t(id BIGINT PK, v VARCHAR NULL)`.
 async fn setup() -> crate::state::Shared {

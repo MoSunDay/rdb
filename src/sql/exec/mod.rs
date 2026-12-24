@@ -65,6 +65,7 @@ pub mod vacuum;
 mod vector_ann;
 mod vector_knn;
 pub mod write;
+mod write_apply;
 mod write_integrity;
 mod write_match;
 mod write_probe;

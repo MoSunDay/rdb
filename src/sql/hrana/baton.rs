@@ -2,7 +2,6 @@
 //! and idle-TTL MVCC snapshot / row-latch cleanup.
 
 use std::collections::HashMap;
-use std::io::Read;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -194,17 +193,7 @@ pub fn checkin_session(
 /// entropy + monotonic sequence suffix so collisions are impossible).
 pub fn generate_baton(seq: &AtomicU64) -> String {
     let mut raw = [0u8; 16];
-    let ok = std::fs::File::open("/dev/urandom")
-        .and_then(|mut f| f.read_exact(&mut raw))
-        .is_ok();
+    getrandom::getrandom(&mut raw).expect("OS CSPRNG getrandom failed");
     let n = seq.fetch_add(1, Ordering::Relaxed);
-    if !ok {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        raw[..8].copy_from_slice(&n.to_le_bytes());
-        raw[8..].copy_from_slice(&(nanos as u64).to_le_bytes());
-    }
     format!("{}-{n:x}", hex::encode(raw))
 }

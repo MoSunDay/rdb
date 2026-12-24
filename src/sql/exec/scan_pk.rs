@@ -192,7 +192,10 @@ pub(crate) fn pushdown_for_side(
     split_and_conjuncts(filter, &mut conjuncts);
     let mut picked: Vec<crate::sql::parse::ast::Expr> = Vec::new();
     for c in conjuncts {
-        if expr_only_qualifier(c, qualifier) {
+        if expr_only_qualifier(c, qualifier)
+            && expr_has_qualifier_col(c, qualifier)
+            && !expr_is_nondeterministic(c)
+        {
             picked.push(c.clone());
         }
     }
@@ -297,3 +300,96 @@ pub(crate) fn filter_source(
     }
     Ok(src)
 }
+
+fn expr_has_qualifier_col(e: &crate::sql::parse::ast::Expr, qualifier: &str) -> bool {
+    use crate::sql::parse::ast::Expr;
+    match e {
+        Expr::Col { table: Some(t), .. } => t.eq_ignore_ascii_case(qualifier),
+        Expr::BinaryOp { left, right, .. } => {
+            expr_has_qualifier_col(left, qualifier) || expr_has_qualifier_col(right, qualifier)
+        }
+        Expr::Not(x) | Expr::Neg(x) | Expr::IsNull { expr: x, .. } | Expr::Cast { expr: x, .. } => {
+            expr_has_qualifier_col(x, qualifier)
+        }
+        Expr::InList { expr, list, .. } => {
+            expr_has_qualifier_col(expr, qualifier)
+                || list.iter().any(|x| expr_has_qualifier_col(x, qualifier))
+        }
+        Expr::InHashSet { expr, .. } => expr_has_qualifier_col(expr, qualifier),
+        Expr::Between {
+            expr, low, high, ..
+        } => {
+            expr_has_qualifier_col(expr, qualifier)
+                || expr_has_qualifier_col(low, qualifier)
+                || expr_has_qualifier_col(high, qualifier)
+        }
+        Expr::Like { expr, pattern, .. } | Expr::Regexp { expr, pattern, .. } => {
+            expr_has_qualifier_col(expr, qualifier) || expr_has_qualifier_col(pattern, qualifier)
+        }
+        Expr::Func { args, .. } => args.iter().any(|a| expr_has_qualifier_col(a, qualifier)),
+        Expr::Case {
+            operand,
+            branches,
+            else_expr,
+        } => {
+            operand
+                .as_deref()
+                .is_some_and(|o| expr_has_qualifier_col(o, qualifier))
+                || branches.iter().any(|(c, t)| {
+                    expr_has_qualifier_col(c, qualifier) || expr_has_qualifier_col(t, qualifier)
+                })
+                || else_expr
+                    .as_deref()
+                    .is_some_and(|el| expr_has_qualifier_col(el, qualifier))
+        }
+        _ => false,
+    }
+}
+
+fn expr_is_nondeterministic(e: &crate::sql::parse::ast::Expr) -> bool {
+    use crate::sql::parse::ast::Expr;
+    match e {
+        Expr::Func { name, args } => {
+            matches!(
+                name.to_ascii_lowercase().as_str(),
+                "random" | "rand" | "uuid" | "last_insert_rowid" | "changes"
+            ) || args.iter().any(expr_is_nondeterministic)
+        }
+        Expr::BinaryOp { left, right, .. } => {
+            expr_is_nondeterministic(left) || expr_is_nondeterministic(right)
+        }
+        Expr::Not(x) | Expr::Neg(x) | Expr::IsNull { expr: x, .. } | Expr::Cast { expr: x, .. } => {
+            expr_is_nondeterministic(x)
+        }
+        Expr::InList { expr, list, .. } => {
+            expr_is_nondeterministic(expr) || list.iter().any(expr_is_nondeterministic)
+        }
+        Expr::InHashSet { expr, .. } => expr_is_nondeterministic(expr),
+        Expr::Between {
+            expr, low, high, ..
+        } => {
+            expr_is_nondeterministic(expr)
+                || expr_is_nondeterministic(low)
+                || expr_is_nondeterministic(high)
+        }
+        Expr::Like { expr, pattern, .. } | Expr::Regexp { expr, pattern, .. } => {
+            expr_is_nondeterministic(expr) || expr_is_nondeterministic(pattern)
+        }
+        Expr::Case {
+            operand,
+            branches,
+            else_expr,
+        } => {
+            operand.as_deref().is_some_and(expr_is_nondeterministic)
+                || branches
+                    .iter()
+                    .any(|(c, t)| expr_is_nondeterministic(c) || expr_is_nondeterministic(t))
+                || else_expr.as_deref().is_some_and(expr_is_nondeterministic)
+        }
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+#[path = "scan_pk_tests.rs"]
+mod tests;

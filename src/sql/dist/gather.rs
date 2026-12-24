@@ -193,7 +193,10 @@ pub async fn materialize(
                 Some(r) if r.addrs.len() > 1 => {
                     gather_columnar(shared, &r, &schema, read_ts).await?
                 }
-                _ => crate::sql::columnar::reader::scan_local(shared, &schema, read_ts, None)?,
+                _ => {
+                    crate::sql::columnar::reader::scan_local_async(shared, &schema, read_ts, None)
+                        .await?
+                }
             };
             if let Some(t) = txn {
                 if let Some(ov) = t.appends.get(&schema.name) {
@@ -280,9 +283,10 @@ async fn gather_columnar(
     let mut remote = Vec::new();
     for addr in &r.addrs {
         if *addr == shared.conf.bind {
-            rows.extend(crate::sql::columnar::reader::scan_local(
-                shared, schema, read_ts, None,
-            )?);
+            rows.extend(
+                crate::sql::columnar::reader::scan_local_async(shared, schema, read_ts, None)
+                    .await?,
+            );
         } else {
             remote.push(scan_columnar_remote(shared, schema, addr.clone(), read_ts));
         }
