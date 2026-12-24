@@ -393,19 +393,7 @@ impl RdbConnection {
                 baton,
                 in_tx,
                 ..
-            } => {
-                in_tx.store(false, Ordering::Relaxed);
-                if let Ok(mut guard) = baton.try_lock() {
-                    if let Some(tok) = guard.take() {
-                        let rt = Arc::clone(transport);
-                        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                            handle.spawn(async move {
-                                hrana_close_baton(&rt, &tok).await;
-                            });
-                        }
-                    }
-                }
-            }
+            } => close_remote_baton_best_effort(transport, baton, in_tx),
         }
     }
 
@@ -450,32 +438,26 @@ pub struct RdbTransaction<'a> {
     finished: bool,
 }
 
+impl Drop for RdbConnection {
+    fn drop(&mut self) {
+        if let ConnBackend::Remote {
+            transport,
+            baton,
+            in_tx,
+            ..
+        } = &self.inner
+        {
+            close_remote_baton_best_effort(transport, baton, in_tx);
+        }
+    }
+}
+
 impl Drop for RdbTransaction<'_> {
     fn drop(&mut self) {
         if self.finished {
             return;
         }
-        match &self.conn.inner {
-            ConnBackend::Embedded(c) => c.rollback_if_open_sync(),
-            ConnBackend::Remote {
-                transport,
-                baton,
-                in_tx,
-                ..
-            } => {
-                in_tx.store(false, Ordering::Relaxed);
-                if let Ok(mut guard) = baton.try_lock() {
-                    if let Some(tok) = guard.take() {
-                        let rt = Arc::clone(transport);
-                        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                            handle.spawn(async move {
-                                hrana_close_baton(&rt, &tok).await;
-                            });
-                        }
-                    }
-                }
-            }
-        }
+        self.conn.rollback_if_open_sync();
     }
 }
 
@@ -537,4 +519,22 @@ async fn reset_and_replay_pragmas(
         *guard = out.baton;
     }
     Ok(())
+}
+
+fn close_remote_baton_best_effort(
+    transport: &Arc<HranaTransport>,
+    baton: &Arc<Mutex<Option<String>>>,
+    in_tx: &AtomicBool,
+) {
+    in_tx.store(false, Ordering::Relaxed);
+    if let Ok(mut guard) = baton.try_lock() {
+        if let Some(tok) = guard.take() {
+            let rt = Arc::clone(transport);
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    hrana_close_baton(&rt, &tok).await;
+                });
+            }
+        }
+    }
 }

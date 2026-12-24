@@ -9,9 +9,12 @@
 pub mod database;
 pub mod endpoint;
 pub mod hrana_client;
+pub mod hrana_http_codec;
 pub mod hrana_wire;
 pub mod types;
 
+#[cfg(test)]
+mod hrana_wire_tests;
 #[cfg(test)]
 mod tests;
 
