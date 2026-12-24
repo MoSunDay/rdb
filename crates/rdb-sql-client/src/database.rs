@@ -10,9 +10,10 @@ use tokio::sync::Mutex;
 
 use crate::endpoint::{from_env, BackupInfo, RdbEndpoint, TransactionBehavior};
 use crate::hrana_client::{
-    hrana_close_baton, hrana_execute, hrana_sequence, HranaTransport, TransportKind,
+    hrana_close_baton, hrana_execute, hrana_execute_pipeline, hrana_sequence, HranaTransport,
+    PipelineStmtResult, TransportKind,
 };
-use crate::types::{to_embedded_value, IntoParams, RdbError, RdbRow, RdbRows};
+use crate::types::{to_embedded_value, IntoParams, RdbError, RdbRow, RdbRows, RdbValue};
 
 /// Multi-mode `rdb` database handle (cheaply cloneable, `Send + Sync`).
 #[derive(Clone)]
@@ -220,6 +221,126 @@ impl RdbConnection {
                 }
                 last_changes.store(out.affected, Ordering::Relaxed);
                 Ok(out.affected)
+            }
+        }
+    }
+
+    /// Execute multiple parameterized statements in ONE Hrana `/v2/pipeline` RTT
+    /// (or sequentially on an embedded connection) (`10-4` T14).
+    pub async fn execute_pipeline(
+        &self,
+        stmts: &[(&str, Vec<RdbValue>)],
+    ) -> Result<Vec<PipelineStmtResult>, RdbError> {
+        if stmts.is_empty() {
+            return Ok(Vec::new());
+        }
+        match &self.inner {
+            ConnBackend::Embedded(c) => {
+                let mut out = Vec::with_capacity(stmts.len());
+                for (sql, params) in stmts {
+                    let ev: Vec<EmbeddedValue> = params.iter().map(to_embedded_value).collect();
+                    let first = sql.split_whitespace().next().unwrap_or("");
+                    if first.eq_ignore_ascii_case("SELECT")
+                        || first.eq_ignore_ascii_case("PRAGMA")
+                        || first.eq_ignore_ascii_case("SHOW")
+                        || first.eq_ignore_ascii_case("EXPLAIN")
+                        || first.eq_ignore_ascii_case("WITH")
+                    {
+                        let rows = c.query(sql, &ev).await.map(RdbRows::from)?;
+                        out.push(PipelineStmtResult {
+                            rows,
+                            affected: c.changes(),
+                            last_insert_rowid: None,
+                        });
+                    } else {
+                        let affected = c.execute(sql, &ev).await?;
+                        let lid = c.last_insert_rowid();
+                        out.push(PipelineStmtResult {
+                            rows: RdbRows {
+                                columns: Vec::new(),
+                                rows: Vec::new(),
+                                cursor: 0,
+                            },
+                            affected,
+                            last_insert_rowid: (lid > 0).then_some(lid),
+                        });
+                    }
+                }
+                Ok(out)
+            }
+            ConnBackend::Remote {
+                transport,
+                baton,
+                pragmas,
+                last_insert_id,
+                last_changes,
+                in_tx,
+            } => {
+                let mut guard = baton.lock().await;
+                let was_in_tx = in_tx.load(Ordering::Relaxed);
+                let had_baton = guard.is_some();
+                let mut next_in_tx = was_in_tx;
+                let mut has_pragma = false;
+                for (sql, _) in stmts {
+                    let head = sql.split_whitespace().next().unwrap_or("");
+                    if head.eq_ignore_ascii_case("begin") {
+                        next_in_tx = true;
+                    } else if head.eq_ignore_ascii_case("commit")
+                        || head.eq_ignore_ascii_case("rollback")
+                    {
+                        next_in_tx = false;
+                    } else if head.eq_ignore_ascii_case("pragma") {
+                        has_pragma = true;
+                    }
+                }
+                let saved_pragmas_non_empty = !pragmas.lock().await.is_empty();
+                let keep_open = next_in_tx || has_pragma || saved_pragmas_non_empty;
+                let out =
+                    match hrana_execute_pipeline(transport, guard.as_deref(), keep_open, stmts)
+                        .await
+                    {
+                        Ok(v) => v,
+                        Err(err) if is_stream_lost(&err) => {
+                            if !was_in_tx && had_baton {
+                                reset_and_replay_pragmas(transport, &mut guard, pragmas).await?;
+                                let retry_keep = next_in_tx || has_pragma || guard.is_some();
+                                hrana_execute_pipeline(
+                                    transport,
+                                    guard.as_deref(),
+                                    retry_keep,
+                                    stmts,
+                                )
+                                .await?
+                            } else {
+                                *guard = None;
+                                in_tx.store(false, Ordering::Relaxed);
+                                return Err(err);
+                            }
+                        }
+                        Err(err) => return Err(err),
+                    };
+                *guard = out.baton;
+                in_tx.store(next_in_tx, Ordering::Relaxed);
+                if has_pragma {
+                    let mut saved = pragmas.lock().await;
+                    for (sql, _) in stmts {
+                        let trimmed = sql.trim_start();
+                        let head = trimmed.split_whitespace().next().unwrap_or("");
+                        if head.eq_ignore_ascii_case("pragma") && trimmed.contains('=') {
+                            let norm = trimmed.trim_end_matches(';').trim().to_string();
+                            if !saved.iter().any(|s| s.eq_ignore_ascii_case(&norm)) {
+                                saved.push(norm);
+                            }
+                        }
+                    }
+                }
+                if let Some(last) = out.results.last() {
+                    if let Some(id) = last.last_insert_rowid {
+                        last_insert_id.store(id, Ordering::Relaxed);
+                    }
+                    last_changes.store(last.affected, Ordering::Relaxed);
+                }
+                Ok(out.results)
             }
         }
     }
@@ -464,6 +585,13 @@ impl Drop for RdbTransaction<'_> {
 impl RdbTransaction<'_> {
     pub async fn execute(&self, sql: &str, params: impl IntoParams) -> Result<u64, RdbError> {
         self.conn.execute(sql, params).await
+    }
+
+    pub async fn execute_pipeline(
+        &self,
+        stmts: &[(&str, Vec<RdbValue>)],
+    ) -> Result<Vec<PipelineStmtResult>, RdbError> {
+        self.conn.execute_pipeline(stmts).await
     }
 
     pub async fn query(&self, sql: &str, params: impl IntoParams) -> Result<RdbRows, RdbError> {

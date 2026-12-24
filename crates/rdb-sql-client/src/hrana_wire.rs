@@ -1,23 +1,20 @@
-//! Low-level HTTP/1.1 over TCP/TLS/UDS exchange and Hrana JSON value/error
-//! codec for `rdb-sql-client`.
+//! Low-level HTTP/1.1 over pooled TCP/TLS/UDS exchange and strongly-typed
+//! Hrana value/error codec for `rdb-sql-client` (`09-1` & `10-4` T13/T16).
 
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use rdb::sql::hrana::codec::{base64_decode, base64_encode};
-use rustls::pki_types::ServerName;
+use rdb::sql::hrana::proto::{HranaError, HranaValue, PipelineResp};
 use rustls::{ClientConfig, RootCertStore};
 use serde_json::{json, Value as Json};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::net::{TcpStream, UnixStream};
-use tokio_rustls::TlsConnector;
 
-use crate::hrana_http_codec::{decode_hrana_http_json, MAX_HTTP_BODY_BYTES, MAX_HTTP_HEADER_BYTES};
+use crate::hrana_http_codec::decode_hrana_http_typed;
+use crate::hrana_pool::{post_pooled_tcp, post_pooled_unix};
 use crate::types::{RdbError, RdbValue};
 
-const IO_TIMEOUT: Duration = Duration::from_secs(15);
-const MAX_RAW_HTTP_BYTES: usize = MAX_HTTP_BODY_BYTES + MAX_HTTP_HEADER_BYTES + 1;
+pub(crate) const IO_TIMEOUT: Duration = Duration::from_secs(15);
 
 static DEFAULT_TLS_CONFIG: OnceLock<Result<Arc<ClientConfig>, String>> = OnceLock::new();
 
@@ -30,18 +27,33 @@ pub(crate) struct ParsedEndpoint {
     pub host_header: String,
 }
 
-/// Send one `POST /v2/pipeline` request over a local Unix Domain Socket.
-pub async fn post_over_unix(path: &Path, token: &str, body: &[u8]) -> Result<Json, RdbError> {
-    let mut sock = tokio::time::timeout(IO_TIMEOUT, UnixStream::connect(path))
-        .await
-        .map_err(|_| RdbError::Io(format!("unix connect timeout: {}", path.display())))?
-        .map_err(|e| RdbError::Io(format!("unix connect {}: {e}", path.display())))?;
-    exchange_http(&mut sock, "localhost", token, body).await
+/// Send one typed `POST /v2/pipeline` over a pooled Keep-Alive Unix socket (`10-4` T13/T16).
+pub async fn post_pipeline_over_unix(
+    path: &Path,
+    token: &str,
+    body: &[u8],
+) -> Result<PipelineResp, RdbError> {
+    let resp = post_pooled_unix(path, token, body).await?;
+    decode_hrana_http_typed(resp.status, &resp.body)
 }
 
-/// Send one `POST /v2/pipeline` request over TCP (`http://` plaintext or
-/// `https://` / `rdbs://` via strict `tokio-rustls` TLS with SNI and
-/// certificate verification — never silently downgrades to plaintext).
+/// Send one typed `POST /v2/pipeline` over a pooled Keep-Alive TCP/TLS socket (`10-4` T13/T16).
+pub async fn post_pipeline_over_tcp(
+    url: &str,
+    token: &str,
+    body: &[u8],
+) -> Result<PipelineResp, RdbError> {
+    let resp = post_pooled_tcp(url, token, body, None).await?;
+    decode_hrana_http_typed(resp.status, &resp.body)
+}
+
+/// Send one `POST /v2/pipeline` over Unix socket returning raw JSON (compat helper).
+pub async fn post_over_unix(path: &Path, token: &str, body: &[u8]) -> Result<Json, RdbError> {
+    let resp = post_pooled_unix(path, token, body).await?;
+    decode_hrana_http_typed(resp.status, &resp.body)
+}
+
+/// Send one `POST /v2/pipeline` over TCP/TLS returning raw JSON (compat/TLS test helper).
 pub async fn post_over_tcp(url: &str, token: &str, body: &[u8]) -> Result<Json, RdbError> {
     post_over_tcp_with_tls(url, token, body, None).await
 }
@@ -52,33 +64,11 @@ pub(crate) async fn post_over_tcp_with_tls(
     body: &[u8],
     custom_tls: Option<Arc<ClientConfig>>,
 ) -> Result<Json, RdbError> {
-    let ep = parse_http_endpoint(url)?;
-    let mut sock = tokio::time::timeout(IO_TIMEOUT, TcpStream::connect(&ep.connect_addr))
-        .await
-        .map_err(|_| RdbError::Io(format!("tcp connect timeout: {}", ep.connect_addr)))?
-        .map_err(|e| RdbError::Io(format!("tcp connect {}: {e}", ep.connect_addr)))?;
-    let _ = sock.set_nodelay(true);
-
-    if ep.is_tls {
-        let tls_cfg = match custom_tls {
-            Some(cfg) => cfg,
-            None => default_tls_config()?,
-        };
-        let server_name = ServerName::try_from(ep.host.clone()).map_err(|_| {
-            RdbError::InvalidArgument(format!("invalid TLS SNI server name: {}", ep.host))
-        })?;
-        let connector = TlsConnector::from(tls_cfg);
-        let mut tls_stream = tokio::time::timeout(IO_TIMEOUT, connector.connect(server_name, sock))
-            .await
-            .map_err(|_| RdbError::Io(format!("tls handshake timeout: {}", ep.connect_addr)))?
-            .map_err(|e| RdbError::Io(format!("tls handshake {}: {e}", ep.connect_addr)))?;
-        exchange_http(&mut tls_stream, &ep.host_header, token, body).await
-    } else {
-        exchange_http(&mut sock, &ep.host_header, token, body).await
-    }
+    let resp = post_pooled_tcp(url, token, body, custom_tls).await?;
+    decode_hrana_http_typed(resp.status, &resp.body)
 }
 
-fn default_tls_config() -> Result<Arc<ClientConfig>, RdbError> {
+pub(crate) fn default_tls_config() -> Result<Arc<ClientConfig>, RdbError> {
     let cached = DEFAULT_TLS_CONFIG.get_or_init(build_default_tls_config);
     cached.clone().map_err(RdbError::Io)
 }
@@ -100,45 +90,6 @@ fn build_default_tls_config() -> Result<Arc<ClientConfig>, String> {
         .with_root_certificates(roots)
         .with_no_client_auth();
     Ok(Arc::new(cfg))
-}
-
-async fn exchange_http<S: AsyncRead + AsyncWrite + Unpin>(
-    sock: &mut S,
-    host: &str,
-    token: &str,
-    body: &[u8],
-) -> Result<Json, RdbError> {
-    let auth = if token.is_empty() {
-        String::new()
-    } else {
-        format!("Authorization: Bearer {token}\r\n")
-    };
-    let head = format!(
-        "POST /v2/pipeline HTTP/1.1\r\nHost: {host}\r\n{auth}Content-Type: application/json\r\nAccept-Encoding: gzip, identity\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-        body.len()
-    );
-    sock.write_all(head.as_bytes())
-        .await
-        .map_err(|e| RdbError::Io(e.to_string()))?;
-    sock.write_all(body)
-        .await
-        .map_err(|e| RdbError::Io(e.to_string()))?;
-    sock.flush()
-        .await
-        .map_err(|e| RdbError::Io(e.to_string()))?;
-
-    let mut raw = Vec::new();
-    let mut limited = sock.take(MAX_RAW_HTTP_BYTES as u64);
-    tokio::time::timeout(IO_TIMEOUT, limited.read_to_end(&mut raw))
-        .await
-        .map_err(|_| RdbError::Io("hrana http read timeout".into()))?
-        .map_err(|e| RdbError::Io(e.to_string()))?;
-    if raw.len() >= MAX_RAW_HTTP_BYTES {
-        return Err(RdbError::Protocol(format!(
-            "HTTP response exceeds {MAX_HTTP_BODY_BYTES} byte limit"
-        )));
-    }
-    decode_hrana_http_json(&raw)
 }
 
 pub(crate) fn parse_http_endpoint(url: &str) -> Result<ParsedEndpoint, RdbError> {
@@ -211,13 +162,18 @@ pub(crate) fn parse_http_endpoint(url: &str) -> Result<ParsedEndpoint, RdbError>
     })
 }
 
-/// Map a Hrana JSON error object onto [`RdbError`].
-pub fn hrana_error_to_rdb(err: &Json) -> RdbError {
-    let code = err["code"].as_str().unwrap_or("SQL_ERROR");
-    let msg = err["message"]
-        .as_str()
-        .unwrap_or("unknown error")
-        .to_string();
+/// Map a strongly-typed wire [`HranaError`] onto [`RdbError`] (`10-4` T16).
+pub fn hrana_wire_error_to_rdb(err: &HranaError) -> RdbError {
+    let code = if err.code.is_empty() {
+        "SQL_ERROR"
+    } else {
+        err.code.as_str()
+    };
+    let msg = if err.message.is_empty() {
+        "unknown error".to_string()
+    } else {
+        err.message.clone()
+    };
     match code {
         "SQLITE_BUSY" => RdbError::Busy(msg),
         "SQLITE_CONSTRAINT_UNIQUE"
@@ -230,7 +186,43 @@ pub fn hrana_error_to_rdb(err: &Json) -> RdbError {
     }
 }
 
-/// Encode [`RdbValue`] as Hrana v2/v3 typed JSON.
+/// Convert [`RdbValue`] to strongly-typed [`HranaValue`] (`10-4` T16).
+#[inline]
+pub fn rdb_val_to_hrana(v: &RdbValue) -> HranaValue {
+    match v {
+        RdbValue::Null => HranaValue::Null,
+        RdbValue::Integer(i) => HranaValue::Integer { value: *i },
+        RdbValue::Real(f) => HranaValue::Float { value: *f },
+        RdbValue::Text(s) => HranaValue::Text { value: s.clone() },
+        RdbValue::Blob(b) => HranaValue::Blob { base64: b.clone() },
+    }
+}
+
+/// Move strongly-typed [`HranaValue`] into [`RdbValue`] without cloning (`10-4` T16).
+#[inline]
+pub fn hrana_val_to_rdb(v: HranaValue) -> RdbValue {
+    match v {
+        HranaValue::Null => RdbValue::Null,
+        HranaValue::Integer { value } => RdbValue::Integer(value),
+        HranaValue::Float { value } => RdbValue::Real(value),
+        HranaValue::Text { value } => RdbValue::Text(value),
+        HranaValue::Blob { base64 } => RdbValue::Blob(base64),
+    }
+}
+
+/// Map a Hrana JSON error object onto [`RdbError`] (compat helper).
+pub fn hrana_error_to_rdb(err: &Json) -> RdbError {
+    let parsed = HranaError {
+        code: err["code"].as_str().unwrap_or("SQL_ERROR").to_string(),
+        message: err["message"]
+            .as_str()
+            .unwrap_or("unknown error")
+            .to_string(),
+    };
+    hrana_wire_error_to_rdb(&parsed)
+}
+
+/// Encode [`RdbValue`] as Hrana v2/v3 typed JSON (compat helper).
 pub fn rdb_val_to_hrana_json(v: &RdbValue) -> Json {
     match v {
         RdbValue::Null => json!({ "type": "null" }),
@@ -241,7 +233,7 @@ pub fn rdb_val_to_hrana_json(v: &RdbValue) -> Json {
     }
 }
 
-/// Decode a Hrana v2/v3 typed JSON cell into [`RdbValue`].
+/// Decode a Hrana v2/v3 typed JSON cell into [`RdbValue`] (compat helper).
 pub fn hrana_json_to_rdb_val(v: &Json) -> Result<RdbValue, RdbError> {
     match v["type"].as_str().unwrap_or("null") {
         "null" => Ok(RdbValue::Null),

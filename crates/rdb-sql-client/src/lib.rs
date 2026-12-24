@@ -10,6 +10,7 @@ pub mod database;
 pub mod endpoint;
 pub mod hrana_client;
 pub mod hrana_http_codec;
+pub mod hrana_pool;
 pub mod hrana_wire;
 pub mod types;
 
@@ -22,6 +23,7 @@ pub use database::{RdbConnection, RdbDatabase, RdbTransaction};
 pub use endpoint::{
     from_env, parse_database_url, BackupInfo, RdbEndpoint, ReadPreference, TransactionBehavior,
 };
+pub use hrana_client::PipelineStmtResult;
 #[cfg(unix)]
 pub use rdb::embedded::UdsServerGuard as RdbUdsGuard;
 pub use types::{params_from_iter, FromRdbValue, IntoParams, RdbError, RdbRow, RdbRows, RdbValue};

@@ -1,10 +1,13 @@
-//! Bounded Hrana `baton` session registry, rotating cryptographic baton tokens,
-//! and idle-TTL MVCC snapshot / row-latch cleanup.
+//! Bounded Hrana `baton` session registry (`10-4` T15: sharded lock-free
+//! `DashMap<String, BatonSession>`), rotating cryptographic baton tokens, and
+//! idle-TTL MVCC snapshot / row-latch cleanup.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+use dashmap::DashMap;
 
 use crate::sql::exec::{SessionInfo, SqlSession};
 use crate::sql::tx::{self, Oracle};
@@ -27,9 +30,9 @@ pub struct BatonSession {
     pub last_used: Instant,
 }
 
-/// Shared Hrana session registry owned by one listener.
+/// Shared sharded Hrana session registry owned by one listener.
 pub struct HranaRuntime {
-    pub sessions: Mutex<HashMap<String, BatonSession>>,
+    pub sessions: DashMap<String, BatonSession>,
     pub max_sessions: usize,
     pub idle_ttl: Duration,
     pub next_conn_id: AtomicI64,
@@ -55,7 +58,7 @@ impl Drop for InFlightGuard<'_> {
 /// Construct a fresh [`HranaRuntime`] with explicit session bound and idle TTL.
 pub fn create_runtime(max_sessions: usize, idle_ttl: Duration) -> Arc<HranaRuntime> {
     Arc::new(HranaRuntime {
-        sessions: Mutex::new(HashMap::new()),
+        sessions: DashMap::new(),
         max_sessions: max_sessions.max(1),
         idle_ttl,
         next_conn_id: AtomicI64::new(1),
@@ -72,20 +75,20 @@ pub fn rollback_session(oracle: &Oracle, sess: &mut SqlSession) {
 }
 
 /// Evict every `baton` idle for at least `rt.idle_ttl` and roll back its MVCC
-/// transaction outside the session-map lock. Returns the number of reaped streams.
+/// transaction outside DashMap shard locks. Returns the number of reaped streams.
 pub fn sweep_expired(oracle: &Oracle, rt: &HranaRuntime) -> usize {
-    let expired: Vec<BatonSession> = {
-        let mut map = rt
-            .sessions
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let keys: Vec<String> = map
-            .iter()
-            .filter(|(_, s)| s.last_used.elapsed() >= rt.idle_ttl)
-            .map(|(k, _)| k.clone())
-            .collect();
-        keys.into_iter().filter_map(|k| map.remove(&k)).collect()
-    };
+    let expired_keys: Vec<String> = rt
+        .sessions
+        .iter()
+        .filter(|e| e.value().last_used.elapsed() >= rt.idle_ttl)
+        .map(|e| e.key().clone())
+        .collect();
+    let mut expired = Vec::with_capacity(expired_keys.len());
+    for k in expired_keys {
+        if let Some((_, sess)) = rt.sessions.remove(&k) {
+            expired.push(sess);
+        }
+    }
     let count = expired.len();
     for mut sess in expired {
         rollback_session(oracle, &mut sess.sql_sess);
@@ -112,14 +115,7 @@ pub fn checkout_session(
     peer_host: &str,
 ) -> Result<BatonSession, HranaError> {
     if let Some(tok) = baton {
-        let found = {
-            let mut map = rt
-                .sessions
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            map.remove(tok)
-        };
-        let Some(mut sess) = found else {
+        let Some((_, mut sess)) = rt.sessions.remove(tok) else {
             return Err(hrana_err(
                 "STREAM_EXPIRED",
                 "baton stream not found or already expired",
@@ -162,30 +158,19 @@ pub fn checkin_session(
 ) -> Result<String, HranaError> {
     sess.last_used = Instant::now();
     let tok = generate_baton(&rt.baton_seq);
-    {
-        let mut map = rt
-            .sessions
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if map.len() < rt.max_sessions {
-            map.insert(tok.clone(), sess);
-            return Ok(tok);
-        }
+    if rt.sessions.len() < rt.max_sessions {
+        rt.sessions.insert(tok.clone(), sess);
+        return Ok(tok);
     }
     sweep_expired(oracle, rt);
-    let mut map = rt
-        .sessions
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if map.len() >= rt.max_sessions {
-        drop(map);
+    if rt.sessions.len() >= rt.max_sessions {
         rollback_session(oracle, &mut sess.sql_sess);
         return Err(hrana_err(
             "STREAM_LIMIT",
             "maximum concurrent Hrana baton sessions reached",
         ));
     }
-    map.insert(tok.clone(), sess);
+    rt.sessions.insert(tok.clone(), sess);
     Ok(tok)
 }
 

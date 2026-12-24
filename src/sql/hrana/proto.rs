@@ -1,4 +1,6 @@
-//! Hrana HTTP v2/v3 JSON wire data definitions (pure data structs/enums).
+//! Hrana HTTP v2/v3 JSON wire data definitions (`10-4` T16: bidirectional
+//! strongly-typed `Serialize`/`Deserialize` shared by server and client,
+//! eliminating intermediate `serde_json::Value` trees).
 
 use serde::de::{self, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -6,7 +8,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use super::codec::{base64_decode, base64_encode};
 
 /// Top-level `POST /v2/pipeline` & `POST /v3/pipeline` request body.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PipelineReq {
     #[serde(default)]
     pub baton: Option<String>,
@@ -14,15 +16,18 @@ pub struct PipelineReq {
 }
 
 /// Top-level `POST /v2/pipeline` & `POST /v3/pipeline` response body.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PipelineResp {
+    #[serde(default)]
     pub baton: Option<String>,
+    #[serde(default)]
     pub base_url: Option<String>,
+    #[serde(default)]
     pub results: Vec<StreamResult>,
 }
 
 /// One request inside a Hrana pipeline.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum StreamReq {
     Execute {
@@ -32,15 +37,15 @@ pub enum StreamReq {
         batch: BatchReq,
     },
     Sequence {
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         sql: Option<String>,
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         sql_id: Option<i32>,
     },
     Describe {
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         sql: Option<String>,
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         sql_id: Option<i32>,
     },
     StoreSql {
@@ -55,43 +60,43 @@ pub enum StreamReq {
 }
 
 /// Statement specification for `execute` and `batch` steps.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct StmtReq {
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sql: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sql_id: Option<i32>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub args: Vec<HranaValue>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub named_args: Vec<NamedArg>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub want_rows: Option<bool>,
 }
 
 /// One named parameter binding (`:name` / `@name` / `$name`).
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NamedArg {
     pub name: String,
     pub value: HranaValue,
 }
 
 /// Conditional statement batch payload.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BatchReq {
     pub steps: Vec<BatchStep>,
 }
 
 /// One step in a Hrana `batch`.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BatchStep {
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub condition: Option<BatchCond>,
     pub stmt: StmtReq,
 }
 
 /// Step execution predicate (Hrana v2 + v3 `is_autocommit`).
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum BatchCond {
     Ok { step: u32 },
@@ -103,8 +108,8 @@ pub enum BatchCond {
 }
 
 /// Hrana wire typed value: `integer` encodes as decimal string for JS 64-bit
-/// precision and decodes flexibly from string or integer; `blob` uses RFC 4648
-/// standard base64.
+/// precision (stack-formatted, zero heap alloc) and decodes flexibly from
+/// string or integer; `blob` uses RFC 4648 standard base64.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum HranaValue {
@@ -129,7 +134,7 @@ pub enum HranaValue {
 }
 
 /// Per-request outcome wrapper in `PipelineResp.results`.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum StreamResult {
     Ok { response: StreamResp },
@@ -137,7 +142,7 @@ pub enum StreamResult {
 }
 
 /// Success response payload for one `StreamReq`.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum StreamResp {
     Execute { result: StmtResult },
@@ -151,55 +156,74 @@ pub enum StreamResp {
 }
 
 /// Column header inside `StmtResult` and `DescribeResult`.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ColMetaResp {
+    #[serde(default)]
     pub name: Option<String>,
+    #[serde(default)]
     pub decltype: Option<String>,
 }
 
 /// Execution output for a single statement.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct StmtResult {
+    #[serde(default)]
     pub cols: Vec<ColMetaResp>,
+    #[serde(default)]
     pub rows: Vec<Vec<HranaValue>>,
+    #[serde(default)]
     pub affected_row_count: u64,
+    #[serde(default)]
     pub last_insert_rowid: Option<String>,
+    #[serde(default)]
     pub replication_index: Option<String>,
+    #[serde(default)]
     pub rows_read: u64,
+    #[serde(default)]
     pub rows_written: u64,
+    #[serde(default)]
     pub query_duration_ms: f64,
 }
 
 /// Output of a conditional `batch` request.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct BatchResult {
+    #[serde(default)]
     pub step_results: Vec<Option<StmtResult>>,
+    #[serde(default)]
     pub step_errors: Vec<Option<HranaError>>,
 }
 
 /// Parameter metadata returned by `describe`.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DescribeParam {
+    #[serde(default)]
     pub name: Option<String>,
 }
 
-/// Output of a `describe` request.
-#[derive(Debug, Clone, Serialize)]
+/// Result payload of a `describe` request.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct DescribeResult {
+    #[serde(default)]
     pub params: Vec<DescribeParam>,
+    #[serde(default)]
     pub cols: Vec<ColMetaResp>,
+    #[serde(default)]
     pub is_explain: bool,
+    #[serde(default)]
     pub is_readonly: bool,
 }
 
-/// Structured Hrana error object.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+/// Structured Hrana error payload.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct HranaError {
+    #[serde(default)]
     pub message: String,
+    #[serde(default)]
     pub code: String,
 }
 
-/// Construct a [`HranaError`] with code and message.
+/// Build a [`HranaError`] with code and message.
 pub fn hrana_err(code: &str, msg: &str) -> HranaError {
     HranaError {
         message: msg.to_string(),
@@ -208,7 +232,24 @@ pub fn hrana_err(code: &str, msg: &str) -> HranaError {
 }
 
 fn serialize_i64_str<S: Serializer>(v: &i64, s: S) -> Result<S::Ok, S::Error> {
-    s.serialize_str(&v.to_string())
+    let mut buf = [0u8; 24];
+    let mut pos = buf.len();
+    let neg = *v < 0;
+    let mut n = v.unsigned_abs();
+    loop {
+        pos -= 1;
+        buf[pos] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    if neg {
+        pos -= 1;
+        buf[pos] = b'-';
+    }
+    let text = std::str::from_utf8(&buf[pos..]).expect("ascii digits");
+    s.serialize_str(text)
 }
 
 fn deserialize_i64_flex<'de, D: Deserializer<'de>>(d: D) -> Result<i64, D::Error> {

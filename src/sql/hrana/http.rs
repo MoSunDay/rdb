@@ -165,9 +165,18 @@ pub async fn route_request(
     peer_host: &str,
 ) -> HttpReply {
     match (req.method.as_str(), req.path.as_str()) {
-        ("GET", "/health") => json_ok(&serde_json::json!({ "status": "ok" })),
-        ("GET", "/v2") => json_ok(&serde_json::json!({ "version": "hrana-2" })),
-        ("GET", "/v3") => json_ok(&serde_json::json!({ "version": "hrana-3" })),
+        ("GET", "/health") => HttpReply {
+            status: 200,
+            body: br#"{"status":"ok"}"#.to_vec(),
+        },
+        ("GET", "/v2") => HttpReply {
+            status: 200,
+            body: br#"{"version":"hrana-2"}"#.to_vec(),
+        },
+        ("GET", "/v3") => HttpReply {
+            status: 200,
+            body: br#"{"version":"hrana-3"}"#.to_vec(),
+        },
         ("POST", "/v2/pipeline") | ("POST", "/v3/pipeline") => {
             handle_pipeline(shared, rt, req, peer_host).await
         }

@@ -179,8 +179,7 @@ fn baton_ttl_and_drop_guard_release_mvcc_snapshots() {
     // Check in, age past TTL, verify reaper releases the MVCC watermark back to 15.
     let tok = checkin_session(&oracle, &rt, sess).unwrap();
     {
-        let mut map = rt.sessions.lock().unwrap();
-        map.get_mut(&tok).unwrap().last_used = Instant::now() - Duration::from_secs(1);
+        rt.sessions.get_mut(&tok).unwrap().last_used = Instant::now() - Duration::from_secs(1);
     }
     assert_eq!(sweep_expired(&oracle, &rt), 1);
     assert_eq!(oracle.watermark(), 15);

@@ -1,16 +1,20 @@
-//! Pure-Rust Hrana HTTP v2/v3 pipeline coordinator supporting TCP Cluster URLs
-//! (primary redirect, replica read routing, retryable conflict backoff) and
-//! Unix Domain Socket local daemon connections.
+//! Pure-Rust Hrana HTTP v2/v3 pipeline coordinator (`10-4` T13/T14/T16):
+//! strongly-typed zero-`Value` codec over pooled HTTP/1.1 Keep-Alive sockets,
+//! single-RTT multi-statement `hrana_execute_pipeline`, primary redirect,
+//! replica read routing, and retryable conflict backoff.
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use serde_json::{json, Value as Json};
+use rdb::sql::hrana::proto::{
+    PipelineReq, PipelineResp, StmtReq, StmtResult, StreamReq, StreamResp, StreamResult,
+};
 
 use crate::endpoint::ReadPreference;
 use crate::hrana_wire::{
-    hrana_error_to_rdb, hrana_json_to_rdb_val, post_over_tcp, post_over_unix, rdb_val_to_hrana_json,
+    hrana_val_to_rdb, hrana_wire_error_to_rdb, post_pipeline_over_tcp, post_pipeline_over_unix,
+    rdb_val_to_hrana,
 };
 use crate::types::{RdbError, RdbRows, RdbValue};
 
@@ -42,7 +46,45 @@ pub struct HranaExecOut {
     pub baton: Option<String>,
 }
 
-/// Execute one statement via Hrana HTTP v2/v3 over TCP or UnixSocket.
+/// Per-statement outcome returned by [`crate::RdbConnection::execute_pipeline`].
+pub struct PipelineStmtResult {
+    pub rows: RdbRows,
+    pub affected: u64,
+    pub last_insert_rowid: Option<i64>,
+}
+
+/// Decoded multi-statement pipeline outcome from a single Hrana `/v2/pipeline` RTT.
+pub struct HranaPipelineOut {
+    pub results: Vec<PipelineStmtResult>,
+    pub baton: Option<String>,
+}
+
+fn stmt_result_into_pipeline(res: StmtResult) -> PipelineStmtResult {
+    let cols: Vec<String> = res
+        .cols
+        .into_iter()
+        .map(|c| c.name.unwrap_or_default())
+        .collect();
+    let rows: Vec<Vec<RdbValue>> = res
+        .rows
+        .into_iter()
+        .map(|r| r.into_iter().map(hrana_val_to_rdb).collect())
+        .collect();
+    PipelineStmtResult {
+        rows: RdbRows {
+            columns: cols,
+            rows,
+            cursor: 0,
+        },
+        affected: res.affected_row_count,
+        last_insert_rowid: res
+            .last_insert_rowid
+            .as_deref()
+            .and_then(|s| s.parse::<i64>().ok()),
+    }
+}
+
+/// Execute one statement via Hrana HTTP v2/v3 over pooled TCP/TLS or UnixSocket.
 pub async fn hrana_execute(
     transport: &HranaTransport,
     baton: Option<&str>,
@@ -50,54 +92,110 @@ pub async fn hrana_execute(
     sql: &str,
     params: &[RdbValue],
 ) -> Result<HranaExecOut, RdbError> {
-    let args: Vec<Json> = params.iter().map(rdb_val_to_hrana_json).collect();
-    let mut requests = vec![json!({
-        "type": "execute",
-        "stmt": { "sql": sql, "args": args }
-    })];
+    let mut requests = Vec::with_capacity(if keep_open { 1 } else { 2 });
+    requests.push(StreamReq::Execute {
+        stmt: StmtReq {
+            sql: Some(sql.to_string()),
+            args: params.iter().map(rdb_val_to_hrana).collect(),
+            ..Default::default()
+        },
+    });
     if !keep_open {
-        requests.push(json!({ "type": "close" }));
+        requests.push(StreamReq::Close);
     }
-    let body = json!({ "baton": baton, "requests": requests });
+    let req = PipelineReq {
+        baton: baton.map(str::to_string),
+        requests,
+    };
     let prefer_read = baton.is_none() && !keep_open && is_read_only_sql(sql);
     let can_retry = baton.is_none();
-    let resp = send_pipeline_with_retry(transport, &body, prefer_read, can_retry).await?;
-    let next_baton = resp["baton"].as_str().map(str::to_string);
-    let first = &resp["results"][0];
-    if first["type"] == "error" {
-        return Err(hrana_error_to_rdb(&first["error"]));
+    let resp = send_pipeline_with_retry(transport, &req, prefer_read, can_retry).await?;
+    let next_baton = resp.baton;
+    let first = resp
+        .results
+        .into_iter()
+        .next()
+        .ok_or_else(|| RdbError::Protocol("empty Hrana pipeline response".into()))?;
+    match first {
+        StreamResult::Error { error } => Err(hrana_wire_error_to_rdb(&error)),
+        StreamResult::Ok {
+            response: StreamResp::Execute { result },
+        } => {
+            let item = stmt_result_into_pipeline(result);
+            Ok(HranaExecOut {
+                rows: item.rows,
+                affected: item.affected,
+                last_insert_rowid: item.last_insert_rowid,
+                baton: next_baton,
+            })
+        }
+        StreamResult::Ok { .. } => Err(RdbError::Protocol(
+            "unexpected Hrana response variant for execute".into(),
+        )),
     }
-    let result = &first["response"]["result"];
-    let cols: Vec<String> = result["cols"]
-        .as_array()
-        .map(|a| {
-            a.iter()
-                .map(|c| c["name"].as_str().unwrap_or("").to_string())
-                .collect()
-        })
-        .unwrap_or_default();
-    let mut rows = Vec::new();
-    if let Some(arr) = result["rows"].as_array() {
-        for r in arr {
-            let mut row = Vec::new();
-            if let Some(cells) = r.as_array() {
-                for cell in cells {
-                    row.push(hrana_json_to_rdb_val(cell)?);
-                }
+}
+
+/// Execute multiple parameterized statements in ONE Hrana `/v2/pipeline` RTT (`10-4` T14).
+pub async fn hrana_execute_pipeline(
+    transport: &HranaTransport,
+    baton: Option<&str>,
+    keep_open: bool,
+    stmts: &[(&str, Vec<RdbValue>)],
+) -> Result<HranaPipelineOut, RdbError> {
+    if stmts.is_empty() {
+        return Ok(HranaPipelineOut {
+            results: Vec::new(),
+            baton: baton.map(str::to_string),
+        });
+    }
+    let mut requests = Vec::with_capacity(stmts.len() + usize::from(!keep_open));
+    let mut all_readonly = true;
+    for (sql, params) in stmts {
+        if !is_read_only_sql(sql) {
+            all_readonly = false;
+        }
+        requests.push(StreamReq::Execute {
+            stmt: StmtReq {
+                sql: Some((*sql).to_string()),
+                args: params.iter().map(rdb_val_to_hrana).collect(),
+                ..Default::default()
+            },
+        });
+    }
+    if !keep_open {
+        requests.push(StreamReq::Close);
+    }
+    let req = PipelineReq {
+        baton: baton.map(str::to_string),
+        requests,
+    };
+    let prefer_read = baton.is_none() && !keep_open && all_readonly;
+    let can_retry = baton.is_none();
+    let resp = send_pipeline_with_retry(transport, &req, prefer_read, can_retry).await?;
+    let next_baton = resp.baton;
+    let mut out = Vec::with_capacity(stmts.len());
+    for item in resp.results.into_iter().take(stmts.len()) {
+        match item {
+            StreamResult::Error { error } => return Err(hrana_wire_error_to_rdb(&error)),
+            StreamResult::Ok {
+                response: StreamResp::Execute { result },
+            } => out.push(stmt_result_into_pipeline(result)),
+            StreamResult::Ok { .. } => {
+                return Err(RdbError::Protocol(
+                    "unexpected Hrana response variant in pipeline".into(),
+                ));
             }
-            rows.push(row);
         }
     }
-    Ok(HranaExecOut {
-        rows: RdbRows {
-            columns: cols,
-            rows,
-            cursor: 0,
-        },
-        affected: result["affected_row_count"].as_u64().unwrap_or(0),
-        last_insert_rowid: result["last_insert_rowid"]
-            .as_str()
-            .and_then(|s| s.parse::<i64>().ok()),
+    if out.len() != stmts.len() {
+        return Err(RdbError::Protocol(format!(
+            "Hrana pipeline returned {} results for {} statements",
+            out.len(),
+            stmts.len()
+        )));
+    }
+    Ok(HranaPipelineOut {
+        results: out,
         baton: next_baton,
     })
 }
@@ -109,44 +207,54 @@ pub async fn hrana_sequence(
     keep_open: bool,
     sql: &str,
 ) -> Result<Option<String>, RdbError> {
-    let mut requests = vec![json!({ "type": "sequence", "sql": sql })];
+    let mut requests = Vec::with_capacity(if keep_open { 1 } else { 2 });
+    requests.push(StreamReq::Sequence {
+        sql: Some(sql.to_string()),
+        sql_id: None,
+    });
     if !keep_open {
-        requests.push(json!({ "type": "close" }));
+        requests.push(StreamReq::Close);
     }
-    let body = json!({ "baton": baton, "requests": requests });
+    let req = PipelineReq {
+        baton: baton.map(str::to_string),
+        requests,
+    };
     let resp =
-        send_pipeline_with_retry(transport, &body, false, baton.is_none() && !keep_open).await?;
-    if resp["results"][0]["type"] == "error" {
-        return Err(hrana_error_to_rdb(&resp["results"][0]["error"]));
+        send_pipeline_with_retry(transport, &req, false, baton.is_none() && !keep_open).await?;
+    if let Some(StreamResult::Error { error }) = resp.results.first() {
+        return Err(hrana_wire_error_to_rdb(error));
     }
-    Ok(resp["baton"].as_str().map(str::to_string))
+    Ok(resp.baton)
 }
 
 /// Best-effort close of an abandoned remote baton (rolls back server txn).
 pub async fn hrana_close_baton(transport: &HranaTransport, baton: &str) {
-    let body = json!({ "baton": baton, "requests": [{ "type": "close" }] });
-    let _ = send_pipeline_with_retry(transport, &body, false, false).await;
+    let req = PipelineReq {
+        baton: Some(baton.to_string()),
+        requests: vec![StreamReq::Close],
+    };
+    let _ = send_pipeline_with_retry(transport, &req, false, false).await;
 }
 
 async fn send_pipeline_with_retry(
     transport: &HranaTransport,
-    body: &Json,
+    req: &PipelineReq,
     prefer_read: bool,
     can_retry: bool,
-) -> Result<Json, RdbError> {
-    let bytes = serde_json::to_vec(body).map_err(|e| RdbError::Protocol(e.to_string()))?;
+) -> Result<PipelineResp, RdbError> {
+    let bytes = serde_json::to_vec(req).map_err(|e| RdbError::Protocol(e.to_string()))?;
     let attempts = if can_retry { MAX_RETRIES } else { 1 };
     let mut last_err = RdbError::Io("no endpoint configured".into());
 
     for attempt in 0..attempts {
         match &transport.kind {
             TransportKind::Unix { path } => {
-                match post_over_unix(path, &transport.token, &bytes).await {
-                    Ok(v) if should_retry_resp(&v) && attempt + 1 < attempts => {
-                        last_err = hrana_error_to_rdb(&v["results"][0]["error"]);
+                match post_pipeline_over_unix(path, &transport.token, &bytes).await {
+                    Ok(v) if can_retry && should_retry_resp(&v) => {
+                        last_err = RdbError::Busy("SQLITE_BUSY".into());
                     }
                     Ok(v) => return Ok(v),
-                    Err(e) if is_retryable_err(&e) && attempt + 1 < attempts => last_err = e,
+                    Err(e) if can_retry && is_retryable_err(&e) => last_err = e,
                     Err(e) => return Err(e),
                 }
             }
@@ -158,37 +266,37 @@ async fn send_pipeline_with_retry(
             } => {
                 let candidates =
                     pick_cluster_urls(urls, primary_idx, replica_rr, *read_preference, prefer_read);
-                if candidates.is_empty() {
-                    return Err(RdbError::InvalidArgument(
-                        "cluster endpoint has no matching URLs".into(),
-                    ));
-                }
                 for (idx, url) in candidates {
-                    match post_over_tcp(&url, &transport.token, &bytes).await {
+                    match post_pipeline_over_tcp(&url, &transport.token, &bytes).await {
+                        Ok(v) if is_not_leader_resp(&v) => {
+                            rotate_primary(primary_idx, idx, urls.len());
+                            last_err = RdbError::Io("not leader; rotating primary".into());
+                            continue;
+                        }
+                        Ok(v) if can_retry && should_retry_resp(&v) => {
+                            last_err = RdbError::Busy("SQLITE_BUSY".into());
+                            break;
+                        }
                         Ok(v) => {
-                            if is_not_leader_resp(&v) {
-                                rotate_primary(primary_idx, idx, urls.len());
-                                last_err = hrana_error_to_rdb(&v["results"][0]["error"]);
-                                continue;
-                            }
-                            if should_retry_resp(&v) && attempt + 1 < attempts {
-                                last_err = hrana_error_to_rdb(&v["results"][0]["error"]);
-                                break;
+                            if !prefer_read {
+                                primary_idx.store(idx, Ordering::Relaxed);
                             }
                             return Ok(v);
                         }
-                        Err(e) => {
+                        Err(e) if is_retryable_err(&e) => {
                             if !prefer_read {
                                 rotate_primary(primary_idx, idx, urls.len());
                             }
                             last_err = e;
+                            continue;
                         }
+                        Err(e) => return Err(e),
                     }
                 }
             }
         }
         if attempt + 1 < attempts {
-            tokio::time::sleep(Duration::from_millis(25 << attempt)).await;
+            tokio::time::sleep(Duration::from_millis(25 * (attempt as u64 + 1))).await;
         }
     }
     Err(last_err)
@@ -249,18 +357,19 @@ fn is_read_only_sql(sql: &str) -> bool {
         || first.eq_ignore_ascii_case("WITH")
 }
 
-fn is_not_leader_resp(v: &Json) -> bool {
-    v["results"][0]["type"] == "error"
-        && v["results"][0]["error"]["message"]
-            .as_str()
-            .is_some_and(|m| m.to_ascii_lowercase().contains("leader"))
+fn is_not_leader_resp(resp: &PipelineResp) -> bool {
+    resp.results.iter().any(|r| {
+        matches!(
+            r,
+            StreamResult::Error { error } if error.message.to_ascii_lowercase().contains("leader")
+        )
+    })
 }
 
-fn should_retry_resp(v: &Json) -> bool {
-    v["results"][0]["type"] == "error"
-        && v["results"][0]["error"]["code"]
-            .as_str()
-            .is_some_and(|c| c == "SQLITE_BUSY")
+fn should_retry_resp(resp: &PipelineResp) -> bool {
+    resp.results
+        .iter()
+        .any(|r| matches!(r, StreamResult::Error { error } if error.code == "SQLITE_BUSY"))
 }
 
 fn is_retryable_err(e: &RdbError) -> bool {

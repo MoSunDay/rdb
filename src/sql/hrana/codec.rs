@@ -25,6 +25,43 @@ pub fn hrana_to_value(v: &HranaValue) -> Value {
     }
 }
 
+/// Move an `rdb` SQL engine [`Value`] into a Hrana wire [`HranaValue`] without
+/// cloning owned strings or byte buffers (`10-4` T16).
+pub fn value_into_hrana(v: Value) -> HranaValue {
+    match v {
+        Value::Null => HranaValue::Null,
+        Value::Bool(b) => HranaValue::Integer {
+            value: i64::from(b),
+        },
+        Value::Int(i) => HranaValue::Integer { value: i },
+        Value::Double(f) => {
+            if f.is_finite() {
+                HranaValue::Float { value: f }
+            } else {
+                HranaValue::Null
+            }
+        }
+        Value::Decimal(m, s) => HranaValue::Text {
+            value: format_decimal(m, s),
+        },
+        Value::Date(d) => HranaValue::Text {
+            value: temporal::format_date(d),
+        },
+        Value::DateTime(us) => HranaValue::Text {
+            value: temporal::format_datetime(us),
+        },
+        Value::Str(s) => HranaValue::Text { value: s },
+        Value::Bytes(b) => HranaValue::Blob { base64: b },
+        Value::Vector(vals) => {
+            let mut raw = Vec::with_capacity(vals.len() * 4);
+            for f in vals {
+                raw.extend_from_slice(&f.to_le_bytes());
+            }
+            HranaValue::Blob { base64: raw }
+        }
+    }
+}
+
 /// Convert an `rdb` SQL engine [`Value`] into a Hrana wire [`HranaValue`].
 /// `Value::Vector` encodes as raw little-endian IEEE-754 `f32` bytes (`blob`),
 /// matching Turso / libSQL `F32_BLOB(N)` wire semantics.
@@ -85,7 +122,7 @@ pub fn outcome_to_stmt_result(
                     .collect();
                 let out_rows = rows
                     .into_iter()
-                    .map(|r| r.iter().map(value_to_hrana).collect())
+                    .map(|r| r.into_iter().map(value_into_hrana).collect())
                     .collect();
                 (cols, out_rows)
             } else {

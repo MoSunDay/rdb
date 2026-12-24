@@ -30,11 +30,16 @@ pub struct HttpReply {
 }
 
 /// Construct a JSON error reply with HTTP `status`.
+#[derive(serde::Serialize)]
+struct WireErr<'a> {
+    message: &'a str,
+    code: &'a str,
+}
+
 pub fn json_err(status: u16, code: &str, message: &str) -> HttpReply {
-    let payload = serde_json::json!({ "message": message, "code": code });
     HttpReply {
         status,
-        body: serde_json::to_vec(&payload).unwrap_or_default(),
+        body: serde_json::to_vec(&WireErr { message, code }).unwrap_or_default(),
     }
 }
 

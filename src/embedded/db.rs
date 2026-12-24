@@ -137,9 +137,8 @@ impl Drop for UdsServerGuard {
             let open_tx = self
                 .rt
                 .sessions
-                .lock()
-                .map(|m| m.values().any(|s| s.sql_sess.txn.is_some()))
-                .unwrap_or(false);
+                .iter()
+                .any(|entry| entry.value().sql_sess.txn.is_some());
             if conns == 0 && !open_tx {
                 break;
             }
