@@ -299,3 +299,48 @@ async fn sync_mode_normal_50_restart_persistence_stress() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn projected_scan_inside_explicit_read_tx_preserves_all_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = EmbeddedDb::open(dir.path().join("proj_tx.rdb"), EmbeddedOpts::default()).unwrap();
+    let conn = db.connect();
+    conn.execute_batch(
+        "CREATE TABLE items(id INTEGER PRIMARY KEY, writer INTEGER);
+         CREATE TABLE other(k INTEGER PRIMARY KEY, v TEXT);
+         INSERT INTO items(writer) VALUES (0), (1), (2), (3), (4);",
+    )
+    .await
+    .unwrap();
+
+    // Case 1: read-only BEGIN transaction selecting non-PK column only
+    conn.execute("BEGIN", &[]).await.unwrap();
+    let res = conn
+        .query("SELECT COUNT(*), COUNT(DISTINCT writer) FROM items", &[])
+        .await
+        .unwrap();
+    assert_eq!(res.rows.len(), 1);
+    assert_eq!(res.rows[0][0], EmbeddedValue::Integer(5));
+    assert_eq!(res.rows[0][1], EmbeddedValue::Integer(5));
+    // Case 2: txn has writes to another table only
+    conn.execute("INSERT INTO other(k, v) VALUES (1, 'x')", &[])
+        .await
+        .unwrap();
+    let res2 = conn
+        .query("SELECT COUNT(*), COUNT(DISTINCT writer) FROM items", &[])
+        .await
+        .unwrap();
+    assert_eq!(res2.rows[0][0], EmbeddedValue::Integer(5));
+    assert_eq!(res2.rows[0][1], EmbeddedValue::Integer(5));
+    // Case 3: txn also writes to items itself
+    conn.execute("INSERT INTO items(writer) VALUES (5)", &[])
+        .await
+        .unwrap();
+    let res3 = conn
+        .query("SELECT COUNT(*), COUNT(DISTINCT writer) FROM items", &[])
+        .await
+        .unwrap();
+    assert_eq!(res3.rows[0][0], EmbeddedValue::Integer(6));
+    assert_eq!(res3.rows[0][1], EmbeddedValue::Integer(6));
+    conn.execute("COMMIT", &[]).await.unwrap();
+}

@@ -288,6 +288,69 @@ pub async fn flush_staged_sequences(
     Ok(())
 }
 
+/// In local/embedded mode (no Raft apply channel), embed staged sequence bumps
+/// directly into the row commit `WriteBatch` so row data and `AUTOINCREMENT`
+/// counters commit atomically in ONE WAL write with zero crash/handoff window.
+/// Returns `Some(updates)` when embedded into `batch`, or `None` when the caller
+/// must fall back to Raft `flush_staged_sequences`.
+pub fn stage_local_sequences_in_batch(
+    shared: &Shared,
+    staged: &std::collections::BTreeMap<String, (i64, i64)>,
+    batch: &mut crate::store::WriteBatch,
+) -> Option<Vec<(String, i64)>> {
+    if staged.is_empty() {
+        return Some(Vec::new());
+    }
+    let guard = shared.raft.read().unwrap();
+    if guard.apply_tx.is_some() || guard.local_sink.is_none() {
+        return None;
+    }
+    let floors = guard.sql_seq_floors.lock();
+    let mut updates: Vec<(String, i64)> = Vec::with_capacity(staged.len() * 2);
+    for (table, &(next_val, hwm_val)) in staged {
+        let cur = catalog::sequence_next_state(&guard, table);
+        let mem_floor = floors.get(table).copied().unwrap_or(0);
+        let target_next = next_val.max(mem_floor);
+        if target_next > cur {
+            let k = catalog::sequence_key(table);
+            let v = target_next.to_string();
+            let mut full_k = Vec::with_capacity(state::EMBEDDED_CATALOG_PREFIX.len() + k.len());
+            full_k.extend_from_slice(state::EMBEDDED_CATALOG_PREFIX);
+            full_k.extend_from_slice(k.as_bytes());
+            batch.put(&full_k, v.as_bytes());
+            updates.push((k, target_next));
+        }
+        let hwm_key = format!("sql_sequence_hwm/{table}");
+        let prev_hwm = state::raft_get(&guard, &hwm_key)
+            .parse::<i64>()
+            .unwrap_or(0);
+        if hwm_val > prev_hwm {
+            let v = hwm_val.to_string();
+            let mut full_k =
+                Vec::with_capacity(state::EMBEDDED_CATALOG_PREFIX.len() + hwm_key.len());
+            full_k.extend_from_slice(state::EMBEDDED_CATALOG_PREFIX);
+            full_k.extend_from_slice(hwm_key.as_bytes());
+            batch.put(&full_k, v.as_bytes());
+            updates.push((hwm_key, hwm_val));
+        }
+    }
+    Some(updates)
+}
+
+/// Mirror atomically committed local sequence bumps into in-memory `raft.kv`.
+pub fn apply_local_sequence_updates(shared: &Shared, updates: Vec<(String, i64)>) {
+    if updates.is_empty() {
+        return;
+    }
+    let mut guard = shared.raft.write().unwrap();
+    for (k, val) in updates {
+        let prev = state::raft_get(&guard, &k).parse::<i64>().unwrap_or(0);
+        if val > prev {
+            guard.kv.insert(k, val.to_string());
+        }
+    }
+}
+
 tokio::task_local! {
     /// Per-statement task-local mirror of `SqlSession::last_insert_id`,
     /// scoped around `exec::execute` so concurrent connections never share

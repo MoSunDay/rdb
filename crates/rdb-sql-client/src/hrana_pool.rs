@@ -3,7 +3,7 @@
 //! transparent one-shot stale-socket retry (`10-4` T13).
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -29,9 +29,6 @@ enum PoolKey {
         is_tls: bool,
         connect_addr: String,
         host: String,
-    },
-    Unix {
-        path: PathBuf,
     },
 }
 
@@ -240,25 +237,7 @@ pub(crate) async fn post_pooled_unix(
     token: &str,
     body: &[u8],
 ) -> Result<KeepAliveHttpResponse, RdbError> {
-    let req_bytes = build_http_request("localhost", token, body, true);
-    let key = PoolKey::Unix {
-        path: path.to_path_buf(),
-    };
-    if let Some(mut conn) = checkout_idle(&key) {
-        if let Ok(resp) = exchange_on_conn(&mut conn, &req_bytes).await {
-            pool().reused.fetch_add(1, Ordering::Relaxed);
-            conn.reqs += 1;
-            if resp.keep_alive {
-                checkin_idle(key, conn);
-            }
-            return Ok(resp);
-        }
-    }
+    let req_bytes = build_http_request("localhost", token, body, false);
     let mut conn = dial_unix(path).await?;
-    let resp = exchange_on_conn(&mut conn, &req_bytes).await?;
-    conn.reqs += 1;
-    if resp.keep_alive {
-        checkin_idle(key, conn);
-    }
-    Ok(resp)
+    exchange_on_conn(&mut conn, &req_bytes).await
 }

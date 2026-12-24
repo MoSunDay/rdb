@@ -288,6 +288,9 @@ pub fn merge_rows(
     store_rows: Vec<Vec<Value>>,
     txn: &Txn,
 ) -> SqlResult<Vec<Vec<Value>>> {
+    if !txn.writes.keys().any(|(tid, _)| *tid == schema.id) {
+        return Ok(store_rows);
+    }
     let mut merged: BTreeMap<Vec<u8>, Vec<Value>> = BTreeMap::new();
     for r in store_rows {
         let pk = row::pk_encode_row(schema, &r).map_err(SqlError::from)?;
@@ -620,7 +623,7 @@ async fn commit_inner(shared: &Shared, txn: &Txn, sync_level: i64) -> SqlResult<
         .map_err(|e| SqlError::from(e.to_string()))??;
         drop(_write_guard);
         shared.sql_ts.await_visible(target_ts).await;
-        (bytes, 1usize)
+        (bytes, 1usize, false)
     } else {
         // Rows and columnar appends share ONE ts range and publish in one
         // atomic batch: rows take the head, one ts per columnar table's
@@ -642,15 +645,24 @@ async fn commit_inner(shared: &Shared, txn: &Txn, sync_level: i64) -> SqlResult<
             metas.push(meta);
         }
         floor::stamp_stripe(&mut batch, stripes.first().copied(), ts.end - 1);
+        let local_seq_updates = crate::sql::exec::sequence::stage_local_sequences_in_batch(
+            shared,
+            &txn.staged_sequences,
+            &mut batch,
+        );
         let bytes = batch.size_in_bytes();
         let wave_sz = ops::batch_write_sql_async(Arc::clone(&shared.store), batch, sync_level)
             .await
             .map_err(SqlError::from)?;
+        let seq_atomic = local_seq_updates.is_some();
+        if let Some(updates) = local_seq_updates {
+            crate::sql::exec::sequence::apply_local_sequence_updates(shared, updates);
+        }
         drop(_write_guard);
         horizon_guard.finish_and_await_visible().await;
-        (bytes, wave_sz.max(1))
+        (bytes, wave_sz.max(1), seq_atomic)
     };
-    let (batch_bytes, wave_sz) = batch_bytes;
+    let (batch_bytes, wave_sz, seq_flushed_atomically) = batch_bytes;
     crate::monitor_sql::observe_group_commit(&shared.monitor.sql_storage, wave_sz, batch_bytes);
     crate::monitor_sql::observe_commit(
         &shared.monitor.sql_storage,
@@ -662,7 +674,7 @@ async fn commit_inner(shared: &Shared, txn: &Txn, sync_level: i64) -> SqlResult<
     if let Some(dc) = ddl_commit {
         crate::sql::exec::txn_ddl::backfill_staged_indexes(shared, dc.backfill_targets).await?;
     }
-    if !txn.staged_sequences.is_empty() {
+    if !seq_flushed_atomically && !txn.staged_sequences.is_empty() {
         crate::sql::exec::sequence::flush_staged_sequences(shared, &txn.staged_sequences).await?;
     }
     Ok(())
