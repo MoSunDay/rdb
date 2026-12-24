@@ -186,7 +186,8 @@ impl RdbConnection {
                 } else {
                     had_baton || is_begin || is_pragma
                 };
-                let out = match hrana_execute(transport, guard.as_deref(), keep_open, sql, &p).await {
+                let out = match hrana_execute(transport, guard.as_deref(), keep_open, sql, &p).await
+                {
                     Ok(v) => v,
                     Err(err) if is_stream_lost(&err) => {
                         if !was_in_tx && (had_baton || is_begin || is_pragma) {
@@ -280,7 +281,8 @@ impl RdbConnection {
                 let mut guard = baton.lock().await;
                 let was_in_tx = in_tx.load(Ordering::Relaxed);
                 let had_baton = guard.is_some();
-                let out = match hrana_execute(transport, guard.as_deref(), had_baton, sql, &p).await {
+                let out = match hrana_execute(transport, guard.as_deref(), had_baton, sql, &p).await
+                {
                     Ok(v) => v,
                     Err(err) if is_stream_lost(&err) => {
                         if !was_in_tx && had_baton {
@@ -339,9 +341,13 @@ impl RdbConnection {
             } => {
                 let mut guard = baton.lock().await;
                 let had_baton = guard.is_some();
-                let out = match hrana_execute(transport, guard.as_deref(), true, begin_sql, &[]).await {
+                let out = match hrana_execute(transport, guard.as_deref(), true, begin_sql, &[])
+                    .await
+                {
                     Ok(v) => v,
-                    Err(err) if is_stream_lost(&err) && had_baton && !in_tx.load(Ordering::Relaxed) => {
+                    Err(err)
+                        if is_stream_lost(&err) && had_baton && !in_tx.load(Ordering::Relaxed) =>
+                    {
                         reset_and_replay_pragmas(transport, &mut guard, pragmas).await?;
                         hrana_execute(transport, guard.as_deref(), true, begin_sql, &[]).await?
                     }

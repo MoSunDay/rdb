@@ -585,3 +585,29 @@ never used one; (z1)/(z2) keep the suffix inside the turso block's letter space)
   name, `Expr::Neg` renders `(- (expr))` (preventing `--` SQLite comment injection on
   `-(-1)`), `SAVEPOINT` statements return 1235 on turso sessions, and process caches
   (`DBS` = 256, `table_columns_cache` = 4096, missing tables uncached) are bounded.
+
+## rdb v1.0 · SQLite / Turso / libSQL Dialect Parity & Query Engine Upgrades (2026-12-24)
+
+- **SQLite / Turso / libSQL Dialect Completeness**:
+  - Multi-column & partial `ON CONFLICT(...) DO UPDATE SET ... WHERE ... RETURNING`,
+    `INSERT OR IGNORE/REPLACE`, `UPDATE OR IGNORE/ABORT/ROLLBACK/FAIL`, `DEFAULT (expr)`
+    (including `datetime('now')`, `strftime(...)`), zero-rewrite `ALTER TABLE ADD COLUMN`.
+  - SQLite JSON1 functions & `json_each` TVF, O(1) HashSet `IN`/`NOT IN`, `IS`/`IS NOT`,
+    `CAST`, `F32_BLOB`, `?N` indexed placeholders (ignoring unused trailing params per SQLite),
+    `PRAGMA` (`foreign_keys` default ON, `journal_mode`, `busy_timeout`, `table_info`),
+    `sqlite_master` / `sqlite_sequence` (atomic in-tx `sql_seq_floors` reservation),
+    `BEGIN CONCURRENT`, and `VACUUM INTO`.
+  - `CHECK` constraints, `CREATE/DROP TRIGGER` (`BEFORE`/`AFTER` `INSERT`/`UPDATE`/`DELETE`),
+    atomic transactional DDL rollback (`CREATE/DROP/ALTER` inside `BEGIN...ROLLBACK`),
+    and correlated subqueries in `SELECT`, `UPDATE SET`, and `UPDATE/DELETE WHERE`.
+- **Planner & Execution Performance (verified on 244MB / 1.02M-row production dataset)**:
+  - Composite, partial, covering (`CoveringIndexScan`, uncapped by `MAX_INDEX_PKS` with
+    exhaustive subquery/`InHashSet` column guards), `INDEXED BY`, streaming Top-N heap sort,
+    and O(N) Hash `GROUP BY` / `DISTINCT`.
+  - Ordered `PkRange` with streaming filter pushdown and `LIMIT` early-stop (`edges::list_after`
+    212k edges in 1,001 ms / 211.8k edges/s, 1.69x faster than SQLite).
+  - `INNER JOIN` single-side predicate pushdown, O(1) in-transaction `ON CONFLICT` point-probe +
+    staged-write overlay, and O(log N) indexed `ON DELETE CASCADE` with visited-PK skipping &
+    O(1) `HashSet` parent-tuple matching (293k-row cascade delete in 7.03s, zero O(N*M) regression).
+- **Modern SQL Wire Frontends**: Hrana HTTP v2/v3 (`P+11`) and PostgreSQL v3 Wire (`P+12`)
+  share the exact same MVCC SQL engine alongside MySQL Wire (`P+5`) and `rdb::embedded`.

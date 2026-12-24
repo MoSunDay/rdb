@@ -150,3 +150,27 @@ SET **53,087** requests/s（p50 5.975ms）、GET **54,145** requests/s（p50 3.2
 
 - 一些思考：[传送门](https://blog.mself.top/post/kv/)
 - [sdb — 基于 rpc 的 KV 持久化存储](https://github.com/yemingfeng/sdb)
+
+## rdb v1.0 · ORkv 原生多模架构与全 9 协议矩阵（2026-12）
+
+- **默认存储引擎（零 RocksDB）**：默认切入 `ORkv` 原生多模存储（`cargo tree -p rdb | grep -ci rocksdb == 0`），通过静态分发 `StoragePort` 与 `KeyspaceLayout::OrderedNative` 彻底解耦 16,384 Redis Cluster Slot，内置 `SearchPort`、`LogPort`、`ColumnarPort` 原生多模能力。
+- **全 9 协议面（单点 / 嵌入式 / 3 节点 HA 统一端口偏移 `P+0..P+13`）**：
+  - `P+0` **Redis**（RESP2 / RESP3、`HELLO`、`CLIENT`、HyperLogLog、Streams、JSON、VectorSet）
+  - `P+2` **Prometheus `/metrics`**（含 9 项 SQL/存储/复制细粒度指标）
+  - `P+3` **控制面 HTTP**（`/healthz`、`/readyz`、鉴权防穿越 `/admin/backup`、ORkv 集群 `/admin/cluster/{fence,promote}`）
+  - `P+5` **MySQL Wire** + 完整 SQLite/Turso/libSQL SQL 方言（复合/部分/覆盖索引、`PkRange` 流式早停、`ON CONFLICT`、`UPDATE OR IGNORE`、`RETURNING`、`json_each`、`CHECK`、O(log N) 外键级联、事务内 DDL 回滚、`TRIGGER`、`BEGIN CONCURRENT`、`VACUUM INTO`）
+  - `P+7` **Kafka Wire**（`LogPort` 物理单调 Offset、`DeleteRecords(21)`、`InitProducerId(22)` 幂等、持久化消费组、纯 Rust 压缩）
+  - `P+8` **RocksMQ HTTP** · `P+9` **Elasticsearch HTTP/1.1**（Keep-Alive/Chunked/Gzip、Aggs、Highlight、Aliases、Hybrid）· `P+10` **S3 HTTP**（Content-MD5/ETag/416）
+  - `P+11` **Turso/libSQL Hrana HTTP v2/v3**（Baton 事务流 + HA 自动重连与 PRAGMA 重放）
+  - `P+12` **PostgreSQL v3 Wire (`PGWire`)**（Simple/Extended Query、Text/Binary、MD5/Cleartext 鉴权）
+  - `P+13` **RabbitMQ AMQP 0-9-1**（Direct/Fanout/Topic/Headers Exchange、持久化队列、ACK/NACK/QoS/DLX，通过官方 `lapin v4.13` 互操作验收）
+- **嵌入式、客户端与迁移工具**：
+  - `rdb::embedded` + `0600` Unix Domain Socket + `crates/rdb-sql-client`（零 `turso`/`libsql` 依赖，支持 `Embedded` / `Memory` / `UnixSocket` / `Cluster` 多节点 HA 与读偏好路由 `primary|prefer_replica|replica_only`）。
+  - `crates/rdb-migrate`（`rdb-migrate-sqlite`）：流式 SQLite → rdb 导入与 SHA-256 逐表 + 外键 0 差异校验。
+- **ORkv 原生单 WAL HA 集群（`cluster_mode: native_cluster`）**：
+  - 支持 `semi_sync_quorum_mem` / `lease_read` / 选主与 `SIGKILL` RPO=0 故障切换，已验证 `opencoder`、`xianmeng`、`code-grapher` 三大生产应用零重启切换。
+- **生产割接与回滚 Runbook**：
+  - `opencoder`：`/root/opencoder-rdb/docs/rdb-migration-runbook.md`
+  - `xianmeng`：`/root/42-rdb/docs/rdb-storage-cutover-runbook.md`
+  - `code-grapher`：`/root/code-grapher/docs/rdb-storage-cutover-runbook.md`
+  - ORkv 存储契约：[docs/ORKV_CONTRACT.md](./docs/ORKV_CONTRACT.md)

@@ -208,7 +208,9 @@ pub fn allocate_in_txn(
     let guard = shared.raft.read().unwrap();
     let disk_floor = catalog::sequence_next_state(&guard, table);
     let hwm_key = format!("sql_sequence_hwm/{table}");
-    let disk_hwm = state::raft_get(&guard, &hwm_key).parse::<i64>().unwrap_or(0);
+    let disk_hwm = state::raft_get(&guard, &hwm_key)
+        .parse::<i64>()
+        .unwrap_or(0);
     let (staged_next, staged_hwm) = txn.staged_sequences.get(table).copied().unwrap_or((0, 0));
     let mut floors = guard.sql_seq_floors.lock();
     let entry = floors.entry(table.to_string()).or_insert(disk_floor);

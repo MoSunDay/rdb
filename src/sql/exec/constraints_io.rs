@@ -117,7 +117,12 @@ pub(crate) fn find_matching_child_rows(
                         by_pk.remove(pk);
                     }
                     tx::TxnWrite::Row(r) => {
-                        if row_matches_parent_fast(r, fk_col_indices, parent_tuples, tuple_set.as_ref())? {
+                        if row_matches_parent_fast(
+                            r,
+                            fk_col_indices,
+                            parent_tuples,
+                            tuple_set.as_ref(),
+                        )? {
                             by_pk.insert(pk.clone(), r.clone());
                         } else {
                             by_pk.remove(pk);
@@ -467,7 +472,9 @@ fn encode_fk_tuple(vals: &[Value]) -> Option<Vec<u8>> {
     Some(out)
 }
 
-fn build_parent_tuple_set(parent_tuples: &[Vec<Value>]) -> Option<std::collections::HashSet<Vec<u8>>> {
+fn build_parent_tuple_set(
+    parent_tuples: &[Vec<Value>],
+) -> Option<std::collections::HashSet<Vec<u8>>> {
     let mut set = std::collections::HashSet::with_capacity(parent_tuples.len());
     for t in parent_tuples {
         if t.iter().any(|v| matches!(v, Value::Null)) {

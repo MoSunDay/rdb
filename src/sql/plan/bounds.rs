@@ -143,9 +143,10 @@ fn collect_expr_cols(e: &Expr, out: &mut HashSet<String>) -> bool {
             out.insert(name.to_ascii_lowercase());
             true
         }
-        Expr::Lit(_) | Expr::Placeholder | Expr::IndexedPlaceholder(_) | Expr::Agg { arg: None, .. } => {
-            true
-        }
+        Expr::Lit(_)
+        | Expr::Placeholder
+        | Expr::IndexedPlaceholder(_)
+        | Expr::Agg { arg: None, .. } => true,
         Expr::BinaryOp { left, right, .. } => {
             collect_expr_cols(left, out) && collect_expr_cols(right, out)
         }
@@ -177,10 +178,15 @@ fn collect_expr_cols(e: &Expr, out: &mut HashSet<String>) -> bool {
                 && branches
                     .iter()
                     .all(|(c, t)| collect_expr_cols(c, out) && collect_expr_cols(t, out))
-                && else_expr.as_deref().is_none_or(|el| collect_expr_cols(el, out))
+                && else_expr
+                    .as_deref()
+                    .is_none_or(|el| collect_expr_cols(el, out))
         }
         Expr::Correlated { keys, .. } => keys.iter().all(|k| collect_expr_cols(k, out)),
-        Expr::Subquery(_) | Expr::InSubquery { .. } | Expr::Exists { .. } | Expr::InsertValues(_) => false,
+        Expr::Subquery(_)
+        | Expr::InSubquery { .. }
+        | Expr::Exists { .. }
+        | Expr::InsertValues(_) => false,
     }
 }
 

@@ -387,7 +387,18 @@ pub async fn update(
             }
             match apply_writes(shared, sess, &schema, one, shared.sql_ts.now(), 1).await {
                 Ok(_) => applied += 1,
-                Err(e) if matches!(e.code, ErrorCode::DupEntry | ErrorCode::BadNull | ErrorCode::CheckConstraintViolated | ErrorCode::RowIsReferenced | ErrorCode::NoReferencedRow) => continue,
+                Err(e)
+                    if matches!(
+                        e.code,
+                        ErrorCode::DupEntry
+                            | ErrorCode::BadNull
+                            | ErrorCode::CheckConstraintViolated
+                            | ErrorCode::RowIsReferenced
+                            | ErrorCode::NoReferencedRow
+                    ) =>
+                {
+                    continue
+                }
                 Err(e) => return Err(e),
             }
         }

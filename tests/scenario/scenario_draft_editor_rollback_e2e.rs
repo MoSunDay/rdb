@@ -8,7 +8,7 @@
 
 use crate::common;
 use crate::scenario_common;
-use common::mysql::{connect_root, ddl, ints, run, server_error, ER_NOT_SUPPORTED_YET};
+use common::mysql::{connect_root, ddl, ints, run, server_error};
 use scenario_common::{front_world, FrontSpec};
 
 #[tokio::test]
@@ -113,7 +113,7 @@ async fn draft_editor_stages_rolls_back_and_commits() {
     run(&mut a, "CREATE INDEX noix ON drafts (id)").await;
     for sql in ["ALTER TABLE drafts RENAME TO nope"] {
         let e = server_error(&mut a, sql).await;
-        assert_eq!(e.code, ER_NOT_SUPPORTED_YET, "{sql}: {}", e.message);
+        assert_eq!(e.code, 1050, "{sql}: {}", e.message);
     }
     run(
         &mut a,

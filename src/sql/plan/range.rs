@@ -14,9 +14,7 @@ use super::bounds::{
     where_fully_covered, ColBounds,
 };
 use super::range_scan::{encode_bound_val, execute_index_scan, IndexScanSpec, ScanResult};
-use super::{collect_conjuncts, resolve_pk, IndexMeta, Path};
-
-const RANGE_MAX_INDEX_PKS: usize = 100_000;
+use super::{collect_conjuncts, resolve_pk, IndexMeta, Path, MAX_INDEX_PKS};
 
 /// Plan a single-table SELECT with full 03-1 composite/partial/range/covering/hint support.
 pub fn plan_query(
@@ -97,16 +95,28 @@ pub fn plan_query(
             .collect(),
     };
 
+    let mut best: Option<(i32, Path)> = None;
     if forced_index.is_none() {
         if let Some(pk_range @ Path::PkRange { limit: Some(_), .. }) =
             try_plan_ordered_pk_range(schema, alias, q, &conjuncts, &bounds)
         {
-            return Ok(pk_range);
+            // Beats unordered secondary eq lookup (100), yields to composite/covering early-stop (>= 200).
+            best = Some((180, pk_range));
         }
     }
-
-    let mut best: Option<(i32, Path)> = None;
     for def in candidates {
+        // Skip single-eq non-covering secondary scans when an ordered PkRange with early LIMIT already leads.
+        if best.as_ref().is_some_and(|(bs, _)| *bs >= 180)
+            && forced_index.is_none()
+            && !(allow_covering && def.uses_composite_codec() && is_covering_query(schema, q, def))
+        {
+            let cols = def.effective_columns();
+            let first_order_ok =
+                cols.len() >= 2 && match_order_direction(schema, alias, q, &cols[1..]).is_some();
+            if !first_order_ok {
+                continue;
+            }
+        }
         let Some((score, path)) = try_plan_index(
             store,
             schema,
@@ -289,7 +299,7 @@ fn try_plan_index(
                 ScanResult::CoveringRows(r) => all_rows.extend(r),
             }
         }
-        if !forced && !covering && all_pks.len() > RANGE_MAX_INDEX_PKS {
+        if !forced && !covering && all_pks.len() > MAX_INDEX_PKS {
             return None;
         }
         if covering {
@@ -317,7 +327,7 @@ fn try_plan_index(
         match execute_index_scan(store, schema, def, &spec).ok()? {
             ScanResult::CoveringRows(rows) => Path::CoveringIndexScan { index: meta, rows },
             ScanResult::Pks(pks) => {
-                if !forced && early_limit.is_none() && pks.len() > RANGE_MAX_INDEX_PKS {
+                if !forced && early_limit.is_none() && pks.len() > MAX_INDEX_PKS {
                     return None;
                 }
                 let deduped: Vec<Vec<u8>> = if early_limit.is_some() {

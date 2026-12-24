@@ -741,3 +741,27 @@ such frontend. Spec: [features/s3-object-storage.md](../features/s3-object-stora
   `ZREVRANGEBYLEX`; `CLUSTER GETKEYSINSLOT` counts logical top-level keys; `/join` waits
   for learner replication catch-up and rolls back unreachable peers cleanly without
   poisoning leader quorum.
+
+## rdb v1.0 · ORkv Native Multi-Model & 9-Protocol Closure (2026-12-24)
+
+- **Default Storage Engine (`ORkv`, zero RocksDB)**: `rdb` defaults to `ORkv`
+  (`cargo tree -p rdb | grep -ci rocksdb == 0`) behind static-dispatch `StoragePort`
+  and `KeyspaceLayout::OrderedNative` (no 16,384 Redis Cluster slot key coupling).
+  `SearchPort`, `LogPort`, and `ColumnarPort` bind directly to ORkv native primitives.
+- **Additional Protocol Frontends (Rust-only)**:
+  - **Hrana HTTP v2/v3 (`P+11`)**: Turso/libSQL compatible baton streams, pipelined
+    batch/sequence, positional (`?`, `?N`) & named (`:k`/`@k`/`$k`) params, gzip cap,
+    and automatic HA failover baton recovery + session PRAGMA replay in `rdb-sql-client`.
+  - **PostgreSQL v3 Wire (`P+12`)**: Simple + Extended Query (`Parse`/`Bind`/`Describe`/
+    `Execute`/`Sync`), text & binary wire formats, MD5/Cleartext auth.
+  - **RabbitMQ AMQP 0-9-1 (`P+13`)**: Direct/Fanout/Topic/Headers exchanges, durable
+    queues, manual ACK/NACK/requeue, Basic.Qos, DLX, verified against official `lapin v4.13`.
+  - **Redis RESP3 + HLL**, **ES HTTP/1.1 Keep-Alive/Chunked/Gzip + Aggs/Highlight/Aliases/Hybrid**,
+    **Kafka LogPort monotonic offsets + DeleteRecords(21) + InitProducerId(22) + pure-Rust codecs**.
+- **Embedded, Client & Migration Tooling**: `rdb::embedded` (`0600` UDS + O(1) hard-link
+  `hot_backup_to`), `crates/rdb-sql-client` (`Embedded`/`Memory`/`UnixSocket`/`Cluster`,
+  0 `turso`/0 `libsql`), and `crates/rdb-migrate` (`rdb-migrate-sqlite` streaming import
+  with SHA-256 + FK parity verification across 1M+ rows).
+- **Single-WAL ORkv HA (`native_cluster`)**: `semi_sync_quorum_mem` + `lease_read` +
+  `/admin/cluster/{fence,promote}` verified with Leader `SIGKILL` RPO=0 failover across
+  `opencoder-server`, `xianmeng` `game-server`, and `code-grapher` `cg-server` with zero restart.

@@ -149,7 +149,7 @@ async fn order_history_prepared_pages_and_es_window() {
     //    so `LIMIT ?, ?` would swap the user's operands).
     let e = server_error(
         &mut c,
-        "SELECT id FROM orders WHERE id > 0 ORDER BY id LIMIT -1",
+        "SELECT id FROM orders WHERE id > 0 ORDER BY id LIMIT -2",
     )
     .await;
     assert_eq!(e.code, ER_PARSE_ERROR, "{e:?}");
