@@ -154,7 +154,13 @@ pub fn vote(
                 let Some((_slot, table_id, pk, ts)) = row::parse_version_key(&e.key) else {
                     return Err("conflict: unparsable row key".into());
                 };
-                let pn = crate::sql::tx::session::newest_version_ts(store, table_id, &pk)?;
+                let pn =
+                    if crate::storage_port::keyspace::parse_ordered_row_key_ref(&e.key).is_some() {
+                        let pfx = crate::storage_port::keyspace::ordered_pk_prefix(table_id, &pk);
+                        crate::sql::tx::session::newest_version_ts_at_prefix(store, &pfx)?
+                    } else {
+                        crate::sql::tx::session::newest_version_ts(store, table_id, &pk)?
+                    };
                 if let Some(n) = pn {
                     // `n == commit_ts` with a prepared value = our own
                     // retried prepare (the ts range is globally unique,
@@ -211,16 +217,30 @@ pub fn vote(
             )));
         }
     }
-    // Validate physical key prefix & kind for every staged entry.
+    // Validate physical key prefix & kind for every staged entry (both
+    // slot-free OrderedNative 0x1F/0x1E keys and legacy `<slot>/` keys).
     for e in entries {
-        let Some(plen) = crate::ds::expire::slot_prefix_len(&e.key) else {
-            return Ok(Vote::No("error: invalid physical key prefix".into()));
-        };
-        let kind = e.key.get(plen).copied();
         let ok = match e.kind {
-            EntryKind::RowPrepared => kind == Some(crate::sql::storage::codec::KIND_SQL_ROW),
+            EntryKind::RowPrepared => {
+                if crate::storage_port::keyspace::parse_ordered_row_key_ref(&e.key).is_some() {
+                    row::parse_version_key(&e.key).is_some()
+                } else {
+                    let Some(plen) = crate::ds::expire::slot_prefix_len(&e.key) else {
+                        return Ok(Vote::No("error: invalid physical key prefix".into()));
+                    };
+                    e.key.get(plen).copied() == Some(crate::sql::storage::codec::KIND_SQL_ROW)
+                }
+            }
             EntryKind::UniquePut | EntryKind::UniqueDel => {
-                kind == Some(crate::sql::storage::codec::KIND_SQL_UNIQUE_INDEX)
+                if let Some((kind, ..)) = crate::sql::index::keys::parse_index_key(&e.key) {
+                    kind == crate::sql::storage::codec::KIND_SQL_UNIQUE_INDEX
+                } else {
+                    let Some(plen) = crate::ds::expire::slot_prefix_len(&e.key) else {
+                        return Ok(Vote::No("error: invalid physical key prefix".into()));
+                    };
+                    e.key.get(plen).copied()
+                        == Some(crate::sql::storage::codec::KIND_SQL_UNIQUE_INDEX)
+                }
             }
         };
         if !ok {
@@ -404,10 +424,14 @@ pub fn decide(
             }
         }
         for (key, val) in index_ops {
-            let Some(plen) = crate::ds::expire::slot_prefix_len(key) else {
-                return Err("invalid index_op key prefix".to_string());
+            let kind = if let Some((k, ..)) = crate::sql::index::keys::parse_index_key(key) {
+                Some(k)
+            } else {
+                let Some(plen) = crate::ds::expire::slot_prefix_len(key) else {
+                    return Err("invalid index_op key prefix".to_string());
+                };
+                key.get(plen).copied()
             };
-            let kind = key.get(plen).copied();
             if kind != Some(crate::sql::storage::codec::KIND_SQL_INDEX)
                 && kind != Some(crate::sql::storage::codec::KIND_SQL_UNIQUE_INDEX)
             {

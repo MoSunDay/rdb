@@ -120,11 +120,14 @@ pub async fn run_native_cluster(mut c: conf::Config, collector: Arc<monitor::Col
         .leader_hint
         .clone()
         .unwrap_or_else(|| c.bind.clone());
-    raft_stub.state_label = if is_leader {
-        "Leader".to_string()
-    } else {
-        "Follower".to_string()
+    raft_stub.state_label = match init_status.role {
+        OrkvNodeRole::Leader | OrkvNodeRole::Standalone => "Leader".to_string(),
+        OrkvNodeRole::Follower => "Follower".to_string(),
+        OrkvNodeRole::Learner => "Learner".to_string(),
     };
+    if !c.sql_rpc_bind.is_empty() {
+        rdb::cluster_port::orkv_cluster_register_sql_rpc(&cluster, &c.bind, &c.sql_rpc_bind);
+    }
     raft_stub.local_sink = Some(Arc::clone(&st));
 
     let shared = Arc::new(state::Shared {

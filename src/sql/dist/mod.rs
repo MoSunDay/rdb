@@ -84,17 +84,70 @@ pub const OUTCOME_GC_SECS: u64 = 300;
 /// RESP address (`stable_addrs` entries are RESP addresses), with the
 /// raft-replicated per-slot ownership overrides (post-migration state)
 /// that take precedence over the equal-split bands.
+/// One ORkv native key-range Region ownership entry (`11-3`, zero Redis 16,384-slot coupling).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NativeRegionOwner {
+    pub region_id: u64,
+    pub slot_start: u16,
+    pub slot_end: u16,
+    pub owner: String,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Routing {
     pub addrs: Vec<String>,
     pub per_node_slots: usize,
     pub host: String,
     pub owner_map: std::collections::HashMap<u16, String>,
+    /// Non-empty when backed by ORkv `RegionRouter` multi-Region placement (`11-3`).
+    pub native_regions: Vec<NativeRegionOwner>,
 }
 
-/// Routing for `shared` when the cluster is ready, else None (the
-/// caller then takes the single-node fast path unchanged).
+impl Routing {
+    #[inline]
+    pub fn is_native(&self) -> bool {
+        !self.native_regions.is_empty()
+    }
+}
+
+/// Routing for `shared` when multi-node distributed routing is active, else None
+/// (keeping single-node & single-Leader replicated clusters on the fast local path).
 pub fn routing(shared: &Shared) -> Option<Routing> {
+    #[cfg(feature = "backend-orkv")]
+    if let Some(cluster) = crate::state::lookup_orkv_cluster(&shared.store) {
+        let snap = crate::cluster_port::orkv_cluster_topology_snapshot(&cluster);
+        let metas = orkv_cluster::router_list_regions(&cluster.router);
+        let mut addrs: Vec<String> = Vec::new();
+        let mut native_regions = Vec::with_capacity(metas.len());
+        for m in metas {
+            let owner = snap
+                .regions
+                .iter()
+                .find(|r| r.region_id == m.region_id)
+                .map(|r| r.leader_addr.clone())
+                .unwrap_or_else(|| shared.conf.bind.clone());
+            if !addrs.contains(&owner) {
+                addrs.push(owner.clone());
+            }
+            native_regions.push(NativeRegionOwner {
+                region_id: m.region_id,
+                slot_start: m.slot_start,
+                slot_end: m.slot_end,
+                owner,
+            });
+        }
+        addrs.sort();
+        if addrs.len() > 1 {
+            return Some(Routing {
+                addrs,
+                per_node_slots: 0,
+                host: shared.conf.bind.clone(),
+                owner_map: std::collections::HashMap::new(),
+                native_regions,
+            });
+        }
+        return None;
+    }
     let topo = shared.topology.read().unwrap();
     if !topo.cluster_ready || topo.stable_addrs.is_empty() {
         return None;
@@ -104,7 +157,19 @@ pub fn routing(shared: &Shared) -> Option<Routing> {
         per_node_slots: topo.per_node_slots,
         host: shared.conf.bind.clone(),
         owner_map: topo.owner_map.clone(),
+        native_regions: Vec::new(),
     })
+}
+
+/// Group native ORkv Regions by owning node address for scatter-gather (`11-3`).
+pub fn native_owner_regions(r: &Routing) -> std::collections::BTreeMap<String, Vec<u64>> {
+    let mut out: std::collections::BTreeMap<String, Vec<u64>> = std::collections::BTreeMap::new();
+    for reg in &r.native_regions {
+        out.entry(reg.owner.clone())
+            .or_default()
+            .push(reg.region_id);
+    }
+    out
 }
 
 /// Owning node (RESP address) of `slot`; `None` when no routing.
@@ -150,8 +215,19 @@ pub fn bands(r: &Routing) -> Vec<Band> {
     out
 }
 
-/// Owning node of one physical key: the `<slot>/` prefix decides.
+/// Owning node of one physical key: ORkv `RegionRouter` hash slot in
+/// `NativeCluster` mode, or legacy `<slot>/` prefix otherwise.
 pub fn owner_of_key(r: &Routing, key: &[u8]) -> Option<String> {
+    #[cfg(feature = "backend-orkv")]
+    if r.is_native() {
+        let h = orkv_cluster::route_key_slot(key);
+        return r
+            .native_regions
+            .iter()
+            .find(|reg| h >= reg.slot_start && h < reg.slot_end)
+            .or_else(|| r.native_regions.first())
+            .map(|reg| reg.owner.clone());
+    }
     slot_of_key(key).map(|s| owner(r, s))
 }
 
@@ -203,6 +279,7 @@ mod tests {
             per_node_slots: SLOT_NUMBER / 3,
             host: host.to_string(),
             owner_map: Default::default(),
+            native_regions: Vec::new(),
         }
     }
 
@@ -333,6 +410,7 @@ mod tests {
             per_node_slots: SLOT_NUMBER,
             host: "solo:1".to_string(),
             owner_map: Default::default(),
+            native_regions: Vec::new(),
         };
         assert_eq!(
             bands(&r),

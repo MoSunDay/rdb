@@ -113,6 +113,12 @@ pub enum Req {
         slot_hi: u16,
         read_ts: u64,
     },
+    /// ORkv native multi-Region scatter-gather (`11-3`, zero Redis 16,384-slot coupling).
+    ScanRegion {
+        table_id: u32,
+        region_ids: Vec<u64>,
+        read_ts: u64,
+    },
     /// Columnar scatter-gather: every row of `table_id` this node can see
     /// at `read_ts` (its local Live segments; no slot bands involved).
     ScanColumnar {

@@ -49,6 +49,51 @@ fn config_missing_error(path: &str) -> Option<String> {
     }
 }
 
+/// Optional `--role <learner|voter>` / `-role <...>` CLI override (`11-3`).
+fn role_override_arg(args: &[String]) -> Option<String> {
+    let mut role = None;
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if (arg == "--role" || arg == "-role") && i + 1 < args.len() {
+            role = Some(args[i + 1].to_ascii_lowercase());
+            i += 1;
+        } else if let Some(v) = arg
+            .strip_prefix("--role=")
+            .or_else(|| arg.strip_prefix("-role="))
+        {
+            role = Some(v.to_ascii_lowercase());
+        }
+        i += 1;
+    }
+    role
+}
+
+fn apply_role_override(args: &[String], conf: &mut conf::Config) {
+    if role_override_arg(args).as_deref() != Some("learner") {
+        return;
+    }
+    conf.cluster_mode = rdb::cluster_port::ClusterMode::NativeCluster;
+    conf.read_preference = "analytical_learner".to_string();
+    let nid = conf.orkv_node_id.max(1);
+    let prefix = format!("{nid}@");
+    let mut found = false;
+    for entry in &mut conf.region_peers {
+        if entry.starts_with(&prefix) {
+            if !entry.ends_with("@learner") {
+                entry.push_str("@learner");
+            }
+            found = true;
+        }
+    }
+    if !found && !conf.orkv_repl_bind.is_empty() {
+        conf.region_peers.push(format!(
+            "{nid}@{}|{}@learner",
+            conf.orkv_repl_bind, conf.bind
+        ));
+    }
+}
+
 fn startup_conf(args: &[String]) -> Result<(conf::Config, Option<standalone::Boot>), String> {
     if let Some((conf, boot)) = standalone::conf_from_args(args)? {
         return Ok((conf, Some(boot)));
@@ -118,7 +163,7 @@ async fn do_main() {
             .init();
     }
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let (conf, standalone_opts) = match startup_conf(&args) {
+    let (mut conf, standalone_opts) = match startup_conf(&args) {
         Ok(v) => v,
         Err(e) => {
             eprintln!("{e}");
@@ -126,6 +171,7 @@ async fn do_main() {
         }
     };
 
+    apply_role_override(&args, &mut conf);
     println!("Start..");
     println!("Bind: {}", conf.bind);
     println!("Path: {}", conf.store_path);

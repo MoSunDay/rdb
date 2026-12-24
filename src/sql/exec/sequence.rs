@@ -165,23 +165,20 @@ pub async fn allocate_with_zero_mode(
                 .max()
                 .unwrap_or(0);
             let new_hwm = prev_hwm.max(max_in_rows);
-            let mut queued = Vec::new();
-            if target > floor || new_hwm > prev_hwm {
+            let mut entries = Vec::new();
+            if target > floor {
+                entries.push((catalog::sequence_key(&table), target.to_string()));
+            }
+            if new_hwm > prev_hwm {
+                entries.push((hwm_key, new_hwm.to_string()));
+            }
+            let queued = if !entries.is_empty() {
                 let mut txn = catalog::begin(&mut guard, "AUTO_INCREMENT allocation")
                     .map_err(SqlError::from)?;
-                if target > floor {
-                    queued.push(
-                        txn.queue_put_kv(&catalog::sequence_key(&table), &target.to_string())
-                            .map_err(SqlError::from)?,
-                    );
-                }
-                if new_hwm > prev_hwm {
-                    queued.push(
-                        txn.queue_put_kv(&hwm_key, &new_hwm.to_string())
-                            .map_err(SqlError::from)?,
-                    );
-                }
-            }
+                txn.queue_entries_atomic(&entries).map_err(SqlError::from)?
+            } else {
+                Vec::new()
+            };
             Ok((rows, walk.first_auto, queued))
         })
         .await

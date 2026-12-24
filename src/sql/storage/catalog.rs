@@ -130,9 +130,36 @@ impl CatalogTxn<'_> {
     /// lives under its own key, a same-name Put (TRUNCATE's fresh id,
     /// DROP + recreate) can no longer erase the dropped-id record.
     pub fn queue_drop(&mut self, table: &str, id: u32) -> Result<Vec<QueuedApply>, String> {
-        let tombstone = self.queue_entry(&catalog_key(table), String::new())?;
-        let marker = self.queue_entry(&dropped_id_key(id), table.to_string())?;
-        Ok(vec![tombstone, marker])
+        let entries = vec![
+            (catalog_key(table), String::new()),
+            (dropped_id_key(id), table.to_string()),
+        ];
+        self.queue_entries_atomic(&entries)
+    }
+
+    /// Commit multiple control-plane KV entries in ONE atomic Single-WAL
+    /// `WriteBatch` under `OrkvNativeCluster`/`Standalone` (zero split-batch
+    /// crash window), falling back to sequential `raft_apply_start` under legacy Raft.
+    pub fn queue_entries_atomic(
+        &mut self,
+        entries: &[(String, String)],
+    ) -> Result<Vec<QueuedApply>, String> {
+        if self.raft.apply_tx.is_none() && self.raft.local_sink.is_some() {
+            state::raft_apply_batch_local(self.raft, entries)?;
+            return Ok(entries
+                .iter()
+                .map(|(k, v)| QueuedApply {
+                    key: k.clone(),
+                    value: v.clone(),
+                    ticket: state::ready_ticket(),
+                })
+                .collect());
+        }
+        let mut out = Vec::with_capacity(entries.len());
+        for (k, v) in entries {
+            out.push(self.queue_entry(k, v.clone())?);
+        }
+        Ok(out)
     }
 
     /// Queue one raw FSM entry (used for the AUTO_INCREMENT next-value

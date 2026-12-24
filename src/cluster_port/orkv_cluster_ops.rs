@@ -36,10 +36,25 @@ pub fn orkv_cluster_fence_epoch(
 ) -> PortResult<()> {
     let ep = to_orkv_epoch(new_epoch);
     fence_advance_epoch(&c.fence, region_id, ep, leader_hint.clone()).map_err(map_cluster_err)?;
-    if let Ok(mut meta) = c.control_plane.get_region(region_id) {
-        if ep > meta.epoch {
-            meta.epoch = ep;
-            let _ = c.control_plane.update_region(meta);
+    let prev_leader = c
+        .control_plane
+        .get_region(region_id)
+        .ok()
+        .and_then(|m| m.leader_id);
+    if let Ok(regions) = c.control_plane.list_regions() {
+        for mut meta in regions {
+            let co_located = meta.region_id == region_id
+                || (region_id == DEFAULT_REGION_ID && meta.leader_id == prev_leader);
+            if !co_located {
+                continue;
+            }
+            if meta.region_id != region_id {
+                let _ = fence_advance_epoch(&c.fence, meta.region_id, ep, leader_hint.clone());
+            }
+            if ep > meta.epoch {
+                meta.epoch = ep;
+                let _ = c.control_plane.update_region(meta);
+            }
         }
     }
     Ok(())
@@ -81,11 +96,38 @@ pub fn orkv_cluster_promote_leader(
         meta.peers = voters;
         meta.learners = learners;
     }
+    let prev_leader = meta.leader_id;
     meta.epoch = ep;
     meta.leader_id = Some(c.config.node_id);
     c.control_plane
         .update_region(meta.clone())
         .map_err(map_cluster_err)?;
+    let _ = fence_advance_epoch(
+        &c.fence,
+        region_id,
+        ep,
+        Some(c.config.advertise_addr.clone()),
+    );
+    if region_id == DEFAULT_REGION_ID {
+        if let Ok(all) = c.control_plane.list_regions() {
+            for mut sib in all {
+                if sib.region_id != region_id && sib.leader_id == prev_leader {
+                    sib.epoch = ep;
+                    sib.leader_id = Some(c.config.node_id);
+                    let _ = c.control_plane.update_region(sib.clone());
+                    let _ = fence_advance_epoch(
+                        &c.fence,
+                        sib.region_id,
+                        ep,
+                        Some(c.config.advertise_addr.clone()),
+                    );
+                }
+            }
+        }
+    }
+    if let Ok(updated) = c.control_plane.list_regions() {
+        let _ = router_replace_all(&c.router, updated);
+    }
 
     let mut repl_peers = meta.peers.clone();
     repl_peers.extend(meta.learners.clone());

@@ -250,14 +250,23 @@ fn build(
     }))
 }
 
-/// Route one entry to its slot-owner's bucket.
+/// Route one entry to its owning node (ORkv Region leader in `NativeCluster`
+/// mode; legacy slot-owner otherwise). Strips the 8-byte MVCC `!ts` suffix for
+/// `RowPrepared` keys under native routing so all versions of `(table_id, pk)`
+/// deterministically target the exact same ORkv Region.
 fn add_entry(
     participants: &mut BTreeMap<String, ParticipantPlan>,
     r: &Routing,
     key: Vec<u8>,
     entry: Entry,
 ) {
-    if let Some(addr) = owner_of_key(r, &key) {
+    let route_key: &[u8] =
+        if r.is_native() && matches!(entry.kind, EntryKind::RowPrepared) && key.len() > 8 {
+            &key[..key.len() - 8]
+        } else {
+            &key
+        };
+    if let Some(addr) = owner_of_key(r, route_key) {
         participants.entry(addr).or_default().entries.push(entry);
     }
 }

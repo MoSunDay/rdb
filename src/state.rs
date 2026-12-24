@@ -170,9 +170,45 @@ pub fn raft_apply_start(
     Ok(ApplyTicket { reply: Some(rx) })
 }
 
+/// Atomically persist multiple catalog/sequence entries in ONE Single-WAL
+/// `WriteBatch` when running without `openraft` (`OrkvNativeCluster` /
+/// `Standalone`, `11-3`). Fails BEFORE mutating `state.kv` if `EpochFence`
+/// rejects a fenced old Leader.
+pub fn raft_apply_batch_local(
+    state: &mut RaftState,
+    entries: &[(String, String)],
+) -> Result<(), String> {
+    if !state.is_leader {
+        return Err("not leader".to_string());
+    }
+    if entries.is_empty() {
+        return Ok(());
+    }
+    if let Some(sink) = &state.local_sink {
+        let mut batch = store::WriteBatch::default();
+        for (k, v) in entries {
+            let mut full = Vec::with_capacity(EMBEDDED_CATALOG_PREFIX.len() + k.len());
+            full.extend_from_slice(EMBEDDED_CATALOG_PREFIX);
+            full.extend_from_slice(k.as_bytes());
+            batch.put(full, v.as_bytes());
+        }
+        store::ops::batch_write(sink, batch)?;
+    }
+    for (k, v) in entries {
+        state.kv.insert(k.clone(), v.clone());
+        state.apply_count += 1;
+    }
+    refresh_stub_stats(state);
+    Ok(())
+}
+
 /// Await a started apply. The worker enforces the 5s client_write
 /// deadline; this bound only guards against a dead worker. Lost sender
 /// (dropped apply loop) reads the same as a timeout.
+pub fn ready_ticket() -> ApplyTicket {
+    ApplyTicket { reply: None }
+}
+
 pub async fn raft_apply_await(ticket: ApplyTicket) -> Result<(), String> {
     let Some(rx) = ticket.reply else {
         return Ok(()); // stub path: already applied in raft_apply_start
@@ -427,10 +463,19 @@ pub fn hydrate_local_catalog(shared: &Shared) {
             .raft
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        for (k, v) in rows {
-            let suffix = k.strip_prefix(EMBEDDED_CATALOG_PREFIX).unwrap_or(&k);
-            if let (Ok(ks), Ok(vs)) = (String::from_utf8(suffix.to_vec()), String::from_utf8(v)) {
-                r.kv.insert(ks, vs);
+        if !rows.is_empty() {
+            r.kv.retain(|k, _| {
+                !k.starts_with("sql_catalog/")
+                    && !k.starts_with("sql_dropped/")
+                    && !k.starts_with("sql_sequence/")
+                    && !k.starts_with("sql_sequence_hwm/")
+            });
+            for (k, v) in rows {
+                let suffix = k.strip_prefix(EMBEDDED_CATALOG_PREFIX).unwrap_or(&k);
+                if let (Ok(ks), Ok(vs)) = (String::from_utf8(suffix.to_vec()), String::from_utf8(v))
+                {
+                    r.kv.insert(ks, vs);
+                }
             }
         }
     }

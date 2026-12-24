@@ -52,6 +52,7 @@ pub struct OrkvNativeCluster {
     pub flat_lease: Option<Arc<FlatLeaseTable>>,
     pub(crate) lz4_enabled: AtomicBool,
     pub(crate) client_addrs: RwLock<HashMap<u64, String>>,
+    pub(crate) sql_rpc_addrs: RwLock<HashMap<String, String>>,
     pub(crate) follower: RwLock<Option<Arc<FollowerServer>>>,
     pub(crate) learner: RwLock<Option<Arc<AnalyticalLearner>>>,
     pub(crate) replicator: RwLock<Option<Arc<LeaderReplicator>>>,
@@ -254,6 +255,7 @@ pub fn open_orkv_native_cluster(
         flat_lease,
         lz4_enabled: AtomicBool::new(lz4_init),
         client_addrs: RwLock::new(client_map),
+        sql_rpc_addrs: RwLock::new(HashMap::new()),
         follower: RwLock::new(follower_slot),
         learner: RwLock::new(learner_slot),
         replicator: RwLock::new(replicator_slot),
@@ -355,4 +357,25 @@ pub fn orkv_cluster_make_store_dispatcher(c: Arc<OrkvNativeCluster>) -> WriteDis
             .map(|(seq, _)| seq)
             .map_err(|e| e.to_string())
     })
+}
+
+/// Register a peer's SQL 2PC RPC address keyed by its client/RESP address (`11-3`).
+pub fn orkv_cluster_register_sql_rpc(
+    c: &OrkvNativeCluster,
+    client_addr: impl Into<String>,
+    sql_rpc_addr: impl Into<String>,
+) {
+    c.sql_rpc_addrs
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(client_addr.into(), sql_rpc_addr.into());
+}
+
+/// Resolve a peer's registered SQL 2PC RPC address by its client/RESP address (`11-3`).
+pub fn orkv_cluster_lookup_sql_rpc(c: &OrkvNativeCluster, client_addr: &str) -> Option<String> {
+    c.sql_rpc_addrs
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(client_addr)
+        .cloned()
 }

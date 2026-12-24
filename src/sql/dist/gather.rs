@@ -54,7 +54,7 @@ use futures::future::join_all;
 use super::client;
 use super::proto::{Req, Resp};
 use super::server::sql_rpc_of;
-use super::{bands, routing, Band, Routing};
+use super::{bands, native_owner_regions, routing, Band, Routing};
 use crate::sql::exec::scan::{self, table_side, FromScope, Source};
 use crate::sql::parse::ast::{Expr, TableRef};
 use crate::sql::parse::error::{ErrorCode, SqlError, SqlResult};
@@ -79,7 +79,22 @@ use crate::state::Shared;
 /// append-only for writes and reject UPDATE/DELETE).
 pub fn gatherable_by_name(shared: &Shared) -> Option<Vec<Band>> {
     let r = routing(shared)?;
-    (r.addrs.len() > 1).then(|| bands(&r))
+    if r.addrs.len() <= 1 {
+        return None;
+    }
+    if r.is_native() {
+        return Some(
+            r.addrs
+                .iter()
+                .map(|owner| Band {
+                    lo: 0,
+                    hi: 0,
+                    owner: owner.clone(),
+                })
+                .collect(),
+        );
+    }
+    Some(bands(&r))
 }
 
 /// [`gatherable_by_name`] keyed by a FROM reference (SELECT path).
@@ -106,6 +121,11 @@ pub fn headline(shared: &Shared, tref: &TableRef) -> Option<String> {
     }
     if matches!(tref, TableRef::Join { .. }) && join_gathers(shared, tref) {
         return Some("Gather(join)".to_string());
+    }
+    if let Some(r) = routing(shared) {
+        if r.is_native() && matches!(tref, TableRef::Table { .. }) && r.addrs.len() > 1 {
+            return Some(format!("Gather(regions={})", r.native_regions.len()));
+        }
     }
     gatherable(shared, tref).map(|bs| format!("Gather(bands={})", bs.len()))
 }
@@ -239,6 +259,11 @@ pub(crate) async fn gather_rows(
     schema: &TableSchema,
     read_ts: u64,
 ) -> SqlResult<Vec<Vec<Value>>> {
+    if let Some(r) = routing(shared) {
+        if r.is_native() {
+            return gather_native_regions(shared, &r, schema, read_ts).await;
+        }
+    }
     let mut merged: BTreeMap<Vec<u8>, Vec<Value>> = BTreeMap::new();
     let mut remote = Vec::new();
     for b in bs {
@@ -387,6 +412,93 @@ async fn request_columnar(
             second => Err(format!("{e}; retry {second:?}")),
         },
     }
+}
+
+/// Participant-side ORkv Region scan: returns visible `(pk, raw)` pairs owned
+/// by `region_ids` (matching `plan.rs`'s deterministic `!ts`-stripped routing key).
+pub(crate) fn scan_local_regions(
+    shared: &Shared,
+    table_id: u32,
+    read_ts: u64,
+    region_ids: &[u64],
+) -> SqlResult<Vec<(Vec<u8>, Vec<u8>)>> {
+    let schema = catalog::list_tables(shared)
+        .into_iter()
+        .find(|s| s.id == table_id)
+        .ok_or_else(|| SqlError::new(ErrorCode::Unknown, format!("table id {table_id} unknown")))?;
+    let all = scan::visible_versions_between(&shared.store, &schema, read_ts, 0, 16383)?;
+    #[cfg(feature = "backend-orkv")]
+    if let Some(cluster) = crate::state::lookup_orkv_cluster(&shared.store) {
+        let mut out = Vec::with_capacity(all.len());
+        for (pk, raw) in all {
+            let full = row::version_key(&schema, row::row_slot(&schema, &pk), &pk, 0);
+            let route_key = &full[..full.len().saturating_sub(8)];
+            if let Some(meta) = orkv_cluster::router_route_key(&cluster.router, route_key) {
+                if region_ids.contains(&meta.region_id) {
+                    out.push((pk, raw));
+                }
+            }
+        }
+        return Ok(out);
+    }
+    let _ = region_ids;
+    Ok(all)
+}
+
+async fn gather_native_regions(
+    shared: &Shared,
+    r: &Routing,
+    schema: &TableSchema,
+    read_ts: u64,
+) -> SqlResult<Vec<Vec<Value>>> {
+    let mut merged: BTreeMap<Vec<u8>, Vec<Value>> = BTreeMap::new();
+    let mut remote = Vec::new();
+    for (owner, region_ids) in native_owner_regions(r) {
+        if owner == shared.conf.bind {
+            for (pk, raw) in scan_local_regions(shared, schema.id, read_ts, &region_ids)? {
+                merged.insert(pk, decode_band_row(schema, &raw)?);
+            }
+        } else {
+            remote.push(scan_region_remote(
+                shared, schema.id, owner, region_ids, read_ts,
+            ));
+        }
+    }
+    for (owner, res) in join_all(remote).await {
+        match res {
+            Ok(rows) => {
+                for (pk, raw) in rows {
+                    merged.insert(pk, decode_band_row(schema, &raw)?);
+                }
+            }
+            Err(why) => {
+                return Err(SqlError::new(
+                    ErrorCode::NodeUnreachable,
+                    format!("cluster node {owner} unreachable: {why}"),
+                ));
+            }
+        }
+    }
+    Ok(merged.into_values().collect())
+}
+
+async fn scan_region_remote(
+    shared: &Shared,
+    table_id: u32,
+    owner: String,
+    region_ids: Vec<u64>,
+    read_ts: u64,
+) -> (String, Result<Vec<(Vec<u8>, Vec<u8>)>, String>) {
+    let req = Req::ScanRegion {
+        table_id,
+        region_ids,
+        read_ts,
+    };
+    let res = match sql_rpc_of(shared, &owner) {
+        None => Err("no sql_rpc registration".to_string()),
+        Some(addr) => request_band(&addr, &shared.conf.raft_token, &req).await,
+    };
+    (owner, res)
 }
 
 /// Decode one gathered version payload. Participants only send live

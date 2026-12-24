@@ -6,6 +6,8 @@
 
 #[cfg(all(feature = "full", feature = "backend-orkv"))]
 pub mod http_admin;
+#[cfg(feature = "backend-orkv")]
+pub mod learner_route;
 pub mod legacy_guard;
 #[cfg(feature = "backend-orkv")]
 pub mod orkv_cluster;
@@ -23,9 +25,16 @@ use std::sync::{Arc, RwLock};
 use crate::storage_port::types::{PortError, PortResult};
 
 #[cfg(feature = "backend-orkv")]
+pub use learner_route::{
+    orkv_cluster_attach_learner, orkv_cluster_learner_aggregate, orkv_cluster_learner_drain,
+    orkv_cluster_learner_htap_stats, orkv_cluster_learner_ingest_segment,
+    orkv_cluster_learner_peer_info, orkv_cluster_learner_project, orkv_cluster_register_learner,
+    orkv_cluster_route_analytical_read,
+};
 pub use orkv_cluster::{
     open_orkv_native_cluster, orkv_cluster_close, orkv_cluster_dispatch_write,
-    orkv_cluster_make_store_dispatcher, OrkvNativeCluster,
+    orkv_cluster_lookup_sql_rpc, orkv_cluster_make_store_dispatcher, orkv_cluster_register_sql_rpc,
+    OrkvNativeCluster,
 };
 #[cfg(feature = "backend-orkv")]
 pub use orkv_cluster_ops::{
@@ -42,6 +51,7 @@ pub use orkv_v5_wiring::{
 #[cfg(feature = "backend-orkv")]
 pub use orkv_cluster_view::{
     orkv_cluster_prometheus_metrics, orkv_cluster_route_read, orkv_cluster_status,
+    orkv_cluster_topology_snapshot,
 };
 pub use region_ops::{advance_region_epoch, split_region_route, validate_region_ranges};
 pub use types::{

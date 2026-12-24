@@ -11,10 +11,10 @@ use orkv_cluster::{
     fence_attach_flat_table, flat_entry_fenced, lease_attach_flat_mirror, lease_clock_mode,
     lease_revoke_term, merge_adjacent_regions, new_peer_transport_pool, new_uniform_sharded_router,
     pack_region_epoch, pool_set_compression, pool_stats, pool_stop, replicator_compression_stats,
-    replicator_set_compression, router_list_regions, router_replace_all, split_region_midpoint,
-    start_leader_replicator_pooled, transfer_leader, ControlPlane, EpochFence, FlatLeaseEntry,
-    FlatLeaseTable, LeaderLease, LeaderReplicator, PeerInfo, PeerTransportPool,
-    RegionEpoch as OrkvEpoch, RegionMeta, TOTAL_HASH_SLOTS,
+    replicator_set_compression, replicator_set_epoch, router_list_regions, router_replace_all,
+    split_region_midpoint, start_leader_replicator_pooled, transfer_leader, ControlPlane,
+    EpochFence, FlatLeaseEntry, FlatLeaseTable, LeaderLease, LeaderReplicator, PeerInfo,
+    PeerTransportPool, RegionEpoch as OrkvEpoch, RegionMeta, TOTAL_HASH_SLOTS,
 };
 use orkv_lsm::LsmEngine;
 use serde::{Deserialize, Serialize};
@@ -157,6 +157,16 @@ pub fn orkv_cluster_split_midpoint(
         .map_err(map_cluster_err)?;
     let regions = c.control_plane.list_regions().map_err(map_cluster_err)?;
     router_replace_all(&c.router, regions).map_err(map_cluster_err)?;
+    if let Some(repl) = c
+        .replicator
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .as_ref()
+    {
+        if repl.region_id == res.left.region_id {
+            replicator_set_epoch(repl, res.left.epoch);
+        }
+    }
     Ok((
         region_to_route(c, &res.left),
         region_to_route(c, &res.right),
@@ -173,6 +183,16 @@ pub fn orkv_cluster_merge_regions(
         .map_err(map_cluster_err)?;
     let regions = c.control_plane.list_regions().map_err(map_cluster_err)?;
     router_replace_all(&c.router, regions).map_err(map_cluster_err)?;
+    if let Some(repl) = c
+        .replicator
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .as_ref()
+    {
+        if repl.region_id == res.merged.region_id {
+            replicator_set_epoch(repl, res.merged.epoch);
+        }
+    }
     Ok(region_to_route(c, &res.merged))
 }
 
@@ -190,8 +210,11 @@ pub fn orkv_cluster_transfer_leader(
     let meta =
         transfer_leader(&*c.control_plane, region_id, new_leader_id).map_err(map_cluster_err)?;
     let regions = c.control_plane.list_regions().map_err(map_cluster_err)?;
+    let still_leads_any = regions
+        .iter()
+        .any(|m| m.leader_id == Some(c.config.node_id));
     router_replace_all(&c.router, regions).map_err(map_cluster_err)?;
-    if region_id == DEFAULT_REGION_ID && new_leader_id != c.config.node_id {
+    if region_id == DEFAULT_REGION_ID && new_leader_id != c.config.node_id && !still_leads_any {
         lease_revoke_term(&c.lease, meta.epoch.term);
         *c.role
             .write()

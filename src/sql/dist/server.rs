@@ -209,6 +209,23 @@ async fn dispatch(req: &Req, shared: &Shared) -> Resp {
                 },
             }
         }
+        Req::ScanRegion {
+            table_id,
+            region_ids,
+            read_ts,
+        } => {
+            let res = super::gather::scan_local_regions(shared, *table_id, *read_ts, region_ids);
+            match res {
+                Ok(rows) => Resp::BandRows {
+                    rows,
+                    error: String::new(),
+                },
+                Err(e) => Resp::BandRows {
+                    rows: Vec::new(),
+                    error: e.to_string(),
+                },
+            }
+        }
         Req::ScanColumnar { table_id, read_ts } => {
             // Same read-only rationale as ScanBand: segment files are
             // immutable once published, so no mutex is needed.
@@ -234,6 +251,12 @@ async fn dispatch(req: &Req, shared: &Shared) -> Resp {
 pub fn sql_rpc_of(shared: &Shared, resp_addr: &str) -> Option<String> {
     if resp_addr == shared.conf.bind {
         return None; // self: direct call, no TCP
+    }
+    #[cfg(feature = "backend-orkv")]
+    if let Some(c) = crate::state::lookup_orkv_cluster(&shared.store) {
+        if let Some(rpc) = crate::cluster_port::orkv_cluster_lookup_sql_rpc(&c, resp_addr) {
+            return Some(rpc);
+        }
     }
     let binds = crate::sql::tx::nodes::binds_by_resp(&shared.raft, resp_addr)?;
     (!binds.sql_rpc.is_empty()).then_some(binds.sql_rpc)

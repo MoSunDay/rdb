@@ -376,7 +376,10 @@ pub(crate) fn newest_version_ts(
     newest_version_ts_at_prefix(store, &prefix)
 }
 
-fn newest_version_ts_at_prefix(store: &Store, prefix: &[u8]) -> Result<Option<u64>, String> {
+pub(crate) fn newest_version_ts_at_prefix(
+    store: &Store,
+    prefix: &[u8],
+) -> Result<Option<u64>, String> {
     if let Some(ts) =
         crate::sql::storage::latest::probe_newest_ts_from_version_prefix(store, prefix)?
     {
