@@ -101,6 +101,7 @@ impl RdbDatabase {
             DbBackend::Remote(rt) => ConnBackend::Remote {
                 transport: Arc::clone(rt),
                 baton: Arc::new(Mutex::new(None)),
+                pragmas: Arc::new(Mutex::new(Vec::new())),
                 last_insert_id: AtomicI64::new(0),
                 last_changes: AtomicU64::new(0),
                 in_tx: AtomicBool::new(false),
@@ -147,6 +148,7 @@ enum ConnBackend {
     Remote {
         transport: Arc<HranaTransport>,
         baton: Arc<Mutex<Option<String>>>,
+        pragmas: Arc<Mutex<Vec<String>>>,
         last_insert_id: AtomicI64,
         last_changes: AtomicU64,
         in_tx: AtomicBool,
@@ -165,6 +167,7 @@ impl RdbConnection {
             ConnBackend::Remote {
                 transport,
                 baton,
+                pragmas,
                 last_insert_id,
                 last_changes,
                 in_tx,
@@ -176,9 +179,32 @@ impl RdbConnection {
                 let is_end =
                     head.eq_ignore_ascii_case("commit") || head.eq_ignore_ascii_case("rollback");
                 let is_pragma = head.eq_ignore_ascii_case("pragma");
-                let keep_open = guard.is_some() || is_begin || is_pragma;
-                let out = hrana_execute(transport, guard.as_deref(), keep_open, sql, &p).await?;
+                let was_in_tx = in_tx.load(Ordering::Relaxed);
+                let had_baton = guard.is_some();
+                let keep_open = had_baton || is_begin || is_pragma;
+                let out = match hrana_execute(transport, guard.as_deref(), keep_open, sql, &p).await {
+                    Ok(v) => v,
+                    Err(err) if is_stream_lost(&err) => {
+                        if !was_in_tx && (had_baton || is_begin || is_pragma) {
+                            reset_and_replay_pragmas(transport, &mut guard, pragmas).await?;
+                            let retry_keep = guard.is_some() || is_begin || is_pragma;
+                            hrana_execute(transport, guard.as_deref(), retry_keep, sql, &p).await?
+                        } else {
+                            *guard = None;
+                            in_tx.store(false, Ordering::Relaxed);
+                            return Err(err);
+                        }
+                    }
+                    Err(err) => return Err(err),
+                };
                 *guard = out.baton;
+                if is_pragma && trimmed.contains('=') {
+                    let mut saved = pragmas.lock().await;
+                    let norm = trimmed.trim_end_matches(';').trim().to_string();
+                    if !saved.iter().any(|s| s.eq_ignore_ascii_case(&norm)) {
+                        saved.push(norm);
+                    }
+                }
                 if is_begin {
                     in_tx.store(true, Ordering::Relaxed);
                 } else if is_end {
@@ -198,11 +224,30 @@ impl RdbConnection {
         match &self.inner {
             ConnBackend::Embedded(c) => c.execute_batch(sql).await.map_err(Into::into),
             ConnBackend::Remote {
-                transport, baton, ..
+                transport,
+                baton,
+                pragmas,
+                in_tx,
+                ..
             } => {
                 let mut guard = baton.lock().await;
-                let keep_open = guard.is_some();
-                let next = hrana_sequence(transport, guard.as_deref(), keep_open, sql).await?;
+                let was_in_tx = in_tx.load(Ordering::Relaxed);
+                let had_baton = guard.is_some();
+                let next = match hrana_sequence(transport, guard.as_deref(), had_baton, sql).await {
+                    Ok(v) => v,
+                    Err(err) if is_stream_lost(&err) => {
+                        if !was_in_tx && had_baton {
+                            reset_and_replay_pragmas(transport, &mut guard, pragmas).await?;
+                            let retry_keep = guard.is_some();
+                            hrana_sequence(transport, guard.as_deref(), retry_keep, sql).await?
+                        } else {
+                            *guard = None;
+                            in_tx.store(false, Ordering::Relaxed);
+                            return Err(err);
+                        }
+                    }
+                    Err(err) => return Err(err),
+                };
                 *guard = next;
                 Ok(())
             }
@@ -223,13 +268,29 @@ impl RdbConnection {
             ConnBackend::Remote {
                 transport,
                 baton,
+                pragmas,
                 last_insert_id,
                 last_changes,
-                in_tx: _,
+                in_tx,
             } => {
                 let mut guard = baton.lock().await;
-                let keep_open = guard.is_some();
-                let out = hrana_execute(transport, guard.as_deref(), keep_open, sql, &p).await?;
+                let was_in_tx = in_tx.load(Ordering::Relaxed);
+                let had_baton = guard.is_some();
+                let out = match hrana_execute(transport, guard.as_deref(), had_baton, sql, &p).await {
+                    Ok(v) => v,
+                    Err(err) if is_stream_lost(&err) => {
+                        if !was_in_tx && had_baton {
+                            reset_and_replay_pragmas(transport, &mut guard, pragmas).await?;
+                            let retry_keep = guard.is_some();
+                            hrana_execute(transport, guard.as_deref(), retry_keep, sql, &p).await?
+                        } else {
+                            *guard = None;
+                            in_tx.store(false, Ordering::Relaxed);
+                            return Err(err);
+                        }
+                    }
+                    Err(err) => return Err(err),
+                };
                 *guard = out.baton;
                 if let Some(id) = out.last_insert_rowid {
                     last_insert_id.store(id, Ordering::Relaxed);
@@ -268,11 +329,26 @@ impl RdbConnection {
             ConnBackend::Remote {
                 transport,
                 baton,
+                pragmas,
                 in_tx,
                 ..
             } => {
                 let mut guard = baton.lock().await;
-                let out = hrana_execute(transport, guard.as_deref(), true, begin_sql, &[]).await?;
+                let had_baton = guard.is_some();
+                let out = match hrana_execute(transport, guard.as_deref(), true, begin_sql, &[]).await {
+                    Ok(v) => v,
+                    Err(err) if is_stream_lost(&err) && had_baton && !in_tx.load(Ordering::Relaxed) => {
+                        reset_and_replay_pragmas(transport, &mut guard, pragmas).await?;
+                        hrana_execute(transport, guard.as_deref(), true, begin_sql, &[]).await?
+                    }
+                    Err(err) => {
+                        if is_stream_lost(&err) {
+                            *guard = None;
+                            in_tx.store(false, Ordering::Relaxed);
+                        }
+                        return Err(err);
+                    }
+                };
                 *guard = out.baton;
                 in_tx.store(true, Ordering::Relaxed);
             }
@@ -303,8 +379,12 @@ impl RdbConnection {
         match &self.inner {
             ConnBackend::Embedded(c) => c.rollback_if_open_sync(),
             ConnBackend::Remote {
-                transport, baton, ..
+                transport,
+                baton,
+                in_tx,
+                ..
             } => {
+                in_tx.store(false, Ordering::Relaxed);
                 if let Ok(mut guard) = baton.try_lock() {
                     if let Some(tok) = guard.take() {
                         let rt = Arc::clone(transport);
@@ -335,12 +415,18 @@ impl RdbConnection {
 
     async fn end_remote_tx(&self, sql: &str) -> Result<(), RdbError> {
         if let ConnBackend::Remote {
-            transport, baton, ..
+            transport,
+            baton,
+            pragmas,
+            in_tx,
+            ..
         } = &self.inner
         {
             let mut guard = baton.lock().await;
             let cur = guard.take();
-            let out = hrana_execute(transport, cur.as_deref(), false, sql, &[]).await?;
+            in_tx.store(false, Ordering::Relaxed);
+            let keep_open = !pragmas.lock().await.is_empty();
+            let out = hrana_execute(transport, cur.as_deref(), keep_open, sql, &[]).await?;
             *guard = out.baton;
         }
         Ok(())
@@ -362,8 +448,12 @@ impl Drop for RdbTransaction<'_> {
         match &self.conn.inner {
             ConnBackend::Embedded(c) => c.rollback_if_open_sync(),
             ConnBackend::Remote {
-                transport, baton, ..
+                transport,
+                baton,
+                in_tx,
+                ..
             } => {
+                in_tx.store(false, Ordering::Relaxed);
                 if let Ok(mut guard) = baton.try_lock() {
                     if let Some(tok) = guard.take() {
                         let rt = Arc::clone(transport);
@@ -413,4 +503,28 @@ impl RdbTransaction<'_> {
             ConnBackend::Remote { .. } => self.conn.end_remote_tx("ROLLBACK").await,
         }
     }
+}
+
+fn is_stream_lost(err: &RdbError) -> bool {
+    match err {
+        RdbError::Io(_) => true,
+        RdbError::Protocol(msg) => {
+            msg.contains("STREAM_EXPIRED") || msg.contains("baton stream not found")
+        }
+        _ => false,
+    }
+}
+
+async fn reset_and_replay_pragmas(
+    transport: &HranaTransport,
+    guard: &mut Option<String>,
+    pragmas: &Mutex<Vec<String>>,
+) -> Result<(), RdbError> {
+    *guard = None;
+    let saved = pragmas.lock().await.clone();
+    for stmt in saved {
+        let out = hrana_execute(transport, guard.as_deref(), true, &stmt, &[]).await?;
+        *guard = out.baton;
+    }
+    Ok(())
 }

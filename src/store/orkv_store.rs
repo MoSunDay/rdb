@@ -32,9 +32,40 @@ pub use scan::{
 pub type WriteDispatchFn =
     Arc<dyn Fn(LsmWriteBatch, Option<&[u8]>) -> Result<u64, String> + Send + Sync>;
 
+/// Serialize ORkv `LsmEngine` teardowns process-wide so concurrent drops never
+/// race inside `orkv_lsm::sv_tls::purge_sv_registry`.
+static ORKV_DROP_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+pub(super) struct SerializedDrop<T>(Option<T>);
+
+impl<T> SerializedDrop<T> {
+    fn new(v: T) -> Self {
+        Self(Some(v))
+    }
+    fn take(&mut self) -> Option<T> {
+        self.0.take()
+    }
+}
+
+impl<T> std::ops::Deref for SerializedDrop<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        self.0.as_ref().expect("OrkvStore used after drop")
+    }
+}
+
+impl<T> Drop for SerializedDrop<T> {
+    fn drop(&mut self) {
+        let _guard = ORKV_DROP_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        drop(self.0.take());
+    }
+}
+
 pub(super) enum OrkvInner {
-    ReadWrite(Box<compat::Store>),
-    ReadOnly(RwLock<Arc<LsmEngine>>),
+    ReadWrite(SerializedDrop<Box<compat::Store>>),
+    ReadOnly(SerializedDrop<RwLock<Arc<LsmEngine>>>),
 }
 
 /// ORkv-backed store handle (plain data carrier; logic lives in free functions).
@@ -53,7 +84,7 @@ const _: fn() = || {
 pub fn open(path: &str) -> Result<OrkvStore, String> {
     let store = compat::open(path)?;
     Ok(OrkvStore {
-        inner: OrkvInner::ReadWrite(Box::new(store)),
+        inner: OrkvInner::ReadWrite(SerializedDrop::new(Box::new(store))),
         path: PathBuf::from(path),
         has_dispatch: AtomicBool::new(false),
         write_dispatch: RwLock::new(None),
@@ -64,7 +95,7 @@ pub fn open_read_only(path: &str) -> Result<OrkvStore, String> {
     let lsm =
         open_lsm_readonly(Path::new(path), rdb_compat_config().lsm).map_err(|e| e.to_string())?;
     Ok(OrkvStore {
-        inner: OrkvInner::ReadOnly(RwLock::new(Arc::new(lsm))),
+        inner: OrkvInner::ReadOnly(SerializedDrop::new(RwLock::new(Arc::new(lsm)))),
         path: PathBuf::from(path),
         has_dispatch: AtomicBool::new(false),
         write_dispatch: RwLock::new(None),
@@ -118,15 +149,25 @@ pub fn try_catch_up(store: &OrkvStore) -> Result<(), String> {
             let mut guard = lock
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            *guard = Arc::new(fresh);
+            let old = std::mem::replace(&mut *guard, Arc::new(fresh));
+            drop(guard);
+            let _drop_guard = ORKV_DROP_LOCK
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            drop(old);
             Ok(())
         }
     }
 }
 
-pub fn close(store: OrkvStore) {
-    if let OrkvInner::ReadWrite(s) = store.inner {
-        compat::close(*s);
+pub fn close(mut store: OrkvStore) {
+    if let OrkvInner::ReadWrite(ref mut s) = store.inner {
+        if let Some(inner) = s.take() {
+            let _drop_guard = ORKV_DROP_LOCK
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            compat::close(*inner);
+        }
     }
 }
 

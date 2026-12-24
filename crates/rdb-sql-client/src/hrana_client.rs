@@ -14,7 +14,7 @@ use crate::hrana_wire::{
 };
 use crate::types::{RdbError, RdbRows, RdbValue};
 
-const MAX_RETRIES: usize = 3;
+const MAX_RETRIES: usize = 5;
 
 /// Shared remote transport backing `UnixSocket` and `Cluster` connections.
 pub struct HranaTransport {
@@ -60,7 +60,7 @@ pub async fn hrana_execute(
     }
     let body = json!({ "baton": baton, "requests": requests });
     let prefer_read = baton.is_none() && !keep_open && is_read_only_sql(sql);
-    let can_retry = baton.is_none() && !keep_open;
+    let can_retry = baton.is_none();
     let resp = send_pipeline_with_retry(transport, &body, prefer_read, can_retry).await?;
     let next_baton = resp["baton"].as_str().map(str::to_string);
     let first = &resp["results"][0];
