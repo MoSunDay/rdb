@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 
 use crate::sql::exec::ddl::{catalog_txn, CatalogMutation, DdlPlan};
-use crate::sql::exec::trigger::trigger_key;
+use crate::sql::exec::trigger::{trigger_key, triggers_for_table_state};
 use crate::sql::exec::{ExecOutcome, SqlSession};
 use crate::sql::parse::ast::Statement;
 use crate::sql::parse::error::{ErrorCode, SqlError, SqlResult};
@@ -553,6 +553,7 @@ pub(crate) async fn commit_staged_ddl_catalog(
     }
     let _ = catalog_txn(shared, move |raft| {
         let mut mutations = Vec::new();
+        let mut staged_triggers: Vec<(String, String)> = Vec::new();
         for op in ops {
             match op {
                 TxnDdlOp::CreateTable(schema) | TxnDdlOp::UpdateTable(schema) => {
@@ -589,9 +590,24 @@ pub(crate) async fn commit_staged_ddl_catalog(
                     if let Some(existing) = catalog::lookup_state(raft, &name)? {
                         mutations.push(CatalogMutation::Drop(existing));
                     }
+                    for key in triggers_for_table_state(raft, &name) {
+                        mutations.push(CatalogMutation::Kv {
+                            key,
+                            value: String::new(),
+                        });
+                    }
+                    for (tkey, tbl) in &staged_triggers {
+                        if tbl.eq_ignore_ascii_case(&name) {
+                            mutations.push(CatalogMutation::Kv {
+                                key: tkey.clone(),
+                                value: String::new(),
+                            });
+                        }
+                    }
                 }
                 TxnDdlOp::CreateTrigger(def) => {
                     let key = trigger_key(&def.name);
+                    staged_triggers.push((key.clone(), def.table.clone()));
                     let value = serde_json::to_string(&def).map_err(|e| {
                         SqlError::new(ErrorCode::Unknown, format!("serialize trigger: {e}"))
                     })?;

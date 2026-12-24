@@ -412,8 +412,15 @@ async fn drop_table(shared: &Shared, name: &str, if_exists: bool) -> SqlResult<E
             }
             return Err(SqlError::no_such_table(&table));
         };
+        let mut mutations = vec![CatalogMutation::Drop(schema.clone())];
+        for key in crate::sql::exec::trigger::triggers_for_table_state(raft, &schema.name) {
+            mutations.push(CatalogMutation::Kv {
+                key,
+                value: String::new(),
+            });
+        }
         Ok(DdlPlan {
-            mutations: vec![CatalogMutation::Drop(schema.clone())],
+            mutations,
             schema: Some(schema),
             changed: true,
         })

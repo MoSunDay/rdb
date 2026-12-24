@@ -20,6 +20,20 @@ pub(crate) fn trigger_key(name: &str) -> String {
     format!("{TRIGGER_KEY_PREFIX}{}", name.to_ascii_lowercase())
 }
 
+/// Catalog keys of all persisted live triggers attached to `table`.
+pub(crate) fn triggers_for_table_state(raft: &crate::state::RaftState, table: &str) -> Vec<String> {
+    catalog::scan_prefix(raft, TRIGGER_KEY_PREFIX)
+        .into_iter()
+        .filter_map(|(k, v)| {
+            if v.is_empty() {
+                return None;
+            }
+            let def: TriggerDef = serde_json::from_str(&v).ok()?;
+            def.table.eq_ignore_ascii_case(table).then_some(k)
+        })
+        .collect()
+}
+
 /// List all live triggers (merging open transaction's staged trigger DDL).
 pub(crate) fn list_triggers(shared: &Shared, sess: Option<&SqlSession>) -> Vec<TriggerDef> {
     let mut by_name = std::collections::BTreeMap::new();
@@ -41,6 +55,9 @@ pub(crate) fn list_triggers(shared: &Shared, sess: Option<&SqlSession>) -> Vec<T
                 }
                 TxnDdlOp::DropTrigger(name) => {
                     by_name.remove(&trigger_key(name));
+                }
+                TxnDdlOp::DropTable(dropped) => {
+                    by_name.retain(|_, def| !def.table.eq_ignore_ascii_case(dropped));
                 }
                 _ => {}
             }

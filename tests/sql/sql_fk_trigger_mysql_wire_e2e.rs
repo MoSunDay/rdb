@@ -299,3 +299,53 @@ async fn fk_10k_symbols_index_cascade_and_set_null_under_500ms() {
         ]
     );
 }
+
+#[tokio::test]
+async fn drop_table_cascades_attached_triggers_autocommit_and_txn() {
+    let sh = shared("19399");
+    let mut se = SqlSession::default();
+
+    // 1. Autocommit DROP TABLE must drop triggers attached to the table.
+    ok(&sh, &mut se, "CREATE TABLE audit_log (id INT PRIMARY KEY)").await;
+    ok(&sh, &mut se, "CREATE TABLE items (id INT PRIMARY KEY)").await;
+    ok(
+        &sh,
+        &mut se,
+        "CREATE TRIGGER items_ai AFTER INSERT ON items BEGIN INSERT INTO audit_log VALUES (NEW.id); END",
+    )
+    .await;
+    ok(&sh, &mut se, "INSERT INTO items VALUES (1)").await;
+    assert_eq!(
+        q(&sh, &mut se, "SELECT COUNT(*) FROM audit_log").await,
+        vec![vec![Value::Int(1)]]
+    );
+
+    ok(&sh, &mut se, "DROP TABLE audit_log").await;
+    ok(&sh, &mut se, "DROP TABLE items").await;
+    ok(&sh, &mut se, "CREATE TABLE items (id INT PRIMARY KEY)").await;
+    // Recreating `items` must NOT fire the orphaned trigger against dropped `audit_log`.
+    ok(&sh, &mut se, "INSERT INTO items VALUES (2)").await;
+    assert_eq!(
+        q(&sh, &mut se, "SELECT id FROM items").await,
+        vec![vec![Value::Int(2)]]
+    );
+
+    // 2. Transactional DROP TABLE must also cascade-drop attached triggers.
+    ok(&sh, &mut se, "CREATE TABLE audit2 (id INT PRIMARY KEY)").await;
+    ok(
+        &sh,
+        &mut se,
+        "CREATE TRIGGER items_ai2 AFTER INSERT ON items BEGIN INSERT INTO audit2 VALUES (NEW.id); END",
+    )
+    .await;
+    ok(&sh, &mut se, "BEGIN").await;
+    ok(&sh, &mut se, "DROP TABLE audit2").await;
+    ok(&sh, &mut se, "DROP TABLE items").await;
+    ok(&sh, &mut se, "CREATE TABLE items (id INT PRIMARY KEY)").await;
+    ok(&sh, &mut se, "INSERT INTO items VALUES (3)").await;
+    ok(&sh, &mut se, "COMMIT").await;
+    assert_eq!(
+        q(&sh, &mut se, "SELECT id FROM items").await,
+        vec![vec![Value::Int(3)]]
+    );
+}
