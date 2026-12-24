@@ -13,6 +13,10 @@ mod asking_restore_e2e;
 mod backup_failover_e2e;
 mod backup_readonly_e2e;
 mod backup_surface_e2e;
+#[cfg(feature = "backend-orkv")]
+mod ha_orkv_all_protocols_e2e;
+#[cfg(feature = "backend-orkv")]
+mod ha_orkv_proto_helpers;
 mod migrate_e2e;
 mod process_cluster_e2e;
 mod process_failover_e2e;

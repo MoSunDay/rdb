@@ -86,3 +86,27 @@ pub(crate) fn into_rocks_batch(batch: WriteBatch) -> rocksdb::WriteBatch {
     }
     wb
 }
+
+#[cfg(feature = "backend-orkv")]
+pub(crate) fn into_lsm_batch(batch: WriteBatch) -> orkv_lsm::LsmWriteBatch {
+    let mut wb = orkv_lsm::new_write_batch();
+    for op in batch.ops {
+        match op {
+            BatchOp::Put(k, v) => {
+                orkv_lsm::batch_put(&mut wb, orkv_core::CF_KV, k, bytes::Bytes::from(v));
+            }
+            BatchOp::Delete(k) => {
+                orkv_lsm::batch_delete(&mut wb, orkv_core::CF_KV, k);
+            }
+            BatchOp::DeleteRange(lo, hi) => {
+                orkv_lsm::batch_delete_range(
+                    &mut wb,
+                    orkv_core::CF_KV,
+                    lo,
+                    (!hi.is_empty()).then_some(hi),
+                );
+            }
+        }
+    }
+    wb
+}

@@ -149,6 +149,30 @@ pub struct Config {
     /// network, zero locks) or `native_cluster` (orkv-cluster Key-Range Regions).
     #[serde(default, rename = "cluster_mode")]
     pub cluster_mode: crate::cluster_port::ClusterMode,
+    /// Native ORkv cluster node id (`06-2`; 0 = auto 1).
+    #[serde(default, rename = "orkv_node_id")]
+    pub orkv_node_id: u64,
+    /// Native ORkv cluster replication TCP bind (`FollowerServer` / `AnalyticalLearner`).
+    #[serde(default, rename = "orkv_repl_bind")]
+    pub orkv_repl_bind: String,
+    /// Native ORkv replication durability policy (`local_bypass` | `async_replica` | `semi_sync_quorum_mem` | `sync_quorum_disk`).
+    #[serde(default, rename = "repl_mode")]
+    pub repl_mode: String,
+    /// Native ORkv region peer descriptors (`<node_id>@<repl_addr>[|<client_addr>][@learner]`).
+    #[serde(default, rename = "region_peers")]
+    pub region_peers: Vec<String>,
+    /// Native ORkv read preference (`leader` | `follower_ok` | `analytical_learner`).
+    #[serde(default, rename = "read_preference")]
+    pub read_preference: String,
+    /// Native ORkv physical migration I/O rate limit in MiB/s (0 = unlimited).
+    #[serde(default, rename = "io_rate_limit_mbps")]
+    pub io_rate_limit_mbps: u64,
+    /// Optional initial region leader node_id for ORkv native cluster bootstrap.
+    #[serde(default, rename = "orkv_leader_id")]
+    pub orkv_leader_id: Option<u64>,
+    /// LeaderLease duration in ms (0 = default 1500ms).
+    #[serde(default, rename = "orkv_lease_ms")]
+    pub orkv_lease_ms: u64,
     /// Embedded turso engine switch (T1 of plans/2026-11-09-turso-engine):
     /// false (default) keeps the SQL plane exactly on the rocks engine.
     #[serde(default, rename = "turso_engine")]

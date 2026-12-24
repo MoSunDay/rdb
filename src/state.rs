@@ -369,8 +369,78 @@ pub fn storage_port(shared: &Shared) -> crate::storage_port::StoragePort {
     crate::storage_port::from_legacy_store(Arc::clone(&shared.store))
 }
 
-/// Construct the slot-free cluster runtime handle for `shared` (02-3).
+#[cfg(feature = "backend-orkv")]
+static ORKV_CLUSTER_REGISTRY: std::sync::OnceLock<
+    RwLock<HashMap<usize, std::sync::Weak<crate::cluster_port::OrkvNativeCluster>>>,
+> = std::sync::OnceLock::new();
+
+#[cfg(feature = "backend-orkv")]
+pub fn attach_orkv_cluster(
+    store: &Arc<store::Store>,
+    cluster: &Arc<crate::cluster_port::OrkvNativeCluster>,
+) {
+    let map = ORKV_CLUSTER_REGISTRY.get_or_init(|| RwLock::new(HashMap::new()));
+    let mut g = map
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    g.retain(|_, v| v.strong_count() > 0);
+    g.insert(Arc::as_ptr(store) as usize, Arc::downgrade(cluster));
+}
+
+#[cfg(feature = "backend-orkv")]
+pub fn detach_orkv_cluster(store: &Arc<store::Store>) {
+    if let Some(map) = ORKV_CLUSTER_REGISTRY.get() {
+        let mut g = map
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        g.remove(&(Arc::as_ptr(store) as usize));
+    }
+}
+
+#[cfg(feature = "backend-orkv")]
+pub fn lookup_orkv_cluster(
+    store: &Arc<store::Store>,
+) -> Option<Arc<crate::cluster_port::OrkvNativeCluster>> {
+    let map = ORKV_CLUSTER_REGISTRY.get()?;
+    let g = map
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    g.get(&(Arc::as_ptr(store) as usize))?.upgrade()
+}
+
+/// Reload persisted SQL catalog (`EMBEDDED_CATALOG_PREFIX`), SQL timestamp floor,
+/// and durable AMQP broker state from `shared.store` (used on boot & leader promotion).
+pub fn hydrate_local_catalog(shared: &Shared) {
+    if let Ok(rows) = store::ops::prefix_iter_collect(&shared.store, EMBEDDED_CATALOG_PREFIX, 0) {
+        let mut r = shared
+            .raft
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for (k, v) in rows {
+            let suffix = k.strip_prefix(EMBEDDED_CATALOG_PREFIX).unwrap_or(&k);
+            if let (Ok(ks), Ok(vs)) = (String::from_utf8(suffix.to_vec()), String::from_utf8(v)) {
+                r.kv.insert(ks, vs);
+            }
+        }
+    }
+    let key_floor = crate::sql::tx::floor::recover(&shared.store);
+    let floor = if key_floor > 0 {
+        key_floor
+    } else {
+        crate::sql::tx::floor::scan_max_ts(&shared.store)
+    };
+    if floor > 0 {
+        shared.sql_ts.advance_to(floor);
+    }
+    crate::amqp::broker::reload_published_runtime();
+}
+
+/// Construct the slot-free cluster runtime handle for `shared` (02-3 / 06-2).
 pub fn cluster_runtime(shared: &Shared) -> crate::cluster_port::ClusterRuntimePort {
+    #[cfg(feature = "backend-orkv")]
+    if let Some(c) = lookup_orkv_cluster(&shared.store) {
+        return crate::cluster_port::orkv_cluster_runtime(c);
+    }
     crate::cluster_port::legacy_guard::build_cluster_runtime(shared)
 }
 

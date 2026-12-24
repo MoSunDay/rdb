@@ -108,3 +108,59 @@ fn contract_cluster_runtime_standalone_bypass_and_native_epoch_fencing() {
     assert_eq!(snap.peer_addrs, vec!["127.0.0.1:7001", "127.0.0.1:7002"]);
     assert_eq!(KV_SLOT_FREE_PREFIX, b"kv/");
 }
+
+#[cfg(feature = "backend-orkv")]
+#[test]
+fn orkv_native_cluster_local_bypass_lease_and_metrics_contract() {
+    use orkv_core::CF_KV;
+    use orkv_lsm::{batch_put, new_write_batch, open_lsm, LsmOptions};
+    use rdb::cluster_port::{
+        check_write_fence, open_orkv_native_cluster, orkv_cluster_close,
+        orkv_cluster_dispatch_write, orkv_cluster_prometheus_metrics, orkv_cluster_read_local,
+        orkv_cluster_runtime, orkv_cluster_status, OrkvClusterConfig, OrkvNodeRole, ReadPreference,
+        ReplMode, WriteFenceResult,
+    };
+    use std::sync::Arc;
+
+    let dir = tempfile::tempdir().unwrap();
+    let lsm = Arc::new(open_lsm(dir.path(), LsmOptions::default()).unwrap());
+    let cfg = OrkvClusterConfig {
+        node_id: 1,
+        repl_mode: ReplMode::LocalBypass,
+        advertise_addr: "127.0.0.1:6379".into(),
+        ..Default::default()
+    };
+    let cl = open_orkv_native_cluster(Arc::clone(&lsm), cfg, None).unwrap();
+    assert_eq!(orkv_cluster_status(&cl).role, OrkvNodeRole::Standalone);
+    let port = orkv_cluster_runtime(Arc::clone(&cl));
+    assert!(matches!(
+        check_write_fence(&port, b"kv/alpha", None),
+        WriteFenceResult::Allowed { .. }
+    ));
+
+    let mut wb = new_write_batch();
+    batch_put(
+        &mut wb,
+        CF_KV,
+        b"kv/alpha".to_vec(),
+        bytes::Bytes::from_static(b"v1"),
+    );
+    orkv_cluster_dispatch_write(&cl, wb, Some(b"kv/alpha")).unwrap();
+    assert_eq!(
+        orkv_cluster_read_local(&cl, CF_KV, b"kv/alpha", ReadPreference::Leader)
+            .unwrap()
+            .as_deref(),
+        Some(b"v1".as_slice())
+    );
+    assert_eq!(
+        orkv_cluster_read_local(&cl, CF_KV, b"kv/alpha", ReadPreference::AnalyticalLearner)
+            .unwrap()
+            .as_deref(),
+        Some(b"v1".as_slice())
+    );
+    let prom = orkv_cluster_prometheus_metrics(&cl);
+    assert!(prom.contains("rdb_repl_lag_seqs "));
+    assert!(prom.contains("rdb_repl_epoch 1"));
+    assert!(prom.contains(r#"rdb_repl_role{role="standalone"} 0"#));
+    orkv_cluster_close(&cl);
+}

@@ -2,7 +2,9 @@
 
 use std::collections::BTreeSet;
 
-use super::broker::{now_ms, AmqpRuntime, BrokerState, PublishInput, UnackedItem};
+use super::broker::{
+    enforce_amqp_write_fence, now_ms, AmqpRuntime, BrokerState, PublishInput, UnackedItem,
+};
 use super::broker_store::{self, StoredMessage};
 use super::codec::{encode_body_frames, encode_header_frame, FieldTable, FieldValue};
 use super::methods_enc::encode_basic_deliver;
@@ -23,6 +25,7 @@ pub fn publish_message(
     channel: u16,
     input: PublishInput,
 ) -> Result<PublishOutcome, AmqpError> {
+    enforce_amqp_write_fence(&rt.port, input.routing_key.as_bytes(), 60, 40)?;
     let mut st = rt
         .inner
         .lock()

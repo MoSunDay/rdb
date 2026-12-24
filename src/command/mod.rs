@@ -457,6 +457,28 @@ pub(crate) async fn dispatch(
         if shared.conf.keyspace_layout.is_ordered_native() {
             prefix_key = crate::storage_port::keyspace::KV_SLOT_FREE_PREFIX.to_vec();
             conn.asking = false;
+            if !readonly::allowed(&first) {
+                let cp = state::cluster_runtime(shared);
+                if !crate::cluster_port::is_standalone(&cp) {
+                    match crate::cluster_port::check_write_fence(&cp, &argv[key_idx], None) {
+                        crate::cluster_port::WriteFenceResult::Allowed { .. } => {}
+                        crate::cluster_port::WriteFenceResult::NotLeader {
+                            leader_hint, ..
+                        }
+                        | crate::cluster_port::WriteFenceResult::StaleEpoch {
+                            leader_hint, ..
+                        } => {
+                            let hint = leader_hint.unwrap_or_default();
+                            codec::append_error(
+                                out,
+                                &format!("READONLY not leader (leader={hint})"),
+                            );
+                            observe(shared, &first, false, start);
+                            return false;
+                        }
+                    }
+                }
+            }
         } else {
             let tag = hash::hash_tag(&argv[key_idx]);
             let (slot, prefix) = hash::slot_with_prefix(tag);

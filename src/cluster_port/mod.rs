@@ -1,10 +1,18 @@
-//! Slot-free cluster runtime boundary (`ClusterRuntimePort`, 02-3).
+//! Slot-free cluster runtime boundary (`ClusterRuntimePort`, 02-3 / 06-2).
 //!
 //! Protocol frontends (SQL/MySQL, RESP, ES, Kafka, AMQP, Hrana, PGWire) depend
 //! ONLY on this module — never on legacy Redis 16,384-slot routing (`router.rs`,
 //! `topology.rs`, `hash.rs`) or concrete Raft internals.
 
+#[cfg(all(feature = "full", feature = "backend-orkv"))]
+pub mod http_admin;
 pub mod legacy_guard;
+#[cfg(feature = "backend-orkv")]
+pub mod orkv_cluster;
+#[cfg(feature = "backend-orkv")]
+pub mod orkv_cluster_ops;
+#[cfg(feature = "backend-orkv")]
+pub mod orkv_cluster_view;
 pub mod region_ops;
 pub mod types;
 
@@ -12,10 +20,24 @@ use std::sync::{Arc, RwLock};
 
 use crate::storage_port::types::{PortError, PortResult};
 
+#[cfg(feature = "backend-orkv")]
+pub use orkv_cluster::{
+    open_orkv_native_cluster, orkv_cluster_close, orkv_cluster_dispatch_write,
+    orkv_cluster_make_store_dispatcher, OrkvNativeCluster,
+};
+#[cfg(feature = "backend-orkv")]
+pub use orkv_cluster_ops::{
+    orkv_cluster_drain_follower, orkv_cluster_failover_elect, orkv_cluster_fence_epoch,
+    orkv_cluster_migrate_region, orkv_cluster_promote_leader, orkv_cluster_read_local,
+    orkv_cluster_renew_lease, orkv_cluster_split_region, orkv_cluster_step_down,
+};
+#[cfg(feature = "backend-orkv")]
+pub use orkv_cluster_view::{orkv_cluster_prometheus_metrics, orkv_cluster_status};
 pub use region_ops::{advance_region_epoch, split_region_route, validate_region_ranges};
 pub use types::{
     ClusterMode, ClusterRuntimePort, ClusterTopologySnapshot, HealthReadiness, KeyRegionRoute,
-    NativeRegionState, ReadPreference, RegionEpoch, StandaloneRuntime, WriteFenceResult,
+    NativeRegionState, OrkvClusterConfig, OrkvClusterStatus, OrkvNodeRole, OrkvPeerSpec,
+    ReadPreference, RegionEpoch, ReplMode, StandaloneRuntime, WriteFenceResult,
 };
 
 const STANDALONE_EPOCH: RegionEpoch = RegionEpoch {
@@ -47,15 +69,28 @@ pub fn native_cluster_runtime(
     ))))
 }
 
+#[cfg(feature = "backend-orkv")]
+pub fn orkv_cluster_runtime(cluster: Arc<OrkvNativeCluster>) -> ClusterRuntimePort {
+    ClusterRuntimePort::OrkvNativeCluster(cluster)
+}
+
 pub fn mode(port: &ClusterRuntimePort) -> ClusterMode {
     match port {
         ClusterRuntimePort::Standalone(_) => ClusterMode::Standalone,
         ClusterRuntimePort::NativeCluster(_) => ClusterMode::NativeCluster,
+        #[cfg(feature = "backend-orkv")]
+        ClusterRuntimePort::OrkvNativeCluster(c) => {
+            if orkv_cluster_view::orkv_cluster_status(c).role == OrkvNodeRole::Standalone {
+                ClusterMode::Standalone
+            } else {
+                ClusterMode::NativeCluster
+            }
+        }
     }
 }
 
 pub fn is_standalone(port: &ClusterRuntimePort) -> bool {
-    matches!(port, ClusterRuntimePort::Standalone(_))
+    mode(port) == ClusterMode::Standalone
 }
 
 fn key_in_route(route: &KeyRegionRoute, key: &[u8]) -> bool {
@@ -79,7 +114,7 @@ fn standalone_route(rt: &StandaloneRuntime) -> KeyRegionRoute {
 pub fn route_read(
     port: &ClusterRuntimePort,
     key: &[u8],
-    _pref: ReadPreference,
+    pref: ReadPreference,
 ) -> PortResult<KeyRegionRoute> {
     match port {
         ClusterRuntimePort::Standalone(rt) => Ok(standalone_route(rt)),
@@ -91,6 +126,10 @@ pub fn route_read(
             .find(|r| key_in_route(r, key))
             .cloned()
             .ok_or(PortError::NotFound),
+        #[cfg(feature = "backend-orkv")]
+        ClusterRuntimePort::OrkvNativeCluster(c) => {
+            orkv_cluster_view::orkv_cluster_route_read(c, key, pref)
+        }
     }
 }
 
@@ -167,6 +206,10 @@ pub fn check_write_fence(
                 epoch: route.epoch,
             }
         }
+        #[cfg(feature = "backend-orkv")]
+        ClusterRuntimePort::OrkvNativeCluster(c) => {
+            orkv_cluster_view::orkv_cluster_check_write_fence(c, key, expected_epoch)
+        }
     }
 }
 
@@ -181,15 +224,26 @@ pub fn current_epoch(port: &ClusterRuntimePort) -> RegionEpoch {
             .map(|r| r.epoch)
             .max()
             .unwrap_or_default(),
+        #[cfg(feature = "backend-orkv")]
+        ClusterRuntimePort::OrkvNativeCluster(c) => {
+            orkv_cluster_view::orkv_cluster_current_epoch(c)
+        }
     }
 }
 
 pub fn set_native_ready(port: &ClusterRuntimePort, ready: bool) {
-    if let ClusterRuntimePort::NativeCluster(state) = port {
-        state
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .ready = ready;
+    match port {
+        ClusterRuntimePort::NativeCluster(state) => {
+            state
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .ready = ready;
+        }
+        #[cfg(feature = "backend-orkv")]
+        ClusterRuntimePort::OrkvNativeCluster(c) => {
+            c.ready.store(ready, std::sync::atomic::Ordering::Release);
+        }
+        ClusterRuntimePort::Standalone(_) => {}
     }
 }
 
@@ -230,6 +284,10 @@ pub fn cluster_topology_snapshot(port: &ClusterRuntimePort) -> ClusterTopologySn
                 peer_addrs: peers,
             }
         }
+        #[cfg(feature = "backend-orkv")]
+        ClusterRuntimePort::OrkvNativeCluster(c) => {
+            orkv_cluster_view::orkv_cluster_topology_snapshot(c)
+        }
     }
 }
 
@@ -264,6 +322,10 @@ pub fn health_and_readiness(port: &ClusterRuntimePort) -> HealthReadiness {
                     "native cluster warming up".into()
                 },
             }
+        }
+        #[cfg(feature = "backend-orkv")]
+        ClusterRuntimePort::OrkvNativeCluster(c) => {
+            orkv_cluster_view::orkv_cluster_health_readiness(c)
         }
     }
 }

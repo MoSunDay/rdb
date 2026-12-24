@@ -21,7 +21,12 @@ use orkv_search::{
 use serde_json::Value as JsonValue;
 
 use super::keyspace::{log_bounds_key, CF_MQ_META};
-use super::orkv_adapter::{borrow_db, map_orkv_err, to_orkv_cf, OrkvHandle};
+use super::orkv_adapter::{
+    borrow_db, handle_has_cluster_dispatch, map_orkv_err, to_orkv_cf, OrkvHandle,
+};
+use super::orkv_repl_log::{
+    repl_log_append, repl_log_bounds, repl_log_fetch, repl_log_truncate_before,
+};
 use super::types::{LogAppendInput, LogBounds, LogRecord, PortError, PortResult};
 
 // ---------------------------------------------------------------------------
@@ -105,6 +110,9 @@ fn write_logical_earliest(
 }
 
 pub fn log_bounds(handle: &OrkvHandle, topic: &str, partition: u32) -> PortResult<LogBounds> {
+    if handle_has_cluster_dispatch(handle) {
+        return repl_log_bounds(handle, topic, partition);
+    }
     let db = borrow_db(handle)?;
     let stream = orkv_stream_name(topic, partition);
     let wm = log_watermarks(&db.log, &stream).map_err(map_orkv_err)?;
@@ -124,6 +132,9 @@ pub fn log_append(
     partition: u32,
     entries: &[LogAppendInput],
 ) -> PortResult<u64> {
+    if handle_has_cluster_dispatch(handle) {
+        return repl_log_append(handle, topic, partition, entries);
+    }
     let db = borrow_db(handle)?;
     let stream = orkv_stream_name(topic, partition);
     if entries.is_empty() {
@@ -150,6 +161,9 @@ pub fn log_fetch(
     start_offset: u64,
     max_records: usize,
 ) -> PortResult<Vec<LogRecord>> {
+    if handle_has_cluster_dispatch(handle) {
+        return repl_log_fetch(handle, topic, partition, start_offset, max_records);
+    }
     if max_records == 0 {
         return Ok(Vec::new());
     }
@@ -184,6 +198,9 @@ pub fn log_truncate_before(
     partition: u32,
     before_offset: u64,
 ) -> PortResult<LogBounds> {
+    if handle_has_cluster_dispatch(handle) {
+        return repl_log_truncate_before(handle, topic, partition, before_offset);
+    }
     let mut bounds = log_bounds(handle, topic, partition)?;
     let target = before_offset.min(bounds.next_offset);
     if target <= bounds.earliest_offset {

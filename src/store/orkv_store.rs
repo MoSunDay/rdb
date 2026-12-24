@@ -1,20 +1,24 @@
-//! ORkv-backed store implementation (default engine in Stage 2 `06-1`).
+//! ORkv-backed store implementation (default engine in Stage 2 `06-1` / `06-2`).
 //!
 //! Supports full Read-Write mode via `orkv_rdb_compat::Store` (Group-Commit WAL,
-//! `<slot>/` + `OrderedNative` Prefix Bloom, AHI, and Multi-Model `OrkvDb`) as
-//! well as zero-lock Read-Only / Secondary Catch-Up mode via `orkv_lsm::open_lsm_readonly`.
+//! `<slot>/` + `OrderedNative` Prefix Bloom, AHI, and Multi-Model `OrkvDb`),
+//! zero-lock Read-Only / Secondary Catch-Up mode via `orkv_lsm::open_lsm_readonly`,
+//! and optional Single-WAL `orkv-cluster` write dispatch (zero lock overhead when
+//! detached in Standalone `LocalBypass` mode).
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 
+use bytes::Bytes;
 use orkv::{rdb_compat_config, OrkvDb, CF_KV};
 use orkv_lsm::{
-    lsm_approx_key_count_cf, lsm_get_vec, lsm_mget_at, lsm_published_seq, open_lsm_readonly,
-    LsmEngine,
+    batch_delete, batch_delete_range, batch_put, lsm_approx_key_count_cf, lsm_get_vec, lsm_mget_at,
+    lsm_published_seq, new_write_batch, open_lsm_readonly, LsmEngine, LsmWriteBatch,
 };
 use orkv_rdb_compat as compat;
 
-use super::batch::{into_orkv_batch, WriteBatch};
+use super::batch::{into_lsm_batch, into_orkv_batch, WriteBatch};
 
 #[path = "orkv_scan.rs"]
 mod scan;
@@ -23,6 +27,10 @@ pub use scan::{
     first_key_from, for_each_down_from, for_each_from, for_each_prefix, for_each_range,
     iter_prefix, prefix_iter_collect, prefix_keys_collect,
 };
+
+/// Single-WAL write dispatcher injected by `OrkvNativeCluster` (`06-2`).
+pub type WriteDispatchFn =
+    Arc<dyn Fn(LsmWriteBatch, Option<&[u8]>) -> Result<u64, String> + Send + Sync>;
 
 pub(super) enum OrkvInner {
     ReadWrite(Box<compat::Store>),
@@ -33,6 +41,8 @@ pub(super) enum OrkvInner {
 pub struct OrkvStore {
     pub(super) inner: OrkvInner,
     path: PathBuf,
+    has_dispatch: AtomicBool,
+    write_dispatch: RwLock<Option<WriteDispatchFn>>,
 }
 
 const _: fn() = || {
@@ -45,6 +55,8 @@ pub fn open(path: &str) -> Result<OrkvStore, String> {
     Ok(OrkvStore {
         inner: OrkvInner::ReadWrite(Box::new(store)),
         path: PathBuf::from(path),
+        has_dispatch: AtomicBool::new(false),
+        write_dispatch: RwLock::new(None),
     })
 }
 
@@ -54,7 +66,47 @@ pub fn open_read_only(path: &str) -> Result<OrkvStore, String> {
     Ok(OrkvStore {
         inner: OrkvInner::ReadOnly(RwLock::new(Arc::new(lsm))),
         path: PathBuf::from(path),
+        has_dispatch: AtomicBool::new(false),
+        write_dispatch: RwLock::new(None),
     })
+}
+
+pub fn attach_write_dispatcher(store: &OrkvStore, hook: WriteDispatchFn) {
+    *store
+        .write_dispatch
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(hook);
+    store.has_dispatch.store(true, Ordering::Release);
+}
+
+pub fn detach_write_dispatcher(store: &OrkvStore) {
+    store.has_dispatch.store(false, Ordering::Release);
+    *store
+        .write_dispatch
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+}
+
+#[inline]
+pub fn has_write_dispatcher(store: &OrkvStore) -> bool {
+    store.has_dispatch.load(Ordering::Acquire)
+}
+
+/// Dispatch a multi-CF `LsmWriteBatch` via the attached cluster replicator if active.
+pub fn dispatch_lsm_batch(
+    store: &OrkvStore,
+    batch: LsmWriteBatch,
+    routing_key: Option<&[u8]>,
+) -> Option<Result<u64, String>> {
+    if !store.has_dispatch.load(Ordering::Acquire) {
+        return None;
+    }
+    let hook = store
+        .write_dispatch
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()?;
+    Some(hook(batch, routing_key))
 }
 
 pub fn try_catch_up(store: &OrkvStore) -> Result<(), String> {
@@ -108,13 +160,18 @@ fn ro_err() -> String {
     "store is opened read-only".to_string()
 }
 
+fn compose_key(prefix: &[u8], key: &[u8]) -> Vec<u8> {
+    let mut full = Vec::with_capacity(prefix.len() + key.len());
+    full.extend_from_slice(prefix);
+    full.extend_from_slice(key);
+    full
+}
+
 pub fn get(store: &OrkvStore, prefix: &[u8], key: &[u8]) -> Result<Option<Vec<u8>>, String> {
     match &store.inner {
         OrkvInner::ReadWrite(s) => compat::get(s, prefix, key),
         OrkvInner::ReadOnly(lock) => {
-            let mut full = Vec::with_capacity(prefix.len() + key.len());
-            full.extend_from_slice(prefix);
-            full.extend_from_slice(key);
+            let full = compose_key(prefix, key);
             lsm_get_vec(&ro_lsm(lock), CF_KV, &full).map_err(|e| e.to_string())
         }
     }
@@ -130,6 +187,14 @@ pub fn get_physical(store: &OrkvStore, physical: &[u8]) -> Result<Option<Vec<u8>
 }
 
 pub fn set(store: &OrkvStore, prefix: &[u8], key: &[u8], val: &[u8]) -> Result<(), String> {
+    if store.has_dispatch.load(Ordering::Acquire) {
+        let full = compose_key(prefix, key);
+        let mut wb = new_write_batch();
+        batch_put(&mut wb, CF_KV, full.clone(), Bytes::copy_from_slice(val));
+        if let Some(res) = dispatch_lsm_batch(store, wb, Some(&full)) {
+            return res.map(|_| ());
+        }
+    }
     match &store.inner {
         OrkvInner::ReadWrite(s) => compat::set(s, prefix, key, val),
         OrkvInner::ReadOnly(_) => Err(ro_err()),
@@ -137,6 +202,16 @@ pub fn set(store: &OrkvStore, prefix: &[u8], key: &[u8], val: &[u8]) -> Result<(
 }
 
 pub fn del(store: &OrkvStore, prefix: &[u8], key: &[u8]) -> Result<bool, String> {
+    if store.has_dispatch.load(Ordering::Acquire) {
+        let full = compose_key(prefix, key);
+        let existed = get_physical(store, &full)?.is_some();
+        let mut wb = new_write_batch();
+        batch_delete(&mut wb, CF_KV, full.clone());
+        if let Some(res) = dispatch_lsm_batch(store, wb, Some(&full)) {
+            res?;
+            return Ok(existed);
+        }
+    }
     match &store.inner {
         OrkvInner::ReadWrite(s) => compat::del(s, prefix, key),
         OrkvInner::ReadOnly(_) => Err(ro_err()),
@@ -148,15 +223,7 @@ pub fn mget(store: &OrkvStore, prefix: &[u8], keys: &[Vec<u8>]) -> Vec<Vec<u8>> 
         OrkvInner::ReadWrite(s) => compat::mget(s, prefix, keys),
         OrkvInner::ReadOnly(lock) => {
             let lsm = ro_lsm(lock);
-            let full: Vec<Vec<u8>> = keys
-                .iter()
-                .map(|k| {
-                    let mut v = Vec::with_capacity(prefix.len() + k.len());
-                    v.extend_from_slice(prefix);
-                    v.extend_from_slice(k);
-                    v
-                })
-                .collect();
+            let full: Vec<Vec<u8>> = keys.iter().map(|k| compose_key(prefix, k)).collect();
             let refs: Vec<&[u8]> = full.iter().map(Vec::as_slice).collect();
             match lsm_mget_at(&lsm, CF_KV, &refs, u64::MAX) {
                 Ok(items) => items
@@ -191,6 +258,20 @@ pub fn multi_get_physical(
 }
 
 pub fn mset(store: &OrkvStore, prefix: &[u8], pairs: &[Vec<u8>]) -> Result<(), String> {
+    if store.has_dispatch.load(Ordering::Acquire) {
+        let mut wb = new_write_batch();
+        let mut first_key: Option<Vec<u8>> = None;
+        for chunk in pairs.as_chunks::<2>().0 {
+            let full = compose_key(prefix, &chunk[0]);
+            if first_key.is_none() {
+                first_key = Some(full.clone());
+            }
+            batch_put(&mut wb, CF_KV, full, Bytes::copy_from_slice(&chunk[1]));
+        }
+        if let Some(res) = dispatch_lsm_batch(store, wb, first_key.as_deref()) {
+            return res.map(|_| ());
+        }
+    }
     match &store.inner {
         OrkvInner::ReadWrite(s) => compat::mset(s, prefix, pairs),
         OrkvInner::ReadOnly(_) => Err(ro_err()),
@@ -205,6 +286,18 @@ pub fn size(store: &OrkvStore) -> u64 {
 }
 
 pub fn delete_range(store: &OrkvStore, lower: &[u8], upper: &[u8]) -> Result<(), String> {
+    if store.has_dispatch.load(Ordering::Acquire) {
+        let mut wb = new_write_batch();
+        batch_delete_range(
+            &mut wb,
+            CF_KV,
+            lower.to_vec(),
+            (!upper.is_empty()).then(|| upper.to_vec()),
+        );
+        if let Some(res) = dispatch_lsm_batch(store, wb, Some(lower)) {
+            return res.map(|_| ());
+        }
+    }
     match &store.inner {
         OrkvInner::ReadWrite(s) => compat::delete_range(s, lower, upper),
         OrkvInner::ReadOnly(_) => Err(ro_err()),
@@ -212,6 +305,13 @@ pub fn delete_range(store: &OrkvStore, lower: &[u8], upper: &[u8]) -> Result<(),
 }
 
 pub fn batch_write(store: &OrkvStore, batch: WriteBatch) -> Result<(), String> {
+    if store.has_dispatch.load(Ordering::Acquire) {
+        let lsm_wb = into_lsm_batch(batch);
+        if let Some(res) = dispatch_lsm_batch(store, lsm_wb, None) {
+            return res.map(|_| ());
+        }
+        return Err("write dispatcher detached during commit".to_string());
+    }
     match &store.inner {
         OrkvInner::ReadWrite(s) => compat::batch_write(s, into_orkv_batch(batch)),
         OrkvInner::ReadOnly(_) => Err(ro_err()),

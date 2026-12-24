@@ -42,6 +42,8 @@ pub struct Collector {
     /// Kafka wire front: per-api request latency (labels: api).
     pub kafka_api_latency: HistogramVec,
     pub sql_storage: crate::monitor_sql::SqlStorageMetrics,
+    #[cfg(feature = "backend-orkv")]
+    cluster_slot: std::sync::RwLock<Option<std::sync::Arc<crate::cluster_port::OrkvNativeCluster>>>,
     pub store_slot: std::sync::RwLock<Option<Arc<crate::store::Store>>>,
     registry: Registry,
 }
@@ -188,6 +190,8 @@ pub fn new_collector() -> Collector {
         kafka_api_latency,
         sql_storage,
         store_slot: std::sync::RwLock::new(None),
+        #[cfg(feature = "backend-orkv")]
+        cluster_slot: std::sync::RwLock::new(None),
         registry,
     }
 }
@@ -266,6 +270,18 @@ pub fn refresh_state_gauge(c: &Collector, label: &str) {
     c.raft_status.with_label_values(&[label]).set(1.0);
 }
 
+/// Attach the live `OrkvNativeCluster` runtime so `/metrics` includes
+/// `rdb_repl_lag_seqs`, `rdb_repl_epoch`, `rdb_repl_role`, and fence/lease counters.
+#[cfg(feature = "backend-orkv")]
+pub fn attach_cluster(
+    c: &Collector,
+    cluster: std::sync::Arc<crate::cluster_port::OrkvNativeCluster>,
+) {
+    *c.cluster_slot
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(cluster);
+}
+
 /// Attach the live storage engine so `/metrics` merges `orkv_prometheus_metrics`.
 pub fn attach_store(c: &Collector, store: Arc<crate::store::Store>) {
     *c.store_slot
@@ -294,6 +310,24 @@ pub fn encode(c: &Collector) -> Result<String, String> {
                     }
                     out.push_str(&extra);
                 }
+            }
+        }
+    }
+
+    #[cfg(feature = "backend-orkv")]
+    {
+        let cluster = c
+            .cluster_slot
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if let Some(cl) = cluster {
+            let cm = crate::cluster_port::orkv_cluster_prometheus_metrics(&cl);
+            if !cm.is_empty() {
+                if !out.ends_with('\n') {
+                    out.push('\n');
+                }
+                out.push_str(&cm);
             }
         }
     }

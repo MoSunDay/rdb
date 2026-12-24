@@ -81,6 +81,49 @@ pub fn map_orkv_err(err: OrkvError) -> PortError {
 // KV Port on native Multi-CF ORkv (`CF_KV` .. `CF_SYS`)
 // ---------------------------------------------------------------------------
 
+pub(crate) fn handle_has_cluster_dispatch(handle: &OrkvHandle) -> bool {
+    match handle {
+        OrkvHandle::ViaStore(store) => match store.as_ref() {
+            Store::Orkv(s) => crate::store::orkv_store::has_write_dispatcher(s),
+            #[cfg(feature = "backend-rocksdb")]
+            Store::LegacyRocks(_) => false,
+        },
+        OrkvHandle::Direct(_) => false,
+    }
+}
+
+pub(crate) fn dispatch_cf_batch(
+    handle: &OrkvHandle,
+    batch: orkv_lsm::LsmWriteBatch,
+    routing_key: Option<&[u8]>,
+) -> PortResult<bool> {
+    if let OrkvHandle::ViaStore(store) = handle {
+        match store.as_ref() {
+            Store::Orkv(s) => {
+                if let Some(res) =
+                    crate::store::orkv_store::dispatch_lsm_batch(s, batch, routing_key)
+                {
+                    return res.map(|_| true).map_err(|e| {
+                        if e.to_ascii_lowercase().contains("epoch")
+                            || e.to_ascii_lowercase().contains("leader")
+                        {
+                            PortError::EpochStale {
+                                current_epoch: 0,
+                                leader_hint: None,
+                            }
+                        } else {
+                            PortError::Io(e)
+                        }
+                    });
+                }
+            }
+            #[cfg(feature = "backend-rocksdb")]
+            Store::LegacyRocks(_) => {}
+        }
+    }
+    Ok(false)
+}
+
 pub fn kv_get(handle: &OrkvHandle, cf: CfId, key: &[u8]) -> PortResult<Option<Vec<u8>>> {
     let db = borrow_db(handle)?;
     orkv_get_vec(db, to_orkv_cf(cf), key).map_err(map_orkv_err)
@@ -173,6 +216,12 @@ pub fn kv_write_batch(handle: &OrkvHandle, batch: PortWriteBatch) -> PortResult<
                 batch_delete_range(&mut lsm_batch, to_orkv_cf(cf), start, Some(end));
             }
         }
+    }
+    if handle_has_cluster_dispatch(handle) {
+        if dispatch_cf_batch(handle, lsm_batch, None)? {
+            return Ok(());
+        }
+        return Err(PortError::Io("cluster write dispatcher detached".into()));
     }
     orkv_write_batch(db, lsm_batch, None).map_err(map_orkv_err)?;
     Ok(())

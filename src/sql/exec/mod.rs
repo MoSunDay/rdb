@@ -192,12 +192,54 @@ pub fn is_known_db(conf: &crate::conf::Config, db: &str) -> bool {
     }
 }
 
+fn is_sql_mutating(stmt: &Statement) -> bool {
+    matches!(
+        stmt.metric_kind(),
+        "ddl" | "insert" | "update" | "delete" | "vacuum"
+    ) || matches!(stmt, Statement::Commit)
+}
+
+fn enforce_sql_cluster_fence(shared: &Shared, stmt: &Statement) -> SqlResult<()> {
+    if !is_sql_mutating(stmt) {
+        return Ok(());
+    }
+    let cp = crate::state::cluster_runtime(shared);
+    if crate::cluster_port::is_standalone(&cp) {
+        return Ok(());
+    }
+    match crate::cluster_port::check_write_fence(&cp, b"sql", None) {
+        crate::cluster_port::WriteFenceResult::Allowed { .. } => Ok(()),
+        crate::cluster_port::WriteFenceResult::NotLeader { leader_hint, .. } => {
+            let hint = leader_hint.unwrap_or_default();
+            Err(crate::sql::parse::error::SqlError::new(
+                crate::sql::parse::error::ErrorCode::NodeUnreachable,
+                format!("not leader: SQL write refused on non-leader node (leader={hint})"),
+            ))
+        }
+        crate::cluster_port::WriteFenceResult::StaleEpoch {
+            expected,
+            leader_hint,
+            ..
+        } => {
+            let hint = leader_hint.unwrap_or_default();
+            Err(crate::sql::parse::error::SqlError::new(
+                crate::sql::parse::error::ErrorCode::NodeUnreachable,
+                format!(
+                    "stale epoch: not leader (expected_term={}, leader={hint})",
+                    expected.term
+                ),
+            ))
+        }
+    }
+}
+
 /// Execute one statement against the shared engine state.
 pub async fn execute(
     shared: &Shared,
     sess: &mut SqlSession,
     mut stmt: Statement,
 ) -> SqlResult<ExecOutcome> {
+    enforce_sql_cluster_fence(shared, &stmt)?;
     let start = std::time::Instant::now();
     let kind = stmt.metric_kind();
     // Session scalar functions bind PER EXECUTION (a prepared statement

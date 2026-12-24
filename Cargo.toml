@@ -24,6 +24,7 @@ default = ["full", "turso-engine", "backend-orkv"]
 backend-orkv = [
     "dep:orkv",
     "dep:orkv-core",
+    "dep:orkv-io",
     "dep:orkv-lsm",
     "dep:orkv-wal",
     "dep:orkv-tx",
@@ -78,6 +79,7 @@ kafka-codecs = [
 bytes = "1"
 orkv = { path = "/root/orkv/crates/orkv", optional = true }
 orkv-core = { path = "/root/orkv/crates/orkv-core", optional = true }
+orkv-io = { path = "/root/orkv/crates/orkv-io", optional = true }
 orkv-lsm = { path = "/root/orkv/crates/orkv-lsm", optional = true }
 orkv-wal = { path = "/root/orkv/crates/orkv-wal", optional = true }
 orkv-tx = { path = "/root/orkv/crates/orkv-tx", optional = true }

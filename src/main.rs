@@ -136,6 +136,14 @@ async fn do_main() {
         }
     });
 
+    #[cfg(feature = "backend-orkv")]
+    if conf.cluster_mode == rdb::cluster_port::ClusterMode::NativeCluster
+        && !conf.orkv_repl_bind.is_empty()
+    {
+        boot::orkv_cluster_run::run_native_cluster(conf, collector).await;
+        return;
+    }
+
     if let Some(boot) = standalone_opts
         .as_ref()
         .filter(|b| b.opts.disable_legacy_raft)

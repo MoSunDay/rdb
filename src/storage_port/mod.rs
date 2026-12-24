@@ -14,6 +14,8 @@ mod multimodel_tests;
 pub mod orkv_adapter;
 #[cfg(feature = "backend-orkv")]
 pub mod orkv_multimodel;
+#[cfg(feature = "backend-orkv")]
+pub mod orkv_repl_log;
 #[cfg(feature = "full")]
 pub mod redis_port;
 pub mod tx_backup;

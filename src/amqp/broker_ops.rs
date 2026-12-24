@@ -2,7 +2,7 @@
 
 use std::collections::VecDeque;
 
-use super::broker::AmqpRuntime;
+use super::broker::{enforce_amqp_write_fence, AmqpRuntime};
 use super::broker_deliver::dispatch_queue;
 use super::broker_store;
 use super::codec::FieldTable;
@@ -22,6 +22,9 @@ pub fn declare_exchange(
     auto_delete: bool,
     internal: bool,
 ) -> Result<(), AmqpError> {
+    if !passive {
+        enforce_amqp_write_fence(&rt.port, name.as_bytes(), 40, 10)?;
+    }
     let mut st = rt
         .inner
         .lock()

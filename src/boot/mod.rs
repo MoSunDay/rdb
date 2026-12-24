@@ -3,6 +3,8 @@
 //! store opening, floor recovery, Raft sync loops, and protocol fronts.
 
 pub mod fronts;
+#[cfg(feature = "backend-orkv")]
+pub mod orkv_cluster_run;
 pub mod shutdown;
 
 use std::sync::{Arc, RwLock};

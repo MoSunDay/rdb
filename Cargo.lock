@@ -3358,6 +3358,7 @@ dependencies = [
  "orkv-cluster",
  "orkv-columnar",
  "orkv-core",
+ "orkv-io",
  "orkv-jsonb",
  "orkv-log",
  "orkv-lsm",

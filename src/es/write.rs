@@ -73,6 +73,23 @@ impl From<String> for EsErr {
 /// lock recovers from poisoning (guarded data stays structurally
 /// valid), like the RESP dispatch path.
 pub fn slot_check(shared: &Shared, index: &str) -> Result<Vec<u8>, EsErr> {
+    if shared.conf.keyspace_layout.is_ordered_native() {
+        let cp = crate::state::cluster_runtime(shared);
+        if !crate::cluster_port::is_standalone(&cp) {
+            match crate::cluster_port::check_write_fence(&cp, index.as_bytes(), None) {
+                crate::cluster_port::WriteFenceResult::Allowed { .. } => {}
+                crate::cluster_port::WriteFenceResult::NotLeader { leader_hint, .. }
+                | crate::cluster_port::WriteFenceResult::StaleEpoch { leader_hint, .. } => {
+                    let hint = leader_hint.unwrap_or_default();
+                    return Err(EsErr::new(
+                        503,
+                        "cluster_block_exception",
+                        format!("not leader for index '{}' (leader={})", index, hint),
+                    ));
+                }
+            }
+        }
+    }
     match legacy_guard::resolve_key_prefix_or_legacy_moved(shared, index.as_bytes()) {
         LegacyKeyRoute::LocalPrefix(prefix) => Ok(prefix),
         LegacyKeyRoute::Moved { slot, addr } => Err(EsErr::new(

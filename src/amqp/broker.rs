@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use tokio::sync::mpsc::UnboundedSender;
@@ -90,10 +90,72 @@ pub struct AmqpRuntime {
     pub conn_seq: AtomicU64,
 }
 
-static RUNTIME_SLOT: OnceLock<Weak<AmqpRuntime>> = OnceLock::new();
+static RUNTIME_SLOT: std::sync::RwLock<Option<Weak<AmqpRuntime>>> = std::sync::RwLock::new(None);
 
 pub fn publish_runtime(rt: &Arc<AmqpRuntime>) {
-    let _ = RUNTIME_SLOT.set(Arc::downgrade(rt));
+    *RUNTIME_SLOT
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::downgrade(rt));
+}
+
+/// Reload durable AMQP topology and unacked persistent messages from `StoragePort`
+/// into the active broker runtime (invoked on ORkv native cluster leader promotion).
+pub fn reload_published_runtime() {
+    let rt = RUNTIME_SLOT
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .as_ref()
+        .and_then(Weak::upgrade);
+    let Some(rt) = rt else { return };
+    let routing = routing::load_persisted(&rt.port);
+    let mut queues = BTreeMap::new();
+    for ((vhost, qname), qmeta) in &routing.queues {
+        let mut msgs = VecDeque::new();
+        if qmeta.durable {
+            for m in broker_store::recover_queue_messages(&rt.port, vhost, qname) {
+                msgs.push_back(m);
+            }
+        }
+        queues.insert((vhost.clone(), qname.clone()), msgs);
+    }
+    let mut st = rt
+        .inner
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    st.routing = routing;
+    st.queues = queues;
+}
+
+/// Enforce `ClusterRuntimePort` write leadership fence for AMQP mutations (`06-2`).
+pub fn enforce_amqp_write_fence(
+    port: &StoragePort,
+    routing_key: &[u8],
+    class_id: u16,
+    method_id: u16,
+) -> Result<(), super::AmqpError> {
+    #[cfg(feature = "backend-orkv")]
+    if let StoragePort::Orkv(crate::storage_port::orkv_adapter::OrkvHandle::ViaStore(st)) = port {
+        if let Some(cl) = crate::state::lookup_orkv_cluster(st) {
+            let cp = crate::cluster_port::orkv_cluster_runtime(cl);
+            if !crate::cluster_port::is_standalone(&cp) {
+                match crate::cluster_port::check_write_fence(&cp, routing_key, None) {
+                    crate::cluster_port::WriteFenceResult::Allowed { .. } => {}
+                    crate::cluster_port::WriteFenceResult::NotLeader { leader_hint, .. }
+                    | crate::cluster_port::WriteFenceResult::StaleEpoch { leader_hint, .. } => {
+                        let hint = leader_hint.unwrap_or_default();
+                        return Err(super::chan_err(
+                            super::REPLY_PRECONDITION_FAILED,
+                            format!("not leader (leader={hint})"),
+                            class_id,
+                            method_id,
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    let _ = (port, routing_key, class_id, method_id);
+    Ok(())
 }
 
 pub fn now_ms() -> u64 {
@@ -129,7 +191,12 @@ pub fn new_runtime(port: StoragePort) -> Arc<AmqpRuntime> {
 
 pub fn clear_all_state(port: &StoragePort) {
     broker_store::clear_all_cursors(port);
-    if let Some(rt) = RUNTIME_SLOT.get().and_then(Weak::upgrade) {
+    if let Some(rt) = RUNTIME_SLOT
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .as_ref()
+        .and_then(Weak::upgrade)
+    {
         let mut st = rt
             .inner
             .lock()
