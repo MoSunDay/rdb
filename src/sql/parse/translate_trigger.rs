@@ -122,9 +122,11 @@ fn parse_create_trigger(trimmed: &str) -> SqlResult<Statement> {
         if peek_kw(&tokens, i, "OF") {
             i += 1;
             while i < tokens.len() && !peek_kw(&tokens, i, "ON") {
-                let col = tokens[i].trim_matches(',');
-                if !col.is_empty() {
-                    update_columns.push(unquote_ident(col)?);
+                for raw in tokens[i].split(',') {
+                    let col = raw.trim();
+                    if !col.is_empty() {
+                        update_columns.push(unquote_ident(col)?);
+                    }
                 }
                 i += 1;
             }

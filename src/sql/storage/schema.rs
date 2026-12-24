@@ -248,6 +248,9 @@ pub struct IndexColDef {
     pub name: String,
     #[serde(default = "default_true")]
     pub asc: bool,
+    /// Optional SQL expression text for SQLite expression indexes (e.g. `json_extract(body, '$.k')`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expr_sql: Option<String>,
 }
 
 /// One secondary/unique index (single-column, multi-column composite, or partial WHERE).
@@ -268,6 +271,12 @@ pub struct IndexDef {
     /// rejects VECTOR columns, so the two families never overlap.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vector: Option<crate::sql::index::vector::VectorIndexParams>,
+    /// Verbatim CREATE [UNIQUE] INDEX SQL for SQLite `sqlite_schema` parity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_sql: Option<String>,
+    /// Force `COMPOSITE_INDEX_NS_BIT | id` namespace when sharing a column with another index.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub force_index_id_ns: bool,
 }
 
 impl IndexDef {
@@ -277,20 +286,21 @@ impl IndexDef {
             vec![IndexColDef {
                 name: self.column.clone(),
                 asc: true,
+                expr_sql: None,
             }]
         } else {
             self.columns.clone()
         }
     }
 
-    /// True when the index uses the composite multi-column / directional key codec.
+    /// True when the index uses the composite multi-column / directional / expression key codec.
     pub fn uses_composite_codec(&self) -> bool {
-        self.columns.len() > 1 || self.columns.iter().any(|c| !c.asc)
+        self.columns.len() > 1 || self.columns.iter().any(|c| !c.asc || c.expr_sql.is_some())
     }
 
     /// True when physical keys use `COMPOSITE_INDEX_NS_BIT | id` instead of `col_pos`.
     pub fn uses_index_id_ns(&self) -> bool {
-        self.uses_composite_codec() || self.predicate.is_some()
+        self.uses_composite_codec() || self.predicate.is_some() || self.force_index_id_ns
     }
 }
 
@@ -404,14 +414,41 @@ pub struct TableSchema {
     pub checks: Vec<CheckDef>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub foreign_keys: Vec<ForeignKeyDef>,
+    /// Verbatim CREATE TABLE SQL for SQLite `sqlite_schema` / `PRAGMA table_info` parity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_sql: Option<String>,
 }
 
 impl TableSchema {
     /// Column position by (case-insensitive) name.
     pub fn column_index(&self, name: &str) -> Option<usize> {
-        self.columns
+        if let Some(pos) = self
+            .columns
             .iter()
             .position(|c| c.name.eq_ignore_ascii_case(name))
+        {
+            return Some(pos);
+        }
+        if name.eq_ignore_ascii_case("rowid")
+            || name.eq_ignore_ascii_case("_rowid_")
+            || name.eq_ignore_ascii_case("oid")
+        {
+            if let Some(pos) = self.columns.iter().position(|c| c.name == "_rdb_rowid") {
+                return Some(pos);
+            }
+            if self.pk.len() == 1 {
+                if let Some(pos) = self
+                    .columns
+                    .iter()
+                    .position(|c| c.name.eq_ignore_ascii_case(&self.pk[0]))
+                {
+                    if self.columns[pos].sql_type == SqlType::Int {
+                        return Some(pos);
+                    }
+                }
+            }
+        }
+        None
     }
 
     pub fn column(&self, idx: usize) -> &ColumnDef {
@@ -556,6 +593,7 @@ mod tests {
             base_column_count: None,
             checks: Vec::new(),
             foreign_keys: Vec::new(),
+            raw_sql: None,
         }
     }
 

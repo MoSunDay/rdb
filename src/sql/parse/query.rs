@@ -55,8 +55,26 @@ pub(crate) fn translate_compound(q: &SqlQuery) -> SqlResult<CompoundQuery> {
         }
         None
     };
-    let body = translate_body(q.body.as_ref(), locks)?;
+    let mut body = translate_body(q.body.as_ref(), locks)?;
     let (limit, offset) = translate_limit_clause(&q.limit_clause)?;
+    if let QueryBody::Select(ref mut inner) = body {
+        inner.order_by = match &q.order_by {
+            None => Vec::new(),
+            Some(ob) => match &ob.kind {
+                OrderByKind::Expressions(exprs) => translate_order_for_select(exprs, &inner.items)?,
+                OrderByKind::All(_) => return Err(SqlError::unsupported("ORDER BY ALL")),
+            },
+        };
+        inner.limit = limit;
+        inner.offset = offset;
+        return Ok(CompoundQuery {
+            ctes,
+            body,
+            order_by: Vec::new(),
+            limit: None,
+            offset: LimitValue::zero(),
+        });
+    }
     Ok(CompoundQuery {
         ctes,
         body,

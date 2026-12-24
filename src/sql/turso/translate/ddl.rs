@@ -118,6 +118,7 @@ pub fn render_create_index(stmt: &Statement) -> SqlResult<String> {
         unique,
         predicate,
         if_not_exists,
+        ..
     } = stmt
     else {
         return Err(engine::turso_unsupported(

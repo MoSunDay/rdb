@@ -7,7 +7,11 @@ use crate::sql::storage::catalog;
 use crate::sql::storage::schema::{ColumnDefault, SqlType, Value};
 use crate::state::Shared;
 
-pub(crate) fn pragma_table_info(shared: &Shared, arg: Option<&Value>) -> SqlResult<ExecOutcome> {
+pub(crate) fn pragma_table_info(
+    shared: &Shared,
+    txn: Option<&crate::sql::tx::Txn>,
+    arg: Option<&Value>,
+) -> SqlResult<ExecOutcome> {
     let table = require_name(arg, "table_info")?;
     let columns = vec![
         ColMeta::computed("", "cid", SqlType::Int),
@@ -17,14 +21,20 @@ pub(crate) fn pragma_table_info(shared: &Shared, arg: Option<&Value>) -> SqlResu
         ColMeta::computed("", "dflt_value", SqlType::VarChar),
         ColMeta::computed("", "pk", SqlType::Int),
     ];
-    let Some(schema) = catalog::lookup(shared, &table).map_err(SqlError::from)? else {
+    let Some(schema) = crate::sql::exec::txn_ddl::lookup_effective(shared, txn, &table)? else {
         return Ok(ExecOutcome::Rows {
             columns,
             rows: Vec::new(),
         });
     };
+    let explicit_nn = explicit_not_null_columns(schema.raw_sql.as_deref());
     let mut rows = Vec::with_capacity(schema.columns.len());
-    for (cid, col) in schema.columns.iter().enumerate() {
+    for (cid, col) in schema
+        .columns
+        .iter()
+        .filter(|c| c.name != "_rdb_rowid")
+        .enumerate()
+    {
         let pk_pos = schema
             .pk
             .iter()
@@ -42,11 +52,19 @@ pub(crate) fn pragma_table_info(shared: &Shared, arg: Option<&Value>) -> SqlResu
             }
             Some(ColumnDefault::Literal(other)) => Value::Str(format!("{other:?}")),
         };
+        let notnull = if pk_pos > 0 {
+            explicit_nn
+                .as_ref()
+                .map(|set| set.contains(&col.name.to_ascii_lowercase()))
+                .unwrap_or(!col.nullable)
+        } else {
+            !col.nullable
+        };
         rows.push(vec![
             Value::Int(cid as i64),
             Value::Str(col.name.clone()),
             Value::Str(sqlite_type_label(col.sql_type)),
-            Value::Int(i64::from(!col.nullable)),
+            Value::Int(i64::from(notnull)),
             dflt,
             Value::Int(pk_pos),
         ]);
@@ -54,7 +72,11 @@ pub(crate) fn pragma_table_info(shared: &Shared, arg: Option<&Value>) -> SqlResu
     Ok(ExecOutcome::Rows { columns, rows })
 }
 
-pub(crate) fn pragma_index_list(shared: &Shared, arg: Option<&Value>) -> SqlResult<ExecOutcome> {
+pub(crate) fn pragma_index_list(
+    shared: &Shared,
+    txn: Option<&crate::sql::tx::Txn>,
+    arg: Option<&Value>,
+) -> SqlResult<ExecOutcome> {
     let table = require_name(arg, "index_list")?;
     let columns = vec![
         ColMeta::computed("", "seq", SqlType::Int),
@@ -63,7 +85,7 @@ pub(crate) fn pragma_index_list(shared: &Shared, arg: Option<&Value>) -> SqlResu
         ColMeta::computed("", "origin", SqlType::VarChar),
         ColMeta::computed("", "partial", SqlType::Int),
     ];
-    let Some(schema) = catalog::lookup(shared, &table).map_err(SqlError::from)? else {
+    let Some(schema) = crate::sql::exec::txn_ddl::lookup_effective(shared, txn, &table)? else {
         return Ok(ExecOutcome::Rows {
             columns,
             rows: Vec::new(),
@@ -265,4 +287,22 @@ pub(crate) fn parse_named_int(v: &Value, names: &[(&str, i64)], label: &str) -> 
         ));
     }
     parse_int_pragma(v)
+}
+
+fn explicit_not_null_columns(raw_sql: Option<&str>) -> Option<std::collections::HashSet<String>> {
+    let sql = raw_sql?;
+    let stmts = crate::sql::parse::translate_sqlite::parse_mysql_or_sqlite(sql).ok()?;
+    let sqlparser::ast::Statement::CreateTable(ct) = stmts.into_iter().next()? else {
+        return None;
+    };
+    let mut set = std::collections::HashSet::new();
+    for c in &ct.columns {
+        if c.options
+            .iter()
+            .any(|o| matches!(o.option, sqlparser::ast::ColumnOption::NotNull))
+        {
+            set.insert(c.name.value.to_ascii_lowercase());
+        }
+    }
+    Some(set)
 }

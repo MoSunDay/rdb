@@ -89,6 +89,14 @@ pub(crate) fn translate_expr(e: &SqlExpr) -> SqlResult<Expr> {
             query: Box::new(crate::sql::parse::query::translate_compound(subquery)?),
             negated: *negated,
         },
+        S::BinaryOp {
+            left,
+            op: sqlparser::ast::BinaryOperator::StringConcat,
+            right,
+        } => Expr::Func {
+            name: "concat".to_string(),
+            args: vec![translate_expr(left)?, translate_expr(right)?],
+        },
         S::BinaryOp { left, op, right } => {
             // `d +/- INTERVAL n unit` (either side) desugars to the
             // date_add/date_sub function call before the operator
@@ -132,16 +140,8 @@ pub(crate) fn translate_expr(e: &SqlExpr) -> SqlResult<Expr> {
             expr: Box::new(translate_expr(inner)?),
             negated: true,
         },
-        S::IsNotDistinctFrom(l, r) => Expr::BinaryOp {
-            left: Box::new(translate_expr(l)?),
-            op: BinOp::NullSafeEq,
-            right: Box::new(translate_expr(r)?),
-        },
-        S::IsDistinctFrom(l, r) => Expr::Not(Box::new(Expr::BinaryOp {
-            left: Box::new(translate_expr(l)?),
-            op: BinOp::NullSafeEq,
-            right: Box::new(translate_expr(r)?),
-        })),
+        S::IsNotDistinctFrom(l, r) => translate_is_distinct(l, r, false)?,
+        S::IsDistinctFrom(l, r) => translate_is_distinct(l, r, true)?,
         S::IsTrue(inner) => Expr::BinaryOp {
             left: Box::new(translate_expr(inner)?),
             op: BinOp::NullSafeEq,
@@ -561,5 +561,39 @@ pub(crate) fn translate_value(v: &sqlparser::ast::ValueWithSpan) -> SqlResult<Va
         SqlValue::Null => Value::Null,
         SqlValue::Placeholder(s) => return Err(SqlError::parse(format!("named placeholder {s}"))),
         other => return Err(SqlError::unsupported(format!("literal {other}"))),
+    })
+}
+
+/// Translate SQL `l IS [NOT] DISTINCT FROM r`, repairing `sqlparser`'s
+/// low-precedence RHS capture when `r` is an unparenthesized `AND`/`OR` chain
+/// (e.g. `a IS DISTINCT FROM b OR c IS DISTINCT FROM d`).
+fn translate_is_distinct(l: &SqlExpr, r: &SqlExpr, distinct: bool) -> SqlResult<Expr> {
+    if let SqlExpr::BinaryOp {
+        left: rl,
+        op: op @ (BinaryOperator::Or | BinaryOperator::And),
+        right: rr,
+    } = r
+    {
+        let lhs = translate_is_distinct(l, rl, distinct)?;
+        let rhs = translate_expr(rr)?;
+        return Ok(Expr::BinaryOp {
+            left: Box::new(lhs),
+            op: if matches!(op, BinaryOperator::And) {
+                BinOp::And
+            } else {
+                BinOp::Or
+            },
+            right: Box::new(rhs),
+        });
+    }
+    let eq = Expr::BinaryOp {
+        left: Box::new(translate_expr(l)?),
+        op: BinOp::NullSafeEq,
+        right: Box::new(translate_expr(r)?),
+    };
+    Ok(if distinct {
+        Expr::Not(Box::new(eq))
+    } else {
+        eq
     })
 }

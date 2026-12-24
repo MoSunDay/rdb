@@ -23,6 +23,7 @@ pub fn bind_placeholders(stmt: &mut Statement, values: &[Value]) -> SqlResult<()
 fn bind_stmt(stmt: &mut Statement, next: &mut usize, values: &[Value]) {
     match stmt {
         Statement::Select(q) => bind_query(q, next, values),
+        Statement::ExplainQueryPlan(inner) => bind_stmt(inner, next, values),
         Statement::SelectCompound(cq) => bind_compound(cq, next, values),
         Statement::Pragma { arg: Some(e), .. } | Statement::VacuumInto { target: Some(e) } => {
             bind_expr(e, next, values);
@@ -127,8 +128,8 @@ fn bind_from(t: &mut TableRef, next: &mut usize, values: &[Value]) {
 }
 
 fn bind_query(q: &mut Query, next: &mut usize, values: &[Value]) {
-    bind_from(&mut q.from, next, values);
     bind_items(&mut q.items, next, values);
+    bind_from(&mut q.from, next, values);
     if let Some(e) = &mut q.filter {
         bind_expr(e, next, values);
     }

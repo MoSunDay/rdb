@@ -29,6 +29,7 @@ pub struct PragmaSettings {
     pub mmap_size: i64,
     pub page_size: i64,
     pub auto_vacuum: i64,
+    pub query_only: bool,
 }
 
 impl Default for PragmaSettings {
@@ -43,6 +44,7 @@ impl Default for PragmaSettings {
             mmap_size: 0,
             page_size: 4096,
             auto_vacuum: 0,
+            query_only: false,
         }
     }
 }
@@ -61,8 +63,8 @@ pub(crate) async fn execute(
     };
     let lower = name.to_ascii_lowercase();
     match lower.as_str() {
-        "table_info" => pragma_table_info(shared, val.as_ref()),
-        "index_list" => pragma_index_list(shared, val.as_ref()),
+        "table_info" => pragma_table_info(shared, sess.txn.as_ref(), val.as_ref()),
+        "index_list" => pragma_index_list(shared, sess.txn.as_ref(), val.as_ref()),
         "index_info" => pragma_index_info(shared, val.as_ref()),
         "foreign_key_list" => pragma_foreign_key_list(shared, val.as_ref()),
         "foreign_keys" => {
@@ -134,14 +136,43 @@ pub(crate) async fn execute(
                 .unwrap_or_else(|| catalog::list_tables(shared).len() as i64);
             Ok(single_row("schema_version", SqlType::Int, Value::Int(n)))
         }
-        "wal_checkpoint" => Ok(ExecOutcome::Rows {
-            columns: vec![
-                ColMeta::computed("", "busy", SqlType::Int),
-                ColMeta::computed("", "log", SqlType::Int),
-                ColMeta::computed("", "checkpointed", SqlType::Int),
-            ],
-            rows: vec![vec![Value::Int(0), Value::Int(0), Value::Int(0)]],
-        }),
+        "query_only" => {
+            if let Some(v) = val {
+                sess.pragmas.query_only = parse_bool_pragma(&v)?;
+                if is_set {
+                    return Ok(ExecOutcome::Ok);
+                }
+            }
+            Ok(single_row(
+                "query_only",
+                SqlType::Int,
+                Value::Int(i64::from(sess.pragmas.query_only)),
+            ))
+        }
+        "wal_checkpoint" => {
+            let mut flushed = 0i64;
+            #[cfg(feature = "backend-orkv")]
+            #[allow(irrefutable_let_patterns)]
+            if let crate::store::Store::Orkv(ref os) = *shared.store {
+                if let Some(db) = crate::store::orkv_store::inner_db(os) {
+                    if let Ok(Some(_)) = orkv::orkv_flush(db) {
+                        flushed = 1;
+                    }
+                }
+            }
+            Ok(ExecOutcome::Rows {
+                columns: vec![
+                    ColMeta::computed("", "busy", SqlType::Int),
+                    ColMeta::computed("", "log", SqlType::Int),
+                    ColMeta::computed("", "checkpointed", SqlType::Int),
+                ],
+                rows: vec![vec![
+                    Value::Int(0),
+                    Value::Int(flushed),
+                    Value::Int(flushed),
+                ]],
+            })
+        }
         "integrity_check" | "quick_check" => pragma_integrity_check(shared),
         "cache_size" => {
             if let Some(v) = val {

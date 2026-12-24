@@ -64,9 +64,9 @@ pub fn result_type(name: &str, args: &[Expr], ty: &dyn Fn(&Expr) -> SqlType) -> 
     let first = || args.first().map(ty);
     match name {
         // Int answers.
-        "length" | "char_length" | "locate" | "instr" | "sign" | "datediff" | "unix_timestamp"
-        | "year" | "month" | "day" | "dayofmonth" | "hour" | "minute" | "second"
-        | "last_insert_id" | "row_count" => SqlType::Int,
+        "length" | "octet_length" | "char_length" | "locate" | "instr" | "sign" | "datediff"
+        | "unix_timestamp" | "year" | "month" | "day" | "dayofmonth" | "hour" | "minute"
+        | "second" | "last_insert_id" | "last_insert_rowid" | "row_count" => SqlType::Int,
         // Clock family.
         "now" | "current_timestamp" | "sysdate" | "localtime" | "localtimestamp" => {
             SqlType::DateTime

@@ -272,7 +272,10 @@ fn exec_describe(
             .map(|name| DescribeParam { name })
             .collect(),
         cols: Vec::new(),
-        is_explain: matches!(parsed, Statement::Explain(_)),
+        is_explain: matches!(
+            parsed,
+            Statement::Explain(_) | Statement::ExplainQueryPlan(_)
+        ),
         is_readonly: is_readonly_stmt(&parsed),
     })
 }
@@ -301,6 +304,7 @@ fn is_readonly_stmt(stmt: &Statement) -> bool {
         Statement::Select(_)
             | Statement::SelectCompound(_)
             | Statement::Explain(_)
+            | Statement::ExplainQueryPlan(_)
             | Statement::ShowTables
             | Statement::ShowColumns(_)
             | Statement::ShowFullColumns(_)

@@ -185,7 +185,8 @@ async fn handle_pipeline(
     peer_host: &str,
 ) -> HttpReply {
     let token = effective_token(&shared.conf);
-    if !hrana_authorized(&req.headers, token) {
+    let local_uds = peer_host == "unix" && token.is_empty();
+    if !local_uds && !hrana_authorized(&req.headers, token) {
         return json_err(401, "UNAUTHORIZED", "missing or invalid bearer token");
     }
     let parsed: PipelineReq = match serde_json::from_slice(&req.body) {

@@ -212,15 +212,23 @@ pub async fn materialize_query(
             .map(|v| v.as_slice());
         crate::sql::columnar::reader::scan_local(shared, &schema, read_ts, overlay)?
     } else {
-        let allow_covering = txn.is_none();
-        let path = plan::plan_query(
-            &shared.store,
-            &schema,
-            alias.as_deref(),
-            q,
-            index_hint,
-            allow_covering,
-        )?;
+        let has_staged_ddl = txn.is_some_and(|t| {
+            t.staged_schemas
+                .contains_key(&schema.name.to_ascii_lowercase())
+        });
+        let allow_covering = !has_staged_ddl && txn.is_none_or(|t| t.writes.is_empty());
+        let path = if has_staged_ddl {
+            plan::Path::SeqScan
+        } else {
+            plan::plan_query(
+                &shared.store,
+                &schema,
+                alias.as_deref(),
+                q,
+                index_hint,
+                allow_covering,
+            )?
+        };
         let rows = match path {
             plan::Path::CoveringIndexScan { rows, .. } => {
                 crate::monitor_sql::inc_scan_path(&shared.monitor.sql_storage, "index_lookup");

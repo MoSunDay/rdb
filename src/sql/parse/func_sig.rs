@@ -27,7 +27,8 @@ const VAR: usize = usize::MAX;
 
 fn signature(name: &str) -> Option<Sig> {
     Some(match name {
-        "length" | "char_length" | "upper" | "lower" | "abs" => (1, 1),
+        "length" | "octet_length" | "char_length" | "upper" | "lower" | "abs" => (1, 1),
+        "char" => (0, VAR),
         "version" => (0, 0),
         // Clock functions: the optional fsp argument parses (ignored).
         "now" | "current_timestamp" | "sysdate" | "localtime" | "localtimestamp" => (0, 1),
@@ -38,7 +39,7 @@ fn signature(name: &str) -> Option<Sig> {
         // Session scalar functions (M4): bound per execution by
         // `exec::session_funcs` -- zero arguments by MySQL's grammar.
         "database" | "schema" | "user" | "current_user" | "session_user" => (0, 0),
-        "connection_id" | "row_count" => (0, 0),
+        "connection_id" | "row_count" | "changes" | "total_changes" => (0, 0),
         "raise" => (1, 2),
         // Lazy control family (evaluated before arguments; the arity
         // shape is still checked here so prepare-time errors match).
@@ -75,7 +76,7 @@ fn signature(name: &str) -> Option<Sig> {
         | "vec_to_text" | "vector_extract" | "vector_dim" => (1, 1),
         "vector_distance_cos" | "vector_distance_l2" | "vector_distance_dot" => (2, 2),
         "distance" => (3, 3),
-        "json" | "json_valid" => (1, 1),
+        "json" | "json_valid" | "typeof" => (1, 1),
         "json_type" | "json_array_length" => (1, 2),
         "json_extract" => (2, VAR),
         "json_arrow" | "json_arrow_text" => (2, 2),

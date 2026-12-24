@@ -134,8 +134,10 @@ fn ordinal_or_alias_referencing_a_parameter_is_unsupported() {
     // parameter and desync positional binding counts -- reject
     let e = parse_statement("SELECT ? FROM t ORDER BY 1").expect_err("param projection");
     assert_eq!(e.code, ErrorCode::NotSupported, "{e}");
-    let e = parse_statement("SELECT ? + 1 AS s FROM t ORDER BY s").expect_err("param alias");
-    assert_eq!(e.code, ErrorCode::NotSupported, "{e}");
+    // Aliases referencing a parameter defer resolution to execution time so
+    // the placeholder is not duplicated in the AST.
+    let s = parse_statement("SELECT ? + 1 AS s FROM t ORDER BY s").expect("deferred param alias");
+    assert_eq!(placeholder_count(&s), 1);
 }
 
 #[test]

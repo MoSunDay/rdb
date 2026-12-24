@@ -14,15 +14,15 @@
 //! sink (versions + index ops + write-frontier probe + 2PC-or-local
 //! commit).
 
+use crate::sql::exec::returning;
 use std::sync::Arc;
 
 use crate::store::WriteBatch;
 
 use crate::sql::dist;
 use crate::sql::exec::expr::{coerce, eval};
-use crate::sql::exec::insert_common::{bad_field, build_row_values, check_not_null, eval_cells};
+use crate::sql::exec::insert_common::{bad_field, check_not_null, eval_cells};
 use crate::sql::exec::scan::{self, FromScope};
-use crate::sql::exec::sequence;
 use crate::sql::exec::upsert;
 use crate::sql::exec::write_match::{matched_rows, visible_live_rows};
 use crate::sql::exec::write_probe;
@@ -119,19 +119,10 @@ pub async fn insert(
     // allocated for EVERY incoming row before conflict decisions, so an
     // ODKU row that takes the update branch burns its reserved id --
     // same gap semantics as MySQL's ODKU.
-    let ai = schema.auto_increment_index();
-    let mut full_rows = Vec::with_capacity(cell_rows.len());
-    for cells in cell_rows {
-        full_rows.push(build_row_values(&schema, &columns, cells, ai)?);
-    }
-    if let Some(idx) = ai {
-        let first_auto;
-        (full_rows, first_auto) = sequence::allocate(shared, &schema.name, full_rows, idx).await?;
-        if let Some(first) = first_auto {
-            sess.last_insert_id = first;
-            sequence::note_last_insert_id(first);
-        }
-    }
+    let full_rows = crate::sql::exec::insert_common::build_and_allocate(
+        shared, sess, &schema, &columns, cell_rows,
+    )
+    .await?;
     let n = full_rows.len() as u64;
     if schema.engine.is_columnar() {
         return insert_columnar(shared, sess, &schema, full_rows).await;
@@ -175,11 +166,7 @@ fn cluster_spans_remote(shared: &Shared) -> bool {
     dist::routing(shared).is_some_and(|r| r.addrs.iter().any(|a| a != &r.host))
 }
 
-/// Plain INSERT (no explicit conflict clause): the pre-M2 behavior is
-/// kept verbatim -- pk collisions take the silent last-writer-wins
-/// upsert (StarRocks PRIMARY KEY model recovers the old row first so
-/// index maintenance sees a replace), unique-index collisions reject
-/// 1062 inside `apply_writes`' unique validation.
+/// Plain INSERT (no explicit conflict clause; `strict_pk` rejects PK collisions).
 async fn plain_insert(
     shared: &Shared,
     sess: &mut SqlSession,
@@ -187,8 +174,18 @@ async fn plain_insert(
     full_rows: Vec<Vec<Value>>,
     n: u64,
 ) -> SqlResult<ExecOutcome> {
+    let strict = sess.strict_pk && schema.key_model != KeyModel::PrimaryKey;
     if sess.txn.is_some() {
         let read_ts = sess.txn.as_ref().unwrap().read_ts;
+        if strict {
+            crate::sql::exec::returning::check_strict_pk_insert(
+                shared,
+                schema,
+                sess.txn.as_ref(),
+                &full_rows,
+                read_ts,
+            )?;
+        }
         let writes: Vec<RowWrite> = full_rows
             .into_iter()
             .map(|v| RowWrite {
@@ -199,13 +196,15 @@ async fn plain_insert(
         return apply_writes(shared, sess, schema, writes, read_ts, n).await;
     }
     let read_ts = shared.sql_ts.now();
+    if strict {
+        crate::sql::exec::returning::check_strict_pk_insert(
+            shared, schema, None, &full_rows, read_ts,
+        )?;
+    }
     let mut writes: Vec<RowWrite> = Vec::with_capacity(full_rows.len());
     for values in full_rows {
         let pk = pk_key_of(schema, &values)?;
-        // StarRocks PRIMARY KEY model treats INSERT as UPSERT: recover
-        // each pk's visible row BEFORE the batch is stamped so index
-        // maintenance sees a replace (unique entries move with the new
-        // values) instead of a blind insert leaving stale entries.
+        // StarRocks PRIMARY KEY model treats INSERT as UPSERT.
         let old = if schema.key_model == KeyModel::PrimaryKey {
             index::visible_row_at_pk(&shared.store, schema, &pk, read_ts).map_err(SqlError::from)?
         } else {
@@ -337,6 +336,8 @@ pub async fn update(
         sess.txn.as_ref(),
     )
     .await?;
+    let assignments =
+        returning::rewrite_dml_assignments(shared, sess, &scope, &matched, assignments).await?;
     let mut writes: Vec<RowWrite> = Vec::new();
     let mut returned: Vec<Vec<Value>> = Vec::new();
     let mut any_moved = false;
@@ -358,30 +359,26 @@ pub async fn update(
         });
     }
     if writes.is_empty() {
+        let n = if sess.strict_pk {
+            matched.len() as u64
+        } else {
+            0
+        };
         return if !returning.is_empty() {
             crate::sql::exec::returning::project_returning(&schema, &returning, &returned)
         } else {
-            Ok(ExecOutcome::Affected(0))
+            Ok(ExecOutcome::Affected(n))
         };
     }
     if any_moved {
         let live = visible_live_rows(shared, &schema, sess.txn.as_ref()).await?;
-        let mut pks = live
-            .iter()
-            .map(|r| pk_key_of(&schema, r))
-            .collect::<SqlResult<std::collections::BTreeSet<Vec<u8>>>>()?;
-        for w in &writes {
-            let Some(put) = &w.put else { continue };
-            let opk = &w.deletes[0].0;
-            let npk = pk_key_of(&schema, put)?;
-            if npk != *opk && pks.contains(&npk) {
-                return Err(pk_dup_entry(&schema, put));
-            }
-            pks.remove(opk);
-            pks.insert(npk);
-        }
+        crate::sql::exec::returning::check_moved_pks(&schema, &live, &writes)?;
     }
-    let affected = writes.len() as u64;
+    let affected = if sess.strict_pk {
+        matched.len()
+    } else {
+        writes.len()
+    } as u64;
     let out = apply_writes(shared, sess, &schema, writes, shared.sql_ts.now(), affected).await?;
     if !returning.is_empty() {
         crate::sql::exec::returning::project_returning(&schema, &returning, &returned)
@@ -772,7 +769,6 @@ pub(crate) async fn apply_writes_raw(
                 next += 1;
             }
         }
-        // Same-batch monotonic per-stripe ts floor (restart clock fencing).
         tx::floor::stamp_stripe(&mut batch, stripes.first().copied(), ts.end - 1);
         Some(guard)
     } else {

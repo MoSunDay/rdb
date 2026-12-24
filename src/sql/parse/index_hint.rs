@@ -21,6 +21,25 @@ pub fn rewrite(sql: &str) -> String {
     let mut out = String::with_capacity(sql.len() + 32);
     let mut i = 0usize;
     while i < tokens.len() {
+        // Match SQLite `IS <ws> NOT <ws> <expr>` (where <expr> is not NULL/TRUE/FALSE/UNKNOWN/DISTINCT)
+        if is_word(&tokens[i], "IS") {
+            if let Some(j) = next_non_ws(&tokens, i + 1) {
+                if is_word(&tokens[j], "NOT") {
+                    if let Some(k) = next_non_ws(&tokens, j + 1) {
+                        let is_sql_pred = is_word(&tokens[k], "NULL")
+                            || is_word(&tokens[k], "TRUE")
+                            || is_word(&tokens[k], "FALSE")
+                            || is_word(&tokens[k], "UNKNOWN")
+                            || is_word(&tokens[k], "DISTINCT");
+                        if !is_sql_pred {
+                            out.push_str("IS DISTINCT FROM");
+                            i = j + 1;
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
         // Match `NOT <ws> INDEXED`
         if is_word(&tokens[i], "NOT") {
             if let Some(j) = next_non_ws(&tokens, i + 1) {
@@ -30,6 +49,27 @@ pub fn rewrite(sql: &str) -> String {
                     out.push(')');
                     i = j + 1;
                     continue;
+                }
+            }
+        }
+        // Match `AS <ws> [NOT <ws>] MATERIALIZED <ws> (` (SQLite 3.35+ CTE hint)
+        if is_word(&tokens[i], "AS") {
+            if let Some(j) = next_non_ws(&tokens, i + 1) {
+                let mat_idx = if is_word(&tokens[j], "MATERIALIZED") {
+                    Some(j)
+                } else if is_word(&tokens[j], "NOT") {
+                    next_non_ws(&tokens, j + 1).filter(|&k| is_word(&tokens[k], "MATERIALIZED"))
+                } else {
+                    None
+                };
+                if let Some(m) = mat_idx {
+                    if let Some(lp) = next_non_ws(&tokens, m + 1) {
+                        if matches!(&tokens[lp], Tok::Raw(r) if r == "(") {
+                            out.push_str("AS (");
+                            i = lp + 1;
+                            continue;
+                        }
+                    }
                 }
             }
         }
@@ -115,6 +155,11 @@ fn tokenize(sql: &str) -> Vec<Tok> {
         if b == b'\'' || b == b'"' || b == b'`' {
             let q = b;
             let start = i;
+            if q == b'\'' && bytes.get(i + 1) == Some(&b'\\') && bytes.get(i + 2) == Some(&b'\'') {
+                out.push(Tok::Raw(sql[start..i + 3].to_string()));
+                i += 3;
+                continue;
+            }
             i += 1;
             while i < bytes.len() {
                 if bytes[i] == b'\\' && q == b'\'' && i + 1 < bytes.len() {

@@ -276,24 +276,42 @@ pub(crate) fn translate_update(u: sqlparser::ast::Update) -> SqlResult<Statement
     if u.from.is_some() || u.or.is_some() {
         return Err(SqlError::unsupported("UPDATE with FROM/OR"));
     }
-    let name = single_table(&u.table)?;
-    let returning = super::translate_sqlite::translate_returning(u.returning.as_deref())?;
-    let assignments = u
+    let (name, alias) = single_table(&u.table)?;
+    let mut returning = super::translate_sqlite::translate_returning(u.returning.as_deref())?;
+    let mut assignments = u
         .assignments
         .iter()
         .map(|a| {
             let sqlparser::ast::AssignmentTarget::ColumnName(n) = &a.target else {
                 return Err(SqlError::unsupported("tuple assignment targets"));
             };
-            let name = object_name(n)?;
-            Ok((name, translate_expr(&a.value)?))
+            let col = object_name(n)?;
+            Ok((col, translate_expr(&a.value)?))
         })
         .collect::<SqlResult<Vec<(String, Expr)>>>()?;
+    let mut filter = u.selection.as_ref().map(translate_expr).transpose()?;
+    let mut order_by = translate_order(&u.order_by)?;
+    if let Some(ref al) = alias {
+        for (_, e) in &mut assignments {
+            rewrite_dml_alias_expr(e, al, &name);
+        }
+        if let Some(ref mut f) = filter {
+            rewrite_dml_alias_expr(f, al, &name);
+        }
+        for k in &mut order_by {
+            rewrite_dml_alias_expr(&mut k.expr, al, &name);
+        }
+        for it in &mut returning {
+            if let crate::sql::parse::ast::SelectItem::Expr { expr, .. } = it {
+                rewrite_dml_alias_expr(expr, al, &name);
+            }
+        }
+    }
     Ok(Statement::Update {
         table: name,
         assignments,
-        filter: u.selection.as_ref().map(translate_expr).transpose()?,
-        order_by: translate_order(&u.order_by)?,
+        filter,
+        order_by,
         limit: translate_limit_value(&u.limit)?,
         returning,
     })
@@ -306,8 +324,8 @@ pub(crate) fn translate_delete(d: sqlparser::ast::Delete) -> SqlResult<Statement
     if !d.tables.is_empty() {
         return Err(SqlError::unsupported("multi-table DELETE"));
     }
-    let returning = super::translate_sqlite::translate_returning(d.returning.as_deref())?;
-    let name = match &d.from {
+    let mut returning = super::translate_sqlite::translate_returning(d.returning.as_deref())?;
+    let (name, alias) = match &d.from {
         FromTable::WithFromKeyword(tables) | FromTable::WithoutKeyword(tables) => {
             if tables.len() != 1 {
                 return Err(SqlError::unsupported("multi-table DELETE"));
@@ -315,32 +333,175 @@ pub(crate) fn translate_delete(d: sqlparser::ast::Delete) -> SqlResult<Statement
             single_table(&tables[0])?
         }
     };
+    let mut filter = d.selection.as_ref().map(translate_expr).transpose()?;
+    let mut order_by = translate_order(&d.order_by)?;
+    if let Some(ref al) = alias {
+        if let Some(ref mut f) = filter {
+            rewrite_dml_alias_expr(f, al, &name);
+        }
+        for k in &mut order_by {
+            rewrite_dml_alias_expr(&mut k.expr, al, &name);
+        }
+        for it in &mut returning {
+            if let crate::sql::parse::ast::SelectItem::Expr { expr, .. } = it {
+                rewrite_dml_alias_expr(expr, al, &name);
+            }
+        }
+    }
     Ok(Statement::Delete {
         table: name,
-        filter: d.selection.as_ref().map(translate_expr).transpose()?,
-        order_by: translate_order(&d.order_by)?,
+        filter,
+        order_by,
         limit: translate_limit_value(&d.limit)?,
         returning,
     })
 }
 
-/// UPDATE/DELETE target: exactly one plain table, no alias.
-fn single_table(t: &TableWithJoins) -> SqlResult<String> {
+/// UPDATE/DELETE target: exactly one plain table, optional alias.
+fn single_table(t: &TableWithJoins) -> SqlResult<(String, Option<String>)> {
     if !t.joins.is_empty() {
         return Err(SqlError::unsupported("DML across a JOIN"));
     }
     single_factor(&t.relation)
 }
 
-fn single_factor(f: &TableFactor) -> SqlResult<String> {
+fn single_factor(f: &TableFactor) -> SqlResult<(String, Option<String>)> {
     match f {
-        TableFactor::Table { name, alias, .. } => {
-            if alias.is_some() {
-                return Err(SqlError::unsupported("table aliases in DML"));
-            }
-            object_name(name)
-        }
+        TableFactor::Table { name, alias, .. } => Ok((
+            object_name(name)?,
+            alias.as_ref().map(|a| a.name.value.clone()),
+        )),
         other => Err(SqlError::unsupported(format!("table reference {other}"))),
+    }
+}
+
+fn rewrite_dml_alias_expr(e: &mut Expr, alias: &str, table: &str) {
+    match e {
+        Expr::Col { table: t, .. } => {
+            if t.as_deref().is_some_and(|q| q.eq_ignore_ascii_case(alias)) {
+                *t = Some(table.to_string());
+            }
+        }
+        Expr::BinaryOp { left, right, .. } => {
+            rewrite_dml_alias_expr(left, alias, table);
+            rewrite_dml_alias_expr(right, alias, table);
+        }
+        Expr::Not(x) | Expr::Neg(x) | Expr::IsNull { expr: x, .. } | Expr::Cast { expr: x, .. } => {
+            rewrite_dml_alias_expr(x, alias, table);
+        }
+        Expr::InList { expr, list, .. } => {
+            rewrite_dml_alias_expr(expr, alias, table);
+            for item in list {
+                rewrite_dml_alias_expr(item, alias, table);
+            }
+        }
+        Expr::Between {
+            expr, low, high, ..
+        } => {
+            rewrite_dml_alias_expr(expr, alias, table);
+            rewrite_dml_alias_expr(low, alias, table);
+            rewrite_dml_alias_expr(high, alias, table);
+        }
+        Expr::Like { expr, pattern, .. } | Expr::Regexp { expr, pattern, .. } => {
+            rewrite_dml_alias_expr(expr, alias, table);
+            rewrite_dml_alias_expr(pattern, alias, table);
+        }
+        Expr::Case {
+            operand,
+            branches,
+            else_expr,
+        } => {
+            if let Some(o) = operand {
+                rewrite_dml_alias_expr(o, alias, table);
+            }
+            for (c, t) in branches {
+                rewrite_dml_alias_expr(c, alias, table);
+                rewrite_dml_alias_expr(t, alias, table);
+            }
+            if let Some(el) = else_expr {
+                rewrite_dml_alias_expr(el, alias, table);
+            }
+        }
+        Expr::Func { args, .. } => {
+            for a in args {
+                rewrite_dml_alias_expr(a, alias, table);
+            }
+        }
+        Expr::Agg { arg: Some(a), .. } => rewrite_dml_alias_expr(a, alias, table),
+        Expr::Subquery(q) | Expr::Exists { query: q, .. } => {
+            rewrite_dml_alias_compound(q, alias, table);
+        }
+        Expr::InSubquery { expr, query, .. } => {
+            rewrite_dml_alias_expr(expr, alias, table);
+            rewrite_dml_alias_compound(query, alias, table);
+        }
+        _ => {}
+    }
+}
+
+fn table_ref_shadows(r: &crate::sql::parse::ast::TableRef, alias: &str) -> bool {
+    match r {
+        crate::sql::parse::ast::TableRef::Table { name, alias: a, .. }
+        | crate::sql::parse::ast::TableRef::TableFunction { name, alias: a, .. } => a
+            .as_deref()
+            .unwrap_or(name.as_str())
+            .eq_ignore_ascii_case(alias),
+        crate::sql::parse::ast::TableRef::Derived { alias: a, .. } => a.eq_ignore_ascii_case(alias),
+        crate::sql::parse::ast::TableRef::Join { left, right, .. } => {
+            table_ref_shadows(left, alias) || table_ref_shadows(right, alias)
+        }
+        crate::sql::parse::ast::TableRef::NoTable => false,
+    }
+}
+
+fn rewrite_dml_alias_table_ref(r: &mut crate::sql::parse::ast::TableRef, alias: &str, table: &str) {
+    match r {
+        crate::sql::parse::ast::TableRef::Join {
+            left, right, on, ..
+        } => {
+            rewrite_dml_alias_table_ref(left, alias, table);
+            rewrite_dml_alias_table_ref(right, alias, table);
+            if let Some(e) = on {
+                rewrite_dml_alias_expr(e, alias, table);
+            }
+        }
+        crate::sql::parse::ast::TableRef::Derived { query, .. } => {
+            rewrite_dml_alias_compound(query, alias, table);
+        }
+        _ => {}
+    }
+}
+
+fn rewrite_dml_alias_compound(
+    c: &mut crate::sql::parse::ast::CompoundQuery,
+    alias: &str,
+    table: &str,
+) {
+    rewrite_dml_alias_body(&mut c.body, alias, table);
+}
+
+fn rewrite_dml_alias_body(body: &mut crate::sql::parse::ast::QueryBody, alias: &str, table: &str) {
+    match body {
+        crate::sql::parse::ast::QueryBody::Select(q) => {
+            if !table_ref_shadows(&q.from, alias) {
+                rewrite_dml_alias_table_ref(&mut q.from, alias, table);
+                if let Some(ref mut f) = q.filter {
+                    rewrite_dml_alias_expr(f, alias, table);
+                }
+                for it in &mut q.items {
+                    if let crate::sql::parse::ast::SelectItem::Expr { expr, .. } = it {
+                        rewrite_dml_alias_expr(expr, alias, table);
+                    }
+                }
+            }
+        }
+        crate::sql::parse::ast::QueryBody::SetOp { left, right, .. } => {
+            rewrite_dml_alias_body(left, alias, table);
+            rewrite_dml_alias_body(right, alias, table);
+        }
+        crate::sql::parse::ast::QueryBody::Nested(c) => {
+            rewrite_dml_alias_compound(c, alias, table);
+        }
     }
 }
 #[cfg(test)]

@@ -98,6 +98,7 @@ pub fn stmt_returns_rows(stmt: &Statement) -> bool {
         Statement::Select(_)
         | Statement::SelectCompound(_)
         | Statement::Explain(_)
+        | Statement::ExplainQueryPlan(_)
         | Statement::ShowTables
         | Statement::ShowColumns(_)
         | Statement::ShowFullColumns(_)

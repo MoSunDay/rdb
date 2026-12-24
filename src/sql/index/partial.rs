@@ -39,6 +39,39 @@ pub fn matches_predicate(
     truthy(&val).map_err(|e| e.msg)
 }
 
+/// Parse a persisted expression-index key string into an AST [`Expr`].
+pub fn parse_index_expr(expr_sql: &str) -> Result<Expr, String> {
+    let wrapped = format!("SELECT {expr_sql} FROM _expr_idx_tbl");
+    let stmt = crate::sql::parse::parse_statement(&wrapped).map_err(|e| e.msg)?;
+    match stmt {
+        Statement::Select(q) => match q.items.into_iter().next() {
+            Some(crate::sql::parse::ast::SelectItem::Expr { expr, .. }) => Ok(expr),
+            _ => Err("expression index key parsed empty".into()),
+        },
+        _ => Err("unexpected statement shape for expression index key".into()),
+    }
+}
+
+/// Evaluate one expression-index key against a row of `schema`.
+pub fn eval_index_expr(
+    schema: &TableSchema,
+    expr_sql: &str,
+    row_values: &[Value],
+) -> Result<Value, String> {
+    let expr = parse_index_expr(expr_sql)?;
+    let scope = single_table_scope(schema);
+    eval(&expr, &scope, row_values).map_err(|e| e.msg)
+}
+
+/// Validate an expression-index key against `schema` at DDL time.
+pub fn validate_index_expr(schema: &TableSchema, expr_sql: &str) -> SqlResult<()> {
+    let expr = parse_index_expr(expr_sql).map_err(SqlError::parse)?;
+    let scope = single_table_scope(schema);
+    let dummy_row = vec![Value::Null; schema.columns.len()];
+    let _ = eval(&expr, &scope, &dummy_row)?;
+    Ok(())
+}
+
 /// Validate a partial-index `WHERE` predicate against `schema` at DDL time.
 pub fn validate_predicate(schema: &TableSchema, pred_sql: &str) -> SqlResult<()> {
     let expr = parse_predicate_expr(pred_sql).map_err(SqlError::parse)?;
@@ -67,10 +100,8 @@ pub fn encoded_claim_for_row(
     let cols = index.effective_columns();
     if index.unique {
         for c in &cols {
-            let pos = schema
-                .column_index(&c.name)
-                .ok_or_else(|| format!("index column '{}' missing", c.name))?;
-            if matches!(row_values[pos], Value::Null) {
+            let val = super::composite::eval_index_col(schema, c, row_values)?;
+            if matches!(val, Value::Null) {
                 return Ok(None);
             }
         }

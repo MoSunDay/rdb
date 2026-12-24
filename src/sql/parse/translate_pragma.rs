@@ -229,6 +229,11 @@ pub(crate) fn rewrite_sqlite_is(sql: &str) -> String {
         if matches!(b, b'\'' | b'"' | b'`') {
             let q = b;
             let start = i;
+            if q == b'\'' && bytes.get(i + 1) == Some(&b'\\') && bytes.get(i + 2) == Some(&b'\'') {
+                out.push_str(&sql[start..i + 3]);
+                i += 3;
+                continue;
+            }
             i += 1;
             while i < len {
                 if bytes[i] == q {

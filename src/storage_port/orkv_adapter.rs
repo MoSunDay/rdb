@@ -347,8 +347,52 @@ pub fn native_tx_rollback_2pc(handle: &OrkvHandle, txn_id: &str) -> PortResult<(
 // BackupPort (O(1) hard-link Checkpoint), Scrub, Prometheus & Health/Readiness
 // ---------------------------------------------------------------------------
 
+fn copy_ro_dir(src: &Path, dst: &Path) -> PortResult<(usize, u64)> {
+    std::fs::create_dir_all(dst).map_err(|e| PortError::Io(e.to_string()))?;
+    let mut files = 0usize;
+    let mut bytes = 0u64;
+    for entry in std::fs::read_dir(src).map_err(|e| PortError::Io(e.to_string()))? {
+        let entry = entry.map_err(|e| PortError::Io(e.to_string()))?;
+        let name = entry.file_name();
+        if name == "LOCK" {
+            continue;
+        }
+        let sp = entry.path();
+        let dp = dst.join(&name);
+        let meta = entry.metadata().map_err(|e| PortError::Io(e.to_string()))?;
+        if meta.is_dir() {
+            let (f, b) = copy_ro_dir(&sp, &dp)?;
+            files += f;
+            bytes += b;
+        } else if meta.is_file() {
+            let n = std::fs::copy(&sp, &dp).map_err(|e| PortError::Io(e.to_string()))?;
+            files += 1;
+            bytes += n;
+        }
+    }
+    Ok((files, bytes))
+}
+
 pub fn create_checkpoint(handle: &OrkvHandle, dest_dir: &Path) -> PortResult<BackupSummary> {
-    let db = borrow_db(handle)?;
+    let db = match borrow_db(handle) {
+        Ok(db) => db,
+        Err(e) => {
+            #[allow(irrefutable_let_patterns)]
+            if let OrkvHandle::ViaStore(st) = handle {
+                if let Store::Orkv(os) = st.as_ref() {
+                    let src = crate::store::orkv_store::db_path(os);
+                    let (file_count, total_bytes) = copy_ro_dir(src, dest_dir)?;
+                    return Ok(BackupSummary {
+                        dest_dir: dest_dir.display().to_string(),
+                        last_seq: crate::store::orkv_store::latest_sequence_number(os),
+                        file_count,
+                        total_bytes,
+                    });
+                }
+            }
+            return Err(e);
+        }
+    };
     let meta = orkv_checkpoint(db, dest_dir).map_err(map_orkv_err)?;
     let total_bytes: u64 = meta.files.iter().map(|f| f.size_bytes).sum();
     Ok(BackupSummary {

@@ -9,7 +9,7 @@
 
 use crate::sql::dist::gather;
 use crate::sql::exec::agg::{eval_in_group, has_agg, Unit};
-use crate::sql::exec::expr::{cmp_values, eval, truthy};
+use crate::sql::exec::expr::{cmp_values, eval, truthy, ColumnScope};
 use crate::sql::exec::relation::CteScope;
 use crate::sql::exec::render;
 use crate::sql::exec::scan::{self, FromScope, Source};
@@ -273,7 +273,12 @@ pub fn execute_query(q: &Query, src: &Source) -> SqlResult<(Vec<ColMeta>, Vec<Ve
         }
         let mut order_vals = Vec::with_capacity(q.order_by.len());
         for k in &q.order_by {
-            order_vals.push(eval_in_group(&k.expr, scope, u)?);
+            let v = if let Some(idx) = match_select_alias(&k.expr, &items, scope) {
+                projected[idx].clone()
+            } else {
+                eval_in_group(&k.expr, scope, u)?
+            };
+            order_vals.push(v);
         }
         pairs.push((order_vals, projected));
     }
@@ -358,6 +363,9 @@ fn validate_refs(q: &Query, scope: &FromScope, group_keys: &[Expr]) -> SqlResult
         scan::check_expr(h, scope)?;
     }
     for k in &q.order_by {
+        if is_deferred_select_alias(&k.expr, &q.items, scope) {
+            continue;
+        }
         scan::check_expr(&k.expr, scope)?;
     }
     for item in &q.items {
@@ -404,6 +412,9 @@ fn expand_items(items: &[SelectItem], scope: &FromScope) -> SqlResult<Vec<(Expr,
             SelectItem::Wildcard => {
                 for side in &scope.sides {
                     for (i, col) in side.columns.iter().enumerate() {
+                        if col == "_rdb_rowid" {
+                            continue;
+                        }
                         out.push((
                             Expr::Col {
                                 table: Some(side.qualifier.clone()),
@@ -720,4 +731,28 @@ fn from_has_subquery(t: &TableRef) -> bool {
         }
         _ => false,
     }
+}
+
+fn is_deferred_select_alias(expr: &Expr, items: &[SelectItem], scope: &FromScope) -> bool {
+    let Expr::Col { table: None, name } = expr else {
+        return false;
+    };
+    if scope.resolve(None, name).is_some() {
+        return false;
+    }
+    items.iter().any(
+        |it| matches!(it, SelectItem::Expr { alias: Some(a), .. } if a.eq_ignore_ascii_case(name)),
+    )
+}
+
+fn match_select_alias(expr: &Expr, items: &[(Expr, ColMeta)], scope: &FromScope) -> Option<usize> {
+    let Expr::Col { table: None, name } = expr else {
+        return None;
+    };
+    if scope.resolve(None, name).is_some() {
+        return None;
+    }
+    items
+        .iter()
+        .position(|(_, meta)| meta.name.eq_ignore_ascii_case(name))
 }

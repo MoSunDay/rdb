@@ -100,6 +100,9 @@ pub fn plan(
         let Some(def) = schema.index_of_column(&col_name) else {
             continue; // no index on exactly this column
         };
+        if def.uses_index_id_ns() {
+            continue; // composite/DESC/partial/expr index requires plan_query
+        }
         let index = IndexRef::of(def);
         let col_pos = schema.column_index(&col_name).unwrap_or(usize::MAX);
         if col_pos == usize::MAX {

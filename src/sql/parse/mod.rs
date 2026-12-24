@@ -149,8 +149,14 @@ mod tests {
     }
 
     #[test]
-    fn no_pk_rejected() {
-        assert!(parse_statement("CREATE TABLE t (a INT)").is_err());
+    fn no_pk_synthesizes_hidden_rowid() {
+        let Statement::CreateTable { columns, pk, .. } = stmt("CREATE TABLE t (a INT)") else {
+            panic!("expected CreateTable");
+        };
+        assert_eq!(pk, vec!["_rdb_rowid".to_string()]);
+        assert!(columns
+            .iter()
+            .any(|c| c.name == "_rdb_rowid" && c.auto_increment));
     }
 
     #[test]

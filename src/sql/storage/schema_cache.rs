@@ -87,6 +87,7 @@ mod tests {
             base_column_count: None,
             checks: Vec::new(),
             foreign_keys: Vec::new(),
+            raw_sql: None,
         };
         let raw1 = serde_json::to_string(&s1).unwrap();
         assert_eq!(parse_cached(&raw1).unwrap(), s1);

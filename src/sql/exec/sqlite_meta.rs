@@ -65,7 +65,10 @@ fn materialize_master(
         if schema.auto_increment.is_some() {
             has_autoinc = true;
         }
-        let create_sql = crate::sql::exec::show::render_create_table(schema);
+        let create_sql = schema
+            .raw_sql
+            .clone()
+            .unwrap_or_else(|| crate::sql::exec::show::render_create_table(schema));
         rows.push(vec![
             Value::Str("table".into()),
             Value::Str(schema.name.clone()),
@@ -79,7 +82,11 @@ fn materialize_master(
                 Value::Str(idx.name.clone()),
                 Value::Str(schema.name.clone()),
                 Value::Int(i64::from(idx.id)),
-                Value::Str(render_create_index(schema, idx)),
+                Value::Str(
+                    idx.raw_sql
+                        .clone()
+                        .unwrap_or_else(|| render_create_index(schema, idx)),
+                ),
             ]);
         }
     }

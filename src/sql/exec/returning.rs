@@ -56,6 +56,9 @@ fn expand_returning(schema: &TableSchema, items: &[SelectItem]) -> Vec<(Expr, Co
         match item {
             SelectItem::Wildcard => {
                 for (i, c) in schema.columns.iter().enumerate() {
+                    if c.name == "_rdb_rowid" {
+                        continue;
+                    }
                     let is_pk = schema.pk.iter().any(|p| p.eq_ignore_ascii_case(&c.name));
                     out.push((
                         Expr::Col {
@@ -147,6 +150,60 @@ pub(crate) async fn rewrite_dml_filter(
     Ok(Some(rw))
 }
 
+/// Rewrite uncorrelated AND correlated subqueries inside `UPDATE ... SET` assignments.
+pub(crate) async fn rewrite_dml_assignments(
+    shared: &crate::state::Shared,
+    sess: &crate::sql::exec::SqlSession,
+    scope: &FromScope,
+    matched: &[Vec<Value>],
+    assignments: Vec<(String, Expr)>,
+) -> SqlResult<Vec<(String, Expr)>> {
+    let read_ts = sess.txn.as_ref().map(|t| t.read_ts).unwrap_or_else(|| {
+        shared.sql_ts.sync_cursor_frontier();
+        shared.sql_ts.now()
+    });
+    let ctes = crate::sql::exec::relation::CteScope::default();
+    let subq = crate::sql::exec::subquery::SubqCtx {
+        shared,
+        read_ts,
+        txn: sess.txn.as_ref(),
+        ctes: &ctes,
+        outer: Some(crate::sql::exec::subquery::OuterRows {
+            scope,
+            rows: matched,
+        }),
+    };
+    let mut out = Vec::with_capacity(assignments.len());
+    for (col, expr) in assignments {
+        let rw = crate::sql::exec::subquery::rewrite_expr(&expr, &subq).await?;
+        out.push((col, rw));
+    }
+    Ok(out)
+}
+
+/// Validate that PK-moving UPDATE writes do not collide with any live row's PK.
+pub(crate) fn check_moved_pks(
+    schema: &TableSchema,
+    live: &[Vec<Value>],
+    writes: &[crate::sql::exec::write::RowWrite],
+) -> SqlResult<()> {
+    let mut pks = live
+        .iter()
+        .map(|r| crate::sql::exec::write::pk_key_of(schema, r))
+        .collect::<SqlResult<std::collections::BTreeSet<Vec<u8>>>>()?;
+    for w in writes {
+        let Some(put) = &w.put else { continue };
+        let opk = &w.deletes[0].0;
+        let npk = crate::sql::exec::write::pk_key_of(schema, put)?;
+        if npk != *opk && pks.contains(&npk) {
+            return Err(pk_dup_entry(schema, put));
+        }
+        pks.remove(opk);
+        pks.insert(npk);
+    }
+    Ok(())
+}
+
 /// ER 1062 for a pk move landing on an occupied pk.
 pub(crate) fn pk_dup_entry(
     schema: &TableSchema,
@@ -181,4 +238,35 @@ pub(crate) fn conflict_label(
         (ConflictAction::Error, InsertSource::Select(_)) => "INSERT ... SELECT",
         (ConflictAction::Error, InsertSource::Values(_)) => "INSERT",
     }
+}
+
+/// Enforce SQLite strict PK uniqueness for plain `INSERT` when `sess.strict_pk` is set.
+pub(crate) fn check_strict_pk_insert(
+    shared: &crate::state::Shared,
+    schema: &TableSchema,
+    txn: Option<&crate::sql::tx::Txn>,
+    full_rows: &[Vec<Value>],
+    read_ts: u64,
+) -> SqlResult<()> {
+    let mut seen = std::collections::BTreeSet::new();
+    for v in full_rows {
+        let pk = crate::sql::exec::write::pk_key_of(schema, v)?;
+        let exists = if let Some(t) = txn {
+            match t.writes.get(&(schema.id, pk.clone())) {
+                Some(crate::sql::tx::TxnWrite::Row(_)) => true,
+                Some(_) => false,
+                None => crate::sql::index::visible_row_at_pk(&shared.store, schema, &pk, read_ts)
+                    .map_err(crate::sql::parse::error::SqlError::from)?
+                    .is_some(),
+            }
+        } else {
+            crate::sql::index::visible_row_at_pk(&shared.store, schema, &pk, read_ts)
+                .map_err(crate::sql::parse::error::SqlError::from)?
+                .is_some()
+        };
+        if !seen.insert(pk) || exists {
+            return Err(pk_dup_entry(schema, v));
+        }
+    }
+    Ok(())
 }

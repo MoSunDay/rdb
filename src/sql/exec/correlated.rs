@@ -125,6 +125,19 @@ pub(crate) async fn bind_node(
     if cands.is_empty() {
         return materialize_uncorrelated(e, ctx).await;
     }
+    if cands.len() == 1 {
+        if let Some(fast) = crate::sql::exec::correlated_decorr::try_hash_decorrelate(
+            e,
+            cq,
+            &outer,
+            &cands[0].0,
+            ctx,
+        )
+        .await?
+        {
+            return Ok(fast);
+        }
+    }
     let kind = match e {
         Expr::Subquery(_) => CorrelatedKind::Scalar,
         Expr::Exists { negated, .. } => CorrelatedKind::Exists { negated: *negated },
@@ -256,6 +269,11 @@ fn from_sides(ctx: &SubqCtx<'_>, t: &TableRef, out: &mut Vec<ShadowSide>) {
                 .into_iter()
                 .map(String::from)
                 .collect()
+            } else if name.eq_ignore_ascii_case("pragma_table_info") {
+                ["cid", "name", "type", "notnull", "dflt_value", "pk"]
+                    .into_iter()
+                    .map(String::from)
+                    .collect()
             } else {
                 Vec::new()
             };

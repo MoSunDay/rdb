@@ -35,6 +35,7 @@ fn schema(id: u32, name: &str) -> TableSchema {
         base_column_count: None,
         checks: Vec::new(),
         foreign_keys: Vec::new(),
+        raw_sql: None,
     }
 }
 
@@ -179,6 +180,7 @@ async fn materialize_nested_loop_join_with_on() {
         base_column_count: None,
         checks: Vec::new(),
         foreign_keys: Vec::new(),
+        raw_sql: None,
     };
     seed_catalog(&shared, &u);
     seed_catalog(&shared, &o);
@@ -240,6 +242,7 @@ fn resolve_reports_ambiguity() {
         base_column_count: None,
         checks: Vec::new(),
         foreign_keys: Vec::new(),
+        raw_sql: None,
     };
     let scope = FromScope {
         sides: vec![table_side(&s, &None), {

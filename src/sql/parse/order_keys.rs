@@ -201,16 +201,15 @@ fn substitute_aliases(e: Expr, aliases: &[(&str, &Expr)]) -> SqlResult<Expr> {
         return Ok(e);
     }
     Ok(match e {
-        Expr::Col { table: None, name } => match aliases
-            .iter()
-            .find(|(a, _)| a.eq_ignore_ascii_case(&name))
-        {
-            Some((_, expr)) if !has_placeholder(expr) => (*expr).clone(),
-            Some(_) => return Err(SqlError::unsupported(
-                "positional parameters in a projection referenced by an ORDER BY / HAVING alias",
-            )),
-            None => Expr::Col { table: None, name },
-        },
+        Expr::Col { table: None, name } => {
+            match aliases.iter().find(|(a, _)| a.eq_ignore_ascii_case(&name)) {
+                Some((_, expr)) if !has_placeholder(expr) => (*expr).clone(),
+                // Defer resolution to execution time when the aliased SELECT expression
+                // carries placeholders, so we never duplicate `?` markers before binding.
+                Some(_) => Expr::Col { table: None, name },
+                None => Expr::Col { table: None, name },
+            }
+        }
         Expr::Col { table, name } => Expr::Col { table, name },
         Expr::Lit(_) | Expr::Placeholder | Expr::IndexedPlaceholder(_) | Expr::InsertValues(_) => e,
         Expr::InHashSet { expr, set, negated } => Expr::InHashSet {

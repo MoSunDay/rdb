@@ -491,6 +491,7 @@ mod tests {
             base_column_count: None,
             checks: Vec::new(),
             foreign_keys: Vec::new(),
+            raw_sql: None,
         }
     }
 
@@ -542,6 +543,7 @@ mod tests {
             base_column_count: None,
             checks: Vec::new(),
             foreign_keys: Vec::new(),
+            raw_sql: None,
         };
         for v in [
             Value::Decimal(0, 4),
@@ -624,6 +626,7 @@ mod tests {
             base_column_count: None,
             checks: Vec::new(),
             foreign_keys: Vec::new(),
+            raw_sql: None,
         };
         let rows = vec![
             vec![Value::Int(1), Value::Date(-1), Value::DateTime(-1)],

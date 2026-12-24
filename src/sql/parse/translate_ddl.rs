@@ -27,17 +27,34 @@ pub(crate) fn index_columns_of(
     }
     let mut out = Vec::with_capacity(cols.len());
     for c in cols {
-        let name = match &c.column.expr {
-            SqlExpr::Identifier(id) => id.value.clone(),
+        let (name, expr_sql) = match &c.column.expr {
+            SqlExpr::Identifier(id) => (id.value.clone(), None),
             other => {
-                return Err(SqlError::unsupported(format!(
-                    "index key {other} (plain columns only)"
-                )))
+                if let SqlExpr::Function(f) = other {
+                    if let sqlparser::ast::FunctionArguments::List(ref list) = f.args {
+                        if list.args.len() == 1
+                            && matches!(
+                                &list.args[0],
+                                sqlparser::ast::FunctionArg::Unnamed(
+                                    sqlparser::ast::FunctionArgExpr::Expr(SqlExpr::Value(v))
+                                ) if matches!(v.value, sqlparser::ast::Value::Number(_, _))
+                            )
+                        {
+                            return Err(SqlError::unsupported(format!(
+                                "index key {other} (prefix-length index keys not supported)"
+                            )));
+                        }
+                    }
+                }
+                let _ = crate::sql::parse::expr::translate_expr(other)?;
+                let rendered = other.to_string();
+                (rendered.clone(), Some(rendered))
             }
         };
         out.push(crate::sql::storage::schema::IndexColDef {
             name,
             asc: c.column.options.asc.unwrap_or(true),
+            expr_sql,
         });
     }
     Ok(out)
@@ -63,11 +80,8 @@ pub(crate) fn translate_drop(
             Ok(Statement::DropDatabase { name, if_exists })
         }
         sqlparser::ast::ObjectType::Index => {
-            // MySQL: DROP INDEX idx ON tbl
-            let table = table
-                .map(object_name)
-                .transpose()?
-                .ok_or_else(|| SqlError::parse("DROP INDEX needs ON <table>"))?;
+            // MySQL: `DROP INDEX idx ON tbl`; SQLite: `DROP INDEX [IF EXISTS] idx`.
+            let table = table.map(object_name).transpose()?.unwrap_or_default();
             Ok(Statement::DropIndex {
                 table,
                 name,
@@ -101,6 +115,7 @@ pub(crate) fn translate_create_index(c: sqlparser::ast::CreateIndex) -> SqlResul
         unique: c.unique,
         predicate,
         if_not_exists: c.if_not_exists,
+        raw_sql: None,
     })
 }
 
@@ -173,6 +188,7 @@ pub(crate) fn translate_alter_table(a: sqlparser::ast::AlterTable) -> SqlResult<
                     unique: false,
                     predicate: None,
                     if_not_exists: false,
+                    raw_sql: None,
                 })
             }
             Cons::Unique(cons) => {
@@ -191,6 +207,7 @@ pub(crate) fn translate_alter_table(a: sqlparser::ast::AlterTable) -> SqlResult<
                     unique: true,
                     predicate: None,
                     if_not_exists: false,
+                    raw_sql: None,
                 })
             }
             other => Err(SqlError::unsupported(format!(
@@ -202,6 +219,28 @@ pub(crate) fn translate_alter_table(a: sqlparser::ast::AlterTable) -> SqlResult<
             if_not_exists,
             ..
         } => super::translate_sqlite::translate_add_column(table, &column_def, if_not_exists),
+        Op::DropColumn {
+            column_names,
+            if_exists,
+            ..
+        } => {
+            if column_names.len() != 1 {
+                return Err(SqlError::unsupported("ALTER TABLE DROP multiple columns"));
+            }
+            Ok(Statement::DropColumn {
+                table,
+                column: column_names[0].value.clone(),
+                if_exists,
+            })
+        }
+        Op::RenameColumn {
+            old_column_name,
+            new_column_name,
+        } => Ok(Statement::RenameColumn {
+            table,
+            old_name: old_column_name.value,
+            new_name: new_column_name.value,
+        }),
         Op::DropIndex { name } => Ok(Statement::DropIndex {
             table,
             name: name.value,

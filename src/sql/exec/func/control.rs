@@ -22,8 +22,11 @@ use super::wrong_param_count;
 pub fn eval(name: &str, args: &[Value]) -> Option<SqlResult<Value>> {
     match name {
         "version" => Some(version(name, args)),
+        "typeof" => Some(fn_typeof(args)),
         // AUTO_INCREMENT session function; see exec/sequence.rs.
-        "last_insert_id" => Some(crate::sql::exec::sequence::last_insert_id_value(args)),
+        "last_insert_id" | "last_insert_rowid" => {
+            Some(crate::sql::exec::sequence::last_insert_id_value(args))
+        }
         _ => None,
     }
 }
@@ -49,6 +52,8 @@ pub fn eval_lazy<S: ColumnScope>(
         "ifnull" => Some(lazy_ifnull(name, args, scope, row)),
         "nullif" => Some(lazy_nullif(name, args, scope, row)),
         "coalesce" => Some(lazy_coalesce(name, args, scope, row)),
+        "json_object" => Some(lazy_json_object(name, args, scope, row)),
+        "json_array" => Some(lazy_json_array(args, scope, row)),
         _ => None,
     }
 }
@@ -337,6 +342,79 @@ fn cast_char(v: Value, n: Option<u32>) -> SqlResult<Value> {
     }))
 }
 
+fn is_raw_json_expr(e: &Expr) -> bool {
+    matches!(
+        e,
+        Expr::Func { name, .. }
+            if name.eq_ignore_ascii_case("json")
+                || name.eq_ignore_ascii_case("json_object")
+                || name.eq_ignore_ascii_case("json_array")
+                || name.eq_ignore_ascii_case("json_set")
+                || name.eq_ignore_ascii_case("json_remove")
+    )
+}
+
+fn sql_arg_to_json(expr: &Expr, v: &Value) -> SqlResult<serde_json::Value> {
+    if is_raw_json_expr(expr) {
+        if let Value::Str(s) = v {
+            if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(s) {
+                return Ok(parsed);
+            }
+        }
+    }
+    Ok(crate::sql::exec::func::json_path::sql_to_json(v))
+}
+
+fn lazy_json_object<S: ColumnScope>(
+    name: &str,
+    args: &[Expr],
+    scope: &S,
+    row: &[Value],
+) -> SqlResult<Value> {
+    if !args.len().is_multiple_of(2) {
+        return Err(wrong_param_count(name));
+    }
+    let mut map = serde_json::Map::with_capacity(args.len() / 2);
+    for pair in args.as_chunks::<2>().0 {
+        let key_val = eval_expr(&pair[0], scope, row)?;
+        let key = match key_val {
+            Value::Null => {
+                return Err(SqlError::new(
+                    ErrorCode::WrongValue,
+                    "json_object() key must not be NULL",
+                ));
+            }
+            other => crate::sql::exec::func::string::value_text(&other)?,
+        };
+        let val = eval_expr(&pair[1], scope, row)?;
+        map.insert(key, sql_arg_to_json(&pair[1], &val)?);
+    }
+    Ok(Value::Str(serde_json::Value::Object(map).to_string()))
+}
+
+fn lazy_json_array<S: ColumnScope>(args: &[Expr], scope: &S, row: &[Value]) -> SqlResult<Value> {
+    let mut arr = Vec::with_capacity(args.len());
+    for a in args {
+        let v = eval_expr(a, scope, row)?;
+        arr.push(sql_arg_to_json(a, &v)?);
+    }
+    Ok(Value::Str(serde_json::Value::Array(arr).to_string()))
+}
+
 #[cfg(test)]
 #[path = "control_tests.rs"]
 mod tests;
+
+fn fn_typeof(args: &[Value]) -> SqlResult<Value> {
+    if args.len() != 1 {
+        return Err(wrong_param_count("typeof"));
+    }
+    let label = match &args[0] {
+        Value::Null => "null",
+        Value::Bool(_) | Value::Int(_) | Value::Date(_) | Value::DateTime(_) => "integer",
+        Value::Double(_) | Value::Decimal(_, _) => "real",
+        Value::Str(_) => "text",
+        Value::Bytes(_) | Value::Vector(_) => "blob",
+    };
+    Ok(Value::Str(label.to_string()))
+}

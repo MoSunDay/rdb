@@ -47,7 +47,20 @@ fn translate_limit_operand(e: &SqlExpr) -> SqlResult<LimitValue> {
 
 /// LIMIT position of a SELECT (`None` when the clause is absent).
 pub(crate) fn translate_limit_value(e: &Option<SqlExpr>) -> SqlResult<Option<LimitValue>> {
-    e.as_ref().map(translate_limit_operand).transpose()
+    let Some(expr) = e.as_ref() else {
+        return Ok(None);
+    };
+    if let SqlExpr::UnaryOp {
+        op: sqlparser::ast::UnaryOperator::Minus,
+        expr: inner,
+    } = expr
+    {
+        if matches!(inner.as_ref(), SqlExpr::Value(v) if matches!(&v.value, sqlparser::ast::Value::Number(n, _) if n == "1"))
+        {
+            return Ok(None);
+        }
+    }
+    translate_limit_operand(expr).map(Some)
 }
 
 /// OFFSET operand of a SELECT.

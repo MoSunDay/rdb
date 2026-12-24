@@ -41,6 +41,31 @@ impl From<f64> for RdbValue {
         Self::Real(v)
     }
 }
+impl From<f32> for RdbValue {
+    fn from(v: f32) -> Self {
+        Self::Real(f64::from(v))
+    }
+}
+impl From<i16> for RdbValue {
+    fn from(v: i16) -> Self {
+        Self::Integer(i64::from(v))
+    }
+}
+impl From<u16> for RdbValue {
+    fn from(v: u16) -> Self {
+        Self::Integer(i64::from(v))
+    }
+}
+impl From<usize> for RdbValue {
+    fn from(v: usize) -> Self {
+        Self::Integer(v as i64)
+    }
+}
+impl From<&String> for RdbValue {
+    fn from(v: &String) -> Self {
+        Self::Text(v.clone())
+    }
+}
 impl From<String> for RdbValue {
     fn from(v: String) -> Self {
         Self::Text(v)
@@ -287,6 +312,9 @@ impl RdbRows {
     pub fn columns(&self) -> &[String] {
         &self.columns
     }
+    pub fn column_names(&self) -> Vec<String> {
+        self.columns.clone()
+    }
 }
 
 impl From<EmbeddedRows> for RdbRows {
@@ -324,9 +352,42 @@ impl IntoParams for &[RdbValue] {
         self.to_vec()
     }
 }
-impl<const N: usize> IntoParams for [RdbValue; N] {
+impl<T: Into<RdbValue>, const N: usize> IntoParams for [T; N] {
     fn into_params(self) -> Vec<RdbValue> {
-        self.into_iter().collect()
+        self.into_iter().map(Into::into).collect()
+    }
+}
+impl From<&i64> for RdbValue {
+    fn from(v: &i64) -> Self {
+        Self::Integer(*v)
+    }
+}
+impl From<&i32> for RdbValue {
+    fn from(v: &i32) -> Self {
+        Self::Integer(i64::from(*v))
+    }
+}
+impl From<&bool> for RdbValue {
+    fn from(v: &bool) -> Self {
+        Self::Integer(i64::from(*v))
+    }
+}
+impl From<&f64> for RdbValue {
+    fn from(v: &f64) -> Self {
+        Self::Real(*v)
+    }
+}
+impl From<&&str> for RdbValue {
+    fn from(v: &&str) -> Self {
+        Self::Text((*v).to_string())
+    }
+}
+impl<T: Clone + Into<RdbValue>> From<&Option<T>> for RdbValue {
+    fn from(v: &Option<T>) -> Self {
+        match v {
+            Some(x) => x.clone().into(),
+            None => Self::Null,
+        }
     }
 }
 
@@ -338,3 +399,21 @@ where
 {
     iter.into_iter().map(Into::into).collect()
 }
+
+macro_rules! impl_tuple_params {
+    ($($name:ident : $idx:tt),+) => {
+        impl<$($name: Into<RdbValue>),+> IntoParams for ($($name,)+) {
+            fn into_params(self) -> Vec<RdbValue> {
+                vec![$(self.$idx.into()),+]
+            }
+        }
+    };
+}
+impl_tuple_params!(A: 0);
+impl_tuple_params!(A: 0, B: 1);
+impl_tuple_params!(A: 0, B: 1, C: 2);
+impl_tuple_params!(A: 0, B: 1, C: 2, D: 3);
+impl_tuple_params!(A: 0, B: 1, C: 2, D: 3, E: 4);
+impl_tuple_params!(A: 0, B: 1, C: 2, D: 3, E: 4, F: 5);
+impl_tuple_params!(A: 0, B: 1, C: 2, D: 3, E: 4, F: 5, G: 6);
+impl_tuple_params!(A: 0, B: 1, C: 2, D: 3, E: 4, F: 5, G: 6, H: 7);

@@ -25,6 +25,7 @@ pub enum Statement {
         indexes: Vec<InlineIndex>,
         checks: Vec<crate::sql::storage::schema::CheckDef>,
         foreign_keys: Vec<crate::sql::storage::schema::ForeignKeyDef>,
+        raw_sql: Option<String>,
     },
     DropTable {
         name: String,
@@ -38,6 +39,7 @@ pub enum Statement {
         unique: bool,
         predicate: Option<String>,
         if_not_exists: bool,
+        raw_sql: Option<String>,
     },
     /// `CREATE VECTOR INDEX name ON t (col) [WITH (...)`: the ANN
     /// family (kind 0x24-0x26). metric defaults to 'cosine', nprobe
@@ -76,6 +78,16 @@ pub enum Statement {
         column: ColumnSpec,
         if_not_exists: bool,
     },
+    DropColumn {
+        table: String,
+        column: String,
+        if_exists: bool,
+    },
+    RenameColumn {
+        table: String,
+        old_name: String,
+        new_name: String,
+    },
     Insert {
         table: String,
         columns: Vec<String>,
@@ -100,6 +112,7 @@ pub enum Statement {
         returning: Vec<SelectItem>,
     },
     Explain(Box<Statement>),
+    ExplainQueryPlan(Box<Statement>),
     Begin,
     Commit,
     Rollback,
@@ -678,6 +691,8 @@ impl Statement {
             | Statement::TruncateTable { .. }
             | Statement::RenameTable { .. }
             | Statement::AddColumn { .. }
+            | Statement::DropColumn { .. }
+            | Statement::RenameColumn { .. }
             | Statement::CreateDatabase { .. }
             | Statement::DropDatabase { .. }
             | Statement::CreateTrigger { .. }
@@ -686,7 +701,7 @@ impl Statement {
             Statement::Insert { .. } => "insert",
             Statement::Update { .. } => "update",
             Statement::Delete { .. } => "delete",
-            Statement::Explain(_) => "explain",
+            Statement::Explain(_) | Statement::ExplainQueryPlan(_) => "explain",
             Statement::Pragma { .. } => "pragma",
             Statement::VacuumInto { .. } => "vacuum",
             _ => "other",

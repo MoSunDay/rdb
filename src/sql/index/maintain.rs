@@ -164,15 +164,20 @@ fn unique_owner_by_key(store: &Store, key: &[u8]) -> Result<Option<Vec<u8>>, Str
 /// Append index ops to a row batch: puts carry their value (pk for
 /// unique, empty for secondary), deletes remove the entry key.
 pub fn apply_ops(batch: &mut WriteBatch, ops: IndexOps) {
+    // Apply all deletes before puts so when one row vacates a unique index key
+    // and another row claims the same key within one batch/txn, the delete never
+    // clobbers the put regardless of PK iteration order.
+    let mut puts = Vec::new();
     for (key, val) in ops {
         match val {
-            Some(v) => {
-                batch.put(key, v);
-            }
+            Some(v) => puts.push((key, v)),
             None => {
                 batch.delete(key);
             }
         }
+    }
+    for (key, v) in puts {
+        batch.put(key, v);
     }
 }
 

@@ -88,16 +88,14 @@ fn translate_factor(f: &TableFactor) -> SqlResult<TableRef> {
             if *lateral {
                 return Err(SqlError::unsupported("LATERAL derived tables"));
             }
-            let Some(alias) = alias else {
-                return Err(SqlError::unsupported(
-                    "derived table without alias (MySQL requires one)",
-                ));
-            };
+            let alias_name = alias
+                .as_ref()
+                .map(|a| a.name.value.clone())
+                .unwrap_or_else(|| "__rdb_derived".to_string());
             let cq = crate::sql::parse::query::translate_compound(subquery)?;
-            let _ = &cq;
             Ok(TableRef::Derived {
                 query: Box::new(cq),
-                alias: alias.name.value.clone(),
+                alias: alias_name,
             })
         }
         other => Err(SqlError::unsupported(format!(

@@ -143,6 +143,7 @@ pub fn checkout_session(
             user: format!("hrana@{peer_host}"),
             connection_id: conn_id,
         },
+        strict_pk: true,
         ..Default::default()
     };
     Ok(BatonSession {

@@ -80,15 +80,17 @@ impl FromScope {
     /// unknown when 0 do. `resolve` (the eval fast path) collapses both
     /// to None -- callers that matter run [`check_expr`] first.
     pub fn resolve_checked(&self, table: Option<&str>, name: &str) -> SqlResult<usize> {
-        let candidates: Vec<&ScopeSide> = self
+        let candidates: Vec<(&ScopeSide, usize)> = self
             .sides
             .iter()
-            .filter(|s| {
-                let has_col = s.columns.iter().any(|c| c.eq_ignore_ascii_case(name));
+            .filter_map(|s| {
                 let matches_t = |t: &str| {
                     s.qualifier.eq_ignore_ascii_case(t) || s.table.eq_ignore_ascii_case(t)
                 };
-                has_col && table.is_none_or(matches_t)
+                if !table.is_none_or(matches_t) {
+                    return None;
+                }
+                resolve_side_col(s, name).map(|pos| (s, pos))
             })
             .collect();
         match candidates.as_slice() {
@@ -99,7 +101,7 @@ impl FromScope {
                     None => format!("unknown column '{name}'"),
                 },
             )),
-            [side] => Ok(side.offset + col_pos(side, name)),
+            [(side, pos)] => Ok(side.offset + *pos),
             _ => Err(SqlError::new(
                 ErrorCode::BadField,
                 format!("ambiguous column '{name}'"),
@@ -114,11 +116,26 @@ impl ColumnScope for FromScope {
     }
 }
 
-fn col_pos(side: &ScopeSide, name: &str) -> usize {
-    side.columns
+fn resolve_side_col(side: &ScopeSide, name: &str) -> Option<usize> {
+    if let Some(pos) = side
+        .columns
         .iter()
         .position(|c| c.eq_ignore_ascii_case(name))
-        .expect("candidate side holds the column")
+    {
+        return Some(pos);
+    }
+    if name.eq_ignore_ascii_case("rowid")
+        || name.eq_ignore_ascii_case("_rowid_")
+        || name.eq_ignore_ascii_case("oid")
+    {
+        if let Some(pos) = side.columns.iter().position(|c| c == "_rdb_rowid") {
+            return Some(pos);
+        }
+        if side.key_pos.len() == 1 && side.types.get(side.key_pos[0]) == Some(&SqlType::Int) {
+            return Some(side.key_pos[0]);
+        }
+    }
+    None
 }
 
 /// Validate every column reference in `e` against `scope` so ambiguity
@@ -452,7 +469,7 @@ pub async fn materialize(
             rows: vec![Vec::new()],
         }),
         TableRef::TableFunction { name, args, alias } => {
-            crate::sql::exec::tvf_json::materialize_tvf(name, args, alias.as_deref())
+            crate::sql::exec::tvf_json::materialize_tvf(shared, txn, name, args, alias.as_deref())
         }
         TableRef::Table { name, alias, .. } => {
             // CTE names shadow catalog tables (checked first, like
@@ -477,7 +494,35 @@ pub async fn materialize(
                     .map(|v| v.as_slice());
                 crate::sql::columnar::reader::scan_local(shared, &schema, read_ts, overlay)?
             } else {
-                let rows = match plan::plan(&shared.store, &schema, alias.as_deref(), filter) {
+                let synth_q = crate::sql::parse::ast::Query {
+                    distinct: false,
+                    items: vec![crate::sql::parse::ast::SelectItem::Wildcard],
+                    from: TableRef::NoTable,
+                    filter: filter.cloned(),
+                    group_by: Vec::new(),
+                    having: None,
+                    order_by: Vec::new(),
+                    limit: None,
+                    offset: crate::sql::parse::ast::LimitValue::zero(),
+                    lock: None,
+                };
+                let has_staged_ddl = txn.is_some_and(|t| {
+                    t.staged_schemas
+                        .contains_key(&schema.name.to_ascii_lowercase())
+                });
+                let path = if has_staged_ddl {
+                    plan::Path::SeqScan
+                } else {
+                    plan::plan_query(
+                        &shared.store,
+                        &schema,
+                        alias.as_deref(),
+                        &synth_q,
+                        &crate::sql::parse::ast::IndexHint::Auto,
+                        false,
+                    )?
+                };
+                let rows = match path {
                     plan::Path::CoveringIndexScan { rows, .. } => {
                         crate::monitor_sql::inc_scan_path(
                             &shared.monitor.sql_storage,
@@ -568,8 +613,8 @@ pub fn join_sources(
     // emission order identical to the nested loop); anything not
     // plannable -- no equi pair, Decimal keys, mixed types -- falls
     // through to the loop below unchanged.
-    if kind == JoinKind::Inner {
-        if let Some(joined) = crate::sql::exec::join_hash::try_join(&l, &r, on, using)? {
+    if matches!(kind, JoinKind::Inner | JoinKind::Left) {
+        if let Some(joined) = crate::sql::exec::join_hash::try_join(&l, &r, kind, on, using)? {
             return Ok(joined);
         }
     }

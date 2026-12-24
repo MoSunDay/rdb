@@ -57,11 +57,27 @@ pub struct Walk {
 /// Non-positive explicit values other than 0 are kept verbatim and never
 /// bump (MySQL does not auto-allocate on them).
 pub fn assign(rows: &mut [Vec<Value>], ai: usize, floor: i64) -> Walk {
+    assign_with_zero_mode(rows, ai, floor, true)
+}
+
+pub fn assign_with_zero_mode(
+    rows: &mut [Vec<Value>],
+    ai: usize,
+    floor: i64,
+    zero_triggers_auto: bool,
+) -> Walk {
     let mut next = floor.max(1);
     let mut first_auto = None;
     for row in rows.iter_mut() {
         match row.get(ai).cloned().unwrap_or(Value::Null) {
-            Value::Null | Value::Int(0) => {
+            Value::Null => {
+                row[ai] = Value::Int(next);
+                if first_auto.is_none() {
+                    first_auto = Some(next);
+                }
+                next = next.saturating_add(1);
+            }
+            Value::Int(0) if zero_triggers_auto => {
                 row[ai] = Value::Int(next);
                 if first_auto.is_none() {
                     first_auto = Some(next);
@@ -102,8 +118,18 @@ pub fn persist_target(floor: i64, walk: &Walk) -> i64 {
 pub async fn allocate(
     shared: &Shared,
     table: &str,
+    rows: Vec<Vec<Value>>,
+    ai: usize,
+) -> SqlResult<(Vec<Vec<Value>>, Option<i64>)> {
+    allocate_with_zero_mode(shared, table, rows, ai, true).await
+}
+
+pub async fn allocate_with_zero_mode(
+    shared: &Shared,
+    table: &str,
     mut rows: Vec<Vec<Value>>,
     ai: usize,
+    zero_triggers_auto: bool,
 ) -> SqlResult<(Vec<Vec<Value>>, Option<i64>)> {
     // Serialize the whole floor RMW (the plain tokio mutex is MADE to
     // be held across awaits); the raft write guard below stays
@@ -118,8 +144,14 @@ pub async fn allocate(
         tokio::task::spawn_blocking(move || -> SqlResult<AssignOutcome> {
             let mut guard = raft.write().unwrap();
             let floor = catalog::sequence_next_state(&guard, &table);
-            let walk = assign(&mut rows, ai, floor);
-            let target = persist_target(floor, &walk);
+            let walk = assign_with_zero_mode(&mut rows, ai, floor, zero_triggers_auto);
+            // Local/embedded sink has no Raft round-trip overhead: persist exact `walk.next`
+            // so SQLite/MySQL AUTOINCREMENT stays dense (1, 2, 3...) without 64-id gaps.
+            let target = if guard.local_sink.is_some() {
+                walk.next
+            } else {
+                persist_target(floor, &walk)
+            };
             let hwm_key = format!("sql_sequence_hwm/{table}");
             let prev_hwm = state::raft_get(&guard, &hwm_key)
                 .parse::<i64>()
@@ -160,6 +192,97 @@ pub async fn allocate(
             .map_err(SqlError::from)?;
     }
     Ok((rows, first_auto))
+}
+
+/// Allocate AUTO_INCREMENT values inside an open local transaction without
+/// touching Raft/ORkv until COMMIT (so ROLLBACK restores the sequence cleanly
+/// and multi-row transactional loops avoid per-row fsyncs).
+pub fn allocate_in_txn(
+    shared: &Shared,
+    txn: &mut crate::sql::tx::Txn,
+    table: &str,
+    mut rows: Vec<Vec<Value>>,
+    ai: usize,
+    zero_triggers_auto: bool,
+) -> (Vec<Vec<Value>>, Option<i64>) {
+    let (floor, prev_hwm) = match txn.staged_sequences.get(table) {
+        Some(&(n, h)) => (n, h),
+        None => {
+            let guard = shared.raft.read().unwrap();
+            let f = catalog::sequence_next_state(&guard, table);
+            let hwm_key = format!("sql_sequence_hwm/{table}");
+            let h = state::raft_get(&guard, &hwm_key)
+                .parse::<i64>()
+                .unwrap_or(0);
+            (f, h)
+        }
+    };
+    let walk = assign_with_zero_mode(&mut rows, ai, floor, zero_triggers_auto);
+    let max_in_rows = rows
+        .iter()
+        .filter_map(|r| match r.get(ai) {
+            Some(Value::Int(i)) if *i > 0 => Some(*i),
+            _ => None,
+        })
+        .max()
+        .unwrap_or(0);
+    let new_next = walk.next.max(floor);
+    let new_hwm = prev_hwm.max(max_in_rows);
+    if new_next > floor || new_hwm > prev_hwm || txn.staged_sequences.contains_key(table) {
+        txn.staged_sequences
+            .insert(table.to_string(), (new_next, new_hwm));
+    }
+    (rows, walk.first_auto)
+}
+
+/// Persist all staged transactional sequence bumps in one atomic catalog batch at COMMIT.
+pub async fn flush_staged_sequences(
+    shared: &Shared,
+    staged: &std::collections::BTreeMap<String, (i64, i64)>,
+) -> SqlResult<()> {
+    if staged.is_empty() {
+        return Ok(());
+    }
+    let entries: Vec<(String, i64, i64)> = staged
+        .iter()
+        .map(|(k, &(n, h))| (k.clone(), n, h))
+        .collect();
+    let _catalog = crate::sql::exec::ddl::CATALOG_MUX.lock().await;
+    let raft = Arc::clone(&shared.raft);
+    let queued = tokio::task::spawn_blocking(move || -> SqlResult<Vec<catalog::QueuedApply>> {
+        let mut guard = raft.write().unwrap();
+        let mut to_put: Vec<(String, String)> = Vec::new();
+        for (table, next_val, hwm_val) in entries {
+            let cur = catalog::sequence_next_state(&guard, &table);
+            if next_val > cur {
+                to_put.push((catalog::sequence_key(&table), next_val.to_string()));
+            }
+            let hwm_key = format!("sql_sequence_hwm/{table}");
+            let prev_hwm = state::raft_get(&guard, &hwm_key)
+                .parse::<i64>()
+                .unwrap_or(0);
+            if hwm_val > prev_hwm {
+                to_put.push((hwm_key, hwm_val.to_string()));
+            }
+        }
+        let mut out = Vec::new();
+        if !to_put.is_empty() {
+            let mut txn =
+                catalog::begin(&mut guard, "AUTO_INCREMENT commit").map_err(SqlError::from)?;
+            for (k, v) in to_put {
+                out.push(txn.queue_put_kv(&k, &v).map_err(SqlError::from)?);
+            }
+        }
+        Ok(out)
+    })
+    .await
+    .map_err(|e| SqlError::new(ErrorCode::Unknown, e.to_string()))??;
+    for q in queued {
+        state::raft_apply_await(q.ticket)
+            .await
+            .map_err(SqlError::from)?;
+    }
+    Ok(())
 }
 
 tokio::task_local! {

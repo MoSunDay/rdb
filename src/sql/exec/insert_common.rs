@@ -48,20 +48,26 @@ pub(crate) fn build_row_values(
 ) -> SqlResult<Vec<Value>> {
     let mut slots: Vec<Option<Value>> = vec![None; schema.columns.len()];
     if columns.is_empty() {
-        // Positional form: the tuple must name every column in order.
-        if cells.len() != schema.columns.len() {
+        let visible: Vec<usize> = schema
+            .columns
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.name != "_rdb_rowid")
+            .map(|(i, _)| i)
+            .collect();
+        if cells.len() != visible.len() {
             return Err(SqlError::new(
                 ErrorCode::WrongValueCount,
                 format!(
                     "row has {} values, table '{}' has {} columns",
                     cells.len(),
                     schema.name,
-                    schema.columns.len()
+                    visible.len()
                 ),
             ));
         }
-        for (i, v) in cells.into_iter().enumerate() {
-            slots[i] = Some(v);
+        for (idx, v) in visible.into_iter().zip(cells) {
+            slots[idx] = Some(v);
         }
     } else {
         if cells.len() != columns.len() {
@@ -322,4 +328,69 @@ pub(crate) fn subst_values(e: &Expr, schema: &TableSchema, incoming: &[Value]) -
                 .collect::<SqlResult<Vec<_>>>()?,
         },
     })
+}
+
+/// Detect SQLite `INTEGER PRIMARY KEY` (implicit rowid alias without explicit
+/// `AUTO_INCREMENT`): allocates on `NULL`/omitted while preserving explicit `0`.
+fn implicit_int_pk_index(schema: &TableSchema) -> Option<usize> {
+    if schema.auto_increment.is_some() || schema.pk.len() != 1 {
+        return None;
+    }
+    let idx = schema.column_index(&schema.pk[0])?;
+    let col = &schema.columns[idx];
+    (col.sql_type == crate::sql::storage::schema::SqlType::Int && col.default.is_none())
+        .then_some(idx)
+}
+
+/// Build full-width rows and allocate AUTO_INCREMENT / SQLite rowid alias values.
+pub(crate) async fn build_and_allocate(
+    shared: &crate::state::Shared,
+    sess: &mut crate::sql::exec::SqlSession,
+    schema: &TableSchema,
+    columns: &[String],
+    cell_rows: Vec<Vec<Value>>,
+) -> SqlResult<Vec<Vec<Value>>> {
+    let explicit_ai = schema.auto_increment_index();
+    let implicit_pk = if sess.strict_pk {
+        implicit_int_pk_index(schema)
+    } else {
+        None
+    };
+    let ai = explicit_ai.or(implicit_pk);
+    let zero_triggers_auto = explicit_ai.is_some();
+    let mut full_rows = Vec::with_capacity(cell_rows.len());
+    for cells in cell_rows {
+        full_rows.push(build_row_values(schema, columns, cells, ai)?);
+    }
+    if let Some(idx) = ai {
+        let first_auto;
+        let is_local_txn = sess.strict_pk
+            && sess.txn.is_some()
+            && shared.raft.read().unwrap().local_sink.is_some();
+        if is_local_txn {
+            let txn = sess.txn.as_mut().expect("checked");
+            (full_rows, first_auto) = crate::sql::exec::sequence::allocate_in_txn(
+                shared,
+                txn,
+                &schema.name,
+                full_rows,
+                idx,
+                zero_triggers_auto,
+            );
+        } else {
+            (full_rows, first_auto) = crate::sql::exec::sequence::allocate_with_zero_mode(
+                shared,
+                &schema.name,
+                full_rows,
+                idx,
+                zero_triggers_auto,
+            )
+            .await?;
+        }
+        if let Some(first) = first_auto {
+            sess.last_insert_id = first;
+            crate::sql::exec::sequence::note_last_insert_id(first);
+        }
+    }
+    Ok(full_rows)
 }

@@ -24,7 +24,8 @@ pub(super) const MAX_FUNC_RESULT_BYTES: usize = 1 << 24;
 /// Evaluate one string-family function; `None` = name not owned here.
 pub fn eval(name: &str, args: &[Value]) -> Option<SqlResult<Value>> {
     match name {
-        "length" | "char_length" => Some(length(name, args)),
+        "length" | "octet_length" | "char_length" => Some(length(name, args)),
+        "char" => Some(sql_char(args)),
         "upper" => Some(change_case(name, args, true)),
         "lower" => Some(change_case(name, args, false)),
         "concat" => Some(concat(name, args)),
@@ -335,3 +336,18 @@ pub fn regexp_match(value: &Value, pattern: &Value) -> SqlResult<Value> {
 #[cfg(test)]
 #[path = "string_tests.rs"]
 mod tests;
+
+fn sql_char(args: &[Value]) -> SqlResult<Value> {
+    let mut out = String::with_capacity(args.len());
+    for a in args {
+        let code = match a {
+            Value::Int(i) => u32::try_from(*i).ok().and_then(char::from_u32),
+            Value::Null => Some('\0'),
+            _ => None,
+        };
+        if let Some(ch) = code {
+            out.push(ch);
+        }
+    }
+    Ok(Value::Str(out))
+}

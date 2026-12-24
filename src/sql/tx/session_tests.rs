@@ -34,6 +34,7 @@ fn schema(id: u32, name: &str) -> TableSchema {
         base_column_count: None,
         checks: Vec::new(),
         foreign_keys: Vec::new(),
+        raw_sql: None,
     }
 }
 
@@ -351,6 +352,7 @@ fn columnar_schema(id: u32, name: &str) -> TableSchema {
         base_column_count: None,
         checks: Vec::new(),
         foreign_keys: Vec::new(),
+        raw_sql: None,
     }
 }
 

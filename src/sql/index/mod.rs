@@ -51,6 +51,7 @@ pub struct IndexRef {
     pub columns: Vec<crate::sql::storage::schema::IndexColDef>,
     pub unique: bool,
     pub predicate: Option<String>,
+    pub force_index_id_ns: bool,
 }
 
 impl IndexRef {
@@ -62,6 +63,7 @@ impl IndexRef {
             columns: index.columns.clone(),
             unique: index.unique,
             predicate: index.predicate.clone(),
+            force_index_id_ns: index.force_index_id_ns,
         }
     }
 
@@ -70,6 +72,7 @@ impl IndexRef {
             vec![crate::sql::storage::schema::IndexColDef {
                 name: self.column.clone(),
                 asc: true,
+                expr_sql: None,
             }]
         } else {
             self.columns.clone()
@@ -77,11 +80,11 @@ impl IndexRef {
     }
 
     pub fn uses_composite_codec(&self) -> bool {
-        self.columns.len() > 1 || self.columns.iter().any(|c| !c.asc)
+        self.columns.len() > 1 || self.columns.iter().any(|c| !c.asc || c.expr_sql.is_some())
     }
 
     pub fn uses_index_id_ns(&self) -> bool {
-        self.uses_composite_codec() || self.predicate.is_some()
+        self.uses_composite_codec() || self.predicate.is_some() || self.force_index_id_ns
     }
 }
 

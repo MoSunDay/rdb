@@ -88,6 +88,9 @@ pub fn where_fully_covered(
 
 /// True iff every column referenced by `q` is available inside `def` keys or `schema.pk`.
 pub fn is_covering_query(schema: &TableSchema, q: &Query, def: &IndexDef) -> bool {
+    if def.columns.iter().any(|c| c.expr_sql.is_some()) {
+        return false;
+    }
     let mut avail: HashSet<String> = def
         .effective_columns()
         .into_iter()

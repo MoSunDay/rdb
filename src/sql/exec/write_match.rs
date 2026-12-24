@@ -48,7 +48,32 @@ async fn candidate_rows(
         return Ok(rows);
     }
     let read_ts = read_ts_for(shared, txn);
-    match plan::plan(&shared.store, schema, None, filter) {
+    let dummy_q = crate::sql::parse::ast::Query {
+        from: crate::sql::parse::ast::TableRef::Table {
+            name: schema.name.clone(),
+            alias: None,
+            index_hint: crate::sql::parse::ast::IndexHint::Auto,
+        },
+        items: vec![crate::sql::parse::ast::SelectItem::Wildcard],
+        filter: filter.cloned(),
+        group_by: Vec::new(),
+        having: None,
+        order_by: Vec::new(),
+        limit: None,
+        offset: crate::sql::parse::ast::LimitValue::zero(),
+        distinct: false,
+        lock: None,
+    };
+    let path = plan::plan_query(
+        &shared.store,
+        schema,
+        None,
+        &dummy_q,
+        &crate::sql::parse::ast::IndexHint::Auto,
+        false,
+    )
+    .unwrap_or(plan::Path::SeqScan);
+    match path {
         plan::Path::PkLookup { pks } => {
             crate::monitor_sql::inc_scan_path(&shared.monitor.sql_storage, "pk_lookup");
             let mut rows = Vec::with_capacity(pks.len());

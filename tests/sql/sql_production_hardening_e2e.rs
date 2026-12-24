@@ -15,9 +15,7 @@ use mysql_async::prelude::Queryable;
 use mysql_async::Value as MVal;
 
 use crate::common;
-use common::mysql::{
-    connect_root, ddl, one, rows, run, s, server_error, world, ER_DUP_ENTRY, ER_NOT_SUPPORTED_YET,
-};
+use common::mysql::{connect_root, ddl, one, rows, run, s, server_error, world, ER_DUP_ENTRY};
 
 const ER_LOCK_WAIT_TIMEOUT: u16 = 1205;
 const ER_MAX_PREPARED_STMT_COUNT_REACHED: u16 = 1461;
@@ -78,11 +76,17 @@ async fn h2_2_same_column_index_isolation_and_failed_backfill_rollback() {
     ddl(&mut c, "CREATE TABLE idx_t (id BIGINT PRIMARY KEY, v INT)").await;
     run(&mut c, "INSERT INTO idx_t VALUES (1, 10), (2, 10)").await;
 
-    // 1. Secondary index succeeds; a second same-kind index on the same
-    //    column is refused so DROP INDEX can never wipe a sibling.
+    // 1. Sibling secondary indexes on the same column get isolated namespaces
+    //    (COMPOSITE_INDEX_NS_BIT | id), so DROP INDEX on one never wipes the other.
     ddl(&mut c, "CREATE INDEX idx_v ON idx_t (v)").await;
-    let dup_kind = server_error(&mut c, "CREATE INDEX idx_v2 ON idx_t (v)").await;
-    assert_eq!(dup_kind.code, ER_NOT_SUPPORTED_YET, "{dup_kind:?}");
+    ddl(&mut c, "CREATE INDEX idx_v2 ON idx_t (v)").await;
+    ddl(&mut c, "DROP INDEX idx_v2 ON idx_t").await;
+    let after_drop = rows(&mut c, "SELECT id FROM idx_t WHERE v = 10 ORDER BY id").await;
+    assert_eq!(
+        after_drop.len(),
+        2,
+        "dropping sibling idx_v2 must preserve idx_v"
+    );
 
     // 2. CREATE UNIQUE INDEX fails on existing duplicates AND rolls back
     //    its catalog entry (must not linger in SHOW INDEX).

@@ -35,6 +35,7 @@ fn all_types_schema() -> TableSchema {
         base_column_count: None,
         checks: Vec::new(),
         foreign_keys: Vec::new(),
+        raw_sql: None,
     }
 }
 
@@ -53,6 +54,7 @@ fn int_schema() -> TableSchema {
         base_column_count: None,
         checks: Vec::new(),
         foreign_keys: Vec::new(),
+        raw_sql: None,
     }
 }
 
@@ -74,6 +76,7 @@ fn str_schema(nullable: bool) -> TableSchema {
         base_column_count: None,
         checks: Vec::new(),
         foreign_keys: Vec::new(),
+        raw_sql: None,
     }
 }
 
@@ -195,6 +198,7 @@ fn temporal_columns_round_trip_plain_with_zonemap() {
         base_column_count: None,
         checks: Vec::new(),
         foreign_keys: Vec::new(),
+        raw_sql: None,
     };
     let day = |s: &str| Value::Date(crate::sql::temporal::parse_date(s).unwrap());
     let at = |s: &str| Value::DateTime(crate::sql::temporal::parse_datetime(s).unwrap());

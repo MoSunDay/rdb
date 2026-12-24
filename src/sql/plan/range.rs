@@ -71,6 +71,23 @@ pub fn plan_query(
             .iter()
             .filter(|d| d.vector.is_none())
             .filter(|d| {
+                if d.unique && d.effective_columns().len() > 1 {
+                    let all_non_null = d.effective_columns().iter().all(|c| {
+                        c.expr_sql.is_none()
+                            && schema.column_index(&c.name).is_some_and(|ci| {
+                                bounds.get(&ci).is_some_and(|b| {
+                                    b.eq.as_ref().is_some_and(|v| !matches!(v, Value::Null))
+                                        || b.in_vals.as_ref().is_some_and(|vs| !vs.is_empty())
+                                        || b.lower.is_some()
+                                        || b.upper.is_some()
+                                        || b.like_prefix.is_some()
+                                })
+                            })
+                    });
+                    if !all_non_null {
+                        return false;
+                    }
+                }
                 d.predicate
                     .as_deref()
                     .is_none_or(|p| partial::predicate_implied_by(schema, alias, p, &conjuncts))
@@ -131,6 +148,21 @@ fn try_plan_index(
     let mut used_conjuncts: HashSet<usize> = HashSet::new();
 
     for col in &cols {
+        if let Some(expr_sql) = &col.expr_sql {
+            let Some((cidx, eq_val)) = match_expr_eq_conjunct(expr_sql, conjuncts, schema, alias)
+            else {
+                break;
+            };
+            if matches!(eq_val, Value::Null) && def.unique {
+                return None;
+            }
+            eq_prefix.extend_from_slice(
+                &crate::sql::index::composite::encode_col_part_for(col, eq_val).ok()?,
+            );
+            used_conjuncts.insert(cidx);
+            eq_matched += 1;
+            continue;
+        }
         let cpos = schema.column_index(&col.name)?;
         let Some(cb) = bounds.get(&cpos) else {
             break;
@@ -153,7 +185,7 @@ fn try_plan_index(
     let mut range_col_asc = true;
     let mut has_range = false;
 
-    if eq_matched < cols.len() {
+    if eq_matched < cols.len() && cols[eq_matched].expr_sql.is_none() {
         let col = &cols[eq_matched];
         let cpos = schema.column_index(&col.name)?;
         if let Some(cb) = bounds.get(&cpos) {
@@ -377,6 +409,7 @@ fn try_plan_ordered_pk_range(
     let pk_order_col = [IndexColDef {
         name: pk_col.name.clone(),
         asc: true,
+        expr_sql: None,
     }];
     let forward_aligned = q.order_by.is_empty()
         || match_order_direction(schema, alias, q, &pk_order_col) == Some(false);
@@ -390,4 +423,61 @@ fn try_plan_ordered_pk_range(
         hi_key,
         limit,
     })
+}
+
+/// Normalize an expression string outside quoted literals so `json_extract(body, '$.x')`
+/// matches `json_extract(t.body,'$.x')` cleanly.
+pub(crate) fn normalize_expr_key(sql: &str) -> String {
+    let mut out = String::with_capacity(sql.len());
+    let mut in_sq = false;
+    for ch in sql.chars() {
+        if ch == '\'' {
+            in_sq = !in_sq;
+            out.push(ch);
+        } else if in_sq {
+            out.push(ch);
+        } else if !ch.is_ascii_whitespace() {
+            out.push(ch.to_ascii_lowercase());
+        }
+    }
+    out
+}
+
+fn render_expr_unqualified(e: &Expr, table: &str, alias: Option<&str>) -> String {
+    let raw = crate::sql::exec::render::expr_display(e);
+    let mut s = raw;
+    if let Some(a) = alias {
+        s = s.replace(&format!("{a}."), "");
+    }
+    s = s.replace(&format!("{table}."), "");
+    normalize_expr_key(&s)
+}
+
+pub(crate) fn match_expr_eq_conjunct<'a>(
+    expr_sql: &str,
+    conjuncts: &[&'a Expr],
+    schema: &TableSchema,
+    alias: Option<&str>,
+) -> Option<(usize, &'a Value)> {
+    let want = normalize_expr_key(expr_sql);
+    for (idx, c) in conjuncts.iter().enumerate() {
+        if let Expr::BinaryOp {
+            op: crate::sql::parse::ast::BinOp::Eq,
+            left,
+            right,
+        } = c
+        {
+            if let Expr::Lit(v) = right.as_ref() {
+                if render_expr_unqualified(left, &schema.name, alias) == want {
+                    return Some((idx, v));
+                }
+            }
+            if let Expr::Lit(v) = left.as_ref() {
+                if render_expr_unqualified(right, &schema.name, alias) == want {
+                    return Some((idx, v));
+                }
+            }
+        }
+    }
+    None
 }

@@ -19,6 +19,8 @@ pub use database::{RdbConnection, RdbDatabase, RdbTransaction};
 pub use endpoint::{
     from_env, parse_database_url, BackupInfo, RdbEndpoint, ReadPreference, TransactionBehavior,
 };
+#[cfg(unix)]
+pub use rdb::embedded::UdsServerGuard as RdbUdsGuard;
 pub use types::{params_from_iter, FromRdbValue, IntoParams, RdbError, RdbRow, RdbRows, RdbValue};
 
 /// Construct positional SQL parameters ergonomically (`params![1, "alice", 3.5]`),

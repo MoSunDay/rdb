@@ -131,6 +131,10 @@ fn skip_quoted(b: &[u8], start: usize) -> SqlResult<usize> {
 /// CREATE TABLE, or carry no recognized StarRocks clause, are returned
 /// unchanged with `None` (the MySQL path behaves exactly as before).
 pub fn preparse(sql: &str) -> SqlResult<(String, Option<StarRocksModel>)> {
+    let trimmed = sql.trim_start();
+    if trimmed.len() < 6 || !trimmed[..6].eq_ignore_ascii_case("create") {
+        return Ok((sql.to_string(), None));
+    }
     let toks = lex(sql)?;
     let Some((open, close)) = create_table_span(&toks) else {
         return Ok((sql.to_string(), None));

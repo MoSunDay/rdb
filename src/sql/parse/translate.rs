@@ -38,7 +38,17 @@ pub fn parse_statement(sql: &str) -> SqlResult<Statement> {
     let stmts = super::translate_sqlite::parse_mysql_or_sqlite(&text)?;
     match stmts.len() {
         0 => Err(SqlError::parse("empty statement")),
-        1 => translate(stmts.into_iter().next().unwrap(), model.as_ref()),
+        1 => {
+            let mut out = translate(stmts.into_iter().next().unwrap(), model.as_ref())?;
+            let verbatim = sql.trim().trim_end_matches(';').trim().to_string();
+            match &mut out {
+                Statement::CreateTable { raw_sql, .. } | Statement::CreateIndex { raw_sql, .. } => {
+                    *raw_sql = Some(verbatim)
+                }
+                _ => {}
+            }
+            Ok(out)
+        }
         _ => Err(SqlError::unsupported("multi-statement queries")),
     }
 }
@@ -98,8 +108,17 @@ fn translate(stmt: SqlStatement, sr: Option<&StarRocksModel>) -> SqlResult<State
             ..
         } => super::translate_ddl::translate_drop(object_type, if_exists, &names, table.as_ref()),
         SqlStatement::CreateIndex(c) => super::translate_ddl::translate_create_index(c),
-        SqlStatement::Explain { statement, .. } => {
-            Ok(Statement::Explain(Box::new(translate(*statement, sr)?)))
+        SqlStatement::Explain {
+            statement,
+            query_plan,
+            ..
+        } => {
+            let inner = Box::new(translate(*statement, sr)?);
+            if query_plan {
+                Ok(Statement::ExplainQueryPlan(inner))
+            } else {
+                Ok(Statement::Explain(inner))
+            }
         }
         // DESCRIBE/DESC <table> is MySQL's SHOW COLUMNS spelling.
         SqlStatement::ExplainTable { table_name, .. } => {
@@ -267,6 +286,7 @@ fn translate_create_table(
                 columns: vec![crate::sql::storage::schema::IndexColDef {
                     name: spec.name.clone(),
                     asc: true,
+                    expr_sql: None,
                 }],
                 unique: true,
             });
@@ -340,8 +360,23 @@ fn translate_create_table(
         // never dedups on it, see ddl::build_schema).
         if sr.is_some_and(|m| m.kind == KeyModel::Duplicate) {
             pk.push(sr.unwrap().keys[0].clone());
+        } else if columns.iter().any(|c| c.auto_increment) {
+            return Err(SqlError::unsupported(
+                "tables with AUTO_INCREMENT need a PRIMARY KEY",
+            ));
         } else {
-            return Err(SqlError::unsupported("need a PRIMARY KEY"));
+            // SQLite/Turso implicit rowid for keyless tables: hidden auto-increment PK.
+            let rowid_name = "_rdb_rowid".to_string();
+            columns.push(crate::sql::parse::ast::ColumnSpec {
+                name: rowid_name.clone(),
+                sql_type: crate::sql::storage::schema::SqlType::Int,
+                nullable: false,
+                auto_increment: true,
+                default: None,
+                checks: Vec::new(),
+                foreign_keys: Vec::new(),
+            });
+            pk.push(rowid_name);
         }
     }
     // Every pk column must exist exactly once, and a composite pk may
@@ -374,6 +409,7 @@ fn translate_create_table(
         indexes,
         checks,
         foreign_keys,
+        raw_sql: None,
     })
 }
 

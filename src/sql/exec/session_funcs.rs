@@ -36,6 +36,7 @@ pub(crate) struct SessionState {
     pub db: String,
     pub info: SessionInfo,
     pub row_count: i64,
+    pub total_changes: i64,
 }
 
 /// Rewrite every session function call in `stmt` to its literal value.
@@ -49,7 +50,7 @@ pub(crate) fn substitute(stmt: &mut Statement, sess: &SessionState) {
     match stmt {
         Statement::Select(q) => substitute_query(q, sess),
         Statement::SelectCompound(cq) => substitute_compound(cq, sess),
-        Statement::Explain(inner) => substitute(inner, sess),
+        Statement::Explain(inner) | Statement::ExplainQueryPlan(inner) => substitute(inner, sess),
         Statement::Insert {
             source, conflict, ..
         } => {
@@ -172,6 +173,8 @@ fn literal(name: &str, sess: &SessionState) -> Option<Value> {
         "user" | "current_user" | "session_user" => Some(Value::Str(sess.info.user.clone())),
         "connection_id" => Some(Value::Int(sess.info.connection_id)),
         "row_count" => Some(Value::Int(sess.row_count)),
+        "changes" => Some(Value::Int(sess.row_count.max(0))),
+        "total_changes" => Some(Value::Int(sess.total_changes)),
         _ => None,
     }
 }
@@ -273,6 +276,7 @@ mod tests {
                 connection_id: id,
             },
             row_count: 0,
+            total_changes: 0,
         }
     }
 

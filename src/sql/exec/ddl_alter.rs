@@ -76,6 +76,7 @@ pub(crate) struct CreateIndexSpec<'a> {
     pub unique: bool,
     pub predicate: Option<&'a str>,
     pub if_not_exists: bool,
+    pub raw_sql: Option<&'a str>,
 }
 
 pub(crate) async fn create_index_ext(
@@ -91,6 +92,7 @@ pub(crate) async fn create_index_ext(
         vec![crate::sql::storage::schema::IndexColDef {
             name: column.clone(),
             asc: true,
+            expr_sql: None,
         }]
     } else {
         spec.columns.to_vec()
@@ -98,6 +100,7 @@ pub(crate) async fn create_index_ext(
     let predicate = spec.predicate.map(str::to_string);
     let unique = spec.unique;
     let if_not_exists = spec.if_not_exists;
+    let raw_sql = spec.raw_sql.map(str::to_string);
     let target = table.clone();
     let idx_name = name.clone();
     let plan = catalog_txn(shared, move |raft| {
@@ -119,6 +122,10 @@ pub(crate) async fn create_index_ext(
             ));
         }
         for col in &columns {
+            if let Some(expr_sql) = &col.expr_sql {
+                index::partial::validate_index_expr(&schema, expr_sql)?;
+                continue;
+            }
             let Some(cpos) = schema.column_index(&col.name) else {
                 return Err(SqlError::new(
                     ErrorCode::BadField,
@@ -136,12 +143,12 @@ pub(crate) async fn create_index_ext(
             index::partial::validate_predicate(&schema, pred)?;
         }
         let id = catalog::next_index_id(&schema);
-        let stored_cols = if columns.len() == 1 && columns[0].asc {
+        let stored_cols = if columns.len() == 1 && columns[0].asc && columns[0].expr_sql.is_none() {
             Vec::new()
         } else {
             columns.clone()
         };
-        let new_def = IndexDef {
+        let mut new_def = IndexDef {
             id,
             name: name.clone(),
             column: column.clone(),
@@ -149,25 +156,18 @@ pub(crate) async fn create_index_ext(
             unique,
             predicate: predicate.clone(),
             vector: None,
+            raw_sql: raw_sql.clone(),
+            force_index_id_ns: false,
         };
-        // Legacy plain single-column ASC non-partial indexes share (table_id, col_pos):
-        // reject a second identical legacy index on the same column.
-        if !new_def.uses_index_id_ns() {
-            if let Some(existing) = schema.indexes.iter().find(|d| {
+        if !new_def.uses_index_id_ns()
+            && schema.indexes.iter().any(|d| {
                 d.vector.is_none()
                     && !d.uses_index_id_ns()
                     && d.unique == unique
                     && d.column.eq_ignore_ascii_case(&column)
-            }) {
-                return Err(SqlError::new(
-                    ErrorCode::NotSupported,
-                    format!(
-                        "column '{column}' already has a {} index '{}'",
-                        if unique { "UNIQUE" } else { "secondary" },
-                        existing.name
-                    ),
-                ));
-            }
+            })
+        {
+            new_def.force_index_id_ns = true;
         }
         if unique {
             let iref = IndexRef::of(&new_def);
@@ -317,8 +317,23 @@ pub(crate) async fn drop_index(
     };
     let plan = catalog_txn(shared, move |raft| {
         let name = needle;
-        let mut schema =
-            catalog::lookup_state(raft, &table)?.ok_or_else(|| SqlError::no_such_table(&table))?;
+        let mut schema = if table.is_empty() {
+            let found = catalog::list_tables_state(raft)
+                .into_iter()
+                .find(|s| s.indexes.iter().any(|i| i.name.eq_ignore_ascii_case(&name)));
+            match found {
+                Some(s) => s,
+                None if if_exists => return Ok(DdlPlan::noop()),
+                None => {
+                    return Err(SqlError::new(
+                        ErrorCode::Unknown,
+                        format!("index '{name}' doesn't exist"),
+                    ))
+                }
+            }
+        } else {
+            catalog::lookup_state(raft, &table)?.ok_or_else(|| SqlError::no_such_table(&table))?
+        };
         let Some(pos) = schema
             .indexes
             .iter()
@@ -460,6 +475,8 @@ pub(crate) async fn create_vector_index(
                 dim,
                 nprobe: metric_nprobe,
             }),
+            raw_sql: None,
+            force_index_id_ns: false,
         });
         Ok(DdlPlan {
             mutations: vec![CatalogMutation::Put(schema)],

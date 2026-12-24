@@ -55,6 +55,7 @@ impl EmbeddedConn {
                 user: "embedded@local".to_string(),
                 connection_id: conn_id,
             },
+            strict_pk: true,
             ..Default::default()
         };
         Self {
@@ -110,6 +111,19 @@ impl EmbeddedConn {
         self.last_changes.load(Ordering::Relaxed)
     }
 
+    /// True when this connection has no active explicit transaction.
+    pub async fn is_autocommit(&self) -> bool {
+        self.sess.lock().await.txn.is_none()
+    }
+
+    /// Best-effort synchronous check of autocommit state (returns `true` if uncontended and no open tx).
+    pub fn is_autocommit_sync(&self) -> bool {
+        self.sess
+            .try_lock()
+            .map(|g| g.txn.is_none())
+            .unwrap_or(false)
+    }
+
     /// Synchronously roll back any uncommitted transaction on this connection
     /// (used by RAII transaction drop guards in `rdb-sql-client`).
     pub fn rollback_if_open_sync(&self) {
@@ -117,6 +131,13 @@ impl EmbeddedConn {
             if let Some(txn) = guard.txn.take() {
                 tx::rollback(&self.db.shared.sql_ts, txn);
             }
+        }
+    }
+
+    /// Synchronously set SQLite `PRAGMA busy_timeout` (in milliseconds) on this session.
+    pub fn set_busy_timeout_ms(&self, ms: i64) {
+        if let Ok(mut guard) = self.sess.try_lock() {
+            guard.pragmas.busy_timeout = ms;
         }
     }
 }
@@ -269,22 +290,45 @@ fn contains_dollar_digits(sql: &str) -> bool {
 }
 
 fn is_read_only_stmt(stmt: &Statement) -> bool {
-    matches!(
-        stmt,
+    if stmt.metric_kind() == "vacuum" {
+        return true;
+    }
+    match stmt {
         Statement::Select(_)
-            | Statement::SelectCompound(_)
-            | Statement::Explain(_)
-            | Statement::ShowTables
-            | Statement::ShowColumns(_)
-            | Statement::ShowFullColumns(_)
-            | Statement::ShowIndexes(_)
-            | Statement::ShowCreateTable(_)
-            | Statement::ShowDatabases
-            | Statement::ShowVariables { .. }
-            | Statement::ShowStatus { .. }
-            | Statement::Begin
-            | Statement::Commit
-            | Statement::Rollback
-            | Statement::Pragma { is_set: false, .. }
-    )
+        | Statement::SelectCompound(_)
+        | Statement::Explain(_)
+        | Statement::ExplainQueryPlan(_)
+        | Statement::ShowTables
+        | Statement::ShowColumns(_)
+        | Statement::ShowFullColumns(_)
+        | Statement::ShowIndexes(_)
+        | Statement::ShowCreateTable(_)
+        | Statement::ShowDatabases
+        | Statement::ShowVariables { .. }
+        | Statement::ShowStatus { .. }
+        | Statement::Begin
+        | Statement::Commit
+        | Statement::Rollback => true,
+        Statement::Pragma { name, is_set, .. } => {
+            if !is_set {
+                return true;
+            }
+            matches!(
+                name.to_ascii_lowercase().as_str(),
+                "query_only"
+                    | "foreign_keys"
+                    | "synchronous"
+                    | "cache_size"
+                    | "busy_timeout"
+                    | "temp_store"
+                    | "mmap_size"
+                    | "page_size"
+                    | "read_uncommitted"
+                    | "recursive_triggers"
+                    | "case_sensitive_like"
+                    | "defer_foreign_keys"
+            )
+        }
+        _ => false,
+    }
 }

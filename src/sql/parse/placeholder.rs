@@ -19,6 +19,7 @@ pub use super::placeholder_bind::bind_placeholders;
 fn walk_stmt(stmt: &Statement, f: &mut impl FnMut(&Expr)) {
     match stmt {
         Statement::Select(q) => walk_query(q, f),
+        Statement::ExplainQueryPlan(inner) => walk_stmt(inner, f),
         Statement::SelectCompound(cq) => walk_compound(cq, f),
         Statement::Pragma { arg: Some(e), .. } | Statement::VacuumInto { target: Some(e) } => {
             walk_expr(e, f);
@@ -111,8 +112,8 @@ fn walk_from(t: &TableRef, f: &mut impl FnMut(&Expr)) {
 }
 
 fn walk_query(q: &Query, f: &mut impl FnMut(&Expr)) {
-    walk_from(&q.from, f);
     walk_items(&q.items, f);
+    walk_from(&q.from, f);
     if let Some(e) = &q.filter {
         walk_expr(e, f);
     }

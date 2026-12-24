@@ -226,9 +226,12 @@ pub fn command_tag(stmt: &Statement, rows_or_affected: u64) -> String {
         }
         Statement::DropIndex { .. } => "DROP INDEX".to_string(),
         Statement::TruncateTable { .. } => "TRUNCATE TABLE".to_string(),
-        Statement::RenameTable { .. } | Statement::AddColumn { .. } => "ALTER TABLE".to_string(),
+        Statement::RenameTable { .. }
+        | Statement::AddColumn { .. }
+        | Statement::DropColumn { .. }
+        | Statement::RenameColumn { .. } => "ALTER TABLE".to_string(),
         Statement::SetIgnored | Statement::SetIsolation { .. } => "SET".to_string(),
-        Statement::Explain(_) => "EXPLAIN".to_string(),
+        Statement::Explain(_) | Statement::ExplainQueryPlan(_) => "EXPLAIN".to_string(),
         Statement::ShowTables
         | Statement::ShowColumns(_)
         | Statement::ShowFullColumns(_)

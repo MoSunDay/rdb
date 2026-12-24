@@ -60,6 +60,9 @@ fn resolve_projection(
         match item {
             SelectItem::Wildcard => {
                 for (i, c) in schema.columns.iter().enumerate() {
+                    if c.name == "_rdb_rowid" {
+                        continue;
+                    }
                     metas.push(ColMeta {
                         table: schema.name.clone(),
                         name: c.name.clone(),

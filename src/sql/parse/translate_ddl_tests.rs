@@ -69,25 +69,36 @@ fn alter_index_forms_map_to_plain_statements() {
             columns: vec![crate::sql::storage::schema::IndexColDef {
                 name: "v".into(),
                 asc: true,
+                expr_sql: None,
             }],
             unique: false,
             predicate: None,
             if_not_exists: false,
+            raw_sql: Some("ALTER TABLE t ADD INDEX idx_v (v)".into()),
         }
     );
+    let strip_raw = |mut st: Statement| {
+        if let Statement::CreateIndex {
+            ref mut raw_sql, ..
+        } = st
+        {
+            *raw_sql = None;
+        }
+        st
+    };
     // nameless ADD INDEX defaults like CREATE INDEX
     assert_eq!(
-        stmt("ALTER TABLE t ADD INDEX (v)"),
-        stmt("CREATE INDEX idx_v ON t (v)")
+        strip_raw(stmt("ALTER TABLE t ADD INDEX (v)")),
+        strip_raw(stmt("CREATE INDEX idx_v ON t (v)"))
     );
     // UNIQUE spellings converge
     assert_eq!(
-        stmt("ALTER TABLE t ADD UNIQUE INDEX uq_n (n)"),
-        stmt("ALTER TABLE t ADD UNIQUE KEY uq_n (n)")
+        strip_raw(stmt("ALTER TABLE t ADD UNIQUE INDEX uq_n (n)")),
+        strip_raw(stmt("ALTER TABLE t ADD UNIQUE KEY uq_n (n)"))
     );
     assert_eq!(
-        stmt("ALTER TABLE t ADD UNIQUE (n)"),
-        stmt("CREATE UNIQUE INDEX idx_n ON t (n)")
+        strip_raw(stmt("ALTER TABLE t ADD UNIQUE (n)")),
+        strip_raw(stmt("CREATE UNIQUE INDEX idx_n ON t (n)"))
     );
     assert_eq!(
         stmt("ALTER TABLE t DROP INDEX idx_v"),
@@ -107,10 +118,12 @@ fn alter_index_forms_map_to_plain_statements() {
             columns: vec![crate::sql::storage::schema::IndexColDef {
                 name: "v".into(),
                 asc: true,
+                expr_sql: None,
             }],
             unique: false,
             predicate: None,
             if_not_exists: false,
+            raw_sql: Some("CREATE INDEX i ON t (v)".into()),
         }
     );
 }
@@ -144,8 +157,17 @@ fn alter_column_forms_stay_deferred() {
         stmt("ALTER TABLE t ADD COLUMN x BIGINT DEFAULT 0"),
         Statement::AddColumn { ref table, .. } if table == "t"
     ));
+    assert!(matches!(
+        stmt("ALTER TABLE t DROP COLUMN x"),
+        Statement::DropColumn { ref table, ref column, if_exists: false }
+            if table == "t" && column == "x"
+    ));
+    assert!(matches!(
+        stmt("ALTER TABLE t RENAME COLUMN x TO y"),
+        Statement::RenameColumn { ref table, ref old_name, ref new_name }
+            if table == "t" && old_name == "x" && new_name == "y"
+    ));
     for sql in [
-        "ALTER TABLE t DROP COLUMN x",
         "ALTER TABLE t MODIFY COLUMN v BIGINT NOT NULL",
         "ALTER TABLE t ADD PRIMARY KEY (id)",
         "ALTER TABLE t ADD FOREIGN KEY (a) REFERENCES u (b)",

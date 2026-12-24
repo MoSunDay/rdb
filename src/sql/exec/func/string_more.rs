@@ -19,6 +19,7 @@ pub fn eval(name: &str, args: &[Value]) -> Option<SqlResult<Value>> {
         "instr" => Some(instr(name, args)),
         "replace" => Some(replace(name, args)),
         "trim" => Some(trim(name, args)),
+        "printf" => Some(sqlite_printf(name, args)),
         _ => None,
     }
 }
@@ -40,9 +41,26 @@ fn substring(name: &str, args: &[Value]) -> SqlResult<Value> {
             return Ok(Value::Null);
         }
     }
-    let chars: Vec<char> = text_arg(s)?.chars().collect();
-    let total = chars.len() as i64;
     let pos = int_arg(pos)?;
+    if let Value::Bytes(bytes) = s {
+        let total = bytes.len() as i64;
+        let len = match len {
+            Some(l) => int_arg(l)?,
+            None => total,
+        };
+        let start0 = if pos < 0 { total + 1 + pos } else { pos } - 1;
+        if start0 < 0 || start0 >= total || len <= 0 {
+            return Ok(Value::Bytes(Vec::new()));
+        }
+        let take = len.min(total - start0) as usize;
+        return Ok(Value::Bytes(
+            bytes[start0 as usize..start0 as usize + take].to_vec(),
+        ));
+    }
+    let full = text_arg(s)?;
+    let truncated = full.split('\0').next().unwrap_or("");
+    let chars: Vec<char> = truncated.chars().collect();
+    let total = chars.len() as i64;
     let len = match len {
         Some(l) => int_arg(l)?,
         None => total,
@@ -266,6 +284,150 @@ fn cut_suffix<'a>(t: &'a str, rem: &str) -> &'a str {
         }
     }
     t
+}
+
+/// SQLite `printf(fmt, ...)` supporting `%s`, `%d`/`%i`/`%u`, `%f`, `%x`/`%X`, `%c`, `%.*c`, `%%`.
+fn sqlite_printf(name: &str, args: &[Value]) -> SqlResult<Value> {
+    if args.is_empty() {
+        return Err(wrong_param_count(name));
+    }
+    if matches!(args[0], Value::Null) {
+        return Ok(Value::Null);
+    }
+    let fmt = text_arg(&args[0])?;
+    let bytes = fmt.as_bytes();
+    let mut out = String::new();
+    let mut i = 0usize;
+    let mut ai = 1usize;
+    let next_arg = |idx: &mut usize| -> Value {
+        let v = args.get(*idx).cloned().unwrap_or(Value::Null);
+        *idx += 1;
+        v
+    };
+    while i < bytes.len() {
+        if bytes[i] != b'%' {
+            let ch = fmt[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+        i += 1;
+        if i >= bytes.len() {
+            break;
+        }
+        if bytes[i] == b'%' {
+            out.push('%');
+            i += 1;
+            continue;
+        }
+        while i < bytes.len() && matches!(bytes[i], b'-' | b'+' | b' ' | b'0' | b'#') {
+            i += 1;
+        }
+        if i < bytes.len() && bytes[i] == b'*' {
+            let _ = next_arg(&mut ai);
+            i += 1;
+        } else {
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+        }
+        let mut precision: Option<usize> = None;
+        if i < bytes.len() && bytes[i] == b'.' {
+            i += 1;
+            if i < bytes.len() && bytes[i] == b'*' {
+                let n = int_arg(&next_arg(&mut ai)).unwrap_or(0).max(0) as usize;
+                precision = Some(n);
+                i += 1;
+            } else {
+                let start = i;
+                while i < bytes.len() && bytes[i].is_ascii_digit() {
+                    i += 1;
+                }
+                precision = fmt[start..i].parse::<usize>().ok();
+            }
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let spec = bytes[i] as char;
+        i += 1;
+        let val = next_arg(&mut ai);
+        match spec {
+            's' => {
+                if !matches!(val, Value::Null) {
+                    let s = text_arg(&val)?;
+                    match precision {
+                        Some(p) => out.extend(s.chars().take(p)),
+                        None => out.push_str(&s),
+                    }
+                }
+            }
+            'c' => {
+                let ch = if matches!(val, Value::Null) {
+                    None
+                } else {
+                    text_arg(&val)?.chars().next()
+                };
+                let count = precision.unwrap_or(1).min(MAX_FUNC_RESULT_BYTES);
+                if let Some(c) = ch {
+                    for _ in 0..count {
+                        out.push(c);
+                    }
+                }
+            }
+            'd' | 'i' => {
+                let n = if matches!(val, Value::Null) {
+                    0
+                } else {
+                    int_arg(&val)?
+                };
+                out.push_str(&n.to_string());
+            }
+            'u' => {
+                let n = if matches!(val, Value::Null) {
+                    0
+                } else {
+                    int_arg(&val)? as u64
+                };
+                out.push_str(&n.to_string());
+            }
+            'x' => {
+                let n = if matches!(val, Value::Null) {
+                    0
+                } else {
+                    int_arg(&val)? as u64
+                };
+                out.push_str(&format!("{n:x}"));
+            }
+            'X' => {
+                let n = if matches!(val, Value::Null) {
+                    0
+                } else {
+                    int_arg(&val)? as u64
+                };
+                out.push_str(&format!("{n:X}"));
+            }
+            'f' | 'F' | 'g' | 'G' => {
+                let f = if matches!(val, Value::Null) {
+                    0.0
+                } else {
+                    match &val {
+                        Value::Double(d) => *d,
+                        Value::Int(k) => *k as f64,
+                        Value::Str(s) => s.parse::<f64>().unwrap_or(0.0),
+                        _ => 0.0,
+                    }
+                };
+                let p = precision.unwrap_or(6);
+                out.push_str(&format!("{f:.p$}"));
+            }
+            other => {
+                out.push('%');
+                out.push(other);
+            }
+        }
+    }
+    Ok(Value::Str(out))
 }
 
 #[cfg(test)]

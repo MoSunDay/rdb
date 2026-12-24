@@ -48,7 +48,11 @@ pub(crate) async fn materialize(
     };
     let rel = set_ops::run_compound(shared, read_ts, txn, cq, &CteScope::default()).await?;
     let want = if columns.is_empty() {
-        schema.columns.len()
+        schema
+            .columns
+            .iter()
+            .filter(|c| c.name != "_rdb_rowid")
+            .count()
     } else {
         columns.len()
     };

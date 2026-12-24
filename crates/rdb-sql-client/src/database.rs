@@ -2,7 +2,7 @@
 //! bridging `Embedded`/`Memory`, `UnixSocket`, and `Cluster` Hrana HTTP modes.
 
 use std::path::Path;
-use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use rdb::embedded::{EmbeddedConn, EmbeddedDb, EmbeddedOpts, EmbeddedValue};
@@ -103,9 +103,24 @@ impl RdbDatabase {
                 baton: Arc::new(Mutex::new(None)),
                 last_insert_id: AtomicI64::new(0),
                 last_changes: AtomicU64::new(0),
+                in_tx: AtomicBool::new(false),
             },
         };
         Ok(RdbConnection { inner })
+    }
+
+    /// Bind an in-process `0600` Hrana Unix Domain Socket backed by this Embedded database.
+    #[cfg(unix)]
+    pub fn serve_unix_socket(
+        &self,
+        path: impl AsRef<Path>,
+    ) -> Result<rdb::embedded::UdsServerGuard, RdbError> {
+        match &self.inner {
+            DbBackend::Embedded(db) => db.serve_unix_socket(path).map_err(Into::into),
+            DbBackend::Remote(_) => Err(RdbError::InvalidArgument(
+                "serve_unix_socket is only supported on local Embedded databases".into(),
+            )),
+        }
     }
 
     /// Create an online consistent hot-backup checkpoint (Embedded mode).
@@ -134,6 +149,7 @@ enum ConnBackend {
         baton: Arc<Mutex<Option<String>>>,
         last_insert_id: AtomicI64,
         last_changes: AtomicU64,
+        in_tx: AtomicBool,
     },
 }
 
@@ -151,11 +167,23 @@ impl RdbConnection {
                 baton,
                 last_insert_id,
                 last_changes,
+                in_tx,
             } => {
                 let mut guard = baton.lock().await;
-                let keep_open = guard.is_some();
+                let trimmed = sql.trim_start();
+                let head = trimmed.split_whitespace().next().unwrap_or("");
+                let is_begin = head.eq_ignore_ascii_case("begin");
+                let is_end =
+                    head.eq_ignore_ascii_case("commit") || head.eq_ignore_ascii_case("rollback");
+                let is_pragma = head.eq_ignore_ascii_case("pragma");
+                let keep_open = guard.is_some() || is_begin || is_pragma;
                 let out = hrana_execute(transport, guard.as_deref(), keep_open, sql, &p).await?;
                 *guard = out.baton;
+                if is_begin {
+                    in_tx.store(true, Ordering::Relaxed);
+                } else if is_end {
+                    in_tx.store(false, Ordering::Relaxed);
+                }
                 if let Some(id) = out.last_insert_rowid {
                     last_insert_id.store(id, Ordering::Relaxed);
                 }
@@ -197,6 +225,7 @@ impl RdbConnection {
                 baton,
                 last_insert_id,
                 last_changes,
+                in_tx: _,
             } => {
                 let mut guard = baton.lock().await;
                 let keep_open = guard.is_some();
@@ -237,11 +266,15 @@ impl RdbConnection {
                 c.execute(begin_sql, &[]).await?;
             }
             ConnBackend::Remote {
-                transport, baton, ..
+                transport,
+                baton,
+                in_tx,
+                ..
             } => {
                 let mut guard = baton.lock().await;
                 let out = hrana_execute(transport, guard.as_deref(), true, begin_sql, &[]).await?;
                 *guard = out.baton;
+                in_tx.store(true, Ordering::Relaxed);
             }
         }
         Ok(RdbTransaction {
@@ -254,6 +287,42 @@ impl RdbConnection {
         match &self.inner {
             ConnBackend::Embedded(c) => c.last_insert_rowid(),
             ConnBackend::Remote { last_insert_id, .. } => last_insert_id.load(Ordering::Relaxed),
+        }
+    }
+
+    /// True when this connection has no active explicit transaction.
+    pub fn is_autocommit(&self) -> bool {
+        match &self.inner {
+            ConnBackend::Embedded(c) => c.is_autocommit_sync(),
+            ConnBackend::Remote { in_tx, .. } => !in_tx.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Best-effort synchronous rollback for RAII transaction drop guards.
+    pub fn rollback_if_open_sync(&self) {
+        match &self.inner {
+            ConnBackend::Embedded(c) => c.rollback_if_open_sync(),
+            ConnBackend::Remote {
+                transport, baton, ..
+            } => {
+                if let Ok(mut guard) = baton.try_lock() {
+                    if let Some(tok) = guard.take() {
+                        let rt = Arc::clone(transport);
+                        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                            handle.spawn(async move {
+                                hrana_close_baton(&rt, &tok).await;
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Synchronously set SQLite `PRAGMA busy_timeout` (ms) on embedded connections.
+    pub fn set_busy_timeout_ms(&self, ms: i64) {
+        if let ConnBackend::Embedded(c) = &self.inner {
+            c.set_busy_timeout_ms(ms);
         }
     }
 

@@ -15,10 +15,19 @@ use crate::sql::parse::error::{ErrorCode, SqlError, SqlResult};
 use crate::sql::storage::schema::{SqlType, Value};
 
 /// Materialize a table-valued function in a `FROM` clause (`json_each(doc[, path])`).
-pub(crate) fn materialize_tvf(name: &str, args: &[Expr], alias: Option<&str>) -> SqlResult<Source> {
+pub(crate) fn materialize_tvf(
+    shared: &crate::state::Shared,
+    txn: Option<&crate::sql::tx::Txn>,
+    name: &str,
+    args: &[Expr],
+    alias: Option<&str>,
+) -> SqlResult<Source> {
+    if name.eq_ignore_ascii_case("pragma_table_info") {
+        return materialize_pragma_table_info(shared, txn, args, alias);
+    }
     if !name.eq_ignore_ascii_case("json_each") {
         return Err(SqlError::unsupported(format!(
-            "table-valued function '{name}' (supported: json_each)"
+            "table-valued function '{name}' (supported: json_each, pragma_table_info)"
         )));
     }
     if !(1..=2).contains(&args.len()) {
@@ -250,4 +259,63 @@ pub(crate) fn eval_in_hash_set(v: &Value, set: &InHashSet, negated: bool) -> Sql
         return Ok(Value::Null);
     }
     Ok(Value::Bool(negated))
+}
+
+fn materialize_pragma_table_info(
+    shared: &crate::state::Shared,
+    txn: Option<&crate::sql::tx::Txn>,
+    args: &[Expr],
+    alias: Option<&str>,
+) -> SqlResult<Source> {
+    if args.len() != 1 {
+        return Err(crate::sql::exec::func::wrong_param_count(
+            "pragma_table_info",
+        ));
+    }
+    let empty_scope = FromScope::default();
+    let table_name = match eval(&args[0], &empty_scope, &[])? {
+        Value::Str(s) => s,
+        other => {
+            return Err(SqlError::new(
+                ErrorCode::WrongValue,
+                format!("pragma_table_info table must be text, got {other:?}"),
+            ));
+        }
+    };
+    let out = crate::sql::exec::pragma_meta::pragma_table_info(
+        shared,
+        txn,
+        Some(&Value::Str(table_name)),
+    )?;
+    let rows = match out {
+        crate::sql::exec::ExecOutcome::Rows { rows, .. } => rows,
+        _ => Vec::new(),
+    };
+    let qualifier = alias.unwrap_or("pragma_table_info").to_string();
+    let scope = FromScope {
+        sides: vec![ScopeSide {
+            qualifier,
+            table: "pragma_table_info".to_string(),
+            columns: vec![
+                "cid".into(),
+                "name".into(),
+                "type".into(),
+                "notnull".into(),
+                "dflt_value".into(),
+                "pk".into(),
+            ],
+            types: vec![
+                SqlType::Int,
+                SqlType::VarChar,
+                SqlType::VarChar,
+                SqlType::Int,
+                SqlType::VarChar,
+                SqlType::Int,
+            ],
+            nullable: vec![false, false, false, false, true, false],
+            key_pos: Vec::new(),
+            offset: 0,
+        }],
+    };
+    Ok(Source { scope, rows })
 }

@@ -15,6 +15,8 @@ mod embedded_tests;
 
 pub use crate::storage_port::types::BackupSummary;
 pub use conn::EmbeddedConn;
+#[cfg(unix)]
+pub use db::UdsServerGuard;
 pub use db::{open, open_memory, open_reader, EmbeddedDb, EmbeddedOpts};
 pub use tx::EmbeddedTx;
 pub use value::{EmbeddedError, EmbeddedRow, EmbeddedRows, EmbeddedValue, TxBehavior};

@@ -52,6 +52,7 @@ pub async fn run(shared: &Shared, stmt: Statement) -> SqlResult<ExecOutcome> {
             indexes,
             checks,
             foreign_keys,
+            raw_sql,
         } => {
             create_table(
                 shared,
@@ -65,6 +66,7 @@ pub async fn run(shared: &Shared, stmt: Statement) -> SqlResult<ExecOutcome> {
                     indexes: &indexes,
                     checks: &checks,
                     foreign_keys: &foreign_keys,
+                    raw_sql: raw_sql.as_deref(),
                 },
             )
             .await
@@ -80,6 +82,7 @@ pub async fn run(shared: &Shared, stmt: Statement) -> SqlResult<ExecOutcome> {
             unique,
             predicate,
             if_not_exists,
+            raw_sql,
         } => {
             ddl_alter::create_index_ext(
                 shared,
@@ -91,6 +94,7 @@ pub async fn run(shared: &Shared, stmt: Statement) -> SqlResult<ExecOutcome> {
                     unique,
                     predicate: predicate.as_deref(),
                     if_not_exists,
+                    raw_sql: raw_sql.as_deref(),
                 },
             )
             .await
@@ -126,6 +130,18 @@ pub async fn run(shared: &Shared, stmt: Statement) -> SqlResult<ExecOutcome> {
             column,
             if_not_exists,
         } => ddl_alter::add_column(shared, &table, column, if_not_exists).await,
+        Statement::DropColumn {
+            table,
+            column,
+            if_exists,
+        } => crate::sql::exec::ddl_column::drop_column(shared, &table, &column, if_exists).await,
+        Statement::RenameColumn {
+            table,
+            old_name,
+            new_name,
+        } => {
+            crate::sql::exec::ddl_column::rename_column(shared, &table, &old_name, &new_name).await
+        }
         _ => unreachable!("dispatch maps only DDL statements here"),
     }
 }
@@ -292,6 +308,7 @@ struct CreateTableBody<'a> {
     indexes: &'a [crate::sql::parse::ast::InlineIndex],
     checks: &'a [crate::sql::storage::schema::CheckDef],
     foreign_keys: &'a [crate::sql::storage::schema::ForeignKeyDef],
+    raw_sql: Option<&'a str>,
 }
 
 async fn create_table(shared: &Shared, body: &CreateTableBody<'_>) -> SqlResult<ExecOutcome> {
@@ -307,6 +324,7 @@ async fn create_table(shared: &Shared, body: &CreateTableBody<'_>) -> SqlResult<
         body.foreign_keys.to_vec(),
     )?;
     schema.ordered_native = shared.conf.keyspace_layout.is_ordered_native();
+    schema.raw_sql = body.raw_sql.map(str::to_string);
     // Inline KEY/UNIQUE KEY constraints become real indexes only after
     // the table lands (below); a VECTOR key column would fail there
     // too late, so gate it before any catalog write. Foreign keys never
@@ -377,6 +395,7 @@ async fn create_table(shared: &Shared, body: &CreateTableBody<'_>) -> SqlResult<
                 unique: idx.unique,
                 predicate: None,
                 if_not_exists: false,
+                raw_sql: None,
             },
         )
         .await?;
@@ -627,7 +646,8 @@ pub fn build_schema(
                     ),
                 ));
             }
-            if pk.len() != 1 || !one.name.eq_ignore_ascii_case(&pk[0]) {
+            if one.name != "_rdb_rowid" && (pk.len() != 1 || !one.name.eq_ignore_ascii_case(&pk[0]))
+            {
                 return Err(SqlError::new(
                     ErrorCode::WrongAutoKey,
                     "Incorrect table definition; there can be only one auto column \
@@ -690,6 +710,7 @@ pub fn build_schema(
         base_column_count: None,
         checks: Vec::new(),
         foreign_keys: Vec::new(),
+        raw_sql: None,
     })
 }
 

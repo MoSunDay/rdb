@@ -219,7 +219,16 @@ async fn show_create_table_renders_deterministic_round_trip_ddl() {
     assert_eq!(rt.columns, orig.columns);
     assert_eq!(rt.pk, orig.pk);
     assert_eq!(rt.auto_increment, orig.auto_increment);
-    assert_eq!(rt.indexes, orig.indexes);
+    let strip_raw = |ix: &[crate::sql::storage::schema::IndexDef]| {
+        ix.iter()
+            .cloned()
+            .map(|mut d| {
+                d.raw_sql = None;
+                d
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(strip_raw(&rt.indexes), strip_raw(&orig.indexes));
     assert_eq!(rt.engine, orig.engine);
 
     // unknown table errors

@@ -103,6 +103,87 @@ impl EmbeddedDb {
     pub fn is_read_only(&self) -> bool {
         self.read_only
     }
+
+    /// Bind an in-process Hrana HTTP v2/v3 Unix Domain Socket (`0600`) backed by
+    /// this embedded database so sibling OS processes can share concurrent MVCC
+    /// read/write access to the exact same local database directory.
+    #[cfg(unix)]
+    pub fn serve_unix_socket(
+        &self,
+        path: impl AsRef<Path>,
+    ) -> Result<UdsServerGuard, EmbeddedError> {
+        serve_unix_socket(self, path.as_ref())
+    }
+}
+
+/// RAII guard for an embedded Hrana Unix Domain Socket listener; drains any
+/// active in-flight UDS transactions briefly before aborting & unlinking.
+#[cfg(unix)]
+pub struct UdsServerGuard {
+    path: PathBuf,
+    rt: Arc<crate::sql::hrana::baton::HranaRuntime>,
+    in_flight: Arc<std::sync::atomic::AtomicUsize>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+#[cfg(unix)]
+impl Drop for UdsServerGuard {
+    fn drop(&mut self) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+        while std::time::Instant::now() < deadline {
+            let conns = self.in_flight.load(Ordering::Acquire);
+            let open_tx = self
+                .rt
+                .sessions
+                .lock()
+                .map(|m| m.values().any(|s| s.sql_sess.txn.is_some()))
+                .unwrap_or(false);
+            if conns == 0 && !open_tx {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        self.task.abort();
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+#[cfg(unix)]
+pub fn serve_unix_socket(db: &EmbeddedDb, path: &Path) -> Result<UdsServerGuard, EmbeddedError> {
+    use std::os::unix::fs::PermissionsExt;
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| EmbeddedError::Io(format!("mkdir {}: {e}", parent.display())))?;
+    }
+    if path.exists() {
+        let _ = std::fs::remove_file(path);
+    }
+    let listener = tokio::net::UnixListener::bind(path)
+        .map_err(|e| EmbeddedError::Io(format!("bind uds {}: {e}", path.display())))?;
+    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    let shared = Arc::clone(&db.shared);
+    let rt = crate::sql::hrana::baton::create_runtime(1024, std::time::Duration::from_secs(300));
+    let in_flight = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let rt_task = Arc::clone(&rt);
+    let if_task = Arc::clone(&in_flight);
+    let task = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let sh = Arc::clone(&shared);
+            let hrt = Arc::clone(&rt_task);
+            let infl = Arc::clone(&if_task);
+            infl.fetch_add(1, Ordering::AcqRel);
+            tokio::spawn(async move {
+                crate::sql::hrana::http::handle_stream(stream, sh, hrt, "unix".to_string()).await;
+                infl.fetch_sub(1, Ordering::AcqRel);
+            });
+        }
+    });
+    Ok(UdsServerGuard {
+        path: path.to_path_buf(),
+        rt,
+        in_flight,
+        task,
+    })
 }
 
 /// Open or create an embedded database at `path` (free-function entry point).

@@ -217,13 +217,9 @@ async fn ddl_rejected_inside_txn() {
     let (mut node, mut a) = world("ddl", "CREATE TABLE base (id BIGINT PRIMARY KEY)").await;
 
     a.query_drop("BEGIN").await.expect("begin");
-    // 03-4: TRUNCATE / RENAME remain rejected inside a txn; CREATE/DROP/INDEX
+    // TRUNCATE remains rejected inside a txn; CREATE/DROP/INDEX/RENAME
     // are buffered transactionally and discarded cleanly on ROLLBACK.
-    for sql in [
-        "TRUNCATE TABLE base",
-        "RENAME TABLE base TO nope",
-        "ALTER TABLE base RENAME TO nope",
-    ] {
+    for sql in ["TRUNCATE TABLE base"] {
         let err = a.query_drop(sql).await.expect_err("DDL must be rejected");
         let msg = err.to_string();
         assert!(
@@ -231,6 +227,12 @@ async fn ddl_rejected_inside_txn() {
             "wrong error for {sql}: {msg}"
         );
     }
+    a.query_drop("ALTER TABLE base RENAME TO renamed_tmp")
+        .await
+        .expect("staged rename");
+    a.query_drop("ALTER TABLE renamed_tmp RENAME TO base")
+        .await
+        .expect("staged rename back");
     a.query_drop("CREATE TABLE nope (id BIGINT PRIMARY KEY)")
         .await
         .expect("staged create");

@@ -342,7 +342,11 @@ pub(crate) fn parse_mysql_or_sqlite(text: &str) -> SqlResult<Vec<sqlparser::ast:
             return Ok(stmts);
         }
     }
-    match Parser::parse_sql(&MySqlDialect {}, text) {
+    // SQLite `ESCAPE '\'` uses a single literal backslash inside quotes; MySqlDialect
+    // requires `'\\'` for a 1-char backslash literal.
+    let mysql_text = text.replace("ESCAPE '\\'", "ESCAPE '\\\\'");
+    let mysql_text = mysql_text.replace("escape '\\'", "escape '\\\\'");
+    match Parser::parse_sql(&MySqlDialect {}, &mysql_text) {
         Ok(stmts) => Ok(stmts),
         Err(mysql_err) => match Parser::parse_sql(&SQLiteDialect {}, text) {
             Ok(stmts) => Ok(stmts),

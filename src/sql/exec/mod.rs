@@ -11,11 +11,14 @@ mod constraints_io;
 /// Correlated-subquery binding (per outer-row pre-computation) plus
 /// the column-rewrite traversal it shares with detection.
 mod correlated;
+mod correlated_decorr;
 mod correlated_map;
 pub mod ddl;
 /// ALTER-family DDL (M4): CREATE/DROP INDEX backfills, TRUNCATE and
 /// RENAME TABLE, all riding `ddl`'s raft-guarded catalog machinery.
 pub(crate) mod ddl_alter;
+pub(crate) mod ddl_column;
+pub mod explain_qp;
 pub mod expr;
 mod expr_decimal;
 /// SQL LIKE wildcard matcher (iterative DP; shared by `Expr::Like`
@@ -138,8 +141,12 @@ pub struct SqlSession {
     pub pragmas: pragma::PragmaSettings,
     /// Last DML affected-row count for MySQL `ROW_COUNT()` (-1 after SELECT/DDL).
     pub last_row_count: i64,
+    /// Cumulative DML affected-row count for SQLite `total_changes()`.
+    pub total_changes: i64,
     /// Current trigger recursion depth (capped at 16).
     pub trigger_depth: usize,
+    /// SQLite/Embedded strict PK uniqueness: reject duplicate PK on plain `INSERT`.
+    pub strict_pk: bool,
     /// Pinned turso-engine connection of the session's current turso
     /// database (None while the session sits on a host-engine db; see
     /// `sql::turso`). One connection per (session, database), held
@@ -240,9 +247,20 @@ pub async fn execute(
     sess: &mut SqlSession,
     mut stmt: Statement,
 ) -> SqlResult<ExecOutcome> {
+    if sess.pragmas.query_only
+        && is_sql_mutating(&stmt)
+        && !matches!(stmt, Statement::Commit)
+        && stmt.metric_kind() != "vacuum"
+    {
+        return Err(SqlError::new(
+            ErrorCode::Unknown,
+            "attempt to write a readonly database (query_only)",
+        ));
+    }
     enforce_sql_cluster_fence(shared, &stmt)?;
     let start = std::time::Instant::now();
     let kind = stmt.metric_kind();
+    let is_row_count_query = matches!(&stmt, Statement::Select(q) if q.items.iter().any(|it| matches!(it, crate::sql::parse::ast::SelectItem::Expr { expr: crate::sql::parse::ast::Expr::Func { name, .. }, .. } if name.eq_ignore_ascii_case("row_count") || name.eq_ignore_ascii_case("changes") || name.eq_ignore_ascii_case("total_changes"))));
     // Session scalar functions bind PER EXECUTION (a prepared statement
     // re-run after a `USE` must see the new database): the substitution
     // runs on every execute, before dispatch.
@@ -256,9 +274,9 @@ pub async fn execute(
             },
             info: sess.info.clone(),
             row_count: sess.last_row_count,
+            total_changes: sess.total_changes,
         },
     );
-    let is_row_count_query = matches!(&stmt, Statement::Select(q) if q.items.iter().any(|it| matches!(it, crate::sql::parse::ast::SelectItem::Expr { expr: crate::sql::parse::ast::Expr::Func { name, .. }, .. } if name.eq_ignore_ascii_case("row_count"))));
     let (out, updated_last_id) =
         sequence::with_session_last_insert_id(sess.last_insert_id, dispatch(shared, sess, stmt))
             .await;
@@ -266,7 +284,10 @@ pub async fn execute(
     if !is_row_count_query {
         if let Ok(ref res) = out {
             sess.last_row_count = match res {
-                ExecOutcome::Affected(n) => *n as i64,
+                ExecOutcome::Affected(n) => {
+                    sess.total_changes = sess.total_changes.saturating_add(*n as i64);
+                    *n as i64
+                }
                 ExecOutcome::Rows { .. } => -1,
                 ExecOutcome::Ok => 0,
             };
@@ -294,18 +315,49 @@ async fn dispatch(
     // live on the pinned engine connection), so turso DDL executes
     // natively inside the open SQLite transaction while rocks DDL is
     // rejected.
+    let mut stmt = stmt;
+    if sess.strict_pk {
+        if let Statement::CreateTable {
+            ref mut columns,
+            ref pk,
+            ref engine,
+            ..
+        } = stmt
+        {
+            let has_int_pk = pk.len() == 1
+                && columns.iter().any(|c| {
+                    c.name.eq_ignore_ascii_case(&pk[0])
+                        && c.sql_type == crate::sql::storage::schema::SqlType::Int
+                });
+            let has_auto = columns.iter().any(|c| c.auto_increment);
+            let has_rowid = columns.iter().any(|c| c.name == "_rdb_rowid");
+            if !engine.is_columnar() && !has_int_pk && !has_auto && !has_rowid {
+                columns.push(crate::sql::parse::ast::ColumnSpec {
+                    name: "_rdb_rowid".to_string(),
+                    sql_type: crate::sql::storage::schema::SqlType::Int,
+                    nullable: false,
+                    auto_increment: true,
+                    default: None,
+                    checks: Vec::new(),
+                    foreign_keys: Vec::new(),
+                });
+            }
+        }
+    }
     if sess.txn.is_some() {
         match &stmt {
             Statement::CreateTable { .. }
             | Statement::DropTable { .. }
             | Statement::CreateIndex { .. }
             | Statement::DropIndex { .. }
-            | Statement::AddColumn { .. } => {
+            | Statement::AddColumn { .. }
+            | Statement::DropColumn { .. }
+            | Statement::RenameColumn { .. }
+            | Statement::RenameTable { .. } => {
                 return txn_ddl::stage_ddl(shared, sess, stmt);
             }
             Statement::CreateVectorIndex { .. }
             | Statement::TruncateTable { .. }
-            | Statement::RenameTable { .. }
             | Statement::CreateDatabase { .. }
             | Statement::DropDatabase { .. } => {
                 return Err(SqlError::new(
@@ -354,7 +406,9 @@ async fn dispatch(
         | Statement::DropIndex { .. }
         | Statement::TruncateTable { .. }
         | Statement::RenameTable { .. }
-        | Statement::AddColumn { .. } => ddl::run(shared, stmt).await,
+        | Statement::AddColumn { .. }
+        | Statement::DropColumn { .. }
+        | Statement::RenameColumn { .. } => ddl::run(shared, stmt).await,
         Statement::Insert { .. } => write::insert(shared, sess, stmt).await,
         Statement::Update { .. } => write::update(shared, sess, stmt).await,
         Statement::Delete { .. } => write::delete(shared, sess, stmt).await,
@@ -367,6 +421,7 @@ async fn dispatch(
             Ok(ExecOutcome::Rows { columns, rows })
         }
         Statement::Explain(inner) => select::explain(shared, &inner),
+        Statement::ExplainQueryPlan(inner) => explain_qp::run(shared, sess.txn.as_ref(), &inner),
         // Database objects (turso-engine libraries): CREATE/DROP
         // DATABASE ride the turso catalog arm on engine builds; a
         // featureless build answers the same 1235 the engine's other

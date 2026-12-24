@@ -149,7 +149,20 @@ pub(crate) async fn fire_triggers(
     let matching: Vec<TriggerDef> = list_triggers(shared, Some(sess))
         .into_iter()
         .filter(|t| {
-            t.table.eq_ignore_ascii_case(&schema.name) && t.timing == timing && t.event == event
+            if !t.table.eq_ignore_ascii_case(&schema.name) || t.timing != timing || t.event != event
+            {
+                return false;
+            }
+            if event == TriggerEvent::Update && !t.update_columns.is_empty() {
+                if let (Some(o), Some(n)) = (old_row, new_row) {
+                    return t.update_columns.iter().any(|c| {
+                        schema
+                            .column_index(c)
+                            .is_some_and(|idx| o.get(idx) != n.get(idx))
+                    });
+                }
+            }
+            true
         })
         .collect();
     if matching.is_empty() {

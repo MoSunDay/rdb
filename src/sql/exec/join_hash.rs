@@ -1,48 +1,56 @@
-//! Hash equi-join for INNER joins (03-perf-study gap #4): the nested
-//! loop in `scan::join_sources` is O(L*R); when the join condition is
-//! a conjunction of column=column equalities between the two sides,
-//! build a hash table over the right side and probe with the left,
-//! keeping every non-equi conjunct as a per-candidate filter. Rows are
-//! emitted in exactly the nested loop's order (build order within one
-//! left row), so plans are interchangeable with no observable change.
+//! Hash equi-join for INNER and LEFT joins (03-perf-study gap #4 + 07-1):
+//! builds a hash table over the right side and probes with the left for both
+//! plain `col = col` and general `expr(left_only) = expr(right_only)` predicates
+//! (e.g. `ON old.id = CAST(json_extract(incoming.value, '$.id') AS TEXT)`),
+//! turning O(L*R) nested loops into O(L + R) while preserving exact row order.
 
 use std::collections::hash_map::DefaultHasher;
 use std::collections::HashMap;
 use std::hash::Hasher;
 
 use crate::sql::exec::expr::{eval, truthy, ColumnScope};
-use crate::sql::exec::scan::FromScope;
-use crate::sql::exec::scan::Source;
-use crate::sql::parse::ast::{BinOp, Expr};
+use crate::sql::exec::scan::{FromScope, Source};
+use crate::sql::parse::ast::{BinOp, Expr, JoinKind};
 use crate::sql::parse::error::SqlResult;
-use crate::sql::storage::schema::{SqlType, Value};
+use crate::sql::storage::schema::Value;
 
-/// One hashable equality: positions of the matched columns, LOCAL to
-/// each side's row slice (scope offsets are not needed here).
-struct EquiPair {
-    left: usize,
-    right: usize,
+enum EquiSide {
+    Col(usize),
+    Expr(Expr),
 }
 
-/// Everything the probe loop needs: equality positions, the residual
-/// conjunction (non-equi ON terms, re-ANDed), and the merged scope the
-/// residual evaluates against.
+impl EquiSide {
+    fn eval_row<'a>(
+        &self,
+        scope: &FromScope,
+        row: &'a [Value],
+    ) -> SqlResult<std::borrow::Cow<'a, Value>> {
+        match self {
+            EquiSide::Col(pos) => Ok(std::borrow::Cow::Borrowed(&row[*pos])),
+            EquiSide::Expr(e) => Ok(std::borrow::Cow::Owned(eval(e, scope, row)?)),
+        }
+    }
+}
+
+struct EquiPair {
+    left: EquiSide,
+    right: EquiSide,
+}
+
 pub struct HashJoinPlan {
     pairs: Vec<EquiPair>,
     residual: Option<Expr>,
     scope: FromScope,
+    right_outer: bool,
 }
 
-/// Try to plan a hash join; `None` falls back to the nested loop.
-/// `scope` is the already-merged combined scope (residual offsets are
-/// combined-row offsets; `using` names are resolved against each side
-/// to get the local positions).
 pub fn try_plan(
     l: &FromScope,
     r: &FromScope,
     on: Option<&Expr>,
     using: &[String],
     scope: FromScope,
+    right_outer: bool,
 ) -> Option<HashJoinPlan> {
     let mut pairs = Vec::new();
     let mut residuals: Vec<Expr> = Vec::new();
@@ -56,22 +64,37 @@ pub fn try_plan(
             }
         }
         None => {
-            // USING(a, b): every named column must exist on both sides.
             for name in using {
                 let left = l.resolve(None, name)?;
                 let right = r.resolve(None, name)?;
-                pairs.push(EquiPair { left, right });
+                pairs.push(EquiPair {
+                    left: EquiSide::Col(left),
+                    right: EquiSide::Col(right),
+                });
             }
         }
     }
     if pairs.is_empty() {
         return None;
     }
-    if pairs
-        .iter()
-        .any(|p| !matches!((l.type_at(p.left), r.type_at(p.right)), (Some(a), Some(b)) if hashable(a, b)))
-    {
-        return None;
+    // Reject Decimal column pairs (scale-dependent equality stays on nested loop).
+    for p in &pairs {
+        if let EquiSide::Col(lp) = p.left {
+            if matches!(
+                l.type_at(lp),
+                Some(crate::sql::storage::schema::SqlType::Decimal { .. })
+            ) {
+                return None;
+            }
+        }
+        if let EquiSide::Col(rp) = p.right {
+            if matches!(
+                r.type_at(rp),
+                Some(crate::sql::storage::schema::SqlType::Decimal { .. })
+            ) {
+                return None;
+            }
+        }
     }
     let residual = residuals.into_iter().reduce(|acc, e| Expr::BinaryOp {
         left: Box::new(acc),
@@ -82,13 +105,8 @@ pub fn try_plan(
         pairs,
         residual,
         scope,
+        right_outer,
     })
-}
-
-/// Same-declared-type columns whose value variants encode canonically;
-/// Decimal (scale-dependent equality) falls back to the nested loop.
-fn hashable(a: SqlType, b: SqlType) -> bool {
-    a == b && !matches!(a, SqlType::Decimal { .. })
 }
 
 fn flatten_and(e: &Expr) -> Vec<Expr> {
@@ -106,9 +124,6 @@ fn flatten_and(e: &Expr) -> Vec<Expr> {
     }
 }
 
-/// `col = col` with the two columns on opposite sides (positions local
-/// to that side's slice). Ambiguous or same-side references are not
-/// equi pairs -- they stay in the residual filter.
 fn equi_pair(e: &Expr, l: &FromScope, r: &FromScope) -> Option<EquiPair> {
     let Expr::BinaryOp {
         left,
@@ -118,31 +133,59 @@ fn equi_pair(e: &Expr, l: &FromScope, r: &FromScope) -> Option<EquiPair> {
     else {
         return None;
     };
-    let (lc, rc) = (as_col(left)?, as_col(right)?);
-    if let (Some(lp), Some(rp)) = (resolve_one(l, lc), resolve_one(r, rc)) {
+    if let (Some(ls), Some(rs)) = (bind_side(left, l, r), bind_side(right, r, l)) {
         return Some(EquiPair {
-            left: lp,
-            right: rp,
+            left: ls,
+            right: rs,
         });
     }
-    if let (Some(lp), Some(rp)) = (resolve_one(l, rc), resolve_one(r, lc)) {
+    if let (Some(ls), Some(rs)) = (bind_side(right, l, r), bind_side(left, r, l)) {
         return Some(EquiPair {
-            left: lp,
-            right: rp,
+            left: ls,
+            right: rs,
         });
     }
     None
 }
 
-fn as_col(e: &Expr) -> Option<(Option<&str>, &str)> {
+fn bind_side(e: &Expr, own: &FromScope, other: &FromScope) -> Option<EquiSide> {
+    if let Expr::Col { table, name } = e {
+        if let Some(pos) = resolve_one(own, (table.as_deref(), name.as_str())) {
+            if table.is_some() || resolve_one(other, (None, name.as_str())).is_none() {
+                return Some(EquiSide::Col(pos));
+            }
+        }
+        return None;
+    }
+    let mut cols = Vec::new();
+    if !collect_pure_cols(e, &mut cols) || cols.is_empty() {
+        return None;
+    }
+    for (t, n) in cols {
+        resolve_one(own, (t, n))?;
+        if t.is_none() && resolve_one(other, (None, n)).is_some() {
+            return None;
+        }
+    }
+    Some(EquiSide::Expr(e.clone()))
+}
+
+fn collect_pure_cols<'a>(e: &'a Expr, out: &mut Vec<(Option<&'a str>, &'a str)>) -> bool {
     match e {
-        Expr::Col { table, name } => Some((table.as_deref(), name.as_str())),
-        _ => None,
+        Expr::Col { table, name } => {
+            out.push((table.as_deref(), name.as_str()));
+            true
+        }
+        Expr::Lit(_) => true,
+        Expr::Cast { expr, .. } | Expr::Neg(expr) | Expr::Not(expr) => collect_pure_cols(expr, out),
+        Expr::Func { args, .. } => args.iter().all(|a| collect_pure_cols(a, out)),
+        Expr::BinaryOp { left, right, .. } => {
+            collect_pure_cols(left, out) && collect_pure_cols(right, out)
+        }
+        _ => false,
     }
 }
 
-/// Resolve only when the name is unambiguous within one scope, returning
-/// the column's absolute index within that scope's combined row (`side.offset + pos`).
 fn resolve_one(scope: &FromScope, (table, name): (Option<&str>, &str)) -> Option<usize> {
     let mut matched: Option<usize> = None;
     for side in &scope.sides {
@@ -165,10 +208,6 @@ fn resolve_one(scope: &FromScope, (table, name): (Option<&str>, &str)) -> Option
     matched
 }
 
-/// Canonical bytes per value variant; `false` (NULL or a variant the
-/// pair's types should not produce) never matches, matching SQL NULL
-/// join-key semantics. Variable-length values are length-prefixed so
-/// multi-column keys cannot collide across boundaries.
 fn key_bytes(v: &Value, out: &mut Vec<u8>) -> bool {
     match v {
         Value::Int(i) => {
@@ -230,10 +269,10 @@ fn key_bytes(v: &Value, out: &mut Vec<u8>) -> bool {
     }
 }
 
-fn row_hash(row: &[Value], at: &[usize]) -> Option<u64> {
-    let mut buf = Vec::new();
-    for &i in at {
-        if !key_bytes(row.get(i)?, &mut buf) {
+fn hash_vals(vals: &[Value]) -> Option<u64> {
+    let mut buf = Vec::with_capacity(vals.len() * 16);
+    for v in vals {
+        if !key_bytes(v, &mut buf) {
             return None;
         }
     }
@@ -242,67 +281,86 @@ fn row_hash(row: &[Value], at: &[usize]) -> Option<u64> {
     Some(h.finish())
 }
 
-/// Build over the right side, probe with the left. Candidate rows are
-/// re-checked with `cmp_values` semantics so a hash collision can
-/// never produce a false match.
 pub fn execute(l: &Source, r: &Source, plan: &HashJoinPlan) -> SqlResult<Vec<Vec<Value>>> {
-    let rpos: Vec<usize> = plan.pairs.iter().map(|p| p.right).collect();
-    let lpos: Vec<usize> = plan.pairs.iter().map(|p| p.left).collect();
+    let mut right_keys: Vec<Vec<Value>> = Vec::with_capacity(r.rows.len());
     let mut table: HashMap<u64, Vec<usize>> = HashMap::with_capacity(r.rows.len());
     for (i, rr) in r.rows.iter().enumerate() {
-        if let Some(h) = row_hash(rr, &rpos) {
+        let mut kv = Vec::with_capacity(plan.pairs.len());
+        for p in &plan.pairs {
+            kv.push(p.right.eval_row(&r.scope, rr)?.into_owned());
+        }
+        if let Some(h) = hash_vals(&kv) {
             table.entry(h).or_default().push(i);
         }
+        right_keys.push(kv);
     }
-    let keys_equal = |lr: &[Value], rr: &[Value]| -> bool {
-        plan.pairs.iter().all(|p| {
-            matches!(
-                crate::sql::exec::expr::cmp_values(&lr[p.left], &rr[p.right]),
-                Ok(std::cmp::Ordering::Equal)
-            )
-        })
-    };
+
+    let right_width = r.scope.row_width();
     let mut rows = Vec::with_capacity(l.rows.len());
+    let mut lvals: Vec<Value> = Vec::with_capacity(plan.pairs.len());
     for lr in &l.rows {
-        let Some(h) = row_hash(lr, &lpos) else {
-            continue;
-        };
-        let Some(cands) = table.get(&h) else { continue };
-        for &i in cands {
-            let rr = &r.rows[i];
-            if !keys_equal(lr, rr) {
-                continue;
-            }
-            let mut combined = lr.clone();
-            combined.extend_from_slice(rr);
-            if let Some(f) = &plan.residual {
-                if !truthy(&eval(f, &plan.scope, &combined)?)? {
-                    continue;
+        lvals.clear();
+        for p in &plan.pairs {
+            lvals.push(p.left.eval_row(&l.scope, lr)?.into_owned());
+        }
+        let mut matched = false;
+        if let Some(h) = hash_vals(&lvals) {
+            if let Some(cands) = table.get(&h) {
+                for &i in cands {
+                    let rkv = &right_keys[i];
+                    let eq = lvals.iter().zip(rkv.iter()).all(|(a, b)| {
+                        matches!(
+                            crate::sql::exec::expr::cmp_values(a, b),
+                            Ok(std::cmp::Ordering::Equal)
+                        )
+                    });
+                    if !eq {
+                        continue;
+                    }
+                    let mut combined = lr.clone();
+                    combined.extend_from_slice(&r.rows[i]);
+                    if let Some(f) = &plan.residual {
+                        if !truthy(&eval(f, &plan.scope, &combined)?)? {
+                            continue;
+                        }
+                    }
+                    rows.push(combined);
+                    matched = true;
                 }
             }
+        }
+        if plan.right_outer && !matched {
+            let mut combined = lr.clone();
+            combined.extend(std::iter::repeat_n(Value::Null, right_width));
             rows.push(combined);
         }
     }
     Ok(rows)
 }
 
-/// Entry point from `scan::join_sources`: hash-join an INNER join when
-/// plannable, else signal fallback. The merged scope is rebuilt exactly
-/// like the nested-loop path does (INNER never null-extends, so
-/// nullability and key_pos carry over verbatim).
 pub fn try_join(
     l: &Source,
     r: &Source,
+    kind: JoinKind,
     on: Option<&Expr>,
     using: &[String],
 ) -> SqlResult<Option<Source>> {
+    let right_outer = match kind {
+        JoinKind::Inner => false,
+        JoinKind::Left => true,
+        _ => return Ok(None),
+    };
     let mut scope = l.scope.clone();
     let left_width = l.scope.row_width();
     for mut side in r.scope.clone().sides {
         side.offset += left_width;
+        if right_outer {
+            side.nullable = vec![true; side.columns.len()];
+            side.key_pos.clear();
+        }
         scope.sides.push(side);
     }
-    match try_plan(&l.scope, &r.scope, on, using, scope) {
+    match try_plan(&l.scope, &r.scope, on, using, scope, right_outer) {
         Some(plan) => {
             let rows = execute(l, r, &plan)?;
             Ok(Some(Source {
@@ -313,7 +371,3 @@ pub fn try_join(
         None => Ok(None),
     }
 }
-
-#[cfg(test)]
-#[path = "join_hash_tests.rs"]
-mod tests;

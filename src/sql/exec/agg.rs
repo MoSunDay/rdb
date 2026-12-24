@@ -202,14 +202,17 @@ fn sum_values(vals: &[Value]) -> SqlResult<Value> {
     if vals.is_empty() {
         return Ok(Value::Null); // SUM over no non-NULL rows is NULL
     }
-    if vals.iter().all(|v| matches!(v, Value::Int(_))) {
-        // BIGINT SUM has no DECIMAL promotion in this engine, so an
-        // overflow is a loud 1690-style error, never a wrapped value.
+    if vals
+        .iter()
+        .all(|v| matches!(v, Value::Int(_) | Value::Bool(_)))
+    {
         let sum = vals.iter().try_fold(0i64, |acc, v| {
-            let Value::Int(i) = v else {
-                unreachable!("checked")
+            let i = match v {
+                Value::Int(i) => *i,
+                Value::Bool(b) => i64::from(*b),
+                _ => unreachable!("checked"),
             };
-            acc.checked_add(*i)
+            acc.checked_add(i)
         });
         return sum
             .map(Value::Int)

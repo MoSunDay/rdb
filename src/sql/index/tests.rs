@@ -48,6 +48,8 @@ fn schema() -> TableSchema {
                 columns: Vec::new(),
                 unique: false,
                 predicate: None,
+                raw_sql: None,
+                force_index_id_ns: false,
             },
             IndexDef {
                 vector: None,
@@ -57,11 +59,14 @@ fn schema() -> TableSchema {
                 columns: Vec::new(),
                 unique: true,
                 predicate: None,
+                raw_sql: None,
+                force_index_id_ns: false,
             },
         ],
         base_column_count: None,
         checks: Vec::new(),
         foreign_keys: Vec::new(),
+        raw_sql: None,
     }
 }
 

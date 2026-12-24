@@ -64,6 +64,7 @@ pub struct Savepoint {
     pub latches: Vec<crate::sql::tx::latch::LatchKey>,
     pub staged_ddl_len: usize,
     pub staged_schemas: BTreeMap<String, Option<TableSchema>>,
+    pub staged_sequences: BTreeMap<String, (i64, i64)>,
 }
 
 /// One open snapshot transaction: pure state, no behavior attached.
@@ -91,6 +92,8 @@ pub struct Txn {
     pub staged_ddl: Vec<crate::sql::exec::txn_ddl::TxnDdlOp>,
     /// Transaction-local schema overlay (`lower(name) -> Some(schema) | None (dropped)`).
     pub staged_schemas: BTreeMap<String, Option<TableSchema>>,
+    /// Transaction-local AUTO_INCREMENT bumps (`table_name -> (next, hwm)`), flushed at COMMIT.
+    pub staged_sequences: BTreeMap<String, (i64, i64)>,
 }
 
 /// BEGIN: pin the latest committed timestamp and register the snapshot
@@ -108,6 +111,7 @@ pub fn begin(oracle: &Oracle) -> Txn {
         savepoints: Vec::new(),
         staged_ddl: Vec::new(),
         staged_schemas: BTreeMap::new(),
+        staged_sequences: BTreeMap::new(),
     }
 }
 
@@ -204,6 +208,7 @@ pub fn savepoint(txn: &mut Txn, name: &str) {
         latches: crate::sql::tx::latch::held_by(txn.id),
         staged_ddl_len: txn.staged_ddl.len(),
         staged_schemas: txn.staged_schemas.clone(),
+        staged_sequences: txn.staged_sequences.clone(),
     });
 }
 
@@ -237,6 +242,7 @@ pub fn rollback_to(txn: &mut Txn, name: &str) -> SqlResult<()> {
     }
     txn.staged_ddl.truncate(marker.staged_ddl_len);
     txn.staged_schemas = marker.staged_schemas.clone();
+    txn.staged_sequences = marker.staged_sequences.clone();
     txn.savepoints.truncate(pos + 1);
     let keep: std::collections::BTreeSet<_> = marker.latches.into_iter().collect();
     let stale: Vec<_> = crate::sql::tx::latch::held_by(txn.id)
@@ -444,14 +450,47 @@ pub async fn commit(shared: &Shared, txn: Txn) -> SqlResult<()> {
 }
 
 async fn commit_inner(shared: &Shared, txn: &Txn) -> SqlResult<()> {
-    if txn.writes.is_empty() && txn.appends.is_empty() && txn.staged_ddl.is_empty() {
+    if txn.writes.is_empty()
+        && txn.appends.is_empty()
+        && txn.staged_ddl.is_empty()
+        && txn.staged_sequences.is_empty()
+    {
         return Ok(()); // read-only txn: nothing to validate or write
     }
-    if !txn.staged_ddl.is_empty() {
-        crate::sql::exec::txn_ddl::commit_staged_ddl(shared, txn.staged_ddl.clone()).await?;
-        if txn.writes.is_empty() && txn.appends.is_empty() {
-            return Ok(());
+    let ddl_commit = if !txn.staged_ddl.is_empty() {
+        Some(
+            crate::sql::exec::txn_ddl::commit_staged_ddl_catalog(shared, txn.staged_ddl.clone())
+                .await?,
+        )
+    } else {
+        None
+    };
+    let mut txn_owned;
+    let txn = if let Some(ref dc) = ddl_commit {
+        if !dc.dropped_table_ids.is_empty() {
+            txn_owned = txn.clone();
+            txn_owned
+                .writes
+                .retain(|(tid, _), _| !dc.dropped_table_ids.contains(tid));
+            txn_owned
+                .olds
+                .retain(|(tid, _), _| !dc.dropped_table_ids.contains(tid));
+            &txn_owned
+        } else {
+            txn
         }
+    } else {
+        txn
+    };
+    if txn.writes.is_empty() && txn.appends.is_empty() {
+        if let Some(dc) = ddl_commit {
+            crate::sql::exec::txn_ddl::backfill_staged_indexes(shared, dc.backfill_targets).await?;
+        }
+        if !txn.staged_sequences.is_empty() {
+            crate::sql::exec::sequence::flush_staged_sequences(shared, &txn.staged_sequences)
+                .await?;
+        }
+        return Ok(());
     }
     // M3: with a ready cluster and any remote slot-owner, the commit
     // becomes a 2PC (participants validate; the coordinator's own
@@ -469,7 +508,15 @@ async fn commit_inner(shared: &Shared, txn: &Txn) -> SqlResult<()> {
     // PLUS unique reservations and secondary ops, each by its own slot.
     // A txn whose rows are all local can still run as 2PC when an index
     // plane hashes to a remote owner, and must fail fast then too.
-    let schemas = written_schemas(shared, txn);
+    let mut schemas = written_schemas(shared, txn);
+    if let Some(ref dc) = ddl_commit {
+        if !dc.added_index_ids.is_empty() {
+            for (tid, s) in schemas.iter_mut() {
+                s.indexes
+                    .retain(|ix| !dc.added_index_ids.contains(&(*tid, ix.id)));
+            }
+        }
+    }
     // Index maintenance BEFORE the rows land: old row sides are
     // recovered from the store at the txn's own snapshot (the same
     // versions its reads would have seen), unique claims are validated
@@ -605,6 +652,12 @@ async fn commit_inner(shared: &Shared, txn: &Txn) -> SqlResult<()> {
     );
     for m in &metas {
         crate::sql::columnar::registry_of(shared).insert(m);
+    }
+    if let Some(dc) = ddl_commit {
+        crate::sql::exec::txn_ddl::backfill_staged_indexes(shared, dc.backfill_targets).await?;
+    }
+    if !txn.staged_sequences.is_empty() {
+        crate::sql::exec::sequence::flush_staged_sequences(shared, &txn.staged_sequences).await?;
     }
     Ok(())
 }
