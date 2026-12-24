@@ -158,6 +158,14 @@ pub struct OrkvClusterConfig {
     pub heartbeat_timeout_ms: u64,
     pub ack_timeout_ms: u64,
     pub initial_leader_id: Option<u64>,
+    /// Number of initial uniform key-range Regions (`1..=1024`, default `1`).
+    pub region_count: u16,
+    /// Enable LZ4 wire compression on `PeerTransportPool` WAL replication (`11-2`).
+    pub repl_compression_lz4: bool,
+    /// Attach 128B-aligned lock-free `FlatLeaseTable` mirror to `LeaderLease` & `EpochFence`.
+    pub flat_lease_enabled: bool,
+    /// Persistent TCP lanes per remote peer in `PeerTransportPool` (`1..=4`, default `2`).
+    pub transport_lanes_per_peer: usize,
 }
 
 impl Default for OrkvClusterConfig {
@@ -175,6 +183,10 @@ impl Default for OrkvClusterConfig {
             heartbeat_timeout_ms: 1_000,
             ack_timeout_ms: 2_000,
             initial_leader_id: Some(1),
+            region_count: 1,
+            repl_compression_lz4: true,
+            flat_lease_enabled: true,
+            transport_lanes_per_peer: 2,
         }
     }
 }
@@ -196,6 +208,12 @@ pub struct OrkvClusterStatus {
     pub disk_lsn: u64,
     pub max_peer_lag: u64,
     pub fenced_rejects: u64,
+    pub flat_lease_enabled: bool,
+    pub lease_clock_mode: String,
+    pub transport_lanes: usize,
+    pub repl_raw_bytes: u64,
+    pub repl_wire_bytes: u64,
+    pub lz4_enabled: bool,
 }
 
 /// Region configuration & leadership epoch (1:1 mirror of `orkv_cluster::RegionEpoch`).

@@ -173,6 +173,18 @@ pub struct Config {
     /// LeaderLease duration in ms (0 = default 1500ms).
     #[serde(default, rename = "orkv_lease_ms")]
     pub orkv_lease_ms: u64,
+    /// Initial ORkv V5 uniform Region shard count (0 or 1 = single Region; 16/64/256/1024).
+    #[serde(default, rename = "orkv_region_count")]
+    pub orkv_region_count: u16,
+    /// ORkv V5 WAL replication compression (`lz4` | `none`; empty defaults to `lz4`).
+    #[serde(default, rename = "orkv_repl_compression")]
+    pub orkv_repl_compression: String,
+    /// ORkv V5 lock-free 128B FlatLeaseTable toggle (`None` defaults to `true`).
+    #[serde(default, rename = "orkv_flat_lease")]
+    pub orkv_flat_lease: Option<bool>,
+    /// ORkv V5 PeerTransportPool TCP lanes per remote peer (0 = default 2, clamped 1..=4).
+    #[serde(default, rename = "orkv_transport_lanes")]
+    pub orkv_transport_lanes: usize,
     /// Embedded turso engine switch (T1 of plans/2026-11-09-turso-engine):
     /// false (default) keeps the SQL plane exactly on the rocks engine.
     #[serde(default, rename = "turso_engine")]

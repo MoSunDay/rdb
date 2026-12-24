@@ -13,6 +13,8 @@ pub mod orkv_cluster;
 pub mod orkv_cluster_ops;
 #[cfg(feature = "backend-orkv")]
 pub mod orkv_cluster_view;
+#[cfg(feature = "backend-orkv")]
+pub mod orkv_v5_wiring;
 pub mod region_ops;
 pub mod types;
 
@@ -32,7 +34,15 @@ pub use orkv_cluster_ops::{
     orkv_cluster_renew_lease, orkv_cluster_split_region, orkv_cluster_step_down,
 };
 #[cfg(feature = "backend-orkv")]
-pub use orkv_cluster_view::{orkv_cluster_prometheus_metrics, orkv_cluster_status};
+pub use orkv_v5_wiring::{
+    orkv_cluster_merge_regions, orkv_cluster_set_lz4, orkv_cluster_split_midpoint,
+    orkv_cluster_transfer_leader, orkv_cluster_v5_telemetry, OrkvV5Telemetry,
+};
+
+#[cfg(feature = "backend-orkv")]
+pub use orkv_cluster_view::{
+    orkv_cluster_prometheus_metrics, orkv_cluster_route_read, orkv_cluster_status,
+};
 pub use region_ops::{advance_region_epoch, split_region_route, validate_region_ranges};
 pub use types::{
     ClusterMode, ClusterRuntimePort, ClusterTopologySnapshot, HealthReadiness, KeyRegionRoute,

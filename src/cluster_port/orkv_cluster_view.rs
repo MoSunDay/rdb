@@ -16,6 +16,7 @@ use crate::storage_port::types::{PortError, PortResult};
 use super::orkv_cluster::{
     current_role, from_orkv_epoch, to_orkv_epoch, OrkvNativeCluster, DEFAULT_REGION_ID,
 };
+use super::orkv_v5_wiring::orkv_cluster_v5_telemetry;
 use super::types::{
     ClusterMode, ClusterTopologySnapshot, HealthReadiness, KeyRegionRoute, OrkvClusterStatus,
     OrkvNodeRole, OrkvPeerSpec, ReadPreference, RegionEpoch, WriteFenceResult,
@@ -28,7 +29,7 @@ pub(crate) fn primary_leader_hint(c: &OrkvNativeCluster) -> Option<String> {
         .map(|m| resolve_client_addr(c, &m))
 }
 
-fn meta_to_route(c: &OrkvNativeCluster, m: &RegionMeta) -> KeyRegionRoute {
+pub(crate) fn region_to_route(c: &OrkvNativeCluster, m: &RegionMeta) -> KeyRegionRoute {
     let leader_node_id = m.leader_id.unwrap_or(c.config.node_id);
     let is_local_leader = leader_node_id == c.config.node_id
         && matches!(
@@ -54,7 +55,7 @@ pub fn orkv_cluster_route_read(
     let meta = router_route_key(&c.router, key)
         .or_else(|| c.control_plane.get_region(DEFAULT_REGION_ID).ok())
         .ok_or(PortError::NotFound)?;
-    Ok(meta_to_route(c, &meta))
+    Ok(region_to_route(c, &meta))
 }
 
 pub fn orkv_cluster_check_write_fence(
@@ -119,7 +120,7 @@ pub fn orkv_cluster_current_epoch(c: &OrkvNativeCluster) -> RegionEpoch {
 pub fn orkv_cluster_topology_snapshot(c: &OrkvNativeCluster) -> ClusterTopologySnapshot {
     let regions: Vec<KeyRegionRoute> = router_list_regions(&c.router)
         .iter()
-        .map(|m| meta_to_route(c, m))
+        .map(|m| region_to_route(c, m))
         .collect();
     let mut peers: Vec<String> = c
         .client_addrs
@@ -199,6 +200,7 @@ pub fn orkv_cluster_status(c: &OrkvNativeCluster) -> OrkvClusterStatus {
         .as_ref()
         .map(|r| replicator_stats(r).max_voter_lag_lsn)
         .unwrap_or_else(|| mem_lsn.saturating_sub(applied_lsn));
+    let v5 = orkv_cluster_v5_telemetry(c);
     OrkvClusterStatus {
         node_id: c.config.node_id,
         role,
@@ -218,6 +220,12 @@ pub fn orkv_cluster_status(c: &OrkvNativeCluster) -> OrkvClusterStatus {
         disk_lsn,
         max_peer_lag,
         fenced_rejects,
+        flat_lease_enabled: v5.flat_lease_enabled,
+        lease_clock_mode: v5.lease_clock_mode,
+        transport_lanes: v5.transport_lanes,
+        repl_raw_bytes: v5.repl_raw_bytes,
+        repl_wire_bytes: v5.repl_wire_bytes,
+        lz4_enabled: v5.lz4_enabled,
     }
 }
 
@@ -243,7 +251,25 @@ pub fn orkv_cluster_prometheus_metrics(c: &OrkvNativeCluster) -> String {
          rdb_repl_lease_valid {}\n\
          # HELP rdb_repl_lease_hits Total 0-RTT LeaderLease read hits\n\
          # TYPE rdb_repl_lease_hits counter\n\
-         rdb_repl_lease_hits {}\n",
+         rdb_repl_lease_hits {}\n\
+         # HELP rdb_repl_region_count Active ORkv key-range Region count\n\
+         # TYPE rdb_repl_region_count gauge\n\
+         rdb_repl_region_count {}\n\
+         # HELP rdb_repl_flat_lease_enabled Whether 128B lock-free FlatLeaseTable is active\n\
+         # TYPE rdb_repl_flat_lease_enabled gauge\n\
+         rdb_repl_flat_lease_enabled{{clock_mode=\"{}\"}} {}\n\
+         # HELP rdb_repl_transport_lanes Active PeerTransportPool TCP lanes\n\
+         # TYPE rdb_repl_transport_lanes gauge\n\
+         rdb_repl_transport_lanes {}\n\
+         # HELP rdb_repl_lz4_enabled Whether LZ4 WAL wire compression is enabled\n\
+         # TYPE rdb_repl_lz4_enabled gauge\n\
+         rdb_repl_lz4_enabled {}\n\
+         # HELP rdb_repl_raw_bytes Total uncompressed WAL replication bytes sent\n\
+         # TYPE rdb_repl_raw_bytes counter\n\
+         rdb_repl_raw_bytes {}\n\
+         # HELP rdb_repl_wire_bytes Total wire WAL replication bytes sent\n\
+         # TYPE rdb_repl_wire_bytes counter\n\
+         rdb_repl_wire_bytes {}\n",
         st.max_peer_lag,
         st.epoch.term,
         st.role.as_str(),
@@ -251,6 +277,13 @@ pub fn orkv_cluster_prometheus_metrics(c: &OrkvNativeCluster) -> String {
         st.fenced_rejects,
         if st.lease_valid { 1 } else { 0 },
         ls.lease_hits,
+        st.region_count,
+        st.lease_clock_mode,
+        if st.flat_lease_enabled { 1 } else { 0 },
+        st.transport_lanes,
+        if st.lz4_enabled { 1 } else { 0 },
+        st.repl_raw_bytes,
+        st.repl_wire_bytes,
     )
 }
 

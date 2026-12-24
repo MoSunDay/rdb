@@ -9,9 +9,9 @@ use orkv_cluster::{
     failover_check_and_elect, failover_mark_dead, failover_record_heartbeat, fence_advance_epoch,
     follower_drain_applied, lease_local_get, lease_renew, lease_revoke_term,
     migrate_region_physical, replicator_as_hook, replicator_renew_lease, replicator_set_epoch,
-    replicator_stop, router_replace_all, split_region_by_key, start_leader_replicator,
-    ControlPlane, EngineMode, EpochFence, FailoverOutcome, MigrationExtras, MigrationStats,
-    PeerInfo, PeerRole, RegionEpoch as OrkvEpoch, SplitResult,
+    replicator_stop, router_replace_all, split_region_by_key, ControlPlane, EngineMode, EpochFence,
+    FailoverOutcome, MigrationExtras, MigrationStats, PeerInfo, PeerRole, RegionEpoch as OrkvEpoch,
+    SplitResult,
 };
 use orkv_core::{CfId, CF_KV};
 use orkv_io::new_rate_limiter;
@@ -24,6 +24,7 @@ use super::orkv_cluster::{
     DEFAULT_REGION_ID,
 };
 use super::orkv_cluster_view::peer_specs_to_orkv;
+use super::orkv_v5_wiring::start_pooled_replicator;
 use super::types::{OrkvNodeRole, OrkvPeerSpec, ReadPreference, RegionEpoch};
 
 /// Advance [`EpochFence`] on this node so any older-term Leader or stale write is rejected.
@@ -88,19 +89,17 @@ pub fn orkv_cluster_promote_leader(
 
     let mut repl_peers = meta.peers.clone();
     repl_peers.extend(meta.learners.clone());
-    let repl = Arc::new(
-        start_leader_replicator(
-            region_id,
-            c.config.node_id,
-            ep,
-            repl_peers,
-            Arc::clone(&c.lsm),
-            Arc::clone(&c.fence),
-            Arc::clone(&c.lease),
-            Duration::from_millis(c.config.ack_timeout_ms.max(250)),
-        )
-        .map_err(map_cluster_err)?,
-    );
+    let repl = start_pooled_replicator(
+        region_id,
+        c.config.node_id,
+        ep,
+        repl_peers,
+        Arc::clone(&c.lsm),
+        Arc::clone(&c.fence),
+        Arc::clone(&c.lease),
+        Duration::from_millis(c.config.ack_timeout_ms.max(250)),
+        Arc::clone(&c.transport_pool),
+    )?;
     lease_renew(&c.lease, ep.term, None);
     let hook = replicator_as_hook(Arc::clone(&repl));
     *c.replicator

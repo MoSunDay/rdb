@@ -14,10 +14,10 @@ use orkv_cluster::{
     dispatch_write_batch, follower_addr, follower_stop, learner_stop, lease_renew,
     lease_revoke_term, new_failover_coordinator, new_leader_lease, open_local_control_plane,
     replicator_as_hook, replicator_stop, router_route_key_arc, start_analytical_learner,
-    start_follower_server, start_leader_replicator, AnalyticalLearner, ControlPlane,
-    DispatchMetrics, EngineMode, EpochFence, FailoverCoordinator, FollowerServer, LeaderLease,
-    LeaderReplicator, LocalControlPlane, RegionEpoch as OrkvEpoch, RegionMeta, RegionRouter,
-    ReplicateOutcome, ReplicationPolicy, TOTAL_HASH_SLOTS,
+    start_follower_server, AnalyticalLearner, ControlPlane, DispatchMetrics, EngineMode,
+    EpochFence, FailoverCoordinator, FlatLeaseTable, FollowerServer, LeaderLease, LeaderReplicator,
+    LocalControlPlane, PeerTransportPool, RegionEpoch as OrkvEpoch, RegionRouter, ReplicateOutcome,
+    ReplicationPolicy,
 };
 use orkv_core::OrkvError;
 use orkv_lsm::{LsmEngine, LsmWriteBatch};
@@ -28,6 +28,10 @@ use crate::store::orkv_store::WriteDispatchFn;
 
 use super::orkv_cluster_view::{
     default_learner_schema, orkv_cluster_current_epoch, peer_specs_to_orkv, primary_leader_hint,
+};
+use super::orkv_v5_wiring::{
+    attach_flat_lease_table, build_initial_regions, create_transport_pool, start_pooled_replicator,
+    stop_transport_pool,
 };
 use super::types::{OrkvClusterConfig, OrkvNodeRole, OrkvPeerSpec, RegionEpoch, ReplMode};
 
@@ -44,6 +48,9 @@ pub struct OrkvNativeCluster {
     pub lease: Arc<LeaderLease>,
     pub failover: Arc<FailoverCoordinator>,
     pub dispatch_metrics: Arc<DispatchMetrics>,
+    pub transport_pool: Arc<PeerTransportPool>,
+    pub flat_lease: Option<Arc<FlatLeaseTable>>,
+    pub(crate) lz4_enabled: AtomicBool,
     pub(crate) client_addrs: RwLock<HashMap<u64, String>>,
     pub(crate) follower: RwLock<Option<Arc<FollowerServer>>>,
     pub(crate) learner: RwLock<Option<Arc<AnalyticalLearner>>>,
@@ -128,25 +135,10 @@ pub fn open_orkv_native_cluster(
     let init_leader = cfg
         .initial_leader_id
         .or_else(|| voters.first().map(|p| p.node_id));
-    let init_region = RegionMeta {
-        region_id: DEFAULT_REGION_ID,
-        cluster_id: cfg.cluster_id,
-        tenant_id: 0,
-        slot_start: 0,
-        slot_end: TOTAL_HASH_SLOTS,
-        start_key: Vec::new(),
-        end_key: Vec::new(),
-        epoch: OrkvEpoch {
-            term: 1,
-            conf_ver: 1,
-        },
-        leader_id: init_leader,
-        peers: voters.clone(),
-        learners: learners.clone(),
-        policy: to_orkv_policy(cfg.repl_mode),
-    };
+    let init_regions = build_initial_regions(&cfg, &voters, &learners, init_leader)?;
     let cp = Arc::new(
-        open_local_control_plane(Arc::clone(&lsm), vec![init_region]).map_err(map_cluster_err)?,
+        open_local_control_plane(Arc::clone(&lsm), init_regions.clone())
+            .map_err(map_cluster_err)?,
     );
     let router = Arc::clone(&cp.router);
     let fence = Arc::clone(&cp.fence);
@@ -154,6 +146,10 @@ pub fn open_orkv_native_cluster(
         DEFAULT_REGION_ID,
         Duration::from_millis(cfg.lease_ms.max(200)),
     ));
+    let is_local_bypass_pre = cfg.repl_mode == ReplMode::LocalBypass || voters.len() <= 1;
+    let flat_lease = (!is_local_bypass_pre && cfg.flat_lease_enabled)
+        .then(|| attach_flat_lease_table(&init_regions, &lease, &fence));
+    let transport_pool = create_transport_pool(&cfg);
     let failover = Arc::new(new_failover_coordinator(
         &voters,
         cfg.heartbeat_timeout_ms.max(200),
@@ -217,19 +213,17 @@ pub fn open_orkv_native_cluster(
             });
         let mut repl_peers = voters;
         repl_peers.extend(learners);
-        let repl = Arc::new(
-            start_leader_replicator(
-                DEFAULT_REGION_ID,
-                cfg.node_id,
-                ep,
-                repl_peers,
-                Arc::clone(&lsm),
-                Arc::clone(&fence),
-                Arc::clone(&lease),
-                Duration::from_millis(cfg.ack_timeout_ms.max(250)),
-            )
-            .map_err(map_cluster_err)?,
-        );
+        let repl = start_pooled_replicator(
+            DEFAULT_REGION_ID,
+            cfg.node_id,
+            ep,
+            repl_peers,
+            Arc::clone(&lsm),
+            Arc::clone(&fence),
+            Arc::clone(&lease),
+            Duration::from_millis(cfg.ack_timeout_ms.max(250)),
+            Arc::clone(&transport_pool),
+        )?;
         lease_renew(&lease, ep.term, None);
         let hook = replicator_as_hook(Arc::clone(&repl));
         let mode = Arc::new(EngineMode::Clustered {
@@ -246,6 +240,7 @@ pub fn open_orkv_native_cluster(
         )
     };
 
+    let lz4_init = cfg.repl_compression_lz4;
     Ok(Arc::new(OrkvNativeCluster {
         config: cfg,
         lsm,
@@ -255,6 +250,9 @@ pub fn open_orkv_native_cluster(
         lease,
         failover,
         dispatch_metrics: Arc::new(DispatchMetrics::default()),
+        transport_pool,
+        flat_lease,
+        lz4_enabled: AtomicBool::new(lz4_init),
         client_addrs: RwLock::new(client_map),
         follower: RwLock::new(follower_slot),
         learner: RwLock::new(learner_slot),
@@ -277,6 +275,7 @@ pub fn orkv_cluster_close(c: &OrkvNativeCluster) {
     {
         replicator_stop(&r);
     }
+    stop_transport_pool(&c.transport_pool);
     if let Some(s) = c
         .follower
         .write()

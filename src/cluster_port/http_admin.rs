@@ -23,6 +23,10 @@ use super::orkv_cluster_ops::{
     orkv_cluster_promote_leader, orkv_cluster_split_region, orkv_cluster_step_down,
 };
 use super::orkv_cluster_view::orkv_cluster_status;
+use super::orkv_v5_wiring::{
+    orkv_cluster_merge_regions, orkv_cluster_set_lz4, orkv_cluster_split_midpoint,
+    orkv_cluster_transfer_leader,
+};
 use super::types::{OrkvPeerSpec, RegionEpoch};
 
 fn err_json(msg: &str) -> String {
@@ -80,6 +84,17 @@ pub fn route_cluster_admin(
         "/admin/cluster/split" => Some(handle_split(cluster, method, head, expected_token, params)),
         "/admin/cluster/migrate" => Some(handle_migrate(
             cluster,
+            method,
+            head,
+            expected_token,
+            params,
+        )),
+        "/admin/cluster/split_midpoint"
+        | "/admin/cluster/merge"
+        | "/admin/cluster/transfer_leader"
+        | "/admin/cluster/compression" => Some(handle_v5_op(
+            cluster,
+            path,
             method,
             head,
             expected_token,
@@ -336,5 +351,75 @@ fn handle_migrate(
             .to_string(),
         ),
         Err(e) => ("500 Internal Server Error", err_json(&e.to_string())),
+    }
+}
+
+fn param_u64(params: &HashMap<String, String>, k: &str) -> Option<u64> {
+    params.get(k).and_then(|v| v.parse::<u64>().ok())
+}
+
+fn handle_v5_op(
+    cluster: &Arc<OrkvNativeCluster>,
+    path: &str,
+    method: &str,
+    head: &str,
+    expected_token: &str,
+    params: &HashMap<String, String>,
+) -> (&'static str, String) {
+    if let Err(resp) = require_post_auth(method, head, expected_token, params) {
+        return resp;
+    }
+    match path {
+        "/admin/cluster/split_midpoint" => {
+            let rid = param_u64(params, "region_id").unwrap_or(DEFAULT_REGION_ID);
+            let new_rid = param_u64(params, "new_region_id").unwrap_or(rid + 1);
+            match orkv_cluster_split_midpoint(cluster, rid, new_rid) {
+                Ok((l, r)) => (
+                    "200 OK",
+                    json!({ "ok": true, "left_region_id": l.region_id, "right_region_id": r.region_id }).to_string(),
+                ),
+                Err(e) => ("400 Bad Request", err_json(&e.to_string())),
+            }
+        }
+        "/admin/cluster/merge" => {
+            let (Some(left), Some(right)) =
+                (param_u64(params, "left_id"), param_u64(params, "right_id"))
+            else {
+                return ("400 Bad Request", err_json("missing left_id or right_id"));
+            };
+            match orkv_cluster_merge_regions(cluster, left, right) {
+                Ok(m) => (
+                    "200 OK",
+                    json!({ "ok": true, "merged_region_id": m.region_id, "conf_ver": m.epoch.conf_ver }).to_string(),
+                ),
+                Err(e) => ("400 Bad Request", err_json(&e.to_string())),
+            }
+        }
+        "/admin/cluster/transfer_leader" => {
+            let rid = param_u64(params, "region_id").unwrap_or(DEFAULT_REGION_ID);
+            let Some(new_leader) = param_u64(params, "new_leader_id") else {
+                return ("400 Bad Request", err_json("missing new_leader_id"));
+            };
+            match orkv_cluster_transfer_leader(cluster, rid, new_leader) {
+                Ok(r) => (
+                    "200 OK",
+                    json!({ "ok": true, "region_id": r.region_id, "leader_node_id": r.leader_node_id, "term": r.epoch.term }).to_string(),
+                ),
+                Err(e) => ("400 Bad Request", err_json(&e.to_string())),
+            }
+        }
+        _ => {
+            let mode = params
+                .get("codec")
+                .or_else(|| params.get("lz4"))
+                .map(|s| s.to_ascii_lowercase())
+                .unwrap_or_else(|| "lz4".to_string());
+            let enabled = !matches!(mode.as_str(), "none" | "off" | "false" | "0");
+            orkv_cluster_set_lz4(cluster, enabled);
+            (
+                "200 OK",
+                json!({ "ok": true, "lz4_enabled": enabled }).to_string(),
+            )
+        }
     }
 }

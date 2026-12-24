@@ -53,6 +53,17 @@ fn build_cluster_cfg(c: &conf::Config) -> OrkvClusterConfig {
         heartbeat_timeout_ms: 1_000,
         ack_timeout_ms: 2_000,
         initial_leader_id: c.orkv_leader_id,
+        region_count: c.orkv_region_count.clamp(1, 1024),
+        repl_compression_lz4: !matches!(
+            c.orkv_repl_compression.trim().to_ascii_lowercase().as_str(),
+            "none" | "off" | "false" | "0"
+        ),
+        flat_lease_enabled: c.orkv_flat_lease.unwrap_or(true),
+        transport_lanes_per_peer: if c.orkv_transport_lanes == 0 {
+            2
+        } else {
+            c.orkv_transport_lanes.clamp(1, 4)
+        },
     }
 }
 
