@@ -118,11 +118,11 @@ async fn ask_node(
 ) -> Option<(bool, Vec<super::proto::WireOp>)> {
     let url = format!(
         "http://{http_addr}/sql2pc/status?id={}&node={}&raft-token={}",
-        crate::rcache::join::percent_encode(txn_id),
-        crate::rcache::join::percent_encode(&shared.conf.bind),
-        crate::rcache::join::percent_encode(&shared.conf.raft_token),
+        crate::rpc_util::percent_encode(txn_id),
+        crate::rpc_util::percent_encode(&shared.conf.bind),
+        crate::rpc_util::percent_encode(&shared.conf.raft_token),
     );
-    let (status, body) = crate::rcache::join::http_get_status(&url).await.ok()?;
+    let (status, body) = crate::rpc_util::http_get_status(&url).await.ok()?;
     if status != 200 {
         return None;
     }
@@ -194,7 +194,7 @@ pub fn route_status(
     token: &str,
     params: &[(String, String)],
 ) -> (&'static str, String) {
-    use crate::rcache::http::first_param;
+    use crate::rpc_util::first_param;
     if !crate::utils::ct_eq(
         first_param(params, "raft-token").as_bytes(),
         token.as_bytes(),

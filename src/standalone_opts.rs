@@ -57,7 +57,7 @@ pub(crate) fn parse_args(args: &[String]) -> Result<StandaloneOpts, String> {
         pg_port: None,
         amqp_port: None,
         storage_backend: rdb::store::default_backend_name().to_string(),
-        disable_legacy_raft: false,
+        disable_legacy_raft: cfg!(not(feature = "legacy-raft")),
     };
     let mut i = 0;
     while i < args.len() {

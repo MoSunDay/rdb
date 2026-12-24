@@ -25,7 +25,7 @@
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
-use crate::rcache::join::{http_get_status, percent_encode};
+use crate::rpc_util::{http_get_status, percent_encode};
 use crate::sql::tx::nodes::{parse_registry, NodeBinds, SQL_NODES_KEY};
 use crate::state::{self, Shared};
 

@@ -216,7 +216,7 @@ async fn spawn_cluster_http_control(
                 let method = parts.next().unwrap_or("");
                 let target = parts.next().unwrap_or("/");
                 let (path, qs) = target.split_once('?').unwrap_or((target, ""));
-                let params_vec = rdb::rcache::http::parse_query(qs);
+                let params_vec = rdb::rpc_util::parse_query(qs);
                 let params_map: HashMap<String, String> = params_vec.iter().cloned().collect();
                 let (status, body) = if let Some(resp) = http_admin::route_cluster_admin(
                     &sh,

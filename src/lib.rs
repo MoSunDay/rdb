@@ -38,7 +38,7 @@ pub mod monitor;
 pub mod monitor_sql;
 #[cfg(feature = "full")]
 pub mod park;
-#[cfg(feature = "full")]
+#[cfg(feature = "legacy-raft")]
 pub mod rcache;
 #[cfg(feature = "full")]
 pub mod resp;
@@ -46,6 +46,8 @@ pub mod resp;
 pub mod rocksmq;
 #[cfg(feature = "full")]
 pub mod router;
+#[cfg(feature = "full")]
+pub mod rpc_util;
 #[cfg(feature = "full")]
 pub mod rtypes;
 #[cfg(feature = "full")]

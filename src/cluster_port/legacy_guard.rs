@@ -18,6 +18,9 @@ use super::{
 /// Cargo feature flag quarantining legacy 16,384-slot cluster compatibility.
 pub const LEGACY_SLOT_CLUSTER_FEATURE: &str = "legacy-slot-cluster";
 
+/// Cargo feature flag quarantining legacy `openraft` control plane (retired from default in 11-1).
+pub const LEGACY_RAFT_FEATURE: &str = "legacy-raft";
+
 /// Frozen Stage-1 allowlist of pre-existing protocol/storage files that still
 /// contain `LegacySlotted` compatibility hooks. Zero new files may be added;
 /// Stage 2 (`06-2`) shrinks this list to empty when retiring Redis Cluster slots.
@@ -199,5 +202,26 @@ mod tests {
             violations.is_empty(),
             "new protocol files MUST NOT depend on SLOT_NUMBER or RouteDecision::Moved: {violations:?}"
         );
+    }
+
+    #[test]
+    fn default_build_retires_legacy_raft_slot_rocksdb_and_turso() {
+        assert_eq!(LEGACY_RAFT_FEATURE, "legacy-raft");
+        assert_eq!(LEGACY_SLOT_CLUSTER_FEATURE, "legacy-slot-cluster");
+        #[cfg(all(
+            feature = "full",
+            not(feature = "legacy-raft"),
+            not(feature = "backend-rocksdb"),
+            not(feature = "turso-engine")
+        ))]
+        {
+            const {
+                assert!(!cfg!(feature = "legacy-raft"));
+                assert!(!cfg!(feature = "legacy-slot-cluster"));
+                assert!(!cfg!(feature = "backend-rocksdb"));
+                assert!(!cfg!(feature = "turso-engine"));
+                assert!(cfg!(feature = "backend-orkv"));
+            }
+        }
     }
 }

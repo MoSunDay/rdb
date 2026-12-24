@@ -428,7 +428,7 @@ mod tests {
     /// stub kv: tombstones must stay visible to id allocation there.
     #[test]
     fn dropped_ids_reads_the_fsm_live_kv_view() {
-        let map: crate::rcache::fsm::KvMap = Arc::new(std::sync::RwLock::new(HashMap::new()));
+        let map: crate::rpc_util::KvMap = Arc::new(std::sync::RwLock::new(HashMap::new()));
         {
             let mut m = map.write().unwrap();
             m.insert(catalog_key("t"), schema_json(2, "t"));

@@ -14,7 +14,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::rcache::transport::{read_frame, write_frame};
+use crate::rpc_util::{read_frame, write_frame};
 use crate::sql::storage::schema::Value;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};

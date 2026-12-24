@@ -11,8 +11,10 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use rdb::cluster_port::ClusterMode;
+#[cfg(feature = "legacy-raft")]
+use rdb::rtypes;
 use rdb::storage_port::keyspace::KeyspaceLayout;
-use rdb::{conf, ds, monitor, resp, rtypes, sql, state, store, topology};
+use rdb::{conf, ds, monitor, resp, sql, state, store, topology};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 #[cfg(test)]
@@ -21,9 +23,12 @@ pub(crate) use crate::standalone_opts::{
     derived_binds_for, parse_args, port_warning, StandaloneOpts,
 };
 
+#[cfg(feature = "legacy-raft")]
 pub(crate) const TOPOLOGY_KEY: &str = "cluster_slots_stable_instances";
 pub(crate) const TOKEN_FILE: &str = "standalone_token";
+#[cfg(feature = "legacy-raft")]
 const LEADER_WAIT: Duration = Duration::from_secs(60);
+#[cfg(feature = "legacy-raft")]
 const POLL: Duration = Duration::from_millis(500);
 
 /// What the standalone boot still owes after the config is built.
@@ -242,18 +247,20 @@ pub(crate) fn conf_from_args(args: &[String]) -> Result<Option<(conf::Config, Bo
 /// `/healthz`/`/readyz`/`/admin/backup` on `http_address` and all 9 protocols.
 pub(crate) async fn run_no_raft(
     conf: conf::Config,
-    boot: Boot,
+    boot: Option<Boot>,
     collector: Arc<monitor::Collector>,
 ) {
-    if let Err(e) = persist_token(&boot.opts.dir, &boot.token) {
-        eprintln!("{e}");
-        std::process::exit(1);
+    if let Some(ref b) = boot {
+        if let Err(e) = persist_token(&b.opts.dir, &b.token) {
+            eprintln!("{e}");
+            std::process::exit(1);
+        }
     }
-    let st = match crate::boot::open_store_with_backend(
-        &conf.store_path,
-        &conf.bind,
-        &boot.opts.storage_backend,
-    ) {
+    let backend = boot
+        .as_ref()
+        .map(|b| b.opts.storage_backend.clone())
+        .unwrap_or_else(|| store::default_backend_name().to_string());
+    let st = match crate::boot::open_store_with_backend(&conf.store_path, &conf.bind, &backend) {
         Ok(s) => Arc::new(s),
         Err(e) => {
             eprintln!("start store failed: {e}");
@@ -292,14 +299,16 @@ pub(crate) async fn run_no_raft(
     crate::boot::recover_sql_floor(&shared);
     crate::boot::spawn_background_sweeps(&shared);
 
-    spawn_no_raft_control(
-        conf.http_address.clone(),
-        Arc::clone(&st),
-        conf.raft_token.clone(),
-        boot.opts.storage_backend.clone(),
-        conf.ip_list.clone(),
-    )
-    .await;
+    if !conf.http_address.is_empty() {
+        spawn_no_raft_control(
+            conf.http_address.clone(),
+            Arc::clone(&st),
+            conf.raft_token.clone(),
+            backend.clone(),
+            conf.ip_list.clone(),
+        )
+        .await;
+    }
 
     let listener = match resp::bind(&conf.bind) {
         Ok(l) => l,
@@ -314,6 +323,7 @@ pub(crate) async fn run_no_raft(
         _ = resp::serve(listener, Arc::clone(&shared)) => {}
         _ = crate::boot::shutdown::wait_for_signal() => {}
     }
+    crate::boot::shutdown::drain_local_and_stop(&shared).await;
 }
 
 async fn spawn_no_raft_control(
@@ -353,7 +363,7 @@ async fn spawn_no_raft_control(
                 let method = parts.next().unwrap_or("GET");
                 let target = parts.next().unwrap_or("/");
                 let (path, query) = target.split_once('?').unwrap_or((target, ""));
-                let params = rdb::rcache::http::parse_query(query);
+                let params = rdb::rpc_util::parse_query(query);
                 let (status, body) = match path {
                     "/healthz" => store::backup::route_healthz_store(
                         Some(&st),
@@ -388,6 +398,7 @@ async fn spawn_no_raft_control(
     });
 }
 
+#[cfg(any(test, feature = "legacy-raft"))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum TopologyPlan {
     Seed,
@@ -395,6 +406,7 @@ pub(crate) enum TopologyPlan {
     Refuse(String),
 }
 
+#[cfg(any(test, feature = "legacy-raft"))]
 pub(crate) fn topology_plan(current: &str, own_bind: &str) -> TopologyPlan {
     let list: Vec<&str> = current
         .split(',')
@@ -410,6 +422,7 @@ pub(crate) fn topology_plan(current: &str, own_bind: &str) -> TopologyPlan {
     }
 }
 
+#[cfg(feature = "legacy-raft")]
 pub(crate) fn sql_nodes_seed(
     c: &conf::Config,
     current_registry: &str,
@@ -429,7 +442,8 @@ pub(crate) fn sql_nodes_seed(
     })
 }
 
-pub(crate) fn refuse_multi_node_store(kv: &rdb::rcache::fsm::KvMap, own_bind: &str) {
+#[cfg(feature = "legacy-raft")]
+pub(crate) fn refuse_multi_node_store(kv: &rdb::rpc_util::KvMap, own_bind: &str) {
     let current = kv
         .read()
         .unwrap()
@@ -445,6 +459,7 @@ pub(crate) fn refuse_multi_node_store(kv: &rdb::rcache::fsm::KvMap, own_bind: &s
     }
 }
 
+#[cfg(feature = "legacy-raft")]
 pub(crate) fn spawn_ensure_topology(raft_state: Arc<RwLock<state::RaftState>>, c: conf::Config) {
     tokio::spawn(async move {
         let read_key = |k: &str| state::raft_get(&raft_state.read().unwrap(), k);

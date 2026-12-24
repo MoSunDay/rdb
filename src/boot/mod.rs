@@ -7,16 +7,25 @@ pub mod fronts;
 pub mod orkv_cluster_run;
 pub mod shutdown;
 
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
+#[cfg(feature = "legacy-raft")]
+use std::sync::RwLock;
+#[cfg(feature = "legacy-raft")]
 use std::time::Duration;
 
-use rdb::rcache::fsm::KvMap;
+#[cfg(feature = "legacy-raft")]
 use rdb::rcache::RdbRaft;
-use rdb::{ds, monitor, sql, state, store, topology};
+#[cfg(feature = "legacy-raft")]
+use rdb::rpc_util::KvMap;
+use rdb::{ds, sql, state, store};
+#[cfg(feature = "legacy-raft")]
+use rdb::{monitor, topology};
 
+#[cfg(feature = "legacy-raft")]
 pub const TOPOLOGY_KEY: &str = "cluster_slots_stable_instances";
 
 /// Open the store for one listener (Go `newDB`: `filepath.Join(path, bind)`).
+#[cfg(feature = "legacy-raft")]
 pub fn open_store(store_path: &str, bind: &str) -> Result<store::Store, String> {
     open_store_with_backend(store_path, bind, store::default_backend_name())
 }
@@ -65,6 +74,7 @@ pub fn spawn_background_sweeps(shared: &Arc<state::Shared>) {
 }
 
 /// Go 3s ticker: resync the routing tables from the live raft FSM.
+#[cfg(feature = "legacy-raft")]
 pub fn spawn_topology_sync(topo: Arc<RwLock<topology::Topology>>, kv: KvMap) {
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(Duration::from_secs(3));
@@ -93,6 +103,7 @@ pub fn spawn_topology_sync(topo: Arc<RwLock<topology::Topology>>, kv: KvMap) {
 }
 
 /// Mirror openraft metrics into RaftState (polling at most every 500ms).
+#[cfg(feature = "legacy-raft")]
 pub fn spawn_metrics_sync(
     raft_state: Arc<RwLock<state::RaftState>>,
     raft: Arc<RdbRaft>,
@@ -128,6 +139,7 @@ pub fn spawn_metrics_sync(
 }
 
 /// Go 5s ticker: export the raft state as the `raft_stats` gauge.
+#[cfg(feature = "legacy-raft")]
 pub fn spawn_raft_stats(raft: Arc<RwLock<state::RaftState>>, collector: Arc<monitor::Collector>) {
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(Duration::from_secs(5));

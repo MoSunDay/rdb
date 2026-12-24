@@ -565,6 +565,7 @@ async fn standalone_refuses_to_downgrade_a_multi_node_store() {
     }
 }
 
+#[cfg(feature = "turso-engine")]
 #[tokio::test]
 async fn standalone_boots_turso_engine_with_flag() {
     let dir = tempfile::tempdir().expect("tempdir");

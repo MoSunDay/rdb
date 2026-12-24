@@ -19,14 +19,17 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
+#[cfg(feature = "legacy-raft")]
 use openraft::metrics::RaftMetrics;
+#[cfg(feature = "legacy-raft")]
 use openraft::ServerState;
 
 use crate::conf;
 use crate::ds;
 use crate::monitor;
-use crate::rcache::fsm::KvMap;
+#[cfg(feature = "legacy-raft")]
 use crate::rcache::{Node, NodeId, RdbRaft};
+use crate::rpc_util::KvMap;
 use crate::rtypes;
 use crate::store;
 use crate::topology;
@@ -184,6 +187,7 @@ pub async fn raft_apply_await(ticket: ApplyTicket) -> Result<(), String> {
 /// Background loop executing queued applies through `client_write` (Go:
 /// every Apply future blocks until the entry commits). Spawned once at
 /// startup; exits when every `apply_tx` sender is dropped.
+#[cfg(feature = "legacy-raft")]
 pub fn spawn_apply_loop(raft: Arc<RdbRaft>, mut rx: tokio::sync::mpsc::Receiver<ApplyReq>) {
     tokio::spawn(async move {
         while let Some(req) = rx.recv().await {
@@ -198,6 +202,7 @@ pub fn spawn_apply_loop(raft: Arc<RdbRaft>, mut rx: tokio::sync::mpsc::Receiver<
 }
 
 /// One client write bounded by Go's 5s Apply timeout.
+#[cfg(feature = "legacy-raft")]
 async fn apply_entry(raft: &RdbRaft, entry: rtypes::RaftLogEntryData) -> Result<(), String> {
     match tokio::time::timeout(APPLY_TIMEOUT, raft.client_write(entry)).await {
         Ok(Ok(_)) => Ok(()),
@@ -210,6 +215,7 @@ async fn apply_entry(raft: &RdbRaft, entry: rtypes::RaftLogEntryData) -> Result<
 /// openraft equivalents onto them ("not leader"). Match the variant, not
 /// the Display text: `ForwardToLeader` renders as "has to forward request
 /// to: ...", which a string search would miss.
+#[cfg(feature = "legacy-raft")]
 fn client_write_error(
     err: crate::rcache::typ::RaftError<crate::rcache::typ::ClientWriteError>,
 ) -> String {
@@ -222,6 +228,7 @@ fn client_write_error(
 
 /// Refresh the control-plane view from openraft metrics (Go: Raft.Leader/
 /// State/Stats/GetConfiguration; node_desc mirrors Raft.String()).
+#[cfg(feature = "legacy-raft")]
 pub fn sync_from_metrics(state: &mut RaftState, m: &RaftMetrics<NodeId, Node>, self_addr: &str) {
     let label = state_label(m.state);
     state.is_leader = matches!(m.state, ServerState::Leader);
@@ -240,6 +247,7 @@ pub fn sync_from_metrics(state: &mut RaftState, m: &RaftMetrics<NodeId, Node>, s
 
 /// hashicorp gauge labels are Leader/Follower/Candidate/Shutdown/Unknown;
 /// openraft's Learner has no Go counterpart and maps to Follower.
+#[cfg(feature = "legacy-raft")]
 fn state_label(s: ServerState) -> &'static str {
     match s {
         ServerState::Leader => "Leader",
@@ -252,6 +260,7 @@ fn state_label(s: ServerState) -> &'static str {
 /// Go hashicorp `raft.Stats()` rows in deterministic order. `term` +
 /// `commit_index` are string-concatenated into the cluster epoch
 /// elsewhere, so both stay plain decimal strings.
+#[cfg(feature = "legacy-raft")]
 fn stats_rows(m: &RaftMetrics<NodeId, Node>, label: &str) -> Vec<(String, String)> {
     let membership = m.membership_config.membership();
     let voters: Vec<String> = m

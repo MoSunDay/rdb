@@ -19,7 +19,7 @@ required-features = ["full"]
 # `full` = the rdb server stack (default); `store` = embedder-only slice
 # exposing just the RocksDB KV layer. `store` is deliberately independent
 # of `full` (`default-features = false, features = ["store"]`).
-default = ["full", "turso-engine", "backend-orkv"]
+default = ["full", "backend-orkv"]
 # Default multi-model pure-Rust storage kernel (ORkv).
 backend-orkv = [
     "dep:orkv",
@@ -43,7 +43,6 @@ full = [
     "dep:async-trait",
     "dep:futures",
     "dep:jieba-rs",
-    "dep:openraft",
     "dep:opensrv-mysql",
     "dep:prometheus",
     "dep:regex",
@@ -51,13 +50,13 @@ full = [
     "dep:sha1",
     "dep:socket2",
     "dep:sqlparser",
-    "legacy-slot-cluster",
     "dep:tracing-subscriber",
     "dep:flate2",
     "kafka-codecs",
 ]
-# Stage-1 quarantine feature for legacy Redis 16,384-slot routing/migration.
-# Stage 2 (06-2) removes this from default/full after switching to orkv-cluster.
+# Optional legacy quarantine feature for pre-ORkv openraft + 16,384-slot cluster comparison.
+legacy-raft = ["full", "dep:openraft", "legacy-slot-cluster"]
+# Stage-1 quarantine feature for legacy Redis 16,384-slot routing/migration (retired from default in 11-1).
 legacy-slot-cluster = []
 store = ["backend-orkv"]
 # Embedded turso engine (pure-Rust SQLite-compatible, tursodatabase/turso).
@@ -149,14 +148,22 @@ rdb-sql-client = { path = "crates/rdb-sql-client" }
 [[test]]
 name = "sql_oracle_cluster_e2e"
 path = "tests/sql/sql_oracle_cluster_e2e.rs"
+required-features = ["legacy-raft"]
 
 [[test]]
 name = "ha_failover"
 path = "tests/cluster/ha_failover.rs"
+required-features = ["legacy-raft"]
 
 [[test]]
 name = "raft_cluster_e2e"
 path = "tests/cluster/raft_cluster_e2e.rs"
+required-features = ["legacy-raft"]
+
+[[test]]
+name = "turso"
+path = "tests/turso/main.rs"
+required-features = ["turso-engine"]
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(tokio_unstable)'] }

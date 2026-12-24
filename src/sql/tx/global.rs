@@ -28,7 +28,7 @@ use std::ops::Range;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
-use crate::rcache::join;
+use crate::rpc_util as join;
 use crate::rtypes::RaftLogEntryData;
 use crate::state::{self, RaftState};
 use crate::topology::Topology;
@@ -517,7 +517,7 @@ pub async fn route_sql_ts(
         return ("404 Not Found", "404 page not found\n".to_string());
     };
     if !crate::utils::ct_eq(
-        crate::rcache::http::first_param(params, "raft-token").as_bytes(),
+        crate::rpc_util::first_param(params, "raft-token").as_bytes(),
         token.as_bytes(),
     ) {
         return ("401 Unauthorized", "unauthorized\n".to_string());
@@ -536,7 +536,7 @@ pub async fn route_sql_ts(
 }
 
 fn param_u64(params: &[(String, String)], key: &str) -> Option<u64> {
-    crate::rcache::http::first_param(params, key)
+    crate::rpc_util::first_param(params, key)
         .parse::<u64>()
         .ok()
 }

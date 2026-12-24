@@ -3,6 +3,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+#[cfg(feature = "legacy-raft")]
 use rdb::rcache::{http::StoreSlot, RdbRaft};
 #[cfg(feature = "turso-engine")]
 use rdb::sql;
@@ -47,6 +48,19 @@ pub async fn wait_for_signal() {
 
 /// Flush Lite offsets, checkpoint Turso WALs, shut down Raft cleanly, and clear
 /// the HTTP store slot before returning to `main()` for runtime teardown.
+/// Flush Lite offsets and checkpoint optional Turso WALs cleanly (zero-Raft).
+pub async fn drain_local_and_stop(shared: &Arc<state::Shared>) {
+    flush_lite_offsets(shared).await;
+    #[cfg(feature = "turso-engine")]
+    if tokio::time::timeout(Duration::from_secs(3), sql::turso::shutdown_all())
+        .await
+        .is_err()
+    {
+        eprintln!("[shutdown] turso checkpoint timed out after 3s");
+    }
+}
+
+#[cfg(feature = "legacy-raft")]
 pub async fn drain_and_stop(
     shared: &Arc<state::Shared>,
     raft: &Arc<RdbRaft>,

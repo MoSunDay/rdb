@@ -2,6 +2,7 @@
 //! runtime setup, CLI/config loading, Raft control plane, backup listener,
 //! protocol fronts, and graceful shutdown.
 
+#[cfg(feature = "legacy-raft")]
 mod beacon;
 mod boot;
 mod standalone;
@@ -9,10 +10,14 @@ mod standalone_opts;
 #[cfg(test)]
 mod standalone_tests;
 
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
+#[cfg(feature = "legacy-raft")]
+use std::sync::RwLock;
 use std::time::Duration;
 
-use rdb::{conf, ds, monitor, rcache, resp, sql, state, topology};
+use rdb::{conf, monitor};
+#[cfg(feature = "legacy-raft")]
+use rdb::{ds, rcache, resp, sql, state, topology};
 
 /// Go `flag.String("config", ...)`: `-config`/`--config` (or `=X` forms);
 /// last one wins, every other argument is ignored.
@@ -69,6 +74,7 @@ fn empty_raft_token_error(conf: &conf::Config, config_path: &str) -> Option<Stri
     }
 }
 
+#[cfg(any(test, feature = "legacy-raft"))]
 fn raft_data_dir(conf: &conf::Config) -> String {
     format!("{}/{}/raft", conf.store_path, conf.bind)
 }
@@ -149,10 +155,31 @@ async fn do_main() {
         .filter(|b| b.opts.disable_legacy_raft)
         .cloned()
     {
-        standalone::run_no_raft(conf, boot, collector).await;
+        standalone::run_no_raft(conf, Some(boot), collector).await;
         return;
     }
 
+    #[cfg(not(feature = "legacy-raft"))]
+    {
+        if !conf::raft_join_addr().is_empty() {
+            eprintln!(
+                "legacy openraft cluster mode has been retired from default builds (11-1);                  use cluster_mode: native_cluster with orkv_repl_bind/region_peers,                  or rebuild with --features legacy-raft"
+            );
+            std::process::exit(2);
+        }
+        standalone::run_no_raft(conf, standalone_opts, collector).await;
+    }
+
+    #[cfg(feature = "legacy-raft")]
+    run_legacy_raft_main(conf, standalone_opts, collector).await;
+}
+
+#[cfg(feature = "legacy-raft")]
+async fn run_legacy_raft_main(
+    conf: conf::Config,
+    standalone_opts: Option<standalone::Boot>,
+    collector: Arc<monitor::Collector>,
+) {
     let data_dir = raft_data_dir(&conf);
     let force_bootstrap = standalone_opts.is_some();
     let node = match rcache::new_raft_node_with_token(
@@ -377,6 +404,7 @@ async fn do_main() {
     boot::shutdown::drain_and_stop(&shared, &raft, &http_store_slot).await;
 }
 
+#[cfg(feature = "legacy-raft")]
 fn spawn_backup_listener(
     conf: &conf::Config,
     topo: &Arc<RwLock<topology::Topology>>,

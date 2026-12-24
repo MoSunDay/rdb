@@ -183,7 +183,7 @@ pub async fn route_register(
     token: &str,
     params: &[(String, String)],
 ) -> (&'static str, String) {
-    use crate::rcache::http::first_param;
+    use crate::rpc_util::first_param;
     let Some(deps) = deps else {
         return ("404 Not Found", "404 page not found\n".to_string());
     };
@@ -224,14 +224,14 @@ async fn forward_binds(deps: &ClusterTsDeps) -> Result<(), String> {
     let b = &deps.binds;
     let url = format!(
         "http://{leader}/sql/nodes?resp={}&raft={}&http={}&mysql={}&sql_rpc={}&raft-token={}",
-        crate::rcache::join::percent_encode(&b.resp),
-        crate::rcache::join::percent_encode(&b.raft),
-        crate::rcache::join::percent_encode(&b.http),
-        crate::rcache::join::percent_encode(&b.mysql),
-        crate::rcache::join::percent_encode(&b.sql_rpc),
-        crate::rcache::join::percent_encode(&deps.token),
+        crate::rpc_util::percent_encode(&b.resp),
+        crate::rpc_util::percent_encode(&b.raft),
+        crate::rpc_util::percent_encode(&b.http),
+        crate::rpc_util::percent_encode(&b.mysql),
+        crate::rpc_util::percent_encode(&b.sql_rpc),
+        crate::rpc_util::percent_encode(&deps.token),
     );
-    let (status, body) = crate::rcache::join::http_get_status(&url).await?;
+    let (status, body) = crate::rpc_util::http_get_status(&url).await?;
     if status != 200 || body.trim() != "ok" {
         return Err(format!("registry forward rejected: {body}"));
     }
