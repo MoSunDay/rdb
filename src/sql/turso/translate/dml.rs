@@ -123,6 +123,7 @@ pub fn render_update(stmt: &Statement, cols: Option<&TableColumns>) -> SqlResult
         order_by,
         limit,
         returning,
+        or_ignore: _,
     } = stmt
     else {
         return Err(engine::turso_unsupported(

@@ -302,6 +302,7 @@ pub async fn update(
         order_by,
         limit,
         returning,
+        or_ignore,
     } = stmt
     else {
         unreachable!("dispatch maps only Update here");
@@ -342,7 +343,11 @@ pub async fn update(
     let mut returned: Vec<Vec<Value>> = Vec::new();
     let mut any_moved = false;
     for old in &matched {
-        let new = apply_assignments(&schema, &scope, old, &assignments)?;
+        let new = match apply_assignments(&schema, &scope, old, &assignments) {
+            Ok(v) => v,
+            Err(_) if or_ignore => continue,
+            Err(e) => return Err(e),
+        };
         if !returning.is_empty() {
             returned.push(new.clone());
         }
@@ -368,6 +373,28 @@ pub async fn update(
             crate::sql::exec::returning::project_returning(&schema, &returning, &returned)
         } else {
             Ok(ExecOutcome::Affected(n))
+        };
+    }
+    if or_ignore {
+        let mut applied = 0u64;
+        for w in writes {
+            let one = vec![w];
+            if any_moved {
+                let live = visible_live_rows(shared, &schema, sess.txn.as_ref()).await?;
+                if crate::sql::exec::returning::check_moved_pks(&schema, &live, &one).is_err() {
+                    continue;
+                }
+            }
+            match apply_writes(shared, sess, &schema, one, shared.sql_ts.now(), 1).await {
+                Ok(_) => applied += 1,
+                Err(e) if matches!(e.code, ErrorCode::DupEntry | ErrorCode::BadNull | ErrorCode::CheckConstraintViolated | ErrorCode::RowIsReferenced | ErrorCode::NoReferencedRow) => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        return if !returning.is_empty() {
+            crate::sql::exec::returning::project_returning(&schema, &returning, &returned)
+        } else {
+            Ok(ExecOutcome::Affected(applied))
         };
     }
     if any_moved {

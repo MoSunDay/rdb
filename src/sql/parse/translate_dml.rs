@@ -273,9 +273,17 @@ fn reject_values_fn(e: &Expr) -> SqlResult<()> {
 /// (shared with the INSERT family here: single-table target rules,
 /// ORDER BY keys, and the `LIMIT <literal | ?>` operand).
 pub(crate) fn translate_update(u: sqlparser::ast::Update) -> SqlResult<Statement> {
-    if u.from.is_some() || u.or.is_some() {
-        return Err(SqlError::unsupported("UPDATE with FROM/OR"));
+    if u.from.is_some() {
+        return Err(SqlError::unsupported("UPDATE with FROM"));
     }
+    let or_ignore = match u.or {
+        None
+        | Some(sqlparser::ast::SqliteOnConflict::Abort)
+        | Some(sqlparser::ast::SqliteOnConflict::Rollback)
+        | Some(sqlparser::ast::SqliteOnConflict::Fail) => false,
+        Some(sqlparser::ast::SqliteOnConflict::Ignore) => true,
+        Some(other) => return Err(SqlError::unsupported(format!("UPDATE OR {other}"))),
+    };
     let (name, alias) = single_table(&u.table)?;
     let mut returning = super::translate_sqlite::translate_returning(u.returning.as_deref())?;
     let mut assignments = u
@@ -314,6 +322,7 @@ pub(crate) fn translate_update(u: sqlparser::ast::Update) -> SqlResult<Statement
         order_by,
         limit: translate_limit_value(&u.limit)?,
         returning,
+        or_ignore,
     })
 }
 

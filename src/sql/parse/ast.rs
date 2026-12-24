@@ -103,6 +103,7 @@ pub enum Statement {
         order_by: Vec<OrderKey>,
         limit: Option<LimitValue>,
         returning: Vec<SelectItem>,
+        or_ignore: bool,
     },
     Delete {
         table: String,
