@@ -31,6 +31,7 @@ pub(crate) fn find_matching_child_rows(
     fk_col_indices: &[usize],
     parent_tuples: &[Vec<Value>],
     read_ts: u64,
+    skip_pks: Option<&std::collections::HashSet<(u32, Vec<u8>)>>,
 ) -> SqlResult<Vec<(Vec<u8>, Vec<Value>)>> {
     if parent_tuples.is_empty() || child_schema.engine.is_columnar() {
         return Ok(Vec::new());
@@ -87,11 +88,20 @@ pub(crate) fn find_matching_child_rows(
             }
         }
         let mut by_pk: BTreeMap<Vec<u8>, Vec<Value>> = BTreeMap::new();
-        let pk_vec: Vec<Vec<u8>> = pks.into_iter().collect();
-        for r in scan::rows_by_pks(&shared.store, child_schema, &pk_vec, read_ts)? {
-            let pk = pk_key_of(child_schema, &r)?;
-            if row_matches_any_tuple(&r, fk_col_indices, parent_tuples)? {
-                by_pk.insert(pk, r);
+        let pk_vec: Vec<Vec<u8>> = match skip_pks {
+            Some(sk) => pks
+                .into_iter()
+                .filter(|pk| !sk.contains(&(child_schema.id, pk.clone())))
+                .collect(),
+            None => pks.into_iter().collect(),
+        };
+        let tuple_set = build_parent_tuple_set(parent_tuples);
+        if !pk_vec.is_empty() {
+            for r in scan::rows_by_pks(&shared.store, child_schema, &pk_vec, read_ts)? {
+                let pk = pk_key_of(child_schema, &r)?;
+                if row_matches_parent_fast(&r, fk_col_indices, parent_tuples, tuple_set.as_ref())? {
+                    by_pk.insert(pk, r);
+                }
             }
         }
         if let Some(t) = txn {
@@ -99,12 +109,15 @@ pub(crate) fn find_matching_child_rows(
                 if *tid != child_schema.id {
                     continue;
                 }
+                if skip_pks.is_some_and(|sk| sk.contains(&(child_schema.id, pk.clone()))) {
+                    continue;
+                }
                 match w {
                     tx::TxnWrite::Tombstone => {
                         by_pk.remove(pk);
                     }
                     tx::TxnWrite::Row(r) => {
-                        if row_matches_any_tuple(r, fk_col_indices, parent_tuples)? {
+                        if row_matches_parent_fast(r, fk_col_indices, parent_tuples, tuple_set.as_ref())? {
                             by_pk.insert(pk.clone(), r.clone());
                         } else {
                             by_pk.remove(pk);
@@ -116,14 +129,18 @@ pub(crate) fn find_matching_child_rows(
         return Ok(by_pk.into_iter().collect());
     }
 
+    let tuple_set = build_parent_tuple_set(parent_tuples);
     let mut rows = scan::visible_rows(&shared.store, child_schema, read_ts)?;
     if let Some(t) = txn {
         rows = tx::merge_rows(child_schema, rows, t)?;
     }
     let mut matched = Vec::new();
     for r in rows {
-        if row_matches_any_tuple(&r, fk_col_indices, parent_tuples)? {
-            let pk = pk_key_of(child_schema, &r)?;
+        let pk = pk_key_of(child_schema, &r)?;
+        if skip_pks.is_some_and(|sk| sk.contains(&(child_schema.id, pk.clone()))) {
+            continue;
+        }
+        if row_matches_parent_fast(&r, fk_col_indices, parent_tuples, tuple_set.as_ref())? {
             matched.push((pk, r));
         }
     }
@@ -435,4 +452,52 @@ pub(crate) fn parent_key_exists(
         }
     }
     Ok(false)
+}
+
+fn encode_fk_tuple(vals: &[Value]) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    for v in vals {
+        if matches!(v, Value::Null) {
+            return None;
+        }
+        let enc = crate::sql::storage::codec::encode_key(v).ok()?;
+        out.extend_from_slice(&(enc.len() as u32).to_be_bytes());
+        out.extend_from_slice(&enc);
+    }
+    Some(out)
+}
+
+fn build_parent_tuple_set(parent_tuples: &[Vec<Value>]) -> Option<std::collections::HashSet<Vec<u8>>> {
+    let mut set = std::collections::HashSet::with_capacity(parent_tuples.len());
+    for t in parent_tuples {
+        if t.iter().any(|v| matches!(v, Value::Null)) {
+            continue;
+        }
+        set.insert(encode_fk_tuple(t)?);
+    }
+    Some(set)
+}
+
+fn row_matches_parent_fast(
+    row: &[Value],
+    fk_col_indices: &[usize],
+    parent_tuples: &[Vec<Value>],
+    tuple_set: Option<&std::collections::HashSet<Vec<u8>>>,
+) -> SqlResult<bool> {
+    if let Some(set) = tuple_set {
+        let mut key = Vec::new();
+        for &ci in fk_col_indices {
+            let v = &row[ci];
+            if matches!(v, Value::Null) {
+                return Ok(false);
+            }
+            let Ok(enc) = crate::sql::storage::codec::encode_key(v) else {
+                return row_matches_any_tuple(row, fk_col_indices, parent_tuples);
+            };
+            key.extend_from_slice(&(enc.len() as u32).to_be_bytes());
+            key.extend_from_slice(&enc);
+        }
+        return Ok(set.contains(&key));
+    }
+    row_matches_any_tuple(row, fk_col_indices, parent_tuples)
 }

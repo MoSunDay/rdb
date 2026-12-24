@@ -11,6 +11,7 @@
 
 #[path = "scan_pk.rs"]
 mod scan_pk;
+pub(crate) use scan_pk::{pushdown_for_side, rows_by_pk_range_filtered};
 
 use std::collections::BTreeMap;
 
@@ -574,8 +575,22 @@ pub async fn materialize(
             on,
             using,
         } => {
-            let l = Box::pin(materialize(shared, left, read_ts, txn, None, ctes)).await?;
-            let r = Box::pin(materialize(shared, right, read_ts, txn, None, ctes)).await?;
+            let (lf, rf) = if *kind == JoinKind::Inner {
+                (
+                    filter.and_then(|f| pushdown_for_side(f, left)),
+                    filter.and_then(|f| pushdown_for_side(f, right)),
+                )
+            } else {
+                (None, None)
+            };
+            let l = scan_pk::filter_source(
+                Box::pin(materialize(shared, left, read_ts, txn, lf.as_ref(), ctes)).await?,
+                lf.as_ref(),
+            )?;
+            let r = scan_pk::filter_source(
+                Box::pin(materialize(shared, right, read_ts, txn, rf.as_ref(), ctes)).await?,
+                rf.as_ref(),
+            )?;
             join_sources(l, r, *kind, on.as_ref(), using)
         }
         // Derived table: materialized here, on the executing node;
@@ -590,13 +605,7 @@ pub async fn materialize(
     }
 }
 
-/// Nested-loop combination of two materialized sides (left side's
-/// columns first): every (l, r) pair whose ON condition holds; OUTER
-/// kinds null-extend the unmatched side; no condition = cross join.
-/// Shared by the single-node `materialize` and the cluster gather
-/// path, so the join loop is identical wherever a side's rows came
-/// from. `USING (cols)` compares the named columns cell-by-cell after
-/// resolving each exactly once per side.
+/// Combine two materialized sides (left columns first) via hash/nested-loop join.
 pub fn join_sources(
     l: Source,
     r: Source,

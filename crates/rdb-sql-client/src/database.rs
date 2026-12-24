@@ -181,7 +181,11 @@ impl RdbConnection {
                 let is_pragma = head.eq_ignore_ascii_case("pragma");
                 let was_in_tx = in_tx.load(Ordering::Relaxed);
                 let had_baton = guard.is_some();
-                let keep_open = had_baton || is_begin || is_pragma;
+                let keep_open = if is_end {
+                    !pragmas.lock().await.is_empty()
+                } else {
+                    had_baton || is_begin || is_pragma
+                };
                 let out = match hrana_execute(transport, guard.as_deref(), keep_open, sql, &p).await {
                     Ok(v) => v,
                     Err(err) if is_stream_lost(&err) => {

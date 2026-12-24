@@ -109,6 +109,18 @@ pub(crate) fn rows_by_pk_range(
     limit: Option<usize>,
     read_ts: u64,
 ) -> SqlResult<Vec<Vec<Value>>> {
+    rows_by_pk_range_filtered(store, schema, lo_key, hi_key, limit, read_ts, None)
+}
+
+pub(crate) fn rows_by_pk_range_filtered(
+    store: &Store,
+    schema: &TableSchema,
+    lo_key: &[u8],
+    hi_key: &[u8],
+    limit: Option<usize>,
+    read_ts: u64,
+    filter: Option<(&crate::sql::parse::ast::Expr, &crate::sql::exec::scan::FromScope)>,
+) -> SqlResult<Vec<Vec<Value>>> {
     if limit == Some(0) {
         return Ok(Vec::new());
     }
@@ -131,6 +143,18 @@ pub(crate) fn rows_by_pk_range(
         match row::decode_version(schema, val) {
             Ok((header, values)) => {
                 if header == row::HEADER_LIVE {
+                    if let Some((f, scope)) = filter {
+                        match crate::sql::exec::expr::eval(f, scope, &values)
+                            .and_then(|v| crate::sql::exec::expr::truthy(&v))
+                        {
+                            Ok(true) => {}
+                            Ok(false) => return true,
+                            Err(e) => {
+                                decode_err = Some(e);
+                                return false;
+                            }
+                        }
+                    }
                     rows.push(values);
                     if let Some(lim) = limit {
                         if rows.len() >= lim {
@@ -151,4 +175,95 @@ pub(crate) fn rows_by_pk_range(
         return Err(e);
     }
     Ok(rows)
+}
+
+pub(crate) fn pushdown_for_side(filter: &crate::sql::parse::ast::Expr, side: &crate::sql::parse::ast::TableRef) -> Option<crate::sql::parse::ast::Expr> {
+    let crate::sql::parse::ast::TableRef::Table { name, alias, .. } = side else {
+        return None;
+    };
+    let qualifier = alias.as_deref().unwrap_or(name.as_str());
+    let mut conjuncts = Vec::new();
+    split_and_conjuncts(filter, &mut conjuncts);
+    let mut picked: Vec<crate::sql::parse::ast::Expr> = Vec::new();
+    for c in conjuncts {
+        if expr_only_qualifier(c, qualifier) {
+            picked.push(c.clone());
+        }
+    }
+    let mut it = picked.into_iter();
+    let mut acc = it.next()?;
+    for next in it {
+        acc = crate::sql::parse::ast::Expr::BinaryOp {
+            left: Box::new(acc),
+            op: crate::sql::parse::ast::BinOp::And,
+            right: Box::new(next),
+        };
+    }
+    Some(acc)
+}
+
+fn split_and_conjuncts<'a>(e: &'a crate::sql::parse::ast::Expr, out: &mut Vec<&'a crate::sql::parse::ast::Expr>) {
+    if let crate::sql::parse::ast::Expr::BinaryOp {
+        left,
+        op: crate::sql::parse::ast::BinOp::And,
+        right,
+    } = e
+    {
+        split_and_conjuncts(left, out);
+        split_and_conjuncts(right, out);
+    } else {
+        out.push(e);
+    }
+}
+
+fn expr_only_qualifier(e: &crate::sql::parse::ast::Expr, qualifier: &str) -> bool {
+    match e {
+        crate::sql::parse::ast::Expr::Col { table: Some(t), .. } => t.eq_ignore_ascii_case(qualifier),
+        crate::sql::parse::ast::Expr::Col { table: None, .. } => false,
+        crate::sql::parse::ast::Expr::Lit(_) | crate::sql::parse::ast::Expr::Placeholder | crate::sql::parse::ast::Expr::IndexedPlaceholder(_) => true,
+        crate::sql::parse::ast::Expr::BinaryOp { left, right, .. } => {
+            expr_only_qualifier(left, qualifier) && expr_only_qualifier(right, qualifier)
+        }
+        crate::sql::parse::ast::Expr::Not(x) | crate::sql::parse::ast::Expr::Neg(x) | crate::sql::parse::ast::Expr::IsNull { expr: x, .. } | crate::sql::parse::ast::Expr::Cast { expr: x, .. } => {
+            expr_only_qualifier(x, qualifier)
+        }
+        crate::sql::parse::ast::Expr::InList { expr, list, .. } => {
+            expr_only_qualifier(expr, qualifier)
+                && list.iter().all(|x| expr_only_qualifier(x, qualifier))
+        }
+        crate::sql::parse::ast::Expr::InHashSet { expr, .. } => expr_only_qualifier(expr, qualifier),
+        crate::sql::parse::ast::Expr::Between { expr, low, high, .. } => {
+            expr_only_qualifier(expr, qualifier)
+                && expr_only_qualifier(low, qualifier)
+                && expr_only_qualifier(high, qualifier)
+        }
+        crate::sql::parse::ast::Expr::Like { expr, pattern, .. } | crate::sql::parse::ast::Expr::Regexp { expr, pattern, .. } => {
+            expr_only_qualifier(expr, qualifier) && expr_only_qualifier(pattern, qualifier)
+        }
+        crate::sql::parse::ast::Expr::Func { args, .. } => args.iter().all(|a| expr_only_qualifier(a, qualifier)),
+        crate::sql::parse::ast::Expr::Case { operand, branches, else_expr } => {
+            operand.as_deref().is_none_or(|o| expr_only_qualifier(o, qualifier))
+                && branches.iter().all(|(c, t)| {
+                    expr_only_qualifier(c, qualifier) && expr_only_qualifier(t, qualifier)
+                })
+                && else_expr.as_deref().is_none_or(|el| expr_only_qualifier(el, qualifier))
+        }
+        _ => false,
+    }
+}
+
+pub(crate) fn filter_source(
+    mut src: crate::sql::exec::scan::Source,
+    filter: Option<&crate::sql::parse::ast::Expr>,
+) -> SqlResult<crate::sql::exec::scan::Source> {
+    if let Some(f) = filter {
+        let mut kept = Vec::with_capacity(src.rows.len());
+        for row in src.rows {
+            if crate::sql::exec::expr::truthy(&crate::sql::exec::expr::eval(f, &src.scope, &row)?)? {
+                kept.push(row);
+            }
+        }
+        src.rows = kept;
+    }
+    Ok(src)
 }

@@ -103,6 +103,8 @@ pub fn parse_database_url(
     if trimmed.starts_with("http://")
         || trimmed.starts_with("https://")
         || trimmed.starts_with("libsql://")
+        || trimmed.starts_with("rdb://")
+        || trimmed.starts_with("rdbs://")
     {
         let urls: Vec<String> = trimmed
             .split(',')
@@ -111,6 +113,10 @@ pub fn parse_database_url(
             .map(|s| {
                 if let Some(rest) = s.strip_prefix("libsql://") {
                     format!("http://{rest}")
+                } else if let Some(rest) = s.strip_prefix("rdb://") {
+                    format!("http://{rest}")
+                } else if let Some(rest) = s.strip_prefix("rdbs://") {
+                    format!("https://{rest}")
                 } else {
                     s.to_string()
                 }

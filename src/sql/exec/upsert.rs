@@ -91,7 +91,8 @@ pub(crate) fn conflict_view(
         }
     };
     let uqs = unique_indexes(schema);
-    if txn.is_none() || uqs.is_empty() {
+    let _use_fast = true;
+    if _use_fast {
         let mut rows: BTreeMap<Vec<u8>, Vec<Value>> = BTreeMap::new();
         let mut uniques: Vec<BTreeMap<Vec<u8>, Vec<u8>>> =
             (0..uqs.len()).map(|_| BTreeMap::new()).collect();
@@ -133,7 +134,24 @@ pub(crate) fn conflict_view(
                 }
             }
         }
-        // Populate unique map entries for any loaded rows (e.g. PK-matched rows).
+        // Overlay staged writes in this txn for this table so unique collisions with
+        // uncommitted rows in the same txn are detected in O(|txn.writes|) without scanning.
+        if let Some(t) = txn {
+            for ((tid, pk), w) in &t.writes {
+                if *tid != schema.id {
+                    continue;
+                }
+                match w {
+                    crate::sql::tx::TxnWrite::Row(r) => {
+                        rows.insert(pk.clone(), r.clone());
+                    }
+                    crate::sql::tx::TxnWrite::Tombstone => {
+                        rows.remove(pk);
+                    }
+                }
+            }
+        }
+        // Populate unique map entries for any loaded rows (e.g. PK-matched or staged rows).
         for (pk, r) in &rows {
             for (uidx, &(_, def)) in uqs.iter().enumerate() {
                 if let Some(ck) = unique_claim(schema, def, r)? {

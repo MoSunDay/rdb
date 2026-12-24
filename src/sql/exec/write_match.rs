@@ -23,7 +23,23 @@ pub(crate) async fn matched_rows(
     txn: Option<&crate::sql::tx::Txn>,
 ) -> SqlResult<Vec<Vec<Value>>> {
     let mut rows = candidate_rows(shared, schema, filter, txn).await?;
-    rows = filter_rows(&rows, scope, filter)?;
+    let bound_filter = match filter {
+        Some(f) if crate::sql::exec::correlated::expr_has_subquery(f) => {
+            let read_ts = read_ts_for(shared, txn);
+            let ctes = crate::sql::exec::relation::CteScope::default();
+            let subq = crate::sql::exec::subquery::SubqCtx {
+                shared,
+                read_ts,
+                txn,
+                ctes: &ctes,
+                outer: Some(crate::sql::exec::subquery::OuterRows { scope, rows: &rows }),
+            };
+            Some(crate::sql::exec::subquery::rewrite_expr(f, &subq).await?)
+        }
+        _ => None,
+    };
+    let eff_filter = bound_filter.as_ref().or(filter);
+    rows = filter_rows(&rows, scope, eff_filter)?;
     if !order_by.is_empty() {
         order_rows(&mut rows, order_by, scope)?;
     }

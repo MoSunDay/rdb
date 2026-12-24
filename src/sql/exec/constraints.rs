@@ -197,6 +197,7 @@ pub(crate) fn cascade_deletes(
                     &child_indices,
                     &parent_tuples,
                     read_ts,
+                    Some(&visited),
                 )?;
                 let live_hits: Vec<(Vec<u8>, Vec<Value>)> = child_hits
                     .into_iter()
@@ -337,6 +338,7 @@ pub(crate) fn validate_parent_updates(
                 &child_indices,
                 &changed_old_tuples,
                 read_ts,
+                None,
             )?;
             if !hits.is_empty() {
                 return Err(SqlError::new(

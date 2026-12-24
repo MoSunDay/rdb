@@ -10,7 +10,7 @@ pub mod constraints;
 mod constraints_io;
 /// Correlated-subquery binding (per outer-row pre-computation) plus
 /// the column-rewrite traversal it shares with detection.
-mod correlated;
+pub(crate) mod correlated;
 mod correlated_decorr;
 mod correlated_map;
 pub mod ddl;

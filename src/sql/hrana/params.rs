@@ -21,6 +21,7 @@ pub fn rewrite_params(
     let mut bound: Vec<Value> = Vec::new();
     let mut next_pos: usize = 0;
     let mut max_pos_used: usize = 0;
+    let mut saw_indexed = false;
     let mut i: usize = 0;
 
     while i < bytes.len() {
@@ -37,7 +38,8 @@ pub fn rewrite_params(
             continue;
         }
         if b == b'?' {
-            let (end, val, used_end) = resolve_positional(bytes, i, args, &mut next_pos)?;
+            let (end, val, used_end, indexed) = resolve_positional(bytes, i, args, &mut next_pos)?;
+            saw_indexed |= indexed;
             max_pos_used = max_pos_used.max(used_end);
             out.push('?');
             bound.push(val);
@@ -60,7 +62,7 @@ pub fn rewrite_params(
         i += ch.len_utf8();
     }
 
-    if args.len() > max_pos_used {
+    if !saw_indexed && args.len() > max_pos_used {
         return Err(format!(
             "statement uses {max_pos_used} positional parameters, got {}",
             args.len()
@@ -160,7 +162,7 @@ fn resolve_positional(
     pos: usize,
     args: &[Value],
     next_pos: &mut usize,
-) -> Result<(usize, Value, usize), String> {
+) -> Result<(usize, Value, usize, bool), String> {
     let mut j = pos + 1;
     while j < bytes.len() && bytes[j].is_ascii_digit() {
         j += 1;
@@ -177,7 +179,7 @@ fn resolve_positional(
             .cloned()
             .ok_or_else(|| format!("parameter ?{idx} out of range (got {} args)", args.len()))?;
         *next_pos = (*next_pos).max(idx);
-        Ok((j, val, idx))
+        Ok((j, val, idx, true))
     } else {
         let idx = *next_pos;
         let val = args.get(idx).cloned().ok_or_else(|| {
@@ -188,7 +190,7 @@ fn resolve_positional(
             )
         })?;
         *next_pos = idx + 1;
-        Ok((pos + 1, val, *next_pos))
+        Ok((pos + 1, val, *next_pos, false))
     }
 }
 

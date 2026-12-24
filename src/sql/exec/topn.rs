@@ -248,14 +248,35 @@ pub async fn materialize_query(
                 limit,
             } => {
                 crate::monitor_sql::inc_scan_path(&shared.monitor.sql_storage, "pk_range");
-                crate::sql::exec::scan::rows_by_pk_range(
-                    &shared.store,
-                    &schema,
-                    &lo_key,
-                    &hi_key,
-                    limit,
-                    read_ts,
-                )?
+                let has_txn_writes =
+                    txn.is_some_and(|t| t.writes.keys().any(|(tid, _)| *tid == schema.id));
+                let eff_limit = if has_txn_writes { None } else { limit };
+                let has_subq = q
+                    .filter
+                    .as_ref()
+                    .is_some_and(crate::sql::exec::correlated::expr_has_subquery);
+                if let (Some(f), false) = (q.filter.as_ref(), has_subq) {
+                    let mut pscope = FromScope::default();
+                    pscope.sides.push(table_side(&schema, alias));
+                    crate::sql::exec::scan::rows_by_pk_range_filtered(
+                        &shared.store,
+                        &schema,
+                        &lo_key,
+                        &hi_key,
+                        eff_limit,
+                        read_ts,
+                        Some((f, &pscope)),
+                    )?
+                } else {
+                    crate::sql::exec::scan::rows_by_pk_range(
+                        &shared.store,
+                        &schema,
+                        &lo_key,
+                        &hi_key,
+                        eff_limit,
+                        read_ts,
+                    )?
+                }
             }
             plan::Path::SeqScan => {
                 crate::monitor_sql::inc_scan_path(&shared.monitor.sql_storage, "seq_scan");

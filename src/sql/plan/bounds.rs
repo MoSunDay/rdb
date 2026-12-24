@@ -107,78 +107,80 @@ pub fn is_covering_query(schema: &TableSchema, q: &Query, def: &IndexDef) -> boo
                     needed.insert(c.name.to_ascii_lowercase());
                 }
             }
-            SelectItem::Expr { expr, .. } => collect_expr_cols(expr, &mut needed),
+            SelectItem::Expr { expr, .. } => {
+                if !collect_expr_cols(expr, &mut needed) {
+                    return false;
+                }
+            }
         }
     }
     if let Some(f) = &q.filter {
-        collect_expr_cols(f, &mut needed);
+        if !collect_expr_cols(f, &mut needed) {
+            return false;
+        }
     }
     for e in &q.group_by {
-        collect_expr_cols(e, &mut needed);
+        if !collect_expr_cols(e, &mut needed) {
+            return false;
+        }
     }
     if let Some(h) = &q.having {
-        collect_expr_cols(h, &mut needed);
+        if !collect_expr_cols(h, &mut needed) {
+            return false;
+        }
     }
     for ok in &q.order_by {
-        collect_expr_cols(&ok.expr, &mut needed);
+        if !collect_expr_cols(&ok.expr, &mut needed) {
+            return false;
+        }
     }
     needed.iter().all(|c| avail.contains(c))
 }
 
-fn collect_expr_cols(e: &Expr, out: &mut HashSet<String>) {
+fn collect_expr_cols(e: &Expr, out: &mut HashSet<String>) -> bool {
     match e {
         Expr::Col { name, .. } => {
             out.insert(name.to_ascii_lowercase());
+            true
+        }
+        Expr::Lit(_) | Expr::Placeholder | Expr::IndexedPlaceholder(_) | Expr::Agg { arg: None, .. } => {
+            true
         }
         Expr::BinaryOp { left, right, .. } => {
-            collect_expr_cols(left, out);
-            collect_expr_cols(right, out);
+            collect_expr_cols(left, out) && collect_expr_cols(right, out)
         }
         Expr::Not(x) | Expr::Neg(x) | Expr::IsNull { expr: x, .. } | Expr::Cast { expr: x, .. } => {
-            collect_expr_cols(x, out);
+            collect_expr_cols(x, out)
         }
         Expr::InList { expr, list, .. } => {
-            collect_expr_cols(expr, out);
-            for item in list {
-                collect_expr_cols(item, out);
-            }
+            collect_expr_cols(expr, out) && list.iter().all(|item| collect_expr_cols(item, out))
         }
+        Expr::InHashSet { expr, .. } => collect_expr_cols(expr, out),
         Expr::Between {
             expr, low, high, ..
         } => {
-            collect_expr_cols(expr, out);
-            collect_expr_cols(low, out);
-            collect_expr_cols(high, out);
+            collect_expr_cols(expr, out)
+                && collect_expr_cols(low, out)
+                && collect_expr_cols(high, out)
         }
         Expr::Like { expr, pattern, .. } | Expr::Regexp { expr, pattern, .. } => {
-            collect_expr_cols(expr, out);
-            collect_expr_cols(pattern, out);
+            collect_expr_cols(expr, out) && collect_expr_cols(pattern, out)
         }
-        Expr::Agg { arg: Some(a), .. } => {
-            collect_expr_cols(a, out);
-        }
-        Expr::Func { args, .. } => {
-            for a in args {
-                collect_expr_cols(a, out);
-            }
-        }
+        Expr::Agg { arg: Some(a), .. } => collect_expr_cols(a, out),
+        Expr::Func { args, .. } => args.iter().all(|a| collect_expr_cols(a, out)),
         Expr::Case {
             operand,
             branches,
             else_expr,
         } => {
-            if let Some(o) = operand {
-                collect_expr_cols(o, out);
-            }
-            for (c, t) in branches {
-                collect_expr_cols(c, out);
-                collect_expr_cols(t, out);
-            }
-            if let Some(el) = else_expr {
-                collect_expr_cols(el, out);
-            }
+            operand.as_deref().is_none_or(|o| collect_expr_cols(o, out))
+                && branches
+                    .iter()
+                    .all(|(c, t)| collect_expr_cols(c, out) && collect_expr_cols(t, out))
+                && else_expr.as_deref().is_none_or(|el| collect_expr_cols(el, out))
         }
-        _ => {}
+        Expr::Correlated { keys, .. } => keys.iter().all(|k| collect_expr_cols(k, out)),
+        Expr::Subquery(_) | Expr::InSubquery { .. } | Expr::Exists { .. } | Expr::InsertValues(_) => false,
     }
 }
 
