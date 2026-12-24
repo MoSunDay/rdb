@@ -39,6 +39,12 @@ pub enum Path {
     PkLookup {
         pks: Vec<Vec<u8>>,
     },
+    /// Bounded ordered-native PK range scan `[lo_key, hi_key)` with optional early-stop limit (06-3).
+    PkRange {
+        lo_key: Vec<u8>,
+        hi_key: Vec<u8>,
+        limit: Option<usize>,
+    },
     /// Fetch exactly these pks (sorted, deduped) instead of a full walk.
     IndexLookup {
         index: IndexMeta,

@@ -313,8 +313,12 @@ pub(crate) async fn apply_multi_table_writes(
             for (pk, _, tomb) in dels {
                 if *tomb {
                     let slot = row::row_slot(schema, pk);
-                    wb.put(
-                        row::version_key(schema, slot, pk, next_ts),
+                    crate::sql::storage::latest::put_version_and_shadow(
+                        &mut wb,
+                        schema,
+                        slot,
+                        pk,
+                        next_ts,
                         row::encode_tombstone(),
                     );
                     next_ts += 1;
@@ -323,7 +327,9 @@ pub(crate) async fn apply_multi_table_writes(
             if let Some((pk, vals)) = put {
                 let slot = row::row_slot(schema, pk);
                 let enc = row::encode_row(schema, vals).map_err(SqlError::from)?;
-                wb.put(row::version_key(schema, slot, pk, next_ts), enc);
+                crate::sql::storage::latest::put_version_and_shadow(
+                    &mut wb, schema, slot, pk, next_ts, enc,
+                );
                 next_ts += 1;
             }
         }

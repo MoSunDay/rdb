@@ -99,3 +99,56 @@ pub(crate) fn rows_by_pks(
     }
     Ok(rows)
 }
+
+/// Single-seek bounded PK range scan for `ordered_native` tables (06-3).
+pub(crate) fn rows_by_pk_range(
+    store: &Store,
+    schema: &TableSchema,
+    lo_key: &[u8],
+    hi_key: &[u8],
+    limit: Option<usize>,
+    read_ts: u64,
+) -> SqlResult<Vec<Vec<Value>>> {
+    if limit == Some(0) {
+        return Ok(Vec::new());
+    }
+    let mut rows: Vec<Vec<Value>> = Vec::with_capacity(limit.unwrap_or(64).min(4096));
+    let mut last_pk: Vec<u8> = Vec::new();
+    let mut have_pk = false;
+    let mut decode_err: Option<SqlError> = None;
+    ops::for_each_range(store, lo_key, hi_key, &mut |key, val| {
+        let Some((_, tid, pk, ts)) = row::parse_version_key(key) else {
+            return true;
+        };
+        if tid != schema.id || ts > read_ts || row::is_prepared(val) {
+            return true;
+        }
+        if have_pk && pk == last_pk {
+            return true;
+        }
+        last_pk = pk;
+        have_pk = true;
+        match row::decode_version(schema, val) {
+            Ok((header, values)) => {
+                if header == row::HEADER_LIVE {
+                    rows.push(values);
+                    if let Some(lim) = limit {
+                        if rows.len() >= lim {
+                            return false;
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                decode_err = Some(SqlError::from(e));
+                return false;
+            }
+        }
+        true
+    })
+    .map_err(SqlError::from)?;
+    if let Some(e) = decode_err {
+        return Err(e);
+    }
+    Ok(rows)
+}

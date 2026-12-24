@@ -16,6 +16,8 @@
 
 mod cli;
 mod client;
+mod embedded_cmp;
+mod ha_cmp;
 mod kafka;
 mod kafka_reply;
 mod kafka_wire;
@@ -51,6 +53,19 @@ async fn main() {
         if let Err(msg) = kafka::ensure_topic(&cfg).await {
             eprintln!("error: {msg}");
             std::process::exit(1);
+        }
+    }
+
+    if cfg.workload.is_embedded() {
+        match embedded_cmp::run_all(&cfg).await {
+            Ok((wall, all)) => {
+                let code = stats::report(&cfg, wall, &all);
+                std::process::exit(code);
+            }
+            Err(msg) => {
+                eprintln!("error: {msg}");
+                std::process::exit(1);
+            }
         }
     }
 

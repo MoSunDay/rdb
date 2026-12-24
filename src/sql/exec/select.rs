@@ -49,6 +49,14 @@ pub async fn run(
             (shared.sql_ts.now(), None)
         }
     };
+    let clean_read = txn.is_none_or(|t| {
+        t.writes.is_empty() && t.staged_ddl.is_empty() && t.staged_schemas.is_empty()
+    });
+    if clean_read {
+        if let Some(res) = crate::sql::exec::select_fast::try_fast_select(shared, read_ts, &q) {
+            return res;
+        }
+    }
     let ctes = CteScope::default();
     run_at(shared, read_ts, txn, &q, &ctes).await
 }
@@ -80,7 +88,12 @@ pub async fn run_at(
         ctes,
         outer: None,
     };
-    let rewritten = crate::sql::exec::subquery::rewrite_query(q, &subq).await?;
+    let rewritten: std::borrow::Cow<'_, Query> =
+        if crate::sql::exec::correlated::has_subquery_node(q) || from_has_subquery(&q.from) {
+            std::borrow::Cow::Owned(crate::sql::exec::subquery::rewrite_query(q, &subq).await?)
+        } else {
+            std::borrow::Cow::Borrowed(q)
+        };
     // ANN hook: a vector-index-backed KNN shape builds its source
     // from index candidates instead of scanning the table (approximate
     // recall, 02 doc §4.3); everything the probe declines falls
@@ -185,6 +198,7 @@ fn access_line(shared: &Shared, q: &Query) -> Option<String> {
             Some(format!("IndexScan {} -> {} pks", index.name, pks.len()))
         }
         plan::Path::PkLookup { pks } => Some(format!("PkLookup {name} -> {} pks", pks.len())),
+        plan::Path::PkRange { limit, .. } => Some(format!("PkRange {name} (limit={limit:?})")),
         plan::Path::SeqScan => None,
     }
 }
@@ -693,3 +707,17 @@ pub fn order_rows(
 #[cfg(test)]
 #[path = "select_tests.rs"]
 mod tests;
+
+fn from_has_subquery(t: &TableRef) -> bool {
+    match t {
+        TableRef::Join {
+            left, right, on, ..
+        } => {
+            on.as_ref()
+                .is_some_and(crate::sql::exec::correlated::expr_has_subquery)
+                || from_has_subquery(left)
+                || from_has_subquery(right)
+        }
+        _ => false,
+    }
+}

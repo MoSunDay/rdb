@@ -107,6 +107,9 @@ pub fn plan_query(
             format!("cannot use index: {}", def.name),
         ));
     }
+    if let Some(pk_range) = try_plan_ordered_pk_range(schema, alias, q, &conjuncts, &bounds) {
+        return Ok(pk_range);
+    }
     Ok(Path::SeqScan)
 }
 
@@ -313,4 +316,78 @@ fn try_plan_index(
         score += 10_000;
     }
     Some((score, path))
+}
+
+fn try_plan_ordered_pk_range(
+    schema: &TableSchema,
+    alias: Option<&str>,
+    q: &Query,
+    conjuncts: &[&Expr],
+    bounds: &HashMap<usize, ColBounds>,
+) -> Option<Path> {
+    if !schema.ordered_native || schema.pk.len() != 1 {
+        return None;
+    }
+    let pk_col_idx = schema.column_index(&schema.pk[0])?;
+    let pk_col = schema.columns.get(pk_col_idx)?;
+    if !matches!(
+        pk_col.sql_type,
+        crate::sql::storage::schema::SqlType::Int
+            | crate::sql::storage::schema::SqlType::Bool
+            | crate::sql::storage::schema::SqlType::Date
+            | crate::sql::storage::schema::SqlType::DateTime
+            | crate::sql::storage::schema::SqlType::VarChar
+            | crate::sql::storage::schema::SqlType::Blob
+    ) {
+        return None;
+    }
+    let cb = bounds.get(&pk_col_idx)?;
+    if cb.lower.is_none() && cb.upper.is_none() {
+        return None;
+    }
+    let tbl_pfx = crate::storage_port::keyspace::ordered_table_prefix(schema.id);
+    let lo_key = match &cb.lower {
+        Some((v, inclusive)) => {
+            let pk_bytes = crate::sql::storage::row::pk_encode(v).ok()?;
+            let pfx = crate::sql::storage::row::version_prefix_for(schema, &pk_bytes);
+            if *inclusive {
+                pfx
+            } else {
+                crate::store::key_upper_bound(&pfx)?
+            }
+        }
+        None => tbl_pfx.clone(),
+    };
+    let hi_key = match &cb.upper {
+        Some((v, inclusive)) => {
+            let pk_bytes = crate::sql::storage::row::pk_encode(v).ok()?;
+            let pfx = crate::sql::storage::row::version_prefix_for(schema, &pk_bytes);
+            if *inclusive {
+                crate::store::key_upper_bound(&pfx)?
+            } else {
+                pfx
+            }
+        }
+        None => crate::store::key_upper_bound(&tbl_pfx)?,
+    };
+    if !hi_key.is_empty() && lo_key >= hi_key {
+        return Some(Path::PkLookup { pks: Vec::new() });
+    }
+    let covered: HashSet<usize> = cb.conjuncts.iter().copied().collect();
+    let pk_order_col = [IndexColDef {
+        name: pk_col.name.clone(),
+        asc: true,
+    }];
+    let forward_aligned = q.order_by.is_empty()
+        || match_order_direction(schema, alias, q, &pk_order_col) == Some(false);
+    let limit = if forward_aligned && covered.len() == conjuncts.len() {
+        compute_early_limit(q)
+    } else {
+        None
+    };
+    Some(Path::PkRange {
+        lo_key,
+        hi_key,
+        limit,
+    })
 }

@@ -207,6 +207,34 @@ mod imp {
         let mvcc = matches!(cfg.workload, Workload::TursoMvcc);
         match cfg.turso_op.as_str() {
             "point" => run_one_point(conn, rand_pk(cfg, client_id, op)).await,
+            "range" => {
+                let max_lo = cfg.key_range.saturating_sub(cfg.span).max(1) as u64;
+                let lo = (op_rand(client_id, op) % max_lo + 1) as i64;
+                let hi = lo + cfg.span as i64;
+                let mut rows = conn
+                    .query(
+                        "SELECT pk, c2 FROM bench_turso WHERE pk BETWEEN ?1 AND ?2 ORDER BY pk LIMIT 100",
+                        [lo, hi],
+                    )
+                    .await
+                    .map_err(|e| e.to_string())?;
+                let mut bytes = 0u64;
+                while rows.next().await.map_err(|e| e.to_string())?.is_some() {
+                    bytes += 16;
+                }
+                Ok(bytes)
+            }
+            "json-each" => {
+                let mut rows = conn
+                    .query("SELECT value FROM json_each('[1,2,3,4,5,6,7,8]')", ())
+                    .await
+                    .map_err(|e| e.to_string())?;
+                let mut bytes = 0u64;
+                while rows.next().await.map_err(|e| e.to_string())?.is_some() {
+                    bytes += 8;
+                }
+                Ok(bytes)
+            }
             "write" => run_one_write(conn, disjoint_pk(cfg, client_id, op), mvcc).await,
             "tx" => run_one_tx(conn, disjoint_pk(cfg, client_id, op), mvcc).await,
             _ => {

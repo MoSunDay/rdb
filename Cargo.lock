@@ -2714,6 +2714,7 @@ dependencies = [
  "bytes",
  "dashmap",
  "libc",
+ "lz4_flex",
  "orkv-columnar",
  "orkv-core",
  "orkv-io",
@@ -3388,6 +3389,12 @@ dependencies = [
 name = "rdb-bench"
 version = "0.3.0"
 dependencies = [
+ "bytes",
+ "orkv-cluster",
+ "orkv-core",
+ "orkv-lsm",
+ "orkv-search",
+ "rdb",
  "sha1",
  "tokio",
  "turso",

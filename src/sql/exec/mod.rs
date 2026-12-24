@@ -41,6 +41,7 @@ pub mod render;
 pub mod returning;
 pub mod scan;
 pub mod select;
+pub mod select_fast;
 pub mod sequence;
 /// Session scalar functions (DATABASE()/USER()/CONNECTION_ID()):
 /// per-execution binding of the immutable session snapshot into the

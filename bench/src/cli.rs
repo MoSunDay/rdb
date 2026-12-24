@@ -28,6 +28,8 @@ pub enum Workload {
     MysqlTxContention,
     TursoWal,
     TursoMvcc,
+    RdbEmbedded,
+    RdbHa,
 }
 
 impl Workload {
@@ -52,6 +54,8 @@ impl Workload {
             "mysql-tx-contention" => Some(Workload::MysqlTxContention),
             "turso-wal" => Some(Workload::TursoWal),
             "turso-mvcc" => Some(Workload::TursoMvcc),
+            "rdb-embedded" => Some(Workload::RdbEmbedded),
+            "rdb-ha" => Some(Workload::RdbHa),
             _ => None,
         }
     }
@@ -76,6 +80,8 @@ impl Workload {
             Workload::MysqlTxContention => "mysql-tx-contention",
             Workload::TursoWal => "turso-wal",
             Workload::TursoMvcc => "turso-mvcc",
+            Workload::RdbEmbedded => "rdb-embedded",
+            Workload::RdbHa => "rdb-ha",
         }
     }
 
@@ -102,6 +108,10 @@ impl Workload {
     /// Whether the workload drives embedded turso directly (no server needed).
     pub fn is_turso(self) -> bool {
         matches!(self, Workload::TursoWal | Workload::TursoMvcc)
+    }
+
+    pub fn is_embedded(self) -> bool {
+        matches!(self, Workload::RdbEmbedded | Workload::RdbHa)
     }
 }
 
@@ -313,7 +323,7 @@ pub fn parse_args(args: &[String]) -> Result<Config, String> {
     }
 
     let workload = workload.unwrap_or(Workload::Mixed);
-    let addr = if workload.is_turso() {
+    let addr = if workload.is_turso() || workload.is_embedded() {
         addr.unwrap_or_else(|| "local:0".to_string())
     } else {
         let a = addr.ok_or("missing required --addr")?;
@@ -334,7 +344,7 @@ pub fn parse_args(args: &[String]) -> Result<Config, String> {
     };
     // mysql-* talks to the MySQL wire front on --addr with its own
     // user/password login, so the RESP AUTH token is not wanted there.
-    let token = if workload.is_mysql() || workload.is_turso() {
+    let token = if workload.is_mysql() || workload.is_turso() || workload.is_embedded() {
         String::new()
     } else {
         let token = token.ok_or("missing required --token")?;
@@ -348,6 +358,7 @@ pub fn parse_args(args: &[String]) -> Result<Config, String> {
         rows.is_some() || key_range.is_some() || span.is_some() || mysql_user.is_some();
     let (rows, key_range, span, mysql_user, mysql_pass) = if workload.is_mysql()
         || workload.is_turso()
+        || workload.is_embedded()
     {
         let rows = rows.unwrap_or(10_000);
         let key_range = key_range.unwrap_or(rows);

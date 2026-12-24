@@ -293,6 +293,17 @@ pub fn visible_row_at_pk(
     pk_key: &[u8],
     read_ts: u64,
 ) -> Result<Option<Vec<Value>>, String> {
+    if schema.ordered_native {
+        let sk = crate::sql::storage::latest::latest_key(schema.id, pk_key);
+        if let Some(buf) = ops::get_physical(store, &sk)? {
+            if let Some((ts, raw)) = crate::sql::storage::latest::decode_shadow(&buf) {
+                if ts <= read_ts && !row::is_prepared(raw) {
+                    let (header, values) = row::decode_version(schema, raw)?;
+                    return Ok((header == row::HEADER_LIVE).then_some(values));
+                }
+            }
+        }
+    }
     let prefix = row::version_prefix_for(schema, pk_key);
     let mut visible: Option<Vec<u8>> = None;
     ops::for_each_prefix(store, std::slice::from_ref(&prefix), &mut |key, val| {

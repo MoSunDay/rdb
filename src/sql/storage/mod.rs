@@ -5,6 +5,7 @@ pub mod catalog;
 pub mod codec;
 pub mod constraints_schema;
 pub mod gc;
+pub mod latest;
 pub mod replicate;
 pub mod row;
 pub mod schema;

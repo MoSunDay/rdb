@@ -99,7 +99,9 @@ fn append_op(
         | Workload::TursoMvcc => {
             unreachable!("mysql workloads use the mysql client")
         }
-        Workload::Mixed => unreachable!("op_kind never returns Mixed"),
+        Workload::Mixed | Workload::RdbEmbedded | Workload::RdbHa => {
+            unreachable!("non-RESP workload handled before client loop")
+        }
     }
 }
 

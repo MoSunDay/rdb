@@ -27,11 +27,14 @@ static NEXT_CONN_ID: AtomicI64 = AtomicI64::new(1);
 /// Independent embedded SQL connection. Each connection holds its own
 /// [`SqlSession`] so concurrent connections execute parallel MVCC transactions
 /// without sharing any database-wide transaction lock.
+const AST_CACHE_CAP: usize = 64;
+
 pub struct EmbeddedConn {
     pub(crate) db: EmbeddedDb,
     pub(crate) sess: Arc<Mutex<SqlSession>>,
     pub(crate) last_insert_id: AtomicI64,
     pub(crate) last_changes: AtomicU64,
+    pub(crate) ast_cache: std::sync::Mutex<Vec<(String, Statement, usize)>>,
 }
 
 impl Drop for EmbeddedConn {
@@ -59,6 +62,7 @@ impl EmbeddedConn {
             sess: Arc::new(Mutex::new(sess)),
             last_insert_id: AtomicI64::new(0),
             last_changes: AtomicU64::new(0),
+            ast_cache: std::sync::Mutex::new(Vec::new()),
         }
     }
 
@@ -126,7 +130,7 @@ pub async fn conn_run(
     if conn.db.is_secondary {
         refresh_reader(&conn.db)?;
     }
-    let parsed = parse_and_bind(sql, params)?;
+    let parsed = parse_and_bind_cached(&conn.ast_cache, sql, params)?;
     if conn.db.read_only && !is_read_only_stmt(&parsed) {
         return Err(EmbeddedError::ReadOnly(
             "write statement refused on read-only embedded database".to_string(),
@@ -198,7 +202,50 @@ pub async fn conn_execute_batch(conn: &EmbeddedConn, sql: &str) -> Result<(), Em
     Ok(())
 }
 
-fn parse_and_bind(sql: &str, params: &[EmbeddedValue]) -> Result<Statement, EmbeddedError> {
+fn lookup_or_parse_ast(
+    cache: &std::sync::Mutex<Vec<(String, Statement, usize)>>,
+    rewritten: &str,
+) -> Result<(Statement, usize), EmbeddedError> {
+    {
+        let guard = cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((_, stmt, ph)) = guard.iter().find(|(k, _, _)| k == rewritten) {
+            return Ok((stmt.clone(), *ph));
+        }
+    }
+    let stmt = parse_statement(rewritten).map_err(|e| map_sql_error(&e))?;
+    let ph = placeholder_count(&stmt);
+    if rewritten.len() <= 512 {
+        let mut guard = cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !guard.iter().any(|(k, _, _)| k == rewritten) {
+            if guard.len() >= AST_CACHE_CAP {
+                guard.remove(0);
+            }
+            guard.push((rewritten.to_string(), stmt.clone(), ph));
+        }
+    }
+    Ok((stmt, ph))
+}
+
+fn parse_and_bind_cached(
+    cache: &std::sync::Mutex<Vec<(String, Statement, usize)>>,
+    sql: &str,
+    params: &[EmbeddedValue],
+) -> Result<Statement, EmbeddedError> {
+    if params.is_empty()
+        && !sql
+            .as_bytes()
+            .iter()
+            .any(|b| matches!(b, b'?' | b'$' | b':' | b'@'))
+    {
+        let (stmt, ph) = lookup_or_parse_ast(cache, sql)?;
+        if ph == 0 {
+            return Ok(stmt);
+        }
+    }
     let vals: Vec<Value> = params.iter().map(to_sql_value).collect();
     let (rewritten, bound) = if contains_dollar_digits(sql) {
         let rw = rewrite_pg_sql(sql).map_err(EmbeddedError::InvalidArgument)?;
@@ -207,8 +254,8 @@ fn parse_and_bind(sql: &str, params: &[EmbeddedValue]) -> Result<Statement, Embe
     } else {
         rewrite_params(sql, &vals, &[]).map_err(EmbeddedError::InvalidArgument)?
     };
-    let mut stmt = parse_statement(&rewritten).map_err(|e| map_sql_error(&e))?;
-    if !bound.is_empty() || placeholder_count(&stmt) > 0 {
+    let (mut stmt, ph) = lookup_or_parse_ast(cache, &rewritten)?;
+    if !bound.is_empty() || ph > 0 {
         bind_placeholders(&mut stmt, &bound).map_err(|e| map_sql_error(&e))?;
     }
     Ok(stmt)

@@ -121,8 +121,44 @@ async fn read_frame(sock: &mut TcpStream) -> Result<Vec<u8>, String> {
     Ok(payload)
 }
 
-/// One kafka client task: connect to `--host`, dispatch to the workload
-/// loop, return the aggregates (same contract as `client::run_client`).
+/// Authenticate a Kafka TCP connection using SASL PLAIN when `--token` is set (06-3).
+async fn sasl_plain_auth(sock: &mut TcpStream, cid: &str, token: &str) -> Result<(), String> {
+    if token.is_empty() {
+        return Ok(());
+    }
+    let mech = b"PLAIN";
+    let mut req1 = Vec::new();
+    req1.extend_from_slice(&17i16.to_be_bytes());
+    req1.extend_from_slice(&1i16.to_be_bytes());
+    req1.extend_from_slice(&1i32.to_be_bytes());
+    req1.extend_from_slice(&(cid.len() as i16).to_be_bytes());
+    req1.extend_from_slice(cid.as_bytes());
+    req1.extend_from_slice(&(mech.len() as i16).to_be_bytes());
+    req1.extend_from_slice(mech);
+    write_frame(sock, &req1).await?;
+    let _ = read_frame(sock).await?;
+
+    let mut plain = Vec::with_capacity(5 + token.len());
+    plain.push(0);
+    plain.extend_from_slice(b"rdb");
+    plain.push(0);
+    plain.extend_from_slice(token.as_bytes());
+    let mut req2 = Vec::new();
+    req2.extend_from_slice(&36i16.to_be_bytes());
+    req2.extend_from_slice(&0i16.to_be_bytes());
+    req2.extend_from_slice(&2i32.to_be_bytes());
+    req2.extend_from_slice(&(cid.len() as i16).to_be_bytes());
+    req2.extend_from_slice(cid.as_bytes());
+    req2.extend_from_slice(&(plain.len() as i32).to_be_bytes());
+    req2.extend_from_slice(&plain);
+    write_frame(sock, &req2).await?;
+    let reply = read_frame(sock).await?;
+    if reply.len() < 6 || i16::from_be_bytes([reply[4], reply[5]]) != 0 {
+        return Err(format!("kafka SASL PLAIN auth failed: {reply:?}"));
+    }
+    Ok(())
+}
+
 pub async fn run_kafka_client(
     cfg: &Config,
     client_id: usize,
@@ -140,6 +176,7 @@ pub async fn run_kafka_client(
         first_error: None,
     };
     let cid = format!("{CLIENT_ID}-c{client_id}");
+    sasl_plain_auth(&mut sock, &cid, &cfg.token).await?;
     match cfg.workload {
         Workload::KafkaProd => produce_loop(&mut sock, cfg, &cid, deadline, &mut stats).await?,
         Workload::KafkaFetch => fetch_loop(&mut sock, cfg, &cid, deadline, &mut stats).await?,

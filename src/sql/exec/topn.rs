@@ -234,6 +234,21 @@ pub async fn materialize_query(
                 crate::monitor_sql::inc_scan_path(&shared.monitor.sql_storage, "pk_lookup");
                 rows_by_pks(&shared.store, &schema, &pks, read_ts)?
             }
+            plan::Path::PkRange {
+                lo_key,
+                hi_key,
+                limit,
+            } => {
+                crate::monitor_sql::inc_scan_path(&shared.monitor.sql_storage, "pk_range");
+                crate::sql::exec::scan::rows_by_pk_range(
+                    &shared.store,
+                    &schema,
+                    &lo_key,
+                    &hi_key,
+                    limit,
+                    read_ts,
+                )?
+            }
             plan::Path::SeqScan => {
                 crate::monitor_sql::inc_scan_path(&shared.monitor.sql_storage, "seq_scan");
                 visible_rows(&shared.store, &schema, read_ts)?

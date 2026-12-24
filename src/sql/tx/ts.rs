@@ -60,11 +60,13 @@ pub struct CommitHorizonGuard<'a> {
 }
 
 impl CommitHorizonGuard<'_> {
-    fn finish_now(&mut self) {
+    /// Release this commit's in-flight pin immediately and return its `end_ts`.
+    pub fn finish_now(&mut self) -> u64 {
         if !self.finished {
             self.finished = true;
             self.oracle.finish_commit(self.start_ts);
         }
+        self.end_ts
     }
 
     /// Release this commit's in-flight pin and wait until the oracle's safe
@@ -72,15 +74,8 @@ impl CommitHorizonGuard<'_> {
     /// (read-your-own-writes across all connections) once the caller replies OK.
     /// Callers MUST drop stripe commit latches before awaiting this method.
     pub async fn finish_and_await_visible(mut self) {
-        let target = self.end_ts;
-        self.finish_now();
-        while self.oracle.now() < target {
-            let notified = self.oracle.horizon_notify.notified();
-            if self.oracle.now() >= target {
-                break;
-            }
-            notified.await;
-        }
+        let target = self.finish_now();
+        self.oracle.await_visible(target).await;
     }
 }
 
@@ -149,6 +144,17 @@ impl Oracle {
                 finished: false,
             },
         )
+    }
+
+    /// Wait until the oracle's safe read horizon reaches `target`.
+    pub async fn await_visible(&self, target: u64) {
+        while self.now() < target {
+            let notified = self.horizon_notify.notified();
+            if self.now() >= target {
+                break;
+            }
+            notified.await;
+        }
     }
 
     fn finish_commit(&self, start_ts: u64) {

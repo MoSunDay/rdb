@@ -78,7 +78,7 @@ async fn candidate_rows(
                 None => Ok(rows),
             }
         }
-        plan::Path::SeqScan | plan::Path::CoveringIndexScan { .. } => {
+        plan::Path::SeqScan | plan::Path::PkRange { .. } | plan::Path::CoveringIndexScan { .. } => {
             crate::monitor_sql::inc_scan_path(&shared.monitor.sql_storage, "seq_scan");
             let rows = scan::visible_rows(&shared.store, schema, read_ts)?;
             match txn {

@@ -368,6 +368,11 @@ pub(crate) fn newest_version_ts(
 }
 
 fn newest_version_ts_at_prefix(store: &Store, prefix: &[u8]) -> Result<Option<u64>, String> {
+    if let Some(ts) =
+        crate::sql::storage::latest::probe_newest_ts_from_version_prefix(store, prefix)?
+    {
+        return Ok(Some(ts));
+    }
     let Some(key) = ops::first_key_from(store, prefix)? else {
         return Ok(None);
     };
@@ -405,12 +410,18 @@ pub fn build_commit_batch(
                 format!("table {table_id} was dropped during the transaction"),
             )
         })?;
-        let key = row::version_key(schema, row::slot_of(*table_id, pk), pk, next);
         let val = match w {
             TxnWrite::Row(values) => row::encode_row(schema, values).map_err(SqlError::from)?,
             TxnWrite::Tombstone => row::encode_tombstone(),
         };
-        batch.put(key, val);
+        crate::sql::storage::latest::put_version_and_shadow(
+            &mut batch,
+            schema,
+            row::slot_of(*table_id, pk),
+            pk,
+            next,
+            val,
+        );
     }
     // Same-batch ts floor (restart clock fencing, see tx::floor): the
     // caller re-stamps with the WHOLE txn's range end - 1 when columnar
@@ -532,35 +543,61 @@ async fn commit_inner(shared: &Shared, txn: &Txn) -> SqlResult<()> {
     crate::sql::tx::latch::check_write_conflict(txn.id, &latch_keys)?;
     conflict_check_with_schemas(&shared.store, txn, &schemas)?;
     let idx = commit_index_ops(shared, txn, &schemas)?;
-    // Rows and columnar appends share ONE ts range and publish in one
-    // atomic batch: rows take the head, one ts per columnar table's
-    // segment takes the tail (BTreeMap order = deterministic).
-    let total = txn.writes.len() as u64 + txn.appends.len() as u64;
-    let (ts, horizon_guard) = shared.sql_ts.begin_commit(total, txn.read_ts);
-    let row_ts = ts.start..ts.start + txn.writes.len() as u64;
-    let mut batch = build_commit_batch(&txn.writes, &schemas, row_ts)?;
-    crate::sql::index::maintain::apply_ops(&mut batch, idx);
     let mut metas = Vec::new();
-    for (i, (table, rows)) in txn.appends.iter().enumerate() {
-        let commit_ts = ts.start + txn.writes.len() as u64 + i as u64;
-        let meta = crate::sql::columnar::commit::flush_appends(shared, table, rows, commit_ts)?;
-        let encoded = crate::sql::columnar::meta::encode_meta(&meta)
-            .map_err(|e| SqlError::new(ErrorCode::Unknown, e))?;
-        batch.put(
-            crate::sql::columnar::meta::meta_key(meta.table_id, meta.segment_id),
-            encoded,
-        );
-        metas.push(meta);
-    }
-    // Segment metas took the range's tail timestamps: re-stamp the monotonic
-    // per-stripe floor with the WHOLE txn's max.
-    floor::stamp_stripe(&mut batch, stripes.first().copied(), ts.end - 1);
-    let batch_bytes = batch.size_in_bytes();
-    ops::batch_write_async(Arc::clone(&shared.store), batch)
+    let batch_bytes = if txn.appends.is_empty() {
+        // Co-locate begin_commit + batch build + sync WAL write + finish_now inside
+        // one blocking task so ts allocation order matches GroupCommitWal queue order,
+        // eliminating cross-batch head-of-line stalls in await_visible().
+        let store = Arc::clone(&shared.store);
+        let oracle = Arc::clone(&shared.sql_ts);
+        let writes = txn.writes.clone();
+        let read_ts = txn.read_ts;
+        let stripe0 = stripes.first().copied();
+        let (target_ts, bytes) = tokio::task::spawn_blocking(move || -> SqlResult<(u64, usize)> {
+            let total = writes.len() as u64;
+            let (ts, mut hg) = oracle.begin_commit(total, read_ts);
+            let mut batch = build_commit_batch(&writes, &schemas, ts.clone())?;
+            crate::sql::index::maintain::apply_ops(&mut batch, idx);
+            floor::stamp_stripe(&mut batch, stripe0, ts.end - 1);
+            let bytes = batch.size_in_bytes();
+            ops::batch_write(&store, batch).map_err(SqlError::from)?;
+            let target = hg.finish_now();
+            Ok((target, bytes))
+        })
         .await
-        .map_err(SqlError::from)?;
-    drop(_write_guard);
-    horizon_guard.finish_and_await_visible().await;
+        .map_err(|e| SqlError::from(e.to_string()))??;
+        drop(_write_guard);
+        shared.sql_ts.await_visible(target_ts).await;
+        bytes
+    } else {
+        // Rows and columnar appends share ONE ts range and publish in one
+        // atomic batch: rows take the head, one ts per columnar table's
+        // segment takes the tail (BTreeMap order = deterministic).
+        let total = txn.writes.len() as u64 + txn.appends.len() as u64;
+        let (ts, horizon_guard) = shared.sql_ts.begin_commit(total, txn.read_ts);
+        let row_ts = ts.start..ts.start + txn.writes.len() as u64;
+        let mut batch = build_commit_batch(&txn.writes, &schemas, row_ts)?;
+        crate::sql::index::maintain::apply_ops(&mut batch, idx);
+        for (i, (table, rows)) in txn.appends.iter().enumerate() {
+            let commit_ts = ts.start + txn.writes.len() as u64 + i as u64;
+            let meta = crate::sql::columnar::commit::flush_appends(shared, table, rows, commit_ts)?;
+            let encoded = crate::sql::columnar::meta::encode_meta(&meta)
+                .map_err(|e| SqlError::new(ErrorCode::Unknown, e))?;
+            batch.put(
+                crate::sql::columnar::meta::meta_key(meta.table_id, meta.segment_id),
+                encoded,
+            );
+            metas.push(meta);
+        }
+        floor::stamp_stripe(&mut batch, stripes.first().copied(), ts.end - 1);
+        let bytes = batch.size_in_bytes();
+        ops::batch_write_async(Arc::clone(&shared.store), batch)
+            .await
+            .map_err(SqlError::from)?;
+        drop(_write_guard);
+        horizon_guard.finish_and_await_visible().await;
+        bytes
+    };
     crate::monitor_sql::observe_group_commit(&shared.monitor.sql_storage, 1, batch_bytes);
     crate::monitor_sql::observe_commit(
         &shared.monitor.sql_storage,
@@ -586,6 +623,9 @@ pub fn commit_index_ops(
 
     let mut ops = crate::sql::index::IndexOps::new();
     for (table_id, schema) in schemas {
+        if schema.indexes.is_empty() {
+            continue;
+        }
         // old row sides recovered at the snapshot (owned here, borrowed
         // by the transitions below)
         let mut olds: Vec<(Vec<u8>, Option<Vec<Value>>)> = Vec::new();

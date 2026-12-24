@@ -13,7 +13,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use orkv_cluster::{
     dispatch_write_batch, follower_addr, follower_stop, learner_stop, lease_renew,
     lease_revoke_term, new_failover_coordinator, new_leader_lease, open_local_control_plane,
-    replicator_as_hook, replicator_stop, router_route_key, start_analytical_learner,
+    replicator_as_hook, replicator_stop, router_route_key_arc, start_analytical_learner,
     start_follower_server, start_leader_replicator, AnalyticalLearner, ControlPlane,
     DispatchMetrics, EngineMode, EpochFence, FailoverCoordinator, FollowerServer, LeaderLease,
     LeaderReplicator, LocalControlPlane, RegionEpoch as OrkvEpoch, RegionMeta, RegionRouter,
@@ -316,8 +316,8 @@ pub fn orkv_cluster_dispatch_write(
     );
     let hint = if matches!(*mode, EngineMode::Clustered { .. }) {
         let region = routing_key
-            .and_then(|k| router_route_key(&c.router, k))
-            .or_else(|| c.control_plane.get_region(DEFAULT_REGION_ID).ok());
+            .and_then(|k| router_route_key_arc(&c.router, k))
+            .or_else(|| orkv_cluster::router_get_region_arc(&c.router, DEFAULT_REGION_ID));
         region.map(|m| (m.region_id, m.epoch))
     } else {
         None

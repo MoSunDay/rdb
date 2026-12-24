@@ -428,7 +428,7 @@ pub fn band_rows(
 /// Live rows of exactly these pks (sorted, deduped) visible at
 /// `read_ts` -- the IndexLookup row fetch. Stale index entries and
 /// tombstoned/absent pks simply yield no row.
-pub(crate) use scan_pk::rows_by_pks;
+pub(crate) use scan_pk::{rows_by_pk_range, rows_by_pks};
 
 /// Materialize a whole FROM clause at `read_ts`: single-table scan or
 /// nested-loop join (cross join when ON is absent). An open txn's
@@ -495,6 +495,14 @@ pub async fn materialize(
                     plan::Path::PkLookup { pks } => {
                         crate::monitor_sql::inc_scan_path(&shared.monitor.sql_storage, "pk_lookup");
                         rows_by_pks(&shared.store, &schema, &pks, read_ts)?
+                    }
+                    plan::Path::PkRange {
+                        lo_key,
+                        hi_key,
+                        limit,
+                    } => {
+                        crate::monitor_sql::inc_scan_path(&shared.monitor.sql_storage, "pk_range");
+                        rows_by_pk_range(&shared.store, &schema, &lo_key, &hi_key, limit, read_ts)?
                     }
                     plan::Path::SeqScan => {
                         crate::monitor_sql::inc_scan_path(&shared.monitor.sql_storage, "seq_scan");

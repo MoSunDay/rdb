@@ -1,10 +1,16 @@
 #!/usr/bin/env python3
-"""Pure-functional performance & concurrency regression gate for rdb standalone.
+"""Pure-functional performance & concurrency admission gate for rdb + ORkv (06-3).
 
-Launches a temporary isolated `rdb standalone` instance on ephemeral ports,
-runs `rdb-bench` across RESP + MySQL read/write/mixed/tx/range/knn workloads,
-verifies zero server errors and minimum throughput/latency thresholds, and
-writes a structured JSON report. Zero `class` declarations; zero hardcoded secrets.
+Runs in isolated /tmp directories (auto-cleaned on exit):
+  1. Embedded comparison: rdb::embedded (ORkv LocalBypass) vs turso-mvcc / turso-wal
+     across point, write, mixed (80R/20W), tx, range, json-each + native hybrid/log.
+  2. Standalone rdb + ORkv (--disable-legacy-raft --storage-backend orkv):
+     RESP, MySQL, and Kafka throughput + RSS.
+  3. 3-node HA OrkvNativeCluster kernel decay gate:
+     LeaseRead (< 5% decay vs LocalBypass) & SemiSyncQuorumMem (< 15% decay vs LocalBypass)
+     plus SyncQuorumDisk reference.
+
+Zero `class` declarations; zero hardcoded secrets.
 """
 
 from __future__ import annotations
@@ -15,12 +21,24 @@ import os
 import re
 import secrets
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
+
+
+STAGE0_BASELINE_AB97C16: Dict[str, Any] = {
+    "commit": "ab97c16",
+    "note": "Stage-0 baseline (RocksDB + Redis Slot + 16 clients)",
+    "mysql_point_qps": 14114.0,
+    "mysql_write_qps": 491.0,
+    "mysql_mixed_qps": 3918.0,
+    "turso_mvcc_point_qps_ref": 305109.4,
+    "turso_mvcc_write_qps_ref": 537.7,
+}
 
 
 def parse_bench_output(raw: str) -> Dict[str, Any]:
@@ -48,8 +66,6 @@ def parse_bench_output(raw: str) -> Dict[str, Any]:
 
 
 def wait_port(host: str, port: int, timeout_s: float = 15.0) -> bool:
-    import socket
-
     deadline = time.monotonic() + timeout_s
     while time.monotonic() < deadline:
         try:
@@ -60,111 +76,202 @@ def wait_port(host: str, port: int, timeout_s: float = 15.0) -> bool:
     return False
 
 
+def pick_free_block(host: str, stride: int = 16) -> int:
+    for base in range(29000, 58000, stride):
+        socks = []
+        ok = True
+        for off in range(stride):
+            s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            try:
+                s.bind((host, base + off))
+                socks.append(s)
+            except OSError:
+                ok = False
+                break
+        for s in socks:
+            s.close()
+        if ok:
+            return base
+    raise RuntimeError(f"no free {stride}-port block on {host}")
+
+
+def read_rss_kib(pid: int) -> int:
+    try:
+        for line in Path(f"/proc/{pid}/status").read_text(encoding="utf-8").splitlines():
+            if line.startswith("VmRSS:"):
+                return int(line.split()[1])
+    except OSError:
+        pass
+    return 0
+
+
 def run_case(bench_bin: Path, name: str, args: List[str]) -> Dict[str, Any]:
-    proc = subprocess.run(
-        [str(bench_bin)] + args,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    proc = subprocess.run([str(bench_bin), *args], capture_output=True, text=True, check=False)
     combined = proc.stdout + "\n" + proc.stderr
     parsed = parse_bench_output(combined)
     parsed["name"] = name
     parsed["exit_code"] = proc.returncode
+    if proc.returncode != 0 and "first_error" not in parsed:
+        parsed["first_error"] = combined.strip().splitlines()[-1] if combined.strip() else "failed"
     return parsed
 
 
-def default_suite(
-    host: str, port: int, token: str, clients: int, duration: int, rows: int
-) -> List[Dict[str, Any]]:
-    resp_addr = f"{host}:{port}"
-    mysql_addr = f"{host}:{port + 5}"
-    return [
-        {
-            "name": "resp_get",
-            "args": [
-                "--addr", resp_addr, "--token", token,
-                "--workload", "get", "--clients", str(clients), "--duration", str(duration),
+def run_embedded_suite(
+    bench_bin: Path, tmp_dir: Path, clients: int, duration: int, rows: int, skip_turso: bool
+) -> Dict[str, Dict[str, Any]]:
+    out: Dict[str, Dict[str, Any]] = {}
+    sql_ops = ["point", "write", "mixed", "tx", "range", "json-each"]
+    for op in sql_ops:
+        path = tmp_dir / f"emb_rdb_{op}"
+        out[f"rdb_embedded_{op}"] = run_case(
+            bench_bin,
+            f"rdb_embedded_{op}",
+            [
+                "--workload", "rdb-embedded", "--turso-op", op, "--turso-path", str(path),
+                "--clients", str(clients), "--rows", str(rows), "--duration", str(duration),
+                "--write-ratio", "20",
             ],
-        },
-        {
-            "name": "resp_set",
-            "args": [
-                "--addr", resp_addr, "--token", token,
-                "--workload", "set", "--clients", str(clients), "--duration", str(duration),
-            ],
-        },
-        {
-            "name": "mysql_point",
-            "args": [
-                "--addr", mysql_addr, "--mysql-pass", token,
-                "--workload", "mysql-point", "--clients", str(clients),
-                "--rows", str(rows), "--duration", str(duration),
-            ],
-        },
-        {
-            "name": "mysql_write",
-            "args": [
-                "--addr", mysql_addr, "--mysql-pass", token,
-                "--workload", "mysql-write", "--clients", str(clients),
-                "--rows", str(rows), "--duration", str(duration),
-            ],
-        },
-        {
-            "name": "mysql_mixed",
-            "args": [
-                "--addr", mysql_addr, "--mysql-pass", token,
-                "--workload", "mysql-mixed", "--write-ratio", "20",
+        )
+        if not skip_turso:
+            for eng in ("turso-mvcc", "turso-wal"):
+                tpath = tmp_dir / f"{eng}_{op}.db"
+                key = f"{eng.replace('-', '_')}_{op}"
+                out[key] = run_case(
+                    bench_bin,
+                    key,
+                    [
+                        "--workload", eng, "--turso-op", op, "--turso-path", str(tpath),
+                        "--clients", str(clients), "--rows", str(rows), "--duration", str(duration),
+                        "--write-ratio", "20",
+                    ],
+                )
+                for p in tmp_dir.glob(f"{tpath.name}*"):
+                    p.unlink(missing_ok=True)
+    for mm_op in ("hybrid", "log"):
+        mpath = tmp_dir / f"emb_mm_{mm_op}"
+        out[f"orkv_native_{mm_op}"] = run_case(
+            bench_bin,
+            f"orkv_native_{mm_op}",
+            [
+                "--workload", "rdb-embedded", "--turso-op", mm_op, "--turso-path", str(mpath),
                 "--clients", str(clients), "--rows", str(rows), "--duration", str(duration),
             ],
-        },
-        {
-            "name": "mysql_tx",
-            "args": [
-                "--addr", mysql_addr, "--mysql-pass", token,
-                "--workload", "mysql-tx-contention", "--clients", str(clients),
-                "--rows", str(rows), "--duration", str(duration),
-            ],
-        },
-        {
-            "name": "mysql_range",
-            "args": [
-                "--addr", mysql_addr, "--mysql-pass", token,
-                "--workload", "mysql-range", "--clients", str(clients),
-                "--rows", str(rows), "--duration", str(duration),
-            ],
-        },
-    ]
+        )
+    return out
 
 
-def check_thresholds(
-    results: List[Dict[str, Any]], min_qps: Dict[str, float]
+def run_ha_decay_suite(
+    bench_bin: Path, tmp_dir: Path, clients: int, duration: int, rows: int
+) -> Dict[str, Any]:
+    results: Dict[str, Dict[str, Any]] = {}
+    for op in ("local-read", "lease-read", "local-write", "semi-sync-write", "sync-disk-write"):
+        hpath = tmp_dir / f"ha_{op}"
+        results[op] = run_case(
+            bench_bin,
+            f"ha_{op}",
+            [
+                "--workload", "rdb-ha", "--turso-op", op, "--turso-path", str(hpath),
+                "--clients", str(clients), "--rows", str(rows), "--duration", str(duration),
+            ],
+        )
+    lr = results["local-read"].get("ops_per_sec", 0.0)
+    hr = results["lease-read"].get("ops_per_sec", 0.0)
+    lw = results["local-write"].get("ops_per_sec", 0.0)
+    sw = results["semi-sync-write"].get("ops_per_sec", 0.0)
+    read_decay = ((lr - hr) / lr * 100.0) if lr > 0 else 100.0
+    write_decay = ((lw - sw) / lw * 100.0) if lw > 0 else 100.0
+    return {
+        "cases": results,
+        "ha_lease_read_decay_pct": round(read_decay, 2),
+        "ha_semi_sync_write_decay_pct": round(write_decay, 2),
+    }
+
+
+def run_standalone_suite(
+    rdb_bin: Path, bench_bin: Path, tmp_dir: Path, host: str, port: int,
+    clients: int, duration: int, rows: int, extra_args: List[str],
+) -> Tuple[List[Dict[str, Any]], int]:
+    token = secrets.token_hex(16)
+    log_path = tmp_dir / "rdb_standalone.log"
+    proc: Optional[subprocess.Popen[str]] = None
+    rss_kib = 0
+    try:
+        cmd = [
+            str(rdb_bin), "standalone", "--host", host, "--port", str(port),
+            "--dir", str(tmp_dir / "standalone_data"), "--token", token,
+            "--storage-backend", "orkv", "--disable-legacy-raft", *extra_args,
+        ]
+        with log_path.open("w", encoding="utf-8") as log_fh:
+            proc = subprocess.Popen(cmd, stdout=log_fh, stderr=subprocess.STDOUT, text=True)
+            if not wait_port(host, port + 5, 15.0):
+                raise RuntimeError("rdb standalone MySQL port did not become ready")
+            time.sleep(0.5)
+            resp_addr, mysql_addr, kafka_addr = f"{host}:{port}", f"{host}:{port + 5}", f"{host}:{port + 7}"
+            suite = [
+                ("resp_get", ["--addr", resp_addr, "--token", token, "--workload", "get", "--clients", str(clients), "--duration", str(duration)]),
+                ("resp_set", ["--addr", resp_addr, "--token", token, "--workload", "set", "--clients", str(clients), "--duration", str(duration)]),
+                ("mysql_point", ["--addr", mysql_addr, "--mysql-pass", token, "--workload", "mysql-point", "--clients", str(clients), "--rows", str(rows), "--duration", str(duration)]),
+                ("mysql_write", ["--addr", mysql_addr, "--mysql-pass", token, "--workload", "mysql-write", "--clients", str(clients), "--rows", str(rows), "--duration", str(duration)]),
+                ("mysql_mixed", ["--addr", mysql_addr, "--mysql-pass", token, "--workload", "mysql-mixed", "--write-ratio", "20", "--clients", str(clients), "--rows", str(rows), "--duration", str(duration)]),
+                ("mysql_tx", ["--addr", mysql_addr, "--mysql-pass", token, "--workload", "mysql-tx-contention", "--clients", str(clients), "--rows", str(rows), "--duration", str(duration)]),
+                ("mysql_range", ["--addr", mysql_addr, "--mysql-pass", token, "--workload", "mysql-range", "--clients", str(clients), "--rows", str(rows), "--duration", str(duration)]),
+                ("kafka_prod", ["--addr", resp_addr, "--token", token, "--host", kafka_addr, "--workload", "kafka-prod", "--clients", str(min(clients, 8)), "--duration", str(duration)]),
+                ("kafka_fetch", ["--addr", resp_addr, "--token", token, "--host", kafka_addr, "--workload", "kafka-fetch", "--clients", str(min(clients, 8)), "--duration", str(duration)]),
+            ]
+            results = [run_case(bench_bin, name, args) for name, args in suite]
+            rss_kib = read_rss_kib(proc.pid)
+        return results, rss_kib
+    finally:
+        if proc is not None and proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+
+
+def evaluate_gates(
+    standalone: List[Dict[str, Any]],
+    embedded: Dict[str, Dict[str, Any]],
+    ha: Dict[str, Any],
+    min_qps: Dict[str, float],
+    skip_turso: bool,
 ) -> List[str]:
     failures: List[str] = []
-    for r in results:
+    all_cases = [*standalone, *embedded.values(), *ha["cases"].values()]
+    for r in all_cases:
         name = r["name"]
         if r.get("exit_code", 1) != 0 or r.get("errors", 0) != 0:
-            failures.append(
-                f"{name}: exit={r.get('exit_code')} errors={r.get('errors')} err={r.get('first_error', '')}"
-            )
+            failures.append(f"{name}: exit={r.get('exit_code')} errors={r.get('errors')} err={r.get('first_error', '')}")
         floor = min_qps.get(name)
         qps = r.get("ops_per_sec", 0.0)
         if floor is not None and qps < floor:
-            failures.append(f"{name}: ops/s={qps:.1f} below threshold {floor:.1f}")
+            failures.append(f"{name}: ops/s={qps:.1f} below floor {floor:.1f}")
+    if not skip_turso:
+        for op in ("point", "write", "mixed", "tx", "range", "json-each"):
+            rq = embedded.get(f"rdb_embedded_{op}", {}).get("ops_per_sec", 0.0)
+            tq = embedded.get(f"turso_mvcc_{op}", {}).get("ops_per_sec", 0.0)
+            if rq < tq:
+                failures.append(f"embedded_{op}: rdb({rq:.1f}) < turso-mvcc({tq:.1f})")
+    if ha["ha_lease_read_decay_pct"] >= 5.0:
+        failures.append(f"ha_lease_read_decay={ha['ha_lease_read_decay_pct']}% >= 5.0%")
+    if ha["ha_semi_sync_write_decay_pct"] >= 15.0:
+        failures.append(f"ha_semi_sync_write_decay={ha['ha_semi_sync_write_decay_pct']}% >= 15.0%")
     return failures
 
 
 def parse_args() -> argparse.Namespace:
-    p = argparse.ArgumentParser(description="rdb standalone concurrency & perf gate")
+    p = argparse.ArgumentParser(description="rdb + ORkv standalone/embedded/HA perf gate")
     p.add_argument("--rdb-bin", default="target/release/rdb")
     p.add_argument("--bench-bin", default="target/release/rdb-bench")
     p.add_argument("--host", default="127.0.0.1")
-    p.add_argument("--port", type=int, default=27379)
+    p.add_argument("--port", type=int, default=0, help="0 = auto ephemeral 16-port block")
     p.add_argument("--clients", type=int, default=16)
     p.add_argument("--duration", type=int, default=3)
     p.add_argument("--rows", type=int, default=5000)
     p.add_argument("--extra-rdb-arg", action="append", default=[])
-    p.add_argument("--min-qps", action="append", default=[], help="name=threshold")
+    p.add_argument("--min-qps", action="append", default=[])
+    p.add_argument("--skip-turso", action="store_true")
     p.add_argument("--out", default="", help="Optional JSON output path")
     return p.parse_args()
 
@@ -172,8 +279,6 @@ def parse_args() -> argparse.Namespace:
 def parse_thresholds(specs: List[str]) -> Dict[str, float]:
     out: Dict[str, float] = {}
     for s in specs:
-        if "=" not in s:
-            raise ValueError(f"invalid --min-qps '{s}', expected name=value")
         k, v = s.split("=", 1)
         out[k.strip()] = float(v.strip())
     return out
@@ -187,38 +292,28 @@ def main() -> int:
     if not rdb_bin.is_file() or not bench_bin.is_file():
         print(f"Missing binaries: rdb={rdb_bin} bench={bench_bin}", file=sys.stderr)
         return 2
-
+    port = args.port if args.port > 0 else pick_free_block(args.host, 16)
     tmp_dir = Path(tempfile.mkdtemp(prefix="rdb-perf-gate-"))
-    token = secrets.token_hex(16)
-    log_path = tmp_dir / "rdb.log"
-    proc: Optional[subprocess.Popen[str]] = None
     try:
-        cmd = [
-            str(rdb_bin),
-            "standalone",
-            "--host", args.host,
-            "--port", str(args.port),
-            "--dir", str(tmp_dir / "data"),
-            "--token", token,
-            *args.extra_rdb_arg,
-        ]
-        with log_path.open("w", encoding="utf-8") as log_fh:
-            proc = subprocess.Popen(cmd, stdout=log_fh, stderr=subprocess.STDOUT, text=True)
-            if not wait_port(args.host, args.port + 5, 15.0):
-                print("rdb MySQL port did not become ready in time", file=sys.stderr)
-                return 1
-            time.sleep(1.0)
-            cases = default_suite(
-                args.host, args.port, token, args.clients, args.duration, args.rows
-            )
-            results = [run_case(bench_bin, c["name"], c["args"]) for c in cases]
-        failures = check_thresholds(results, min_qps)
+        embedded = run_embedded_suite(
+            bench_bin, tmp_dir, args.clients, args.duration, args.rows, args.skip_turso
+        )
+        ha = run_ha_decay_suite(bench_bin, tmp_dir, args.clients, args.duration, args.rows)
+        standalone, rss_kib = run_standalone_suite(
+            rdb_bin, bench_bin, tmp_dir, args.host, port,
+            args.clients, args.duration, args.rows, args.extra_rdb_arg,
+        )
+        failures = evaluate_gates(standalone, embedded, ha, min_qps, args.skip_turso)
         report = {
             "ok": not failures,
             "clients": args.clients,
             "duration_s": args.duration,
             "rows": args.rows,
-            "results": results,
+            "stage0_baseline": STAGE0_BASELINE_AB97C16,
+            "standalone_rss_kib": rss_kib,
+            "standalone": standalone,
+            "embedded": embedded,
+            "ha_3node": ha,
             "failures": failures,
         }
         rendered = json.dumps(report, ensure_ascii=False, indent=2)
@@ -227,12 +322,6 @@ def main() -> int:
         print(rendered)
         return 0 if not failures else 1
     finally:
-        if proc is not None and proc.poll() is None:
-            proc.terminate()
-            try:
-                proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                proc.kill()
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
 

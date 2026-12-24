@@ -10,8 +10,12 @@ turso-cmp = ["dep:turso"]
 
 [dependencies]
 tokio = { version = "1", features = ["net", "rt-multi-thread", "time", "macros", "io-util"] }
-# Pure-Rust SHA1 for the mysql_native_password handshake scramble (the
-# one place the MySQL wire protocol needs a hash; already in the
-# workspace lock via the rdb crate's optional SQL-front feature).
+# Pure-Rust SHA1 for the mysql_native_password handshake scramble.
 sha1 = "0.10"
+bytes = "1"
+rdb = { path = "..", default-features = false, features = ["full", "backend-orkv"] }
+orkv-core = { path = "/root/orkv/crates/orkv-core" }
+orkv-lsm = { path = "/root/orkv/crates/orkv-lsm" }
+orkv-search = { path = "/root/orkv/crates/orkv-search" }
+orkv-cluster = { path = "/root/orkv/crates/orkv-cluster" }
 turso = { version = "=0.9.0-pre.2", default-features = false, optional = true }

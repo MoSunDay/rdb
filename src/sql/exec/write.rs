@@ -518,7 +518,7 @@ fn put_version(
     let key = pk_key_of(schema, values)?;
     let slot = row::row_slot(schema, &key);
     let encoded = row::encode_row(schema, values).map_err(SqlError::from)?;
-    batch.put(row::version_key(schema, slot, &key, ts), encoded);
+    crate::sql::storage::latest::put_version_and_shadow(batch, schema, slot, &key, ts, encoded);
     Ok(())
 }
 
@@ -756,8 +756,12 @@ pub(crate) async fn apply_writes_raw(
             for (pk, _, tombstone) in &s.dels {
                 if *tombstone {
                     let slot = row::row_slot(schema, pk);
-                    batch.put(
-                        row::version_key(schema, slot, pk, next),
+                    crate::sql::storage::latest::put_version_and_shadow(
+                        &mut batch,
+                        schema,
+                        slot,
+                        pk,
+                        next,
                         row::encode_tombstone(),
                     );
                     next += 1;
