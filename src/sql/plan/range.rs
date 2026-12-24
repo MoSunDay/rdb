@@ -286,6 +286,11 @@ fn try_plan_index(
             seen_vals.push(enc_v.clone());
             let mut pfx = eq_prefix.clone();
             pfx.extend_from_slice(&enc_v);
+            let rem_cap = if !forced && !covering {
+                Some((MAX_INDEX_PKS + 1).saturating_sub(all_pks.len()))
+            } else {
+                None
+            };
             let spec = IndexScanSpec {
                 eq_prefix: pfx,
                 range_lo: None,
@@ -294,10 +299,16 @@ fn try_plan_index(
                 range_col_asc: col.asc,
                 reverse: false,
                 limit: None,
+                max_pks: rem_cap,
                 covering,
             };
             match execute_index_scan(store, schema, def, &spec).ok()? {
-                ScanResult::Pks(pks) => all_pks.extend(pks),
+                ScanResult::Pks(pks) => {
+                    all_pks.extend(pks);
+                    if !forced && !covering && all_pks.len() > MAX_INDEX_PKS {
+                        return None;
+                    }
+                }
                 ScanResult::CoveringRows(r) => all_rows.extend(r),
             }
         }
@@ -316,6 +327,11 @@ fn try_plan_index(
             }
         }
     } else {
+        let max_pks = if !forced && !covering && early_limit.is_none() {
+            Some(MAX_INDEX_PKS + 1)
+        } else {
+            None
+        };
         let spec = IndexScanSpec {
             eq_prefix,
             range_lo,
@@ -324,6 +340,7 @@ fn try_plan_index(
             range_col_asc,
             reverse,
             limit: early_limit,
+            max_pks,
             covering,
         };
         match execute_index_scan(store, schema, def, &spec).ok()? {
@@ -743,6 +760,7 @@ pub fn try_count_via_index(
                     range_col_asc: true,
                     reverse: false,
                     limit: None,
+                    max_pks: None,
                     covering: false,
                 };
                 total += count_index_scan(store, schema, def, &spec).map_err(SqlError::from)?;
@@ -758,6 +776,7 @@ pub fn try_count_via_index(
             range_col_asc,
             reverse: false,
             limit: None,
+            max_pks: None,
             covering: false,
         };
         let cnt = count_index_scan(store, schema, def, &spec).map_err(SqlError::from)?;

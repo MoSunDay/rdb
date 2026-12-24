@@ -157,8 +157,14 @@ pub fn eval<S: ColumnScope>(e: &Expr, scope: &S, row: &[Value]) -> SqlResult<Val
             pattern,
             negated,
         } => {
-            let v = eval(expr, scope, row)?;
-            let p = eval(pattern, scope, row)?;
+            // T08: Fuse `LOWER(lhs) LIKE LOWER(rhs)` into zero-alloc ASCII CI matching.
+            let (lhs_expr, rhs_expr, ci) = match (unwrap_lower_arg(expr), unwrap_lower_arg(pattern))
+            {
+                (Some(le), Some(re)) => (le, re, true),
+                _ => (expr.as_ref(), pattern.as_ref(), false),
+            };
+            let v = eval(lhs_expr, scope, row)?;
+            let p = eval(rhs_expr, scope, row)?;
             if matches!(v, Value::Null) || matches!(p, Value::Null) {
                 return Ok(Value::Null);
             }
@@ -168,7 +174,11 @@ pub fn eval<S: ColumnScope>(e: &Expr, scope: &S, row: &[Value]) -> SqlResult<Val
                     "LIKE requires string operands".to_string(),
                 ));
             };
-            let matched = like_match(s, pat);
+            let matched = if ci {
+                like_match_ci(s, pat)
+            } else {
+                like_match(s, pat)
+            };
             Ok(Value::Bool(if *negated { !matched } else { matched }))
         }
         Expr::Agg { .. } => Err(SqlError::new(
@@ -601,7 +611,16 @@ fn cmp_unsupported(l: &Value, r: &Value) -> SqlError {
 /// SQL LIKE matching lives in [`crate::sql::exec::expr_like`] (an
 /// iterative DP; this module's `Expr::Like` arm and the SHOW metadata
 /// surface share it).
-pub(crate) use super::expr_like::like_match;
+pub(crate) use super::expr_like::{like_match, like_match_ci};
+
+fn unwrap_lower_arg(e: &Expr) -> Option<&Expr> {
+    match e {
+        Expr::Func { name, args } if args.len() == 1 && name.eq_ignore_ascii_case("lower") => {
+            Some(&args[0])
+        }
+        _ => None,
+    }
+}
 
 pub(crate) fn eq_values(l: &Value, r: &Value) -> SqlResult<bool> {
     // Vectors are equality-only; `cmp_values` would refuse an unequal

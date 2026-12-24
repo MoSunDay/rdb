@@ -310,3 +310,72 @@ pub(crate) fn rows_by_pk_range_projected(
     }
     Ok(rows)
 }
+
+/// Filtered streaming SeqScan entry point used by `scan::materialize` (e.g. JOIN sides)
+/// so pushed-down predicates filter & skip unreferenced wide columns inside the scan
+/// callback instead of materializing all table rows first.
+pub(crate) fn seq_scan_for_materialize(
+    store: &Store,
+    schema: &TableSchema,
+    alias: &Option<String>,
+    read_ts: u64,
+    txn: Option<&crate::sql::tx::Txn>,
+    filter: Option<&Expr>,
+) -> SqlResult<Vec<Vec<Value>>> {
+    let has_txn_writes = txn.is_some_and(|t| t.writes.keys().any(|(tid, _)| *tid == schema.id));
+    let has_subq = filter.is_some_and(crate::sql::exec::correlated::expr_has_subquery);
+    if let (true, false, false, Some(f)) = (schema.ordered_native, has_txn_writes, has_subq, filter)
+    {
+        let mut pscope = FromScope::default();
+        pscope
+            .sides
+            .push(crate::sql::exec::scan::table_side(schema, alias));
+        let fmask = expr_column_mask(schema, alias.as_deref(), f);
+        return visible_rows_filtered(
+            store,
+            schema,
+            read_ts,
+            Some((f, &pscope)),
+            fmask.as_deref(),
+            None,
+        );
+    }
+    crate::sql::exec::scan::visible_rows(store, schema, read_ts)
+}
+
+/// Single-seek slot-free table scan for `ordered_native` tables: every row
+/// lives contiguously under `0x1F || table_id` already sorted by PK then
+/// newest-first ts — zero 16,384-slot scatter and zero merge sort needed.
+pub(crate) fn visible_versions_ordered_native(
+    store: &Store,
+    schema: &TableSchema,
+    read_ts: u64,
+) -> SqlResult<Vec<(Vec<u8>, Vec<u8>)>> {
+    let prefix = crate::storage_port::keyspace::ordered_table_prefix(schema.id);
+    let mut runs: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    let mut cur_pk: Vec<u8> = Vec::new();
+    let mut cur_raw: Vec<u8> = Vec::new();
+    let mut locked = false;
+    ops::for_each_prefix(store, &[prefix], &mut |key, val| {
+        if let Some((_slot, table_id, pk, ts)) = row::parse_version_key(key) {
+            if table_id == schema.id && ts <= read_ts && !row::is_prepared(val) {
+                if locked && pk != cur_pk {
+                    runs.push((std::mem::take(&mut cur_pk), std::mem::take(&mut cur_raw)));
+                    locked = false;
+                }
+                if !locked {
+                    cur_pk = pk;
+                    cur_raw = val.to_vec();
+                    locked = true;
+                }
+            }
+        }
+        true
+    })
+    .map_err(SqlError::from)?;
+    if locked {
+        runs.push((cur_pk, cur_raw));
+    }
+    runs.retain(|(_, raw)| raw.first().copied().is_some_and(row::is_live_header));
+    Ok(runs)
+}

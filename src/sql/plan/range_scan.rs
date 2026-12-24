@@ -25,6 +25,10 @@ pub struct IndexScanSpec {
     pub range_col_asc: bool,
     pub reverse: bool,
     pub limit: Option<usize>,
+    /// Hard PK-collection cap for non-covering index scans (`T06`): stops
+    /// scanning as soon as `pks.len() >= max_pks` so oversized candidates
+    /// bail out immediately instead of scanning hundreds of thousands of keys.
+    pub max_pks: Option<usize>,
     pub covering: bool,
 }
 
@@ -75,6 +79,7 @@ pub fn execute_index_scan(
 
     let cols = def.effective_columns();
     let max_rows = spec.limit.unwrap_or(usize::MAX);
+    let max_pks = spec.max_pks.unwrap_or(usize::MAX).min(max_rows);
     let mut pks: Vec<Vec<u8>> = Vec::new();
     let mut rows: Vec<Vec<Value>> = Vec::new();
 
@@ -102,7 +107,7 @@ pub fn execute_index_scan(
         }
         if let Ok(pk) = extract_pk(schema, def, &cols, &tail, v) {
             pks.push(pk);
-            return pks.len() < max_rows;
+            return pks.len() < max_pks;
         }
         true
     };
@@ -114,6 +119,8 @@ pub fn execute_index_scan(
             let sentinel = vec![0xFF; 64];
             ops::for_each_down_from(store, &sentinel, false, &mut visit)?;
         }
+    } else if let Some(ref end) = scan_end {
+        ops::for_each_range(store, &scan_start, end, &mut visit)?;
     } else {
         ops::for_each_from(store, &scan_start, false, &mut visit)?;
     }

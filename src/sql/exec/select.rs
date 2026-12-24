@@ -53,7 +53,9 @@ pub async fn run(
         t.writes.is_empty() && t.staged_ddl.is_empty() && t.staged_schemas.is_empty()
     });
     if clean_read {
-        if let Some(res) = crate::sql::exec::select_fast::try_fast_select(shared, read_ts, &q) {
+        if let Some(res) =
+            crate::sql::exec::select_fast::try_fast_select(shared, read_ts, txn.is_none(), &q)
+        {
             return res;
         }
         if let Some(res) =

@@ -269,19 +269,89 @@ fn key_bytes(v: &Value, out: &mut Vec<u8>) -> bool {
     }
 }
 
-fn hash_vals(vals: &[Value]) -> Option<u64> {
-    let mut buf = Vec::with_capacity(vals.len() * 16);
+fn hash_cow_vals(vals: &[std::borrow::Cow<'_, Value>], buf: &mut Vec<u8>) -> Option<u64> {
+    buf.clear();
     for v in vals {
-        if !key_bytes(v, &mut buf) {
+        if !key_bytes(v.as_ref(), buf) {
             return None;
         }
     }
     let mut h = DefaultHasher::new();
-    h.write(&buf);
+    h.write(buf);
     Some(h.finish())
 }
 
+fn hash_owned_vals(vals: &[Value], buf: &mut Vec<u8>) -> Option<u64> {
+    buf.clear();
+    for v in vals {
+        if !key_bytes(v, buf) {
+            return None;
+        }
+    }
+    let mut h = DefaultHasher::new();
+    h.write(buf);
+    Some(h.finish())
+}
+
+fn keys_equal(a: &[std::borrow::Cow<'_, Value>], b: &[Value]) -> bool {
+    a.iter().zip(b.iter()).all(|(x, y)| {
+        matches!(
+            crate::sql::exec::expr::cmp_values(x.as_ref(), y),
+            Ok(std::cmp::Ordering::Equal)
+        )
+    })
+}
+
 pub fn execute(l: &Source, r: &Source, plan: &HashJoinPlan) -> SqlResult<Vec<Vec<Value>>> {
+    let mut hash_buf = Vec::with_capacity(plan.pairs.len() * 16);
+
+    // T08: For INNER JOIN, adaptively build hash table on the smaller side
+    // (`l.rows.len() < r.rows.len()`) while preserving exact `(li, ri)` order.
+    if !plan.right_outer && l.rows.len() < r.rows.len() {
+        let mut left_keys: Vec<Vec<Value>> = Vec::with_capacity(l.rows.len());
+        let mut table: HashMap<u64, Vec<usize>> = HashMap::with_capacity(l.rows.len());
+        for (li, lr) in l.rows.iter().enumerate() {
+            let mut kv = Vec::with_capacity(plan.pairs.len());
+            for p in &plan.pairs {
+                kv.push(p.left.eval_row(&l.scope, lr)?.into_owned());
+            }
+            if let Some(h) = hash_owned_vals(&kv, &mut hash_buf) {
+                table.entry(h).or_default().push(li);
+            }
+            left_keys.push(kv);
+        }
+        let mut matches: Vec<(usize, usize)> = Vec::with_capacity(l.rows.len());
+        let mut rvals: Vec<std::borrow::Cow<'_, Value>> = Vec::with_capacity(plan.pairs.len());
+        for (ri, rr) in r.rows.iter().enumerate() {
+            rvals.clear();
+            for p in &plan.pairs {
+                rvals.push(p.right.eval_row(&r.scope, rr)?);
+            }
+            if let Some(h) = hash_cow_vals(&rvals, &mut hash_buf) {
+                if let Some(cands) = table.get(&h) {
+                    for &li in cands {
+                        if keys_equal(&rvals, &left_keys[li]) {
+                            matches.push((li, ri));
+                        }
+                    }
+                }
+            }
+        }
+        matches.sort_unstable();
+        let mut rows = Vec::with_capacity(matches.len());
+        for (li, ri) in matches {
+            let mut combined = l.rows[li].clone();
+            combined.extend_from_slice(&r.rows[ri]);
+            if let Some(f) = &plan.residual {
+                if !truthy(&eval(f, &plan.scope, &combined)?)? {
+                    continue;
+                }
+            }
+            rows.push(combined);
+        }
+        return Ok(rows);
+    }
+
     let mut right_keys: Vec<Vec<Value>> = Vec::with_capacity(r.rows.len());
     let mut table: HashMap<u64, Vec<usize>> = HashMap::with_capacity(r.rows.len());
     for (i, rr) in r.rows.iter().enumerate() {
@@ -289,7 +359,7 @@ pub fn execute(l: &Source, r: &Source, plan: &HashJoinPlan) -> SqlResult<Vec<Vec
         for p in &plan.pairs {
             kv.push(p.right.eval_row(&r.scope, rr)?.into_owned());
         }
-        if let Some(h) = hash_vals(&kv) {
+        if let Some(h) = hash_owned_vals(&kv, &mut hash_buf) {
             table.entry(h).or_default().push(i);
         }
         right_keys.push(kv);
@@ -297,24 +367,17 @@ pub fn execute(l: &Source, r: &Source, plan: &HashJoinPlan) -> SqlResult<Vec<Vec
 
     let right_width = r.scope.row_width();
     let mut rows = Vec::with_capacity(l.rows.len());
-    let mut lvals: Vec<Value> = Vec::with_capacity(plan.pairs.len());
+    let mut lvals: Vec<std::borrow::Cow<'_, Value>> = Vec::with_capacity(plan.pairs.len());
     for lr in &l.rows {
         lvals.clear();
         for p in &plan.pairs {
-            lvals.push(p.left.eval_row(&l.scope, lr)?.into_owned());
+            lvals.push(p.left.eval_row(&l.scope, lr)?);
         }
         let mut matched = false;
-        if let Some(h) = hash_vals(&lvals) {
+        if let Some(h) = hash_cow_vals(&lvals, &mut hash_buf) {
             if let Some(cands) = table.get(&h) {
                 for &i in cands {
-                    let rkv = &right_keys[i];
-                    let eq = lvals.iter().zip(rkv.iter()).all(|(a, b)| {
-                        matches!(
-                            crate::sql::exec::expr::cmp_values(a, b),
-                            Ok(std::cmp::Ordering::Equal)
-                        )
-                    });
-                    if !eq {
+                    if !keys_equal(&lvals, &right_keys[i]) {
                         continue;
                     }
                     let mut combined = lr.clone();

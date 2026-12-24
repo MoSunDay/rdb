@@ -272,7 +272,9 @@ pub fn visible_versions_between(
     hi: u16,
 ) -> SqlResult<Vec<(Vec<u8>, Vec<u8>)>> {
     if schema.ordered_native {
-        return visible_versions_ordered_native(store, schema, read_ts);
+        return crate::sql::exec::scan_stream::visible_versions_ordered_native(
+            store, schema, read_ts,
+        );
     }
     // Adaptive walk shape (03-perf-study gap #1): a big shared keyspace
     // pays one seek per slot interval and never touches other tables'
@@ -289,43 +291,6 @@ pub fn visible_versions_between(
 /// Past this many live keys, seeking each of the 16384 slot intervals
 /// beats one ordered pass over the whole keyspace (the walk visits
 /// other tables' and RESP keys too); below it the pass is cheaper.
-/// Single-seek slot-free table scan for `ordered_native` tables: every row
-/// lives contiguously under `0x1F || table_id` already sorted by PK then
-/// newest-first ts — zero 16,384-slot scatter and zero merge sort needed.
-fn visible_versions_ordered_native(
-    store: &Store,
-    schema: &TableSchema,
-    read_ts: u64,
-) -> SqlResult<Vec<(Vec<u8>, Vec<u8>)>> {
-    let prefix = crate::storage_port::keyspace::ordered_table_prefix(schema.id);
-    let mut runs: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
-    let mut cur_pk: Vec<u8> = Vec::new();
-    let mut cur_raw: Vec<u8> = Vec::new();
-    let mut locked = false;
-    ops::for_each_prefix(store, &[prefix], &mut |key, val| {
-        if let Some((_slot, table_id, pk, ts)) = row::parse_version_key(key) {
-            if table_id == schema.id && ts <= read_ts && !row::is_prepared(val) {
-                if locked && pk != cur_pk {
-                    runs.push((std::mem::take(&mut cur_pk), std::mem::take(&mut cur_raw)));
-                    locked = false;
-                }
-                if !locked {
-                    cur_pk = pk;
-                    cur_raw = val.to_vec();
-                    locked = true;
-                }
-            }
-        }
-        true
-    })
-    .map_err(SqlError::from)?;
-    if locked {
-        runs.push((cur_pk, cur_raw));
-    }
-    runs.retain(|(_, raw)| raw.first().copied().is_some_and(row::is_live_header));
-    Ok(runs)
-}
-
 pub(super) const INTERVAL_WALK_MIN_KEYS: u64 = 65_536;
 
 /// RocksDB's approximate live-key count (default MAX: an unavailable
@@ -553,7 +518,14 @@ pub async fn materialize(
                     }
                     plan::Path::SeqScan => {
                         crate::monitor_sql::inc_scan_path(&shared.monitor.sql_storage, "seq_scan");
-                        visible_rows(&shared.store, &schema, read_ts)?
+                        crate::sql::exec::scan_stream::seq_scan_for_materialize(
+                            &shared.store,
+                            &schema,
+                            alias,
+                            read_ts,
+                            txn,
+                            filter,
+                        )?
                     }
                 };
                 // The pk-keyed merge would reorder/collapse append-only

@@ -72,3 +72,17 @@ fn long_inputs_walk_the_dp_without_recursion() {
     assert!(like_match(&deep, "%a%a%a%a%"));
     assert!(like_match(&deep, "__________a%"));
 }
+
+#[test]
+fn ascii_ci_like_matches_escapes_and_unicode() {
+    use super::like_match_ci;
+    assert!(like_match_ci("HandleRequest_v2", "%HANDLE%"));
+    assert!(like_match_ci("HandleRequest_v2", "handle%"));
+    assert!(like_match_ci("HandleRequest_v2", "%_V2"));
+    assert!(like_match_ci("rate_100%", r"%100\%"));
+    assert!(!like_match_ci("rate_1000", r"%100\%"));
+    assert!(like_match_ci("foo_bar", r"%foo\_bar%"));
+    assert!(!like_match_ci("fooxbar", r"%foo\_bar%"));
+    assert!(like_match_ci(r"a\b", r"A\\B"));
+    assert!(like_match_ci("ÜBER_Handle", "%über_handle%"));
+}

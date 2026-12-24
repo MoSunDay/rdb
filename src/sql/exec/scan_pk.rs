@@ -28,20 +28,25 @@ pub(crate) fn rows_by_pks(
         }
         return Ok(rows);
     }
+    if schema.ordered_native && pks.len() <= 8192 {
+        return rows_by_pks_mget(store, schema, pks, read_ts);
+    }
     let mut best: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
     if pks.len() > 64 && schema.ordered_native {
         let wanted: HashSet<&[u8]> = pks.iter().map(Vec::as_slice).collect();
         let lo = crate::storage_port::keyspace::ordered_table_prefix(schema.id);
         let hi = crate::store::key_upper_bound(&lo).unwrap_or_default();
         ops::for_each_range(store, &lo, &hi, &mut |key, val| {
-            if let Some((_, tid, pk, ts)) = row::parse_version_key(key) {
+            if let Some((tid, pk, ts)) =
+                crate::storage_port::keyspace::parse_ordered_row_key_ref(key)
+            {
                 if tid == schema.id
                     && ts <= read_ts
                     && !row::is_prepared(val)
-                    && wanted.contains(pk.as_slice())
-                    && !best.contains_key(&pk)
+                    && wanted.contains(pk)
+                    && !best.contains_key(pk)
                 {
-                    best.insert(pk, val.to_vec());
+                    best.insert(pk.to_vec(), val.to_vec());
                 }
             }
             true
@@ -388,6 +393,40 @@ fn expr_is_nondeterministic(e: &crate::sql::parse::ast::Expr) -> bool {
         }
         _ => false,
     }
+}
+
+fn rows_by_pks_mget(
+    store: &Store,
+    schema: &TableSchema,
+    pks: &[Vec<u8>],
+    read_ts: u64,
+) -> SqlResult<Vec<Vec<Value>>> {
+    use crate::sql::storage::latest::{decode_shadow, latest_key};
+    let mut rows = Vec::with_capacity(pks.len());
+    for chunk in pks.chunks(512) {
+        let skeys: Vec<Vec<u8>> = chunk.iter().map(|pk| latest_key(schema.id, pk)).collect();
+        let fetched = crate::store::multi_get_physical(store, &skeys).map_err(SqlError::from)?;
+        for (pk, maybe_buf) in chunk.iter().zip(fetched) {
+            if let Some(buf) = maybe_buf {
+                if let Some((ts, raw)) = decode_shadow(&buf) {
+                    if ts <= read_ts && !row::is_prepared(raw) {
+                        let (header, values) =
+                            row::decode_version(schema, raw).map_err(SqlError::from)?;
+                        if header == row::HEADER_LIVE {
+                            rows.push(values);
+                        }
+                        continue;
+                    }
+                }
+            }
+            if let Some(values) =
+                index::visible_row_at_pk(store, schema, pk, read_ts).map_err(SqlError::from)?
+            {
+                rows.push(values);
+            }
+        }
+    }
+    Ok(rows)
 }
 
 #[cfg(test)]

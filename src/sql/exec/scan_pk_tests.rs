@@ -241,3 +241,101 @@ async fn nested_joins_preserve_left_join_null_semantics_and_pushdown_guards() {
     assert_ne!(b1, b2);
     assert!(b1.ends_with("-0") && b2.ends_with("-1"));
 }
+
+#[tokio::test]
+async fn t05_t08_mget_unique_in_and_lower_like_join() {
+    let mut cfg = testutil::test_config();
+    cfg.keyspace_layout = crate::storage_port::keyspace::KeyspaceLayout::OrderedNative;
+    let shared = testutil::shared_with(cfg);
+    let mut s1 = SqlSession::default();
+    let mut s2 = SqlSession::default();
+
+    exec_sql(
+        &shared,
+        &mut s1,
+        "CREATE TABLE users (id BIGINT PRIMARY KEY, email VARCHAR(64) UNIQUE, name VARCHAR(64))",
+    )
+    .await;
+    exec_sql(
+        &shared,
+        &mut s1,
+        "CREATE TABLE files (id BIGINT PRIMARY KEY, path VARCHAR(64))",
+    )
+    .await;
+    for i in 1..=200 {
+        exec_sql(
+            &shared,
+            &mut s1,
+            &format!("INSERT INTO users VALUES ({i}, 'u{i}@ex', 'Handle_User_{i}')"),
+        )
+        .await;
+        exec_sql(
+            &shared,
+            &mut s1,
+            &format!("INSERT INTO files VALUES ({i}, 'src/file_{i}.rs')"),
+        )
+        .await;
+    }
+
+    // T07: PK IN (...) via multi_get_physical + ORDER BY pk ASC + LIMIT
+    let r = rows_of(
+        exec_sql(
+            &shared,
+            &mut s1,
+            "SELECT id, email FROM users WHERE id IN (150, 3, 99, 3, 999) ORDER BY id ASC LIMIT 2",
+        )
+        .await,
+    );
+    assert_eq!(
+        r,
+        vec![
+            vec![Value::Int(3), Value::Str("u3@ex".into())],
+            vec![Value::Int(99), Value::Str("u99@ex".into())],
+        ]
+    );
+
+    // T07: Single-column UNIQUE index point lookup
+    let r = rows_of(
+        exec_sql(
+            &shared,
+            &mut s1,
+            "SELECT id, name FROM users WHERE email = 'u123@ex'",
+        )
+        .await,
+    );
+    assert_eq!(
+        r,
+        vec![vec![Value::Int(123), Value::Str("Handle_User_123".into())]]
+    );
+
+    // T07 MVCC snapshot safety inside clean read-only txn:
+    exec_sql(&shared, &mut s2, "BEGIN").await;
+    let before = rows_of(exec_sql(&shared, &mut s2, "SELECT name FROM users WHERE id = 10").await);
+    exec_sql(
+        &shared,
+        &mut s1,
+        "UPDATE users SET name = 'Mutated_10' WHERE id = 10",
+    )
+    .await;
+    let during = rows_of(exec_sql(&shared, &mut s2, "SELECT name FROM users WHERE id = 10").await);
+    assert_eq!(before, during);
+    exec_sql(&shared, &mut s2, "COMMIT").await;
+
+    // T08: Fused LOWER(...) LIKE LOWER(...) + adaptive HashJoin (small left JOIN larger right)
+    let r = rows_of(
+        exec_sql(
+            &shared,
+            &mut s1,
+            "SELECT u.id, f.path FROM users u INNER JOIN files f ON f.id = u.id WHERE LOWER(u.name) LIKE LOWER('%user\\_19%') ORDER BY u.id LIMIT 3",
+        )
+        .await,
+    );
+    assert_eq!(
+        r,
+        vec![
+            vec![Value::Int(19), Value::Str("src/file_19.rs".into())],
+            vec![Value::Int(190), Value::Str("src/file_190.rs".into())],
+            vec![Value::Int(191), Value::Str("src/file_191.rs".into())],
+        ]
+    );
+}

@@ -1,25 +1,31 @@
-//! Zero-overhead autocommit PK point and dense integer PK range fast path (`06-3`).
+//! Zero-overhead PK point / `IN` / dense integer range & single-column `UNIQUE`
+//! index point fast path (`06-3` + `T07`).
 //!
-//! Fires only for plain single-table, non-txn, non-join, non-aggregate, non-distinct,
-//! non-locking `SELECT <cols> FROM <table> WHERE pk = <lit>` or
-//! `WHERE pk BETWEEN <lo> AND <hi> [ORDER BY pk ASC] [LIMIT K]` queries with no
-//! subqueries or session functions — skipping AST cloning (`rewrite_query`,
-//! `bind_query`), duplicate catalog lookups, `FromScope` HashMap construction,
-//! redundant WHERE re-evaluation, and 32-shard MemTable merge scans.
+//! Fires for clean single-table reads (autocommit AND clean read-only txns with
+//! zero staged writes/DDL; `UNIQUE` index path autocommit-only), using
+//! `latest_key` shadow reads, batched `multi_get_physical`, and `T03` projected
+//! column decoding.
+
+use std::collections::BTreeSet;
 
 use crate::sql::exec::expr::coerce;
 use crate::sql::exec::ColMeta;
 use crate::sql::parse::ast::{BinOp, Expr, Query, SelectItem, TableRef};
 use crate::sql::parse::error::{SqlError, SqlResult};
 use crate::sql::parse::order_limit::limit_u64;
+use crate::sql::plan::range_scan::{
+    encode_bound_val, execute_index_scan, IndexScanSpec, ScanResult,
+};
 use crate::sql::storage::catalog;
 use crate::sql::storage::latest::{decode_shadow, latest_key};
 use crate::sql::storage::row;
+use crate::sql::storage::row_proj::decode_version_projected;
 use crate::sql::storage::schema::{SqlType, TableSchema, Value};
 use crate::state::Shared;
 use crate::store::{ops, Store};
 
 const MAX_DENSE_MGET_SPAN: i64 = 256;
+const MAX_FAST_IN_KEYS: usize = 8192;
 
 fn eval_const_lit(expr: &Expr) -> Option<Value> {
     match expr {
@@ -33,10 +39,10 @@ fn eval_const_lit(expr: &Expr) -> Option<Value> {
     }
 }
 
-fn col_matches(expr: &Expr, pk_name: &str, alias: Option<&str>, tbl_name: &str) -> bool {
+fn col_matches(expr: &Expr, col_name: &str, alias: Option<&str>, tbl_name: &str) -> bool {
     match expr {
         Expr::Col { table, name } => {
-            name.eq_ignore_ascii_case(pk_name)
+            name.eq_ignore_ascii_case(col_name)
                 && match table {
                     None => true,
                     Some(t) => {
@@ -49,13 +55,16 @@ fn col_matches(expr: &Expr, pk_name: &str, alias: Option<&str>, tbl_name: &str) 
     }
 }
 
+type ResolvedProjection = (Vec<ColMeta>, Vec<usize>, Option<Vec<bool>>);
+
 fn resolve_projection(
     items: &[SelectItem],
     schema: &TableSchema,
     alias: Option<&str>,
-) -> Option<(Vec<ColMeta>, Vec<usize>)> {
+) -> Option<ResolvedProjection> {
     let mut metas = Vec::with_capacity(items.len());
     let mut idxs = Vec::with_capacity(items.len());
+    let mut mask = vec![false; schema.columns.len()];
     for item in items {
         match item {
             SelectItem::Wildcard => {
@@ -71,6 +80,7 @@ fn resolve_projection(
                         primary: schema.pk.iter().any(|p| p.eq_ignore_ascii_case(&c.name)),
                     });
                     idxs.push(i);
+                    mask[i] = true;
                 }
             }
             SelectItem::Expr {
@@ -94,11 +104,13 @@ fn resolve_projection(
                     primary: schema.pk.iter().any(|p| p.eq_ignore_ascii_case(&c.name)),
                 });
                 idxs.push(idx);
+                mask[idx] = true;
             }
             _ => return None,
         }
     }
-    Some((metas, idxs))
+    let proj_mask = (!mask.iter().all(|&b| b)).then_some(mask);
+    Some((metas, idxs, proj_mask))
 }
 
 fn project_row(values: Vec<Value>, idxs: &[usize]) -> Vec<Value> {
@@ -109,12 +121,49 @@ fn project_row(values: Vec<Value>, idxs: &[usize]) -> Vec<Value> {
     out
 }
 
+fn decode_row_fast(
+    schema: &TableSchema,
+    raw: &[u8],
+    mask: Option<&[bool]>,
+) -> Result<(u8, Vec<Value>), String> {
+    match mask {
+        Some(m) => decode_version_projected(schema, raw, m),
+        None => row::decode_version(schema, raw),
+    }
+}
+
+fn fetch_pk_shadow_single(
+    store: &Store,
+    schema: &TableSchema,
+    read_ts: u64,
+    pk_bytes: &[u8],
+    idxs: &[usize],
+    mask: Option<&[bool]>,
+) -> Option<SqlResult<Vec<Vec<Value>>>> {
+    let sk = latest_key(schema.id, pk_bytes);
+    let buf = match ops::get_physical(store, &sk) {
+        Ok(Some(b)) => b,
+        Ok(None) => return None,
+        Err(e) => return Some(Err(SqlError::from(e))),
+    };
+    let (ts, raw) = decode_shadow(&buf)?;
+    if ts > read_ts || row::is_prepared(raw) {
+        return None;
+    }
+    match decode_row_fast(schema, raw, mask) {
+        Ok((h, vals)) if h == row::HEADER_LIVE => Some(Ok(vec![project_row(vals, idxs)])),
+        Ok(_) => Some(Ok(Vec::new())),
+        Err(e) => Some(Err(SqlError::from(e))),
+    }
+}
+
 fn try_point_pk(
     store: &Store,
     schema: &TableSchema,
     read_ts: u64,
     lit: &Value,
     idxs: &[usize],
+    mask: Option<&[bool]>,
 ) -> Option<SqlResult<Vec<Vec<Value>>>> {
     let pk_idx = schema.column_index(&schema.pk[0])?;
     let coerced = coerce(lit.clone(), schema.columns[pk_idx].sql_type).ok()?;
@@ -122,21 +171,124 @@ fn try_point_pk(
         return Some(Ok(Vec::new()));
     }
     let pk_bytes = row::pk_encode(&coerced).ok()?;
-    let sk = latest_key(schema.id, &pk_bytes);
-    let buf = match ops::get_physical(store, &sk) {
-        Ok(Some(b)) => b,
-        Ok(None) => return None, // fall back to MVCC path for unshadowed/missing rows
-        Err(e) => return Some(Err(SqlError::from(e))),
-    };
-    let (ts, raw) = decode_shadow(&buf)?;
-    if ts > read_ts || row::is_prepared(raw) {
+    fetch_pk_shadow_single(store, schema, read_ts, &pk_bytes, idxs, mask)
+}
+
+fn try_pk_in_mget(
+    store: &Store,
+    schema: &TableSchema,
+    read_ts: u64,
+    lits: &[Expr],
+    limit: Option<usize>,
+    idxs: &[usize],
+    mask: Option<&[bool]>,
+) -> Option<SqlResult<Vec<Vec<Value>>>> {
+    if lits.len() > MAX_FAST_IN_KEYS {
         return None;
     }
-    match row::decode_version(schema, raw) {
-        Ok((h, vals)) if h == row::HEADER_LIVE => Some(Ok(vec![project_row(vals, idxs)])),
-        Ok(_) => Some(Ok(Vec::new())),
-        Err(e) => Some(Err(SqlError::from(e))),
+    let pk_idx = schema.column_index(&schema.pk[0])?;
+    let pk_ty = schema.columns[pk_idx].sql_type;
+    let mut uniq_pks: BTreeSet<Vec<u8>> = BTreeSet::new();
+    for item in lits {
+        let v = eval_const_lit(item)?;
+        if matches!(v, Value::Null) {
+            continue;
+        }
+        let coerced = coerce(v, pk_ty).ok()?;
+        uniq_pks.insert(row::pk_encode(&coerced).ok()?);
     }
+    if uniq_pks.is_empty() {
+        return Some(Ok(Vec::new()));
+    }
+    let ordered: Vec<Vec<u8>> = uniq_pks.into_iter().collect();
+    let mut out = Vec::with_capacity(ordered.len().min(limit.unwrap_or(ordered.len())));
+    for chunk in ordered.chunks(512) {
+        let skeys: Vec<Vec<u8>> = chunk.iter().map(|pk| latest_key(schema.id, pk)).collect();
+        let fetched = match crate::store::multi_get_physical(store, &skeys) {
+            Ok(v) => v,
+            Err(e) => return Some(Err(SqlError::from(e))),
+        };
+        for maybe_buf in fetched {
+            let Some(buf) = maybe_buf else {
+                continue;
+            };
+            let (ts, raw) = decode_shadow(&buf)?;
+            if ts > read_ts || row::is_prepared(raw) {
+                return None;
+            }
+            match decode_row_fast(schema, raw, mask) {
+                Ok((h, vals)) if h == row::HEADER_LIVE => {
+                    out.push(project_row(vals, idxs));
+                    if let Some(lim) = limit {
+                        if out.len() >= lim {
+                            return Some(Ok(out));
+                        }
+                    }
+                }
+                Ok(_) => {}
+                Err(e) => return Some(Err(SqlError::from(e))),
+            }
+        }
+    }
+    Some(Ok(out))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_unique_index_point(
+    store: &Store,
+    schema: &TableSchema,
+    alias: Option<&str>,
+    read_ts: u64,
+    left: &Expr,
+    right: &Expr,
+    idxs: &[usize],
+    mask: Option<&[bool]>,
+) -> Option<SqlResult<Vec<Vec<Value>>>> {
+    for def in &schema.indexes {
+        if !def.unique || def.vector.is_some() || def.predicate.is_some() {
+            continue;
+        }
+        let cols = def.effective_columns();
+        if cols.len() != 1 || cols[0].expr_sql.is_some() {
+            continue;
+        }
+        let col = &cols[0];
+        let lit = if col_matches(left, &col.name, alias, &schema.name) {
+            eval_const_lit(right)
+        } else if col_matches(right, &col.name, alias, &schema.name) {
+            eval_const_lit(left)
+        } else {
+            None
+        };
+        let Some(v) = lit else {
+            continue;
+        };
+        if matches!(v, Value::Null) {
+            return Some(Ok(Vec::new()));
+        }
+        let cidx = schema.column_index(&col.name)?;
+        let coerced = coerce(v, schema.columns[cidx].sql_type).ok()?;
+        let eq_prefix = encode_bound_val(def, col, &coerced).ok()?;
+        let spec = IndexScanSpec {
+            eq_prefix,
+            range_lo: None,
+            range_hi: None,
+            like_prefix: None,
+            range_col_asc: col.asc,
+            reverse: false,
+            limit: Some(1),
+            max_pks: Some(1),
+            covering: false,
+        };
+        let Ok(ScanResult::Pks(pks)) = execute_index_scan(store, schema, def, &spec) else {
+            return None;
+        };
+        let Some(pk_bytes) = pks.first() else {
+            return Some(Ok(Vec::new()));
+        };
+        return fetch_pk_shadow_single(store, schema, read_ts, pk_bytes, idxs, mask);
+    }
+    None
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -148,8 +300,9 @@ fn try_dense_int_range(
     hi: i64,
     limit: Option<usize>,
     idxs: &[usize],
+    mask: Option<&[bool]>,
 ) -> Option<SqlResult<Vec<Vec<Value>>>> {
-    if lo > hi {
+    if hi < lo {
         return Some(Ok(Vec::new()));
     }
     let span = hi.checked_sub(lo)?;
@@ -157,26 +310,25 @@ fn try_dense_int_range(
         return None;
     }
     let count = (span as usize) + 1;
-    let mut keys = Vec::with_capacity(count);
-    for pk_val in lo..=hi {
-        let pk_bytes = row::pk_encode(&Value::Int(pk_val)).ok()?;
-        keys.push(latest_key(schema.id, &pk_bytes));
+    let mut keys_vec = Vec::with_capacity(count);
+    for id in lo..=hi {
+        let pk_bytes = row::pk_encode(&Value::Int(id)).ok()?;
+        keys_vec.push(latest_key(schema.id, &pk_bytes));
     }
-    let found = match crate::store::multi_get_physical(store, &keys) {
+    let fetched = match crate::store::multi_get_physical(store, &keys_vec) {
         Ok(v) => v,
         Err(e) => return Some(Err(SqlError::from(e))),
     };
-    let cap = limit.map_or(count, |l| l.min(count));
-    let mut out = Vec::with_capacity(cap);
-    for entry in found {
-        let Some(buf) = entry else {
+    let mut out = Vec::with_capacity(limit.map_or(count, |l| l.min(count)));
+    for maybe_buf in fetched {
+        let Some(buf) = maybe_buf else {
             continue;
         };
         let (ts, raw) = decode_shadow(&buf)?;
         if ts > read_ts || row::is_prepared(raw) {
             return None;
         }
-        match row::decode_version(schema, raw) {
+        match decode_row_fast(schema, raw, mask) {
             Ok((h, vals)) if h == row::HEADER_LIVE => {
                 out.push(project_row(vals, idxs));
                 if let Some(lim) = limit {
@@ -192,11 +344,16 @@ fn try_dense_int_range(
     Some(Ok(out))
 }
 
-/// Attempt zero-overhead single-table autocommit PK point/range execution.
-/// Returns `None` for any non-matching query so the general SQL pipeline handles it.
+/// Attempt zero-overhead single-table PK point / `IN` / dense range or
+/// autocommit `UNIQUE` index point execution.
 pub type FastSelectOut = SqlResult<(Vec<ColMeta>, Vec<Vec<Value>>)>;
 
-pub fn try_fast_select(shared: &Shared, read_ts: u64, q: &Query) -> Option<FastSelectOut> {
+pub fn try_fast_select(
+    shared: &Shared,
+    read_ts: u64,
+    is_autocommit: bool,
+    q: &Query,
+) -> Option<FastSelectOut> {
     if q.distinct
         || !q.group_by.is_empty()
         || q.having.is_some()
@@ -226,7 +383,8 @@ pub fn try_fast_select(shared: &Shared, read_ts: u64, q: &Query) -> Option<FastS
     if !schema.ordered_native || schema.engine.is_columnar() || schema.pk.len() != 1 {
         return None;
     }
-    let (metas, idxs) = resolve_projection(&q.items, &schema, alias.as_deref())?;
+    let (metas, idxs, proj_mask) = resolve_projection(&q.items, &schema, alias.as_deref())?;
+    let mask = proj_mask.as_deref();
     let pk_name = &schema.pk[0];
     let filter = q.filter.as_ref()?;
     let limit = match &q.limit {
@@ -234,7 +392,7 @@ pub fn try_fast_select(shared: &Shared, read_ts: u64, q: &Query) -> Option<FastS
         None => None,
     };
 
-    // Case 1: WHERE pk = <lit>
+    // Case 1: WHERE pk = <lit> or autocommit WHERE unique_col = <lit>
     if q.order_by.is_empty() {
         if let Expr::BinaryOp {
             left,
@@ -254,13 +412,30 @@ pub fn try_fast_select(shared: &Shared, read_ts: u64, q: &Query) -> Option<FastS
                     return Some(Ok((metas, Vec::new())));
                 }
                 return Some(
-                    try_point_pk(&shared.store, &schema, read_ts, &v, &idxs)?.map(|r| (metas, r)),
+                    try_point_pk(&shared.store, &schema, read_ts, &v, &idxs, mask)?
+                        .map(|r| (metas, r)),
                 );
+            }
+            if is_autocommit {
+                if limit == Some(0) {
+                    return Some(Ok((metas, Vec::new())));
+                }
+                if let Some(res) = try_unique_index_point(
+                    &shared.store,
+                    &schema,
+                    alias.as_deref(),
+                    read_ts,
+                    left,
+                    right,
+                    &idxs,
+                    mask,
+                ) {
+                    return Some(res.map(|r| (metas, r)));
+                }
             }
         }
     }
 
-    // Case 2: WHERE pk BETWEEN <lo> AND <hi> [ORDER BY pk ASC] [LIMIT K]
     let order_ok = q.order_by.is_empty()
         || (q.order_by.len() == 1
             && q.order_by[0].asc
@@ -268,6 +443,26 @@ pub fn try_fast_select(shared: &Shared, read_ts: u64, q: &Query) -> Option<FastS
     if !order_ok {
         return None;
     }
+
+    // Case 2: WHERE pk IN (<lit>, ...) [ORDER BY pk ASC] [LIMIT K]
+    if let Expr::InList {
+        expr,
+        list,
+        negated: false,
+    } = filter
+    {
+        if col_matches(expr, pk_name, alias.as_deref(), &schema.name) {
+            if limit == Some(0) {
+                return Some(Ok((metas, Vec::new())));
+            }
+            return Some(
+                try_pk_in_mget(&shared.store, &schema, read_ts, list, limit, &idxs, mask)?
+                    .map(|r| (metas, r)),
+            );
+        }
+    }
+
+    // Case 3: WHERE pk BETWEEN <lo> AND <hi> [ORDER BY pk ASC] [LIMIT K]
     let pk_idx = schema.column_index(pk_name)?;
     if schema.columns[pk_idx].sql_type != SqlType::Int {
         return None;
@@ -287,8 +482,17 @@ pub fn try_fast_select(shared: &Shared, read_ts: u64, q: &Query) -> Option<FastS
                     return Some(Ok((metas, Vec::new())));
                 }
                 return Some(
-                    try_dense_int_range(&shared.store, &schema, read_ts, lo, hi, limit, &idxs)?
-                        .map(|r| (metas, r)),
+                    try_dense_int_range(
+                        &shared.store,
+                        &schema,
+                        read_ts,
+                        lo,
+                        hi,
+                        limit,
+                        &idxs,
+                        mask,
+                    )?
+                    .map(|r| (metas, r)),
                 );
             }
         }
