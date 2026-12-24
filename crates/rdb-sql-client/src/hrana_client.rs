@@ -13,8 +13,8 @@ use rdb::sql::hrana::proto::{
 
 use crate::endpoint::ReadPreference;
 use crate::hrana_wire::{
-    hrana_val_to_rdb, hrana_wire_error_to_rdb, post_pipeline_over_tcp, post_pipeline_over_unix,
-    rdb_val_to_hrana,
+    hrana_val_to_rdb, hrana_wire_error_to_rdb, post_drop_db_over_tcp, post_drop_db_over_unix,
+    post_pipeline_over_tcp_db, post_pipeline_over_unix_db, rdb_val_to_hrana,
 };
 use crate::types::{RdbError, RdbRows, RdbValue};
 
@@ -24,6 +24,7 @@ const MAX_RETRIES: usize = 5;
 pub struct HranaTransport {
     pub kind: TransportKind,
     pub token: String,
+    pub database: Option<String>,
 }
 
 pub enum TransportKind {
@@ -249,7 +250,14 @@ async fn send_pipeline_with_retry(
     for attempt in 0..attempts {
         match &transport.kind {
             TransportKind::Unix { path } => {
-                match post_pipeline_over_unix(path, &transport.token, &bytes).await {
+                match post_pipeline_over_unix_db(
+                    path,
+                    &transport.token,
+                    transport.database.as_deref(),
+                    &bytes,
+                )
+                .await
+                {
                     Ok(v) if can_retry && should_retry_resp(&v) => {
                         last_err = RdbError::Busy("SQLITE_BUSY".into());
                     }
@@ -267,7 +275,14 @@ async fn send_pipeline_with_retry(
                 let candidates =
                     pick_cluster_urls(urls, primary_idx, replica_rr, *read_preference, prefer_read);
                 for (idx, url) in candidates {
-                    match post_pipeline_over_tcp(&url, &transport.token, &bytes).await {
+                    match post_pipeline_over_tcp_db(
+                        &url,
+                        &transport.token,
+                        transport.database.as_deref(),
+                        &bytes,
+                    )
+                    .await
+                    {
                         Ok(v) if is_not_leader_resp(&v) => {
                             rotate_primary(primary_idx, idx, urls.len());
                             last_err = RdbError::Io("not leader; rotating primary".into());
@@ -377,4 +392,26 @@ fn is_retryable_err(e: &RdbError) -> bool {
         e,
         RdbError::Io(_) | RdbError::Busy(_) | RdbError::BusySnapshot(_)
     )
+}
+
+/// Drop the isolated logical database namespace bound to `transport` (`11-4`).
+pub async fn hrana_drop_database(transport: &HranaTransport) -> Result<(), RdbError> {
+    let Some(db) = transport.database.as_deref().filter(|d| !d.is_empty()) else {
+        return Err(RdbError::InvalidArgument(
+            "transport has no non-default database namespace".into(),
+        ));
+    };
+    match &transport.kind {
+        TransportKind::Unix { path } => {
+            let _ = post_drop_db_over_unix(path, &transport.token, db).await?;
+            Ok(())
+        }
+        TransportKind::Cluster { urls, .. } => {
+            let url = urls
+                .first()
+                .ok_or_else(|| RdbError::Io("no cluster URL configured".into()))?;
+            let _ = post_drop_db_over_tcp(url, &transport.token, db).await?;
+            Ok(())
+        }
+    }
 }

@@ -15,8 +15,9 @@ use crate::state::Shared;
 use super::baton::{
     create_runtime, spawn_reaper, HranaRuntime, DEFAULT_IDLE_TTL, DEFAULT_MAX_SESSIONS,
 };
-use super::exec::{run_pipeline, PipelineOutcome};
+use super::exec::{run_pipeline_in_db, PipelineOutcome};
 use super::http_io::{json_err, json_ok, read_request, write_reply, HttpReply, HttpReq};
+use super::namespace::{drop_namespace_tables, parse_route_db};
 use super::proto::PipelineReq;
 
 const MAX_CONNS: usize = 1024;
@@ -177,13 +178,46 @@ pub async fn route_request(
             status: 200,
             body: br#"{"version":"hrana-3"}"#.to_vec(),
         },
-        ("POST", "/v2/pipeline") | ("POST", "/v3/pipeline") => {
-            handle_pipeline(shared, rt, req, peer_host).await
-        }
+        ("POST", _) => match parse_route_db(&req.path, &req.headers) {
+            Ok(Some((db_ns, "pipeline"))) => {
+                handle_pipeline(shared, rt, req, peer_host, db_ns).await
+            }
+            Ok(Some((db_ns, "drop"))) => handle_drop_db(shared, req, peer_host, db_ns).await,
+            Ok(None) | Ok(Some(_)) => {
+                if matches!(req.path.as_str(), "/health" | "/v2" | "/v3") {
+                    json_err(405, "METHOD_NOT_ALLOWED", "method not allowed for endpoint")
+                } else {
+                    json_err(404, "NOT_FOUND", "unknown hrana endpoint")
+                }
+            }
+            Err(msg) => json_err(400, "BAD_REQUEST", msg),
+        },
         (_, "/health" | "/v2" | "/v3" | "/v2/pipeline" | "/v3/pipeline") => {
             json_err(405, "METHOD_NOT_ALLOWED", "method not allowed for endpoint")
         }
         _ => json_err(404, "NOT_FOUND", "unknown hrana endpoint"),
+    }
+}
+
+async fn handle_drop_db(
+    shared: &Shared,
+    req: HttpReq,
+    peer_host: &str,
+    db_ns: Option<String>,
+) -> HttpReply {
+    let token = effective_token(&shared.conf);
+    let local_uds = peer_host == "unix" && token.is_empty();
+    if !local_uds && !hrana_authorized(&req.headers, token) {
+        return json_err(401, "UNAUTHORIZED", "missing or invalid bearer token");
+    }
+    let Some(ns) = db_ns else {
+        return json_err(400, "BAD_REQUEST", "cannot drop default database namespace");
+    };
+    match drop_namespace_tables(shared, &ns).await {
+        Ok(dropped) => {
+            json_ok(&serde_json::json!({ "ok": true, "database": ns, "dropped_tables": dropped }))
+        }
+        Err(e) => json_err(500, "SQL_ERROR", &e),
     }
 }
 
@@ -192,6 +226,7 @@ async fn handle_pipeline(
     rt: &HranaRuntime,
     req: HttpReq,
     peer_host: &str,
+    db_ns: Option<String>,
 ) -> HttpReply {
     let token = effective_token(&shared.conf);
     let local_uds = peer_host == "unix" && token.is_empty();
@@ -202,7 +237,12 @@ async fn handle_pipeline(
         Ok(p) => p,
         Err(e) => return json_err(400, "BAD_REQUEST", &format!("invalid pipeline JSON: {e}")),
     };
-    match tokio::time::timeout(QUERY_TIMEOUT, run_pipeline(shared, rt, parsed, peer_host)).await {
+    match tokio::time::timeout(
+        QUERY_TIMEOUT,
+        run_pipeline_in_db(shared, rt, parsed, peer_host, db_ns),
+    )
+    .await
+    {
         Ok(PipelineOutcome::Ok(resp)) => json_ok(&resp),
         Ok(PipelineOutcome::BadBaton(err)) => HttpReply {
             status: 400,

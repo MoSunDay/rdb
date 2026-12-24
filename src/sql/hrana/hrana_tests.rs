@@ -171,7 +171,7 @@ fn baton_ttl_and_drop_guard_release_mvcc_snapshots() {
     assert_eq!(oracle.watermark(), 10);
 
     let rt = create_runtime(2, Duration::from_millis(20));
-    let mut sess = checkout_session(&oracle, &rt, None, "127.0.0.1").unwrap();
+    let mut sess = checkout_session(&oracle, &rt, None, "127.0.0.1", None).unwrap();
     sess.sql_sess.txn = Some(tx::begin(&oracle));
     oracle.alloc_n(5); // advance oracle to 15 while snapshot is pinned at 10
     assert_eq!(oracle.watermark(), 10);
@@ -183,10 +183,10 @@ fn baton_ttl_and_drop_guard_release_mvcc_snapshots() {
     }
     assert_eq!(sweep_expired(&oracle, &rt), 1);
     assert_eq!(oracle.watermark(), 15);
-    assert!(checkout_session(&oracle, &rt, Some(&tok), "127.0.0.1").is_err());
+    assert!(checkout_session(&oracle, &rt, Some(&tok), "127.0.0.1", None).is_err());
 
     // InFlightGuard drop (simulated task cancellation) must also unpin watermark.
-    let mut sess2 = checkout_session(&oracle, &rt, None, "127.0.0.1").unwrap();
+    let mut sess2 = checkout_session(&oracle, &rt, None, "127.0.0.1", None).unwrap();
     sess2.sql_sess.txn = Some(tx::begin(&oracle));
     oracle.alloc_n(5); // now 20, pinned at 15
     assert_eq!(oracle.watermark(), 15);

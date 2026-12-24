@@ -97,13 +97,23 @@ fn checkin_idle(key: PoolKey, mut conn: PooledConn) {
     }
 }
 
-fn build_http_request(host: &str, token: &str, body: &[u8], keep_alive: bool) -> Vec<u8> {
+fn build_http_request(
+    path: &str,
+    host: &str,
+    token: &str,
+    database: Option<&str>,
+    body: &[u8],
+    keep_alive: bool,
+) -> Vec<u8> {
     let conn_hdr = if keep_alive { "keep-alive" } else { "close" };
-    let mut buf = Vec::with_capacity(192 + token.len() + host.len() + body.len());
+    let mut buf = Vec::with_capacity(224 + token.len() + host.len() + body.len());
     use std::io::Write;
-    let _ = write!(buf, "POST /v2/pipeline HTTP/1.1\r\nHost: {host}\r\n");
+    let _ = write!(buf, "POST {path} HTTP/1.1\r\nHost: {host}\r\n");
     if !token.is_empty() {
         let _ = write!(buf, "Authorization: Bearer {token}\r\n");
+    }
+    if let Some(db) = database.filter(|d| !d.is_empty()) {
+        let _ = write!(buf, "X-Rdb-Database: {db}\r\n");
     }
     let _ = write!(
         buf,
@@ -199,9 +209,20 @@ pub(crate) async fn post_pooled_tcp(
     body: &[u8],
     custom_tls: Option<Arc<ClientConfig>>,
 ) -> Result<KeepAliveHttpResponse, RdbError> {
+    post_pooled_tcp_path(url, "/v2/pipeline", token, None, body, custom_tls).await
+}
+
+pub(crate) async fn post_pooled_tcp_path(
+    url: &str,
+    http_path: &str,
+    token: &str,
+    database: Option<&str>,
+    body: &[u8],
+    custom_tls: Option<Arc<ClientConfig>>,
+) -> Result<KeepAliveHttpResponse, RdbError> {
     let ep = parse_http_endpoint(url)?;
     let use_pool = custom_tls.is_none();
-    let req_bytes = build_http_request(&ep.host_header, token, body, use_pool);
+    let req_bytes = build_http_request(http_path, &ep.host_header, token, database, body, use_pool);
     let key = PoolKey::Tcp {
         is_tls: ep.is_tls,
         connect_addr: ep.connect_addr.clone(),
@@ -237,7 +258,17 @@ pub(crate) async fn post_pooled_unix(
     token: &str,
     body: &[u8],
 ) -> Result<KeepAliveHttpResponse, RdbError> {
-    let req_bytes = build_http_request("localhost", token, body, false);
+    post_pooled_unix_path(path, "/v2/pipeline", token, None, body).await
+}
+
+pub(crate) async fn post_pooled_unix_path(
+    path: &Path,
+    http_path: &str,
+    token: &str,
+    database: Option<&str>,
+    body: &[u8],
+) -> Result<KeepAliveHttpResponse, RdbError> {
+    let req_bytes = build_http_request(http_path, "localhost", token, database, body, false);
     let mut conn = dial_unix(path).await?;
     exchange_on_conn(&mut conn, &req_bytes).await
 }

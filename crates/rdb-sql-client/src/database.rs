@@ -30,6 +30,15 @@ enum DbBackend {
 impl RdbDatabase {
     /// Open a database using an explicit [`RdbEndpoint`].
     pub fn open(endpoint: RdbEndpoint) -> Result<Self, RdbError> {
+        Self::open_with_database(endpoint, None)
+    }
+
+    /// Open a database endpoint scoped to an optional remote logical database
+    /// namespace (`X-Rdb-Database`, `11-4`).
+    pub fn open_with_database(
+        endpoint: RdbEndpoint,
+        database: Option<String>,
+    ) -> Result<Self, RdbError> {
         let inner = match endpoint {
             RdbEndpoint::Memory => DbBackend::Embedded(EmbeddedDb::open_memory()?),
             RdbEndpoint::Embedded { path, read_only } => {
@@ -43,6 +52,7 @@ impl RdbDatabase {
                 DbBackend::Remote(Arc::new(HranaTransport {
                     kind: TransportKind::Unix { path },
                     token,
+                    database,
                 }))
             }
             RdbEndpoint::Cluster {
@@ -63,10 +73,53 @@ impl RdbDatabase {
                         read_preference,
                     },
                     token,
+                    database,
                 }))
             }
         };
         Ok(Self { inner })
+    }
+
+    /// Open a local SQLite proxy descriptor file (`RDBSQLITEPROXY01`) or route
+    /// any path transparently through `RDB_SQLITE_SERVER` (`11-4`).
+    pub fn open_sqlite_proxy(path: impl AsRef<Path>) -> Result<Self, RdbError> {
+        let p = path.as_ref();
+        let token = std::env::var("RDB_AUTH_TOKEN")
+            .or_else(|_| std::env::var("RDB_SQLITE_TOKEN"))
+            .unwrap_or_default();
+        if let Ok(raw) = std::fs::read_to_string(p) {
+            if let Some(body) = raw.strip_prefix("RDBSQLITEPROXY01\n") {
+                let v: serde_json::Value = serde_json::from_str(body.trim())
+                    .map_err(|e| RdbError::InvalidArgument(format!("bad proxy descriptor: {e}")))?;
+                let ep_str = v["endpoint"]
+                    .as_str()
+                    .ok_or_else(|| RdbError::InvalidArgument("proxy missing endpoint".into()))?;
+                let db_id = v["database_id"].as_str().map(str::to_string);
+                let ep = crate::endpoint::parse_database_url(
+                    ep_str,
+                    &token,
+                    crate::endpoint::ReadPreference::Primary,
+                )?;
+                return Self::open_with_database(ep, db_id);
+            }
+        }
+        if let Ok(srv) = std::env::var("RDB_SQLITE_SERVER") {
+            if !srv.trim().is_empty() {
+                let ep = crate::endpoint::parse_database_url(
+                    &srv,
+                    &token,
+                    crate::endpoint::ReadPreference::Primary,
+                )?;
+                let mut h: u64 = 0xcbf29ce484222325;
+                for b in p.to_string_lossy().as_bytes() {
+                    h ^= u64::from(*b);
+                    h = h.wrapping_mul(0x100000001b3);
+                }
+                let db_id = format!("proxy_{h:016x}");
+                return Self::open_with_database(ep, Some(db_id));
+            }
+        }
+        Self::open_local(p)
     }
 
     /// Ergonomic local embedded database open (`Builder::new_local` equivalent).

@@ -1,0 +1,358 @@
+//! Sync + Async SQLite file proxy session (`SqliteFileProxy`) forwarding all
+//! queries, transactions, bindings, PRAGMAs, and `VACUUM INTO` to `rdb` Server
+//! (single-node ORkv or ORkv NativeCluster) via pooled Hrana HTTP/1.1 Keep-Alive.
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
+
+use rdb_sql_client::hrana_client::{
+    hrana_close_baton, hrana_drop_database, hrana_execute, hrana_execute_pipeline, HranaTransport,
+    PipelineStmtResult, TransportKind,
+};
+use rdb_sql_client::{parse_database_url, RdbEndpoint, RdbError, RdbValue, ReadPreference};
+use tokio::runtime::Runtime;
+use tokio::sync::Mutex;
+
+use crate::descriptor::{
+    open_or_create_descriptor, remove_proxy_file, resolve_auth_token, ProxyDescriptor,
+};
+
+static SHARED_RT: OnceLock<Runtime> = OnceLock::new();
+
+fn proxy_runtime() -> &'static Runtime {
+    SHARED_RT.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .thread_name("rdb-sqlite-proxy")
+            .build()
+            .expect("build rdb-sqlite-proxy tokio runtime")
+    })
+}
+
+/// Materialized query output returned by [`SqliteFileProxy`].
+#[derive(Debug, Clone)]
+pub struct ProxyQueryResult {
+    pub columns: Vec<String>,
+    pub rows: Vec<Vec<RdbValue>>,
+    pub affected: u64,
+    pub last_insert_rowid: Option<i64>,
+}
+
+/// File-backed SQLite proxy session forwarding transparently to `rdb` Server.
+pub struct SqliteFileProxy {
+    pub file_path: Option<PathBuf>,
+    pub descriptor: ProxyDescriptor,
+    pub read_only: bool,
+    transport: Arc<HranaTransport>,
+    baton: Mutex<Option<String>>,
+    last_changes: AtomicU64,
+    last_rowid: AtomicI64,
+    busy_timeout_ms: AtomicU64,
+    closed: std::sync::atomic::AtomicBool,
+}
+
+impl SqliteFileProxy {
+    /// Open or create a SQLite proxy handle using `RDB_SQLITE_SERVER` or an
+    /// existing `RDBSQLITEPROXY01` file on disk.
+    pub fn open(path: &str, read_only: bool, create_if_missing: bool) -> Result<Self, RdbError> {
+        Self::open_with_server(path, None, read_only, create_if_missing)
+    }
+
+    /// Open or create a SQLite proxy handle with an explicit server endpoint override.
+    pub fn open_with_server(
+        path: &str,
+        server_override: Option<&str>,
+        read_only: bool,
+        create_if_missing: bool,
+    ) -> Result<Self, RdbError> {
+        let (file_path, descriptor) =
+            open_or_create_descriptor(path, server_override, create_if_missing && !read_only)?;
+        let token = resolve_auth_token();
+        let pref = match descriptor.read_preference.to_ascii_lowercase().as_str() {
+            "prefer_replica" | "replica" => ReadPreference::PreferReplica,
+            "replica_only" => ReadPreference::ReplicaOnly,
+            _ => ReadPreference::Primary,
+        };
+        let ep = parse_database_url(&descriptor.endpoint, &token, pref)?;
+        let transport = build_transport(ep, Some(descriptor.database_id.clone()))?;
+        Ok(Self {
+            file_path,
+            descriptor,
+            read_only,
+            transport: Arc::new(transport),
+            baton: Mutex::new(None),
+            last_changes: AtomicU64::new(0),
+            last_rowid: AtomicI64::new(0),
+            busy_timeout_ms: AtomicU64::new(5_000),
+            closed: std::sync::atomic::AtomicBool::new(false),
+        })
+    }
+
+    pub fn database_id(&self) -> &str {
+        &self.descriptor.database_id
+    }
+
+    pub fn changes(&self) -> u64 {
+        self.last_changes.load(Ordering::Relaxed)
+    }
+
+    pub fn last_insert_rowid(&self) -> i64 {
+        self.last_rowid.load(Ordering::Relaxed)
+    }
+
+    pub fn set_busy_timeout_ms(&self, ms: u64) {
+        self.busy_timeout_ms.store(ms, Ordering::Relaxed);
+    }
+
+    /// Async single parameterized statement execution over persistent Hrana baton.
+    pub async fn execute_async(
+        &self,
+        sql: &str,
+        params: &[RdbValue],
+    ) -> Result<ProxyQueryResult, RdbError> {
+        if self.read_only && is_mutating_sql(sql) {
+            return Err(RdbError::Sql(
+                "SQLITE_READONLY: attempt to write a readonly database".into(),
+            ));
+        }
+        let mut guard = self.baton.lock().await;
+        let out = hrana_execute(&self.transport, guard.as_deref(), true, sql, params).await?;
+        *guard = out.baton;
+        self.last_changes.store(out.affected, Ordering::Relaxed);
+        if let Some(id) = out.last_insert_rowid {
+            self.last_rowid.store(id, Ordering::Relaxed);
+        }
+        Ok(ProxyQueryResult {
+            columns: out.rows.columns,
+            rows: out.rows.rows,
+            affected: out.affected,
+            last_insert_rowid: out.last_insert_rowid,
+        })
+    }
+
+    /// Async single-RTT multi-statement pipeline execution.
+    pub async fn execute_pipeline_async(
+        &self,
+        stmts: &[(&str, Vec<RdbValue>)],
+    ) -> Result<Vec<PipelineStmtResult>, RdbError> {
+        if self.read_only && stmts.iter().any(|(s, _)| is_mutating_sql(s)) {
+            return Err(RdbError::Sql(
+                "SQLITE_READONLY: attempt to write a readonly database".into(),
+            ));
+        }
+        let mut guard = self.baton.lock().await;
+        let out = hrana_execute_pipeline(&self.transport, guard.as_deref(), true, stmts).await?;
+        *guard = out.baton;
+        if let Some(last) = out.results.last() {
+            self.last_changes.store(last.affected, Ordering::Relaxed);
+            if let Some(id) = last.last_insert_rowid {
+                self.last_rowid.store(id, Ordering::Relaxed);
+            }
+        }
+        Ok(out.results)
+    }
+
+    /// Blocking single-statement execution (safe from sync Rust & C-ABI callers).
+    pub fn execute_sync(
+        &self,
+        sql: &str,
+        params: &[RdbValue],
+    ) -> Result<ProxyQueryResult, RdbError> {
+        proxy_runtime().block_on(self.execute_async(sql, params))
+    }
+
+    /// Blocking multi-statement script execution (`;` separated, quote-aware).
+    pub fn execute_batch_sync(&self, script: &str) -> Result<Vec<ProxyQueryResult>, RdbError> {
+        proxy_runtime().block_on(self.execute_batch_async(script))
+    }
+
+    pub async fn execute_batch_async(
+        &self,
+        script: &str,
+    ) -> Result<Vec<ProxyQueryResult>, RdbError> {
+        let mut out = Vec::new();
+        for stmt in split_sql_statements(script) {
+            out.push(self.execute_async(&stmt, &[]).await?);
+        }
+        Ok(out)
+    }
+
+    /// Logical `VACUUM INTO` snapshot into another proxy `.db` file on the same server.
+    pub async fn vacuum_into_proxy_async(&self, dest_path: &Path) -> Result<usize, RdbError> {
+        let dest = Self::open_with_server(
+            &dest_path.to_string_lossy(),
+            Some(&self.descriptor.endpoint),
+            false,
+            true,
+        )?;
+        let tables = self
+            .execute_async(
+                "SELECT name, sql FROM sqlite_master WHERE type = 'table'",
+                &[],
+            )
+            .await?;
+        let mut copied_rows = 0usize;
+        for row in &tables.rows {
+            let Some(RdbValue::Text(name)) = row.first() else {
+                continue;
+            };
+            let Some(RdbValue::Text(ddl)) = row.get(1) else {
+                continue;
+            };
+            if name.starts_with("sqlite_") {
+                continue;
+            }
+            dest.execute_async(ddl, &[]).await?;
+            let data = self
+                .execute_async(&format!("SELECT * FROM \"{name}\""), &[])
+                .await?;
+            if data.rows.is_empty() {
+                continue;
+            }
+            let placeholders = vec!["?"; data.columns.len()].join(", ");
+            let ins = format!("INSERT INTO \"{name}\" VALUES ({placeholders})");
+            let mut batch: Vec<(&str, Vec<RdbValue>)> = Vec::with_capacity(data.rows.len());
+            for r in &data.rows {
+                batch.push((ins.as_str(), r.clone()));
+            }
+            copied_rows += batch.len();
+            dest.execute_pipeline_async(&batch).await?;
+        }
+        dest.close_async().await;
+        Ok(copied_rows)
+    }
+
+    /// Explicitly close the remote Hrana baton (rolling back any uncommitted txn).
+    pub async fn close_async(&self) {
+        if self.closed.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let tok = self.baton.lock().await.take();
+        if let Some(b) = tok {
+            hrana_close_baton(&self.transport, &b).await;
+        }
+        if self.descriptor.ephemeral_memory {
+            let _ = hrana_drop_database(&self.transport).await;
+        }
+    }
+
+    pub fn close_sync(&self) {
+        proxy_runtime().block_on(self.close_async());
+    }
+
+    /// Drop remote namespace tables on `rdb` Server and remove local proxy file.
+    pub async fn drop_database_async(&self) -> Result<(), RdbError> {
+        self.close_async().await;
+        hrana_drop_database(&self.transport).await?;
+        if let Some(ref p) = self.file_path {
+            remove_proxy_file(p)?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for SqliteFileProxy {
+    fn drop(&mut self) {
+        if self.closed.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let tok = self.baton.get_mut().take();
+        let transport = Arc::clone(&self.transport);
+        let drop_mem = self.descriptor.ephemeral_memory;
+        if tok.is_some() || drop_mem {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    if let Some(b) = tok {
+                        hrana_close_baton(&transport, &b).await;
+                    }
+                    if drop_mem {
+                        let _ = hrana_drop_database(&transport).await;
+                    }
+                });
+            } else {
+                proxy_runtime().block_on(async move {
+                    if let Some(b) = tok {
+                        hrana_close_baton(&transport, &b).await;
+                    }
+                    if drop_mem {
+                        let _ = hrana_drop_database(&transport).await;
+                    }
+                });
+            }
+        }
+    }
+}
+
+fn build_transport(ep: RdbEndpoint, database: Option<String>) -> Result<HranaTransport, RdbError> {
+    match ep {
+        RdbEndpoint::UnixSocket { path, token } => Ok(HranaTransport {
+            kind: TransportKind::Unix { path },
+            token,
+            database,
+        }),
+        RdbEndpoint::Cluster {
+            urls,
+            token,
+            read_preference,
+        } => Ok(HranaTransport {
+            kind: TransportKind::Cluster {
+                urls,
+                primary_idx: std::sync::atomic::AtomicUsize::new(0),
+                replica_rr: std::sync::atomic::AtomicUsize::new(0),
+                read_preference,
+            },
+            token,
+            database,
+        }),
+        _ => Err(RdbError::InvalidArgument(
+            "sqlite proxy endpoint must be http://, https://, rdb://, libsql://, or unix://".into(),
+        )),
+    }
+}
+
+fn is_mutating_sql(sql: &str) -> bool {
+    let first = sql
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .to_ascii_uppercase();
+    matches!(
+        first.as_str(),
+        "INSERT" | "UPDATE" | "DELETE" | "REPLACE" | "CREATE" | "DROP" | "ALTER" | "TRUNCATE"
+    )
+}
+
+/// Split a `;`-delimited SQL script cleanly while respecting single/double quotes.
+pub fn split_sql_statements(script: &str) -> Vec<String> {
+    let mut stmts = Vec::new();
+    let mut cur = String::new();
+    let mut in_sq = false;
+    let mut in_dq = false;
+    for ch in script.chars() {
+        match ch {
+            '\'' if !in_dq => {
+                in_sq = !in_sq;
+                cur.push(ch);
+            }
+            '"' if !in_sq => {
+                in_dq = !in_dq;
+                cur.push(ch);
+            }
+            ';' if !in_sq && !in_dq => {
+                let t = cur.trim();
+                if !t.is_empty() {
+                    stmts.push(t.to_string());
+                }
+                cur.clear();
+            }
+            _ => cur.push(ch),
+        }
+    }
+    let tail = cur.trim();
+    if !tail.is_empty() {
+        stmts.push(tail.to_string());
+    }
+    stmts
+}

@@ -27,6 +27,8 @@ const REAPER_INTERVAL: Duration = Duration::from_secs(5);
 pub struct BatonSession {
     pub sql_sess: SqlSession,
     pub stored_sqls: HashMap<i32, String>,
+    pub db_ns: Option<String>,
+    pub attached_dbs: HashMap<String, String>,
     pub last_used: Instant,
 }
 
@@ -113,6 +115,7 @@ pub fn checkout_session(
     rt: &HranaRuntime,
     baton: Option<&str>,
     peer_host: &str,
+    db_ns: Option<String>,
 ) -> Result<BatonSession, HranaError> {
     if let Some(tok) = baton {
         let Some((_, mut sess)) = rt.sessions.remove(tok) else {
@@ -128,6 +131,13 @@ pub fn checkout_session(
                 "baton stream expired due to inactivity",
             ));
         }
+        if db_ns.is_some() && sess.db_ns != db_ns {
+            rollback_session(oracle, &mut sess.sql_sess);
+            return Err(hrana_err(
+                "NAMESPACE_MISMATCH",
+                "baton belongs to a different database namespace",
+            ));
+        }
         sess.last_used = Instant::now();
         return Ok(sess);
     }
@@ -138,12 +148,15 @@ pub fn checkout_session(
             user: format!("hrana@{peer_host}"),
             connection_id: conn_id,
         },
+        db: db_ns.clone().unwrap_or_default(),
         strict_pk: true,
         ..Default::default()
     };
     Ok(BatonSession {
         sql_sess,
         stored_sqls: HashMap::new(),
+        db_ns,
+        attached_dbs: HashMap::new(),
         last_used: Instant::now(),
     })
 }

@@ -20,6 +20,8 @@ pub mod codec;
 pub mod exec;
 pub mod http;
 pub mod http_io;
+pub mod namespace;
+pub mod namespace_rewrite;
 pub mod params;
 pub mod proto;
 

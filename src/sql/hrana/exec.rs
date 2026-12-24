@@ -15,6 +15,10 @@ use super::baton::{
     MAX_STORED_SQL,
 };
 use super::codec::{hrana_to_value, outcome_to_stmt_result, sql_error_to_hrana};
+use super::namespace::{
+    derive_attach_ns, filter_namespace_outcome, parse_attach_detach, rewrite_attached_sql,
+    rewrite_stmt_for_namespace, AttachCmd,
+};
 use super::params::{rewrite_params, scan_param_names, split_sql_sequence};
 use super::proto::{
     hrana_err, BatchCond, BatchReq, BatchResult, DescribeParam, DescribeResult, HranaError,
@@ -35,10 +39,22 @@ pub async fn run_pipeline(
     req: PipelineReq,
     peer_host: &str,
 ) -> PipelineOutcome {
-    let checked_out = match checkout_session(&shared.sql_ts, rt, req.baton.as_deref(), peer_host) {
-        Ok(s) => s,
-        Err(err) => return PipelineOutcome::BadBaton(err),
-    };
+    run_pipeline_in_db(shared, rt, req, peer_host, None).await
+}
+
+/// Execute a Hrana pipeline scoped to an optional logical database namespace (`11-4`).
+pub async fn run_pipeline_in_db(
+    shared: &Shared,
+    rt: &HranaRuntime,
+    req: PipelineReq,
+    peer_host: &str,
+    db_ns: Option<String>,
+) -> PipelineOutcome {
+    let checked_out =
+        match checkout_session(&shared.sql_ts, rt, req.baton.as_deref(), peer_host, db_ns) {
+            Ok(s) => s,
+            Err(err) => return PipelineOutcome::BadBaton(err),
+        };
     let mut guard = InFlightGuard {
         oracle: &shared.sql_ts,
         session: Some(checked_out),
@@ -149,21 +165,48 @@ async fn exec_stmt(
 ) -> Result<StmtResult, HranaError> {
     let started = Instant::now();
     let raw_sql = resolve_sql(&sess.stored_sqls, stmt.sql, stmt.sql_id)?;
+    if let Some(cmd) = parse_attach_detach(&raw_sql) {
+        match cmd {
+            AttachCmd::Attach { target, alias } => {
+                sess.attached_dbs.insert(alias, derive_attach_ns(&target));
+            }
+            AttachCmd::Detach { alias } => {
+                sess.attached_dbs.remove(&alias);
+            }
+        }
+        return Ok(outcome_to_stmt_result(
+            exec::ExecOutcome::Ok,
+            false,
+            sess.sql_sess.last_insert_id,
+            sess.sql_sess.last_insert_id,
+            false,
+            started.elapsed().as_secs_f64() * 1000.0,
+        ));
+    }
     let args: Vec<Value> = stmt.args.iter().map(hrana_to_value).collect();
     let named: Vec<(String, Value)> = stmt
         .named_args
         .iter()
         .map(|n| (n.name.clone(), hrana_to_value(&n.value)))
         .collect();
-    let (rewritten, bound) =
-        rewrite_params(&raw_sql, &args, &named).map_err(|m| hrana_err("SQL_INPUT_ERROR", &m))?;
-    let parsed = ast_cache::parse_and_bind(crate::state::sql_ast_cache(shared), &rewritten, &bound)
-        .map_err(|e| sql_error_to_hrana(&e))?;
+    let sql_attached = rewrite_attached_sql(&raw_sql, &sess.attached_dbs);
+    let (rewritten, bound) = rewrite_params(&sql_attached, &args, &named)
+        .map_err(|m| hrana_err("SQL_INPUT_ERROR", &m))?;
+    let mut parsed =
+        ast_cache::parse_and_bind(crate::state::sql_ast_cache(shared), &rewritten, &bound)
+            .map_err(|e| sql_error_to_hrana(&e))?;
+    if let Some(ref ns) = sess.db_ns {
+        rewrite_stmt_for_namespace(&mut parsed, ns, &sess.attached_dbs);
+    }
     let is_insert = matches!(parsed, Statement::Insert { .. });
     let prev_last_id = sess.sql_sess.last_insert_id;
-    let outcome = exec::execute(shared, &mut sess.sql_sess, parsed)
+    let stmt_meta = parsed.clone();
+    let mut outcome = exec::execute(shared, &mut sess.sql_sess, parsed)
         .await
         .map_err(|e| sql_error_to_hrana(&e))?;
+    if let Some(ref ns) = sess.db_ns {
+        filter_namespace_outcome(&stmt_meta, ns, &mut outcome);
+    }
     Ok(outcome_to_stmt_result(
         outcome,
         is_insert,
@@ -240,9 +283,24 @@ async fn exec_sequence(
 ) -> Result<(), HranaError> {
     let raw_sql = resolve_sql(&sess.stored_sqls, sql, sql_id)?;
     for part in split_sql_sequence(&raw_sql) {
-        let cached = ast_cache::get_or_parse(crate::state::sql_ast_cache(shared), &part)
+        if let Some(cmd) = parse_attach_detach(&part) {
+            match cmd {
+                AttachCmd::Attach { target, alias } => {
+                    sess.attached_dbs.insert(alias, derive_attach_ns(&target));
+                }
+                AttachCmd::Detach { alias } => {
+                    sess.attached_dbs.remove(&alias);
+                }
+            }
+            continue;
+        }
+        let part_att = rewrite_attached_sql(&part, &sess.attached_dbs);
+        let cached = ast_cache::get_or_parse(crate::state::sql_ast_cache(shared), &part_att)
             .map_err(|e| sql_error_to_hrana(&e))?;
-        let parsed = (*cached.stmt).clone();
+        let mut parsed = (*cached.stmt).clone();
+        if let Some(ref ns) = sess.db_ns {
+            rewrite_stmt_for_namespace(&mut parsed, ns, &sess.attached_dbs);
+        }
         exec::execute(shared, &mut sess.sql_sess, parsed)
             .await
             .map_err(|e| sql_error_to_hrana(&e))?;

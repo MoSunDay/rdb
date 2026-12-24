@@ -11,7 +11,9 @@ use rustls::{ClientConfig, RootCertStore};
 use serde_json::{json, Value as Json};
 
 use crate::hrana_http_codec::decode_hrana_http_typed;
-use crate::hrana_pool::{post_pooled_tcp, post_pooled_unix};
+use crate::hrana_pool::{
+    post_pooled_tcp, post_pooled_tcp_path, post_pooled_unix, post_pooled_unix_path,
+};
 use crate::types::{RdbError, RdbValue};
 
 pub(crate) const IO_TIMEOUT: Duration = Duration::from_secs(15);
@@ -33,7 +35,16 @@ pub async fn post_pipeline_over_unix(
     token: &str,
     body: &[u8],
 ) -> Result<PipelineResp, RdbError> {
-    let resp = post_pooled_unix(path, token, body).await?;
+    post_pipeline_over_unix_db(path, token, None, body).await
+}
+
+pub async fn post_pipeline_over_unix_db(
+    path: &Path,
+    token: &str,
+    database: Option<&str>,
+    body: &[u8],
+) -> Result<PipelineResp, RdbError> {
+    let resp = post_pooled_unix_path(path, "/v2/pipeline", token, database, body).await?;
     decode_hrana_http_typed(resp.status, &resp.body)
 }
 
@@ -43,7 +54,37 @@ pub async fn post_pipeline_over_tcp(
     token: &str,
     body: &[u8],
 ) -> Result<PipelineResp, RdbError> {
-    let resp = post_pooled_tcp(url, token, body, None).await?;
+    post_pipeline_over_tcp_db(url, token, None, body).await
+}
+
+pub async fn post_pipeline_over_tcp_db(
+    url: &str,
+    token: &str,
+    database: Option<&str>,
+    body: &[u8],
+) -> Result<PipelineResp, RdbError> {
+    let resp = post_pooled_tcp_path(url, "/v2/pipeline", token, database, body, None).await?;
+    decode_hrana_http_typed(resp.status, &resp.body)
+}
+
+/// Send `POST /v2/db/<database>/drop` to clean up an isolated logical database namespace (`11-4`).
+pub async fn post_drop_db_over_tcp(
+    url: &str,
+    token: &str,
+    database: &str,
+) -> Result<Json, RdbError> {
+    let http_path = format!("/v2/db/{database}/drop");
+    let resp = post_pooled_tcp_path(url, &http_path, token, Some(database), b"{}", None).await?;
+    decode_hrana_http_typed(resp.status, &resp.body)
+}
+
+pub async fn post_drop_db_over_unix(
+    path: &Path,
+    token: &str,
+    database: &str,
+) -> Result<Json, RdbError> {
+    let http_path = format!("/v2/db/{database}/drop");
+    let resp = post_pooled_unix_path(path, &http_path, token, Some(database), b"{}").await?;
     decode_hrana_http_typed(resp.status, &resp.body)
 }
 

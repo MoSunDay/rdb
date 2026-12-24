@@ -3491,6 +3491,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "rdb-sqlite-proxy"
+version = "0.3.0"
+dependencies = [
+ "rdb",
+ "rdb-sql-client",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "recursive"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
