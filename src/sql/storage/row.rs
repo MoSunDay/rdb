@@ -356,7 +356,7 @@ fn encode_payload(out: &mut Vec<u8>, ty: SqlType, v: &Value) -> Result<(), Strin
     Ok(())
 }
 
-fn decode_payload(mut rest: &[u8], ty: SqlType) -> Result<(Value, &[u8]), String> {
+pub(super) fn decode_payload(mut rest: &[u8], ty: SqlType) -> Result<(Value, &[u8]), String> {
     let val = match ty {
         SqlType::Bool => {
             let (b, r) = rest.split_first().ok_or("bool payload truncated")?;

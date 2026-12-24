@@ -81,15 +81,20 @@ pub fn ordered_row_key(table_id: u32, pk_key: &[u8], ts: u64) -> Vec<u8> {
 }
 
 /// Parse a slot-free ordered SQL row key into `(table_id, pk_key, ts)`.
-pub fn parse_ordered_row_key(key: &[u8]) -> Option<(u32, Vec<u8>, u64)> {
+/// Zero-allocation slice view of [`parse_ordered_row_key`].
+pub fn parse_ordered_row_key_ref(key: &[u8]) -> Option<(u32, &[u8], u64)> {
     if key.len() < 1 + 4 + 1 + TS_LEN || key[0] != NAMESPACE_SQL_ROW {
         return None;
     }
     let table_id = u32::from_be_bytes(key[1..5].try_into().ok()?);
     let pk_end = key.len() - TS_LEN;
-    let pk = key[5..pk_end].to_vec();
     let ts = !u64::from_be_bytes(key[pk_end..].try_into().ok()?);
-    Some((table_id, pk, ts))
+    Some((table_id, &key[5..pk_end], ts))
+}
+
+pub fn parse_ordered_row_key(key: &[u8]) -> Option<(u32, Vec<u8>, u64)> {
+    let (tid, pk, ts) = parse_ordered_row_key_ref(key)?;
+    Some((tid, pk.to_vec(), ts))
 }
 
 /// Contiguous prefix for one slot-free SQL index: `0x1E || kind(1B) || table_id(4B) || col_pos(4B)`.

@@ -44,7 +44,9 @@ pub mod relation;
 pub mod render;
 pub mod returning;
 pub mod scan;
+pub(crate) mod scan_stream;
 pub mod select;
+mod select_count;
 pub mod select_fast;
 pub mod sequence;
 /// Session scalar functions (DATABASE()/USER()/CONNECTION_ID()):

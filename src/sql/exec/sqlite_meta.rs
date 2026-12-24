@@ -12,6 +12,18 @@ use crate::state::Shared;
 
 /// If `name` is a SQLite virtual catalog table (`sqlite_master`, `sqlite_schema`,
 /// `sqlite_sequence`), materialize its live rows and scope; else return `None`.
+pub(crate) fn is_meta_table(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "sqlite_master"
+            | "sqlite_schema"
+            | "sqlite_temp_master"
+            | "sqlite_temp_schema"
+            | "sqlite_sequence"
+    )
+}
+
 pub(crate) fn maybe_materialize(
     shared: &Shared,
     txn: Option<&crate::sql::tx::Txn>,

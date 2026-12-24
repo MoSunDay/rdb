@@ -255,10 +255,20 @@ pub async fn materialize_query(
                     .filter
                     .as_ref()
                     .is_some_and(crate::sql::exec::correlated::expr_has_subquery);
+                let out_mask = if !has_txn_writes && !has_subq {
+                    crate::sql::exec::scan_stream::query_column_mask(&schema, alias.as_deref(), q)
+                } else {
+                    None
+                };
                 if let (Some(f), false) = (q.filter.as_ref(), has_subq) {
                     let mut pscope = FromScope::default();
                     pscope.sides.push(table_side(&schema, alias));
-                    crate::sql::exec::scan::rows_by_pk_range_filtered(
+                    let fmask = crate::sql::exec::scan_stream::expr_column_mask(
+                        &schema,
+                        alias.as_deref(),
+                        f,
+                    );
+                    crate::sql::exec::scan_stream::rows_by_pk_range_projected(
                         &shared.store,
                         &schema,
                         &lo_key,
@@ -266,21 +276,66 @@ pub async fn materialize_query(
                         eff_limit,
                         read_ts,
                         Some((f, &pscope)),
+                        fmask.as_deref(),
+                        out_mask.as_deref(),
                     )?
                 } else {
-                    crate::sql::exec::scan::rows_by_pk_range(
+                    crate::sql::exec::scan_stream::rows_by_pk_range_projected(
                         &shared.store,
                         &schema,
                         &lo_key,
                         &hi_key,
                         eff_limit,
                         read_ts,
+                        None,
+                        None,
+                        out_mask.as_deref(),
                     )?
                 }
             }
             plan::Path::SeqScan => {
                 crate::monitor_sql::inc_scan_path(&shared.monitor.sql_storage, "seq_scan");
-                visible_rows(&shared.store, &schema, read_ts)?
+                let has_txn_writes =
+                    txn.is_some_and(|t| t.writes.keys().any(|(tid, _)| *tid == schema.id));
+                let has_subq = q
+                    .filter
+                    .as_ref()
+                    .is_some_and(crate::sql::exec::correlated::expr_has_subquery);
+                if schema.ordered_native && !has_txn_writes && !has_subq {
+                    let out_mask = crate::sql::exec::scan_stream::query_column_mask(
+                        &schema,
+                        alias.as_deref(),
+                        q,
+                    );
+                    if let Some(f) = q.filter.as_ref() {
+                        let mut pscope = FromScope::default();
+                        pscope.sides.push(table_side(&schema, alias));
+                        let fmask = crate::sql::exec::scan_stream::expr_column_mask(
+                            &schema,
+                            alias.as_deref(),
+                            f,
+                        );
+                        crate::sql::exec::scan_stream::visible_rows_filtered(
+                            &shared.store,
+                            &schema,
+                            read_ts,
+                            Some((f, &pscope)),
+                            fmask.as_deref(),
+                            out_mask.as_deref(),
+                        )?
+                    } else {
+                        crate::sql::exec::scan_stream::visible_rows_filtered(
+                            &shared.store,
+                            &schema,
+                            read_ts,
+                            None,
+                            None,
+                            out_mask.as_deref(),
+                        )?
+                    }
+                } else {
+                    visible_rows(&shared.store, &schema, read_ts)?
+                }
             }
         };
         match txn {

@@ -56,6 +56,11 @@ pub async fn run(
         if let Some(res) = crate::sql::exec::select_fast::try_fast_select(shared, read_ts, &q) {
             return res;
         }
+        if let Some(res) =
+            crate::sql::exec::select_count::try_fast_count(shared, read_ts, txn.is_none(), &q)
+        {
+            return res;
+        }
     }
     let ctes = CteScope::default();
     run_at(shared, read_ts, txn, &q, &ctes).await
@@ -229,7 +234,13 @@ pub fn execute_query(q: &Query, src: &Source) -> SqlResult<(Vec<ColMeta>, Vec<Ve
         || q.having.as_ref().is_some_and(has_agg)
         || q.order_by.iter().any(|k| has_agg(&k.expr));
 
-    let mut units: Vec<Unit> = if grouped {
+    let take = match &q.limit {
+        Some(l) => limit_u64(l)? as usize,
+        None => usize::MAX,
+    };
+    let offset = limit_u64(&q.offset)? as usize;
+
+    let mut pairs: Vec<(Vec<Value>, Vec<Value>)> = if grouped {
         let mut groups = group_by_keys(rows, scope, &group_keys)?;
         if group_keys.is_empty() && groups.is_empty() {
             // Aggregates without GROUP BY run as ONE global group, even
@@ -237,61 +248,83 @@ pub fn execute_query(q: &Query, src: &Source) -> SqlResult<(Vec<ColMeta>, Vec<Ve
             groups.push(Vec::new());
         }
         let null_row = vec![Value::Null; scope.row_width()];
-        groups
+        let mut units: Vec<Unit> = groups
             .into_iter()
             .map(|g| Unit {
                 rep: g.first().cloned().unwrap_or_else(|| null_row.clone()),
                 rows: g,
             })
-            .collect()
-    } else {
-        rows.into_iter()
-            .map(|r| Unit {
-                rep: r.clone(),
-                rows: vec![r],
-            })
-            .collect()
-    };
-
-    if let Some(h) = &q.having {
-        let mut kept = Vec::with_capacity(units.len());
-        for u in units {
-            if truthy(&eval_in_group(h, scope, &u)?)? {
-                kept.push(u);
+            .collect();
+        if let Some(h) = &q.having {
+            let mut kept = Vec::with_capacity(units.len());
+            for u in units {
+                if truthy(&eval_in_group(h, scope, &u)?)? {
+                    kept.push(u);
+                }
             }
+            units = kept;
         }
-        units = kept;
-    }
-
-    // (order values, projected row) pairs: order keys are evaluated in
-    // the same row/group context as the projection.
-    let mut pairs: Vec<(Vec<Value>, Vec<Value>)> = Vec::with_capacity(units.len());
-    for u in &units {
-        let mut projected = Vec::with_capacity(items.len());
-        for (e, _) in &items {
-            projected.push(eval_in_group(e, scope, u)?);
+        let mut out = Vec::with_capacity(units.len());
+        for u in &units {
+            let mut projected = Vec::with_capacity(items.len());
+            for (e, _) in &items {
+                projected.push(eval_in_group(e, scope, u)?);
+            }
+            let mut order_vals = Vec::with_capacity(q.order_by.len());
+            for k in &q.order_by {
+                let v = if let Some(idx) = match_select_alias(&k.expr, &items, scope) {
+                    projected[idx].clone()
+                } else {
+                    eval_in_group(&k.expr, scope, u)?
+                };
+                order_vals.push(v);
+            }
+            out.push((order_vals, projected));
         }
-        let mut order_vals = Vec::with_capacity(q.order_by.len());
-        for k in &q.order_by {
-            let v = if let Some(idx) = match_select_alias(&k.expr, &items, scope) {
-                projected[idx].clone()
-            } else {
-                eval_in_group(&k.expr, scope, u)?
-            };
-            order_vals.push(v);
+        out
+    } else {
+        // T01 zero-clone fast path: evaluate directly over `&[Value]` with no `Unit` wrapper.
+        if q.having.is_none() && q.order_by.is_empty() && !q.distinct {
+            let mut out = Vec::with_capacity(rows.len().saturating_sub(offset).min(take));
+            for r in rows.iter().skip(offset).take(take) {
+                let mut projected = Vec::with_capacity(items.len());
+                for (e, _) in &items {
+                    projected.push(eval(e, scope, r)?);
+                }
+                out.push(projected);
+            }
+            let columns = items.into_iter().map(|(_, m)| m).collect();
+            return Ok((columns, out));
         }
-        pairs.push((order_vals, projected));
-    }
+        let mut out = Vec::with_capacity(rows.len());
+        for r in &rows {
+            if let Some(h) = &q.having {
+                if !truthy(&eval(h, scope, r)?)? {
+                    continue;
+                }
+            }
+            let mut projected = Vec::with_capacity(items.len());
+            for (e, _) in &items {
+                projected.push(eval(e, scope, r)?);
+            }
+            let mut order_vals = Vec::with_capacity(q.order_by.len());
+            for k in &q.order_by {
+                let v = if let Some(idx) = match_select_alias(&k.expr, &items, scope) {
+                    projected[idx].clone()
+                } else {
+                    eval(&k.expr, scope, r)?
+                };
+                order_vals.push(v);
+            }
+            out.push((order_vals, projected));
+        }
+        out
+    };
 
     if q.distinct {
         crate::sql::exec::topn::dedupe_pairs_hash(&mut pairs);
     }
 
-    let take = match &q.limit {
-        Some(l) => limit_u64(l)? as usize,
-        None => usize::MAX,
-    };
-    let offset = limit_u64(&q.offset)? as usize;
     let bound = offset.saturating_add(take).min(pairs.len());
     let ordered = if q.limit.is_some() && !q.order_by.is_empty() {
         crate::sql::exec::topn::top_n_pairs(pairs, &q.order_by, bound)

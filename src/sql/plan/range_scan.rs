@@ -252,3 +252,46 @@ fn decode_covering_row(
     }
     Ok(row_vals)
 }
+
+/// Count matching index keys directly in `[scan_start, scan_end)` without
+/// decoding rows or extracting PKs (`T02` zero-allocation `COUNT(*)`).
+pub fn count_index_scan(
+    store: &Store,
+    schema: &TableSchema,
+    def: &IndexDef,
+    spec: &IndexScanSpec,
+) -> Result<u64, String> {
+    let kind = if def.unique {
+        KIND_SQL_UNIQUE_INDEX
+    } else {
+        KIND_SQL_INDEX
+    };
+    let ns_id = index_ns_id(schema, def);
+    let head = keys::index_prefix_for(schema, ns_id, kind);
+    let mut base = head.clone();
+    base.extend_from_slice(&spec.eq_prefix);
+
+    let (scan_start, scan_end) = compute_byte_bounds(def, &base, spec)?;
+    if let Some(ref end) = scan_end {
+        if scan_start >= *end {
+            return Ok(0);
+        }
+    }
+
+    let mut count = 0u64;
+    let upper = scan_end.as_deref().unwrap_or(&[]);
+    let ordered = schema.ordered_native;
+    ops::for_each_range(store, &scan_start, upper, &mut |k: &[u8], _v: &[u8]| {
+        if ordered {
+            if k.len() > head.len() && k.starts_with(&head) {
+                count += 1;
+            }
+        } else if let Some((parsed_kind, tid, cpos, _tail)) = keys::parse_index_key(k) {
+            if parsed_kind == kind && tid == schema.id && cpos == ns_id {
+                count += 1;
+            }
+        }
+        true
+    })?;
+    Ok(count)
+}

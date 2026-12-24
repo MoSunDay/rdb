@@ -11,7 +11,7 @@
 
 #[path = "scan_pk.rs"]
 mod scan_pk;
-pub(crate) use scan_pk::{pushdown_for_side, rows_by_pk_range_filtered};
+pub(crate) use scan_pk::pushdown_for_side;
 
 use std::collections::BTreeMap;
 
