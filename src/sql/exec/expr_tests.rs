@@ -467,8 +467,26 @@ fn cmp_decimal_domains() {
         Ok(Less)
     );
     assert!(cmp_values(&d(150, 2), &Value::Str("x".into())).is_err());
-    // Alignment overflow is a loud error, never a silent order.
-    assert!(cmp_values(&Value::Decimal(i128::MAX - 5, 0), &Value::Decimal(0, 38)).is_err());
+    // Extreme cross-scale Decimal/Int/Double comparisons stay exact with zero overflow.
+    assert_eq!(
+        cmp_values(&Value::Decimal(i128::MAX - 5, 0), &Value::Decimal(0, 38)),
+        Ok(Greater)
+    );
+    assert_eq!(
+        cmp_values(&Value::Decimal(i128::MAX, 38), &Value::Int(i64::MAX)),
+        Ok(Less)
+    );
+    assert_eq!(
+        cmp_values(&Value::Decimal(i128::MAX, 38), &Value::Int(i64::MIN)),
+        Ok(Greater)
+    );
+    assert_eq!(
+        cmp_values(
+            &Value::Decimal(900_719_925_474_099_300, 2),
+            &Value::Double(9_007_199_254_740_992.0),
+        ),
+        Ok(Greater)
+    );
 }
 
 #[test]
@@ -625,11 +643,9 @@ fn eval_division_decimal_scale_and_rounding() {
     // Scales ride along: dividend scale carries, divisor scale lifts.
     assert_eq!(bin(Div, d(1, 3), d(2, 0)), Ok(d(5000, 7)));
     assert_eq!(bin(Div, d(1, 0), d(25, 2)), Ok(d(40_000, 4)));
-    // Past the i128 mantissa budget the value coarsens to Double.
-    assert!(matches!(
-        bin(Div, Value::Decimal(i128::MAX, 0), d(1, 38)),
-        Ok(Value::Double(_))
-    ));
+    // Past the i128 quotient budget exact wide division returns out-of-range (WrongValue).
+    let over = bin(Div, Value::Decimal(i128::MAX, 0), d(1, 38)).unwrap_err();
+    assert_eq!(over.code, ErrorCode::WrongValue);
 }
 
 // The column width is enforced after rounding, so a value that fits

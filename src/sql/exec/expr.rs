@@ -9,7 +9,10 @@ use crate::sql::storage::schema::{format_decimal, SqlType, Value};
 use crate::sql::storage::vector;
 use crate::sql::temporal::{self, MICROS_PER_DAY};
 
-use super::expr_decimal::{arith_decimal, decimal_out_of_range, decimal_to_f64, fit_column, pow10};
+use super::expr_decimal::{
+    arith_decimal, cmp_decimal_decimal, cmp_decimal_f64, cmp_decimal_int, decimal_out_of_range,
+    decimal_to_f64, fit_column, pow10,
+};
 use super::func::{eval_bitop, eval_case, eval_cast, eval_func, eval_lazy, regexp_match};
 
 /// Resolve `table.name` -> column index; tables must be unambiguous.
@@ -431,40 +434,15 @@ pub fn cmp_values(l: &Value, r: &Value) -> SqlResult<std::cmp::Ordering> {
         (Double(a), Double(b)) => a.partial_cmp(b).unwrap_or(Ordering::Equal),
         (Int(a), Double(b)) => (*a as f64).partial_cmp(b).unwrap_or(Ordering::Equal),
         (Double(a), Int(b)) => a.partial_cmp(&(*b as f64)).unwrap_or(Ordering::Equal),
-        // Decimal comparison: same-scale mantissae compare directly;
-        // cross-scale and Decimal-vs-Int align exactly in i128 (an
-        // alignment overflow is a loud error, never a wrong answer).
-        (Decimal(a, sa), Decimal(b, sb)) => {
-            let (lo, hi) = if sa <= sb { (*a, *b) } else { (*b, *a) };
-            let lift = 10i128
-                .checked_pow(u32::from(sa.abs_diff(*sb)))
-                .ok_or_else(|| cmp_unsupported(l, r))?;
-            let lifted = lo.checked_mul(lift).ok_or_else(|| cmp_unsupported(l, r))?;
-            if sa <= sb {
-                lifted.cmp(&hi)
-            } else {
-                hi.cmp(&lifted)
-            }
+        // Exact zero-overflow Decimal comparisons across Decimal, Int, and IEEE-754 Double.
+        (Decimal(a, sa), Decimal(b, sb)) => cmp_decimal_decimal(*a, *sa, *b, *sb),
+        (Decimal(a, sa), Int(b)) => cmp_decimal_int(*a, *sa, *b),
+        (Int(a), Decimal(b, sb)) => cmp_decimal_int(*b, *sb, *a).reverse(),
+        (Decimal(a, sa), Double(b)) => {
+            cmp_decimal_f64(*a, *sa, *b).ok_or_else(|| cmp_unsupported(l, r))?
         }
-        // Decimal vs Int is exact: the integer lifts to the decimal's
-        // scale (an i64 never overflows a x10^38 lift only at the very
-        // extremes -- loud error there).
-        (Decimal(a, sa), Int(b)) => match i128::from(*b).checked_mul(pow10(*sa)) {
-            Some(lifted) => a.cmp(&lifted),
-            None => return Err(cmp_unsupported(l, r)),
-        },
-        (Int(a), Decimal(b, sb)) => match i128::from(*a).checked_mul(pow10(*sb)) {
-            Some(lifted) => lifted.cmp(b),
-            None => return Err(cmp_unsupported(l, r)),
-        },
-        // Decimal vs Double/Str goes through f64 / a string parse:
-        // coarsened beyond 2^53 significands.
-        // TODO(W2.0-exec): exact decimal path for Double/Str operands.
-        (Decimal(a, sa), Double(b)) => decimal_to_f64(*a, *sa)
-            .partial_cmp(b)
-            .ok_or_else(|| cmp_unsupported(l, r))?,
-        (Double(a), Decimal(b, sb)) => a
-            .partial_cmp(&decimal_to_f64(*b, *sb))
+        (Double(a), Decimal(b, sb)) => cmp_decimal_f64(*b, *sb, *a)
+            .map(Ordering::reverse)
             .ok_or_else(|| cmp_unsupported(l, r))?,
         (Decimal(a, sa), Str(b)) => match Value::parse_decimal(b) {
             Ok(v @ Value::Decimal(..)) => cmp_values(&Decimal(*a, *sa), &v)?,

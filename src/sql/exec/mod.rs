@@ -21,6 +21,7 @@ pub(crate) mod ddl_column;
 pub mod explain_qp;
 pub mod expr;
 mod expr_decimal;
+mod expr_decimal_wide;
 /// SQL LIKE wildcard matcher (iterative DP; shared by `Expr::Like`
 /// and the SHOW metadata surface).
 pub(crate) mod expr_like;

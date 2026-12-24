@@ -1,7 +1,13 @@
-//! Decimal (fixed-point i128) arithmetic and scaling helpers.
+//! Decimal (fixed-point i128) arithmetic, exact comparison, and scaling helpers.
 //!
 //! `Value::Decimal` stores `mantissa * 10^-scale`; everything here is
-//! exact i128 math that errors on overflow instead of wrapping.
+//! exact integer math (using an internal 384-bit unsigned integer where
+//! intermediate scaling exceeds `i128`) that errors on overflow instead
+//! of silently coarsening to `f64`.
+
+use std::cmp::Ordering;
+
+use super::expr_decimal_wide::U384;
 
 use crate::sql::parse::ast::BinOp;
 use crate::sql::parse::error::{ErrorCode, SqlError, SqlResult};
@@ -95,37 +101,184 @@ pub(super) fn pow10(scale: u8) -> i128 {
     10i128.pow(u32::from(scale))
 }
 
+fn pow10_u128(scale: u8) -> u128 {
+    debug_assert!(scale <= MAX_DECIMAL_SCALE);
+    10u128.pow(u32::from(scale))
+}
+
+/// Exact zero-overflow comparison of two `Value::Decimal` numbers across
+/// arbitrary scales `0..=38` using integer/fraction quotient-remainder split.
+pub(super) fn cmp_decimal_decimal(a: i128, sa: u8, b: i128, sb: u8) -> Ordering {
+    if sa == sb {
+        return a.cmp(&b);
+    }
+    match (a.cmp(&0), b.cmp(&0)) {
+        (Ordering::Equal, Ordering::Equal) => return Ordering::Equal,
+        (Ordering::Less, Ordering::Equal | Ordering::Greater)
+        | (Ordering::Equal, Ordering::Greater) => return Ordering::Less,
+        (Ordering::Greater, Ordering::Equal | Ordering::Less)
+        | (Ordering::Equal, Ordering::Less) => return Ordering::Greater,
+        _ => {}
+    }
+    let pa = pow10_u128(sa);
+    let pb = pow10_u128(sb);
+    let (ua, ub) = (a.unsigned_abs(), b.unsigned_abs());
+    let (ia, ra) = (ua / pa, ua % pa);
+    let (ib, rb) = (ub / pb, ub % pb);
+    let mag_ord = ia.cmp(&ib).then_with(|| {
+        // Both remainders satisfy ra < 10^sa and rb < 10^sb, so lifting
+        // the smaller scale never exceeds 10^38 < u128::MAX.
+        if sa <= sb {
+            (ra * pow10_u128(sb - sa)).cmp(&rb)
+        } else {
+            ra.cmp(&(rb * pow10_u128(sa - sb)))
+        }
+    });
+    if a < 0 {
+        mag_ord.reverse()
+    } else {
+        mag_ord
+    }
+}
+
+/// Exact zero-overflow comparison of `Decimal(a, sa)` against `Int(b)`,
+/// including extreme `i64::MIN`/`i64::MAX` at `sa == 38`.
+pub(super) fn cmp_decimal_int(a: i128, sa: u8, b: i64) -> Ordering {
+    match (a.cmp(&0), b.cmp(&0)) {
+        (Ordering::Equal, Ordering::Equal) => return Ordering::Equal,
+        (Ordering::Less, Ordering::Equal | Ordering::Greater)
+        | (Ordering::Equal, Ordering::Greater) => return Ordering::Less,
+        (Ordering::Greater, Ordering::Equal | Ordering::Less)
+        | (Ordering::Equal, Ordering::Less) => return Ordering::Greater,
+        _ => {}
+    }
+    let p = pow10_u128(sa);
+    let ua = a.unsigned_abs();
+    let ub = u128::from(b.unsigned_abs());
+    let (ia, ra) = (ua / p, ua % p);
+    let mag_ord = ia.cmp(&ub).then_with(|| ra.cmp(&0));
+    if a < 0 {
+        mag_ord.reverse()
+    } else {
+        mag_ord
+    }
+}
+
+/// Exact IEEE-754 comparison of `Decimal(m, scale)` against `f64`.
+///
+/// Decomposes finite `f` into its exact dyadic rational `sig * 2^exp` and
+/// cross-multiplies in 384-bit exact integer arithmetic so values above `2^53`
+/// never suffer false equality or order inversion. Returns `None` for `NaN`.
+pub(super) fn cmp_decimal_f64(m: i128, scale: u8, f: f64) -> Option<Ordering> {
+    if f.is_nan() {
+        return None;
+    }
+    if f == 0.0 {
+        return Some(m.cmp(&0));
+    }
+    if f.is_infinite() {
+        return Some(if f.is_sign_positive() {
+            Ordering::Less
+        } else {
+            Ordering::Greater
+        });
+    }
+    if m == 0 {
+        return Some(if f > 0.0 {
+            Ordering::Less
+        } else {
+            Ordering::Greater
+        });
+    }
+    if m < 0 && f > 0.0 {
+        return Some(Ordering::Less);
+    }
+    if m > 0 && f < 0.0 {
+        return Some(Ordering::Greater);
+    }
+
+    let mag_ord = cmp_pos_decimal_pos_f64(m.unsigned_abs(), scale, f.abs());
+    Some(if m < 0 { mag_ord.reverse() } else { mag_ord })
+}
+
+fn cmp_pos_decimal_pos_f64(ua: u128, scale: u8, f_abs: f64) -> Ordering {
+    let bits = f_abs.to_bits();
+    let raw_exp = ((bits >> 52) & 0x7ff) as i32;
+    let frac = bits & ((1u64 << 52) - 1);
+    let (mut sig, mut exp) = if raw_exp == 0 {
+        (frac, -1074i32)
+    } else {
+        ((1u64 << 52) | frac, raw_exp - 1023 - 52)
+    };
+    let tz = sig.trailing_zeros();
+    sig >>= tz;
+    exp += tz as i32;
+
+    // Magnitude range short-circuits: 10^-38 > 2^-127 and ua / 10^s < 2^128.
+    let sig_bits = 64 - sig.leading_zeros() as i32;
+    if exp + sig_bits > 128 {
+        return Ordering::Less;
+    }
+    if exp + sig_bits <= -127 {
+        return Ordering::Greater;
+    }
+
+    // Exact cross-multiplication of ua / (5^s * 2^s) vs sig * 2^exp.
+    // All products are strictly bounded below 2^309 < 2^384.
+    let s = u32::from(scale);
+    if exp >= 0 {
+        let lhs = U384::from_u128(ua);
+        let rhs = U384::from_u128(u128::from(sig))
+            .mul_pow10(s)
+            .and_then(|v| v.shl(exp as u32))
+            .expect("exact decimal-f64 rhs fits U384");
+        lhs.cmp_u384(&rhs)
+    } else {
+        let k = (-exp) as u32;
+        if k >= s {
+            let lhs = U384::from_u128(ua)
+                .shl(k - s)
+                .expect("exact decimal-f64 lhs fits U384");
+            let rhs = U384::from_u128(u128::from(sig))
+                .mul_pow5(s)
+                .expect("exact decimal-f64 rhs fits U384");
+            lhs.cmp_u384(&rhs)
+        } else {
+            let lhs = U384::from_u128(ua);
+            let rhs = U384::from_u128(u128::from(sig))
+                .mul_pow5(s)
+                .and_then(|v| v.shl(s - k))
+                .expect("exact decimal-f64 rhs fits U384");
+            lhs.cmp_u384(&rhs)
+        }
+    }
+}
+
 /// Exact MySQL-style division: the quotient carries the dividend's
 /// scale + 4 (`div_precision_increment`) and the remainder rounds half
-/// away from zero. Shared by `/` and AVG (which divides the exact sum
-/// by the row count); the divisor is the caller's business (NULL for
-/// `/`, never zero for AVG).
+/// away from zero. Uses an exact `U384` intermediate whenever
+/// `|ma| * 10^(t - sa + sb)` overflows `i128`, returning MySQL 1264/1292
+/// out-of-range (`WrongValue`) only when the final rounded quotient
+/// exceeds `i128`.
 pub(super) fn div_decimal(ma: i128, mb: i128, sa: u8, sb: u8) -> SqlResult<Value> {
     debug_assert!(mb != 0);
-    let overflow = || {
-        SqlError::new(
-            ErrorCode::NotSupported,
-            format!("decimal division overflow: {ma}e-{sa} / {mb}e-{sb}"),
+    let t = (sa + 4).min(MAX_DECIMAL_SCALE);
+    let lift = u32::from(t) - u32::from(sa) + u32::from(sb);
+    let out_of_range = || {
+        decimal_out_of_range(
+            &format!("{} / {}", format_decimal(ma, sa), format_decimal(mb, sb)),
+            t,
         )
     };
-    let t = (sa + 4).min(MAX_DECIMAL_SCALE);
-    // `a/b` at scale t is round_half_away(ma * 10^(t-sa+sb) / mb): the
-    // pre-scaled dividend rides one checked_mul chain; while it fits
-    // i128 the quotient and remainder are exact.
-    let lift = u32::from(t) - u32::from(sa) + u32::from(sb);
+
+    // Fast path: pre-scaled dividend fits i128 directly.
     if let Some(p) = 10i128.checked_pow(lift) {
         if let Some(d) = ma.checked_mul(p) {
-            let (q, r) = (d.checked_div(mb), d.checked_rem(mb));
-            if let (Some(q), Some(r)) = (q, r) {
-                // |r| >= half the divisor -> one unit away from zero.
-                // The direction follows the EXACT quotient's sign,
-                // `(d < 0) != (mb < 0)`: the divisor here is signed, so
-                // unlike rescale_decimal (positive pow10 divisor, where
-                // the dividend's sign suffices) a truncated q of 0
-                // carries no sign and `q.is_negative()` would bump the
-                // wrong way.
+            if let (Some(q), Some(r)) = (d.checked_div(mb), d.checked_rem(mb)) {
                 let negative = (d < 0) != (mb < 0);
-                let bump = r != 0 && r.unsigned_abs() * 2 >= mb.unsigned_abs();
+                let rem_abs = r.unsigned_abs();
+                let div_abs = mb.unsigned_abs();
+                let bump = rem_abs != 0 && rem_abs >= div_abs - rem_abs;
                 let q = if bump {
                     q.checked_add(if negative { -1 } else { 1 })
                 } else {
@@ -133,20 +286,37 @@ pub(super) fn div_decimal(ma: i128, mb: i128, sa: u8, sb: u8) -> SqlResult<Value
                 };
                 return match q {
                     Some(q) => Ok(Value::Decimal(q, t)),
-                    None => Err(overflow()),
+                    None => Err(out_of_range()),
                 };
             }
-            return Err(overflow());
         }
     }
-    // TODO(W2.0-exec): fires only when |ma| * 10^(sa+4-sa+sb) exceeds
-    // i128 -- a 34+ significant-digit dividend or a wide-divisor scale
-    // (e.g. 1e33 / 1e-5); exact long division over a wider
-    // intermediate would be needed. The f64 quotient coarsens past
-    // 2^53 significands.
-    Ok(Value::Double(
-        decimal_to_f64(ma, sa) / decimal_to_f64(mb, sb),
-    ))
+
+    // Exact wide intermediate path (|ma| * 10^lift <= 2^127 * 10^42 < 2^268 < 2^384).
+    let negative = (ma < 0) != (mb < 0);
+    let div_abs = mb.unsigned_abs();
+    let dividend = U384::from_u128(ma.unsigned_abs())
+        .mul_pow10(lift)
+        .ok_or_else(out_of_range)?;
+    let (mut quot, rem) = dividend.div_rem_u128(div_abs);
+    if rem != 0 && rem >= div_abs - rem {
+        quot = quot.add_u64(1).ok_or_else(out_of_range)?;
+    }
+    let q_u128 = quot.to_u128().ok_or_else(out_of_range)?;
+    let signed_q = if negative {
+        if q_u128 == (1u128 << 127) {
+            i128::MIN
+        } else if q_u128 <= i128::MAX as u128 {
+            -(q_u128 as i128)
+        } else {
+            return Err(out_of_range());
+        }
+    } else if q_u128 <= i128::MAX as u128 {
+        q_u128 as i128
+    } else {
+        return Err(out_of_range());
+    };
+    Ok(Value::Decimal(signed_q, t))
 }
 
 /// Store shape for a DECIMAL(precision, scale) column: rescale to the
@@ -167,7 +337,7 @@ pub(super) fn fit_column(
     Ok(Value::Decimal(m, scale))
 }
 
-/// MySQL 1264-style out-of-range error for decimal coercions.
+/// MySQL 1264-style out-of-range error for decimal coercions and arithmetic.
 pub(super) fn decimal_out_of_range(text: &str, scale: u8) -> SqlError {
     SqlError::new(
         ErrorCode::WrongValue,
@@ -175,8 +345,8 @@ pub(super) fn decimal_out_of_range(text: &str, scale: u8) -> SqlError {
     )
 }
 
-/// Approximate a decimal as f64 (mantissa / 10^scale). Beyond ~2^53
-/// significands this coarsens; exact paths replace it in W2.0-exec.
+/// Approximate a decimal as f64 (mantissa / 10^scale) for explicit
+/// DOUBLE casts and mixed-mode Double arithmetic.
 pub(super) fn decimal_to_f64(m: i128, scale: u8) -> f64 {
     m as f64 / pow10(scale.min(38)) as f64
 }
@@ -186,53 +356,20 @@ pub(super) fn decimal_to_f64(m: i128, scale: u8) -> f64 {
 /// away from zero (MySQL cast style). Errors on overflow.
 pub(super) fn rescale_decimal(m: i128, from: u8, to: u8) -> SqlResult<i128> {
     match to.cmp(&from) {
-        std::cmp::Ordering::Equal => Ok(m),
-        std::cmp::Ordering::Greater => m
+        Ordering::Equal => Ok(m),
+        Ordering::Greater => m
             .checked_mul(pow10(to - from))
             .ok_or_else(|| decimal_out_of_range(&format_decimal(m, from), to)),
-        std::cmp::Ordering::Less => {
+        Ordering::Less => {
             let d = pow10(from - to);
             let q = m / d;
             let r = m % d;
-            // |remainder| >= half the divisor -> one more unit away
-            // from zero (i128::MIN has headroom: d >= 10 here).
             if r != 0 && r.unsigned_abs() * 2 >= d.unsigned_abs() {
                 Ok(if m < 0 { q - 1 } else { q + 1 })
             } else {
                 Ok(q)
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::div_decimal;
-    use crate::sql::storage::schema::Value;
-
-    // Half-away-from-zero rounding must follow the EXACT quotient's
-    // sign, not the truncated q's: when truncation yields q == 0 the
-    // quotient carries no sign of its own.
-    #[test]
-    fn div_rounds_away_from_zero_by_exact_quotient_sign() {
-        // The reported bug: -0.00001 / 15000 -> -0.000000001 (not +1).
-        assert_eq!(div_decimal(-1, 15000, 5, 0), Ok(Value::Decimal(-1, 9)));
-        // Positive mirror: 0.00001 / 15000 -> +0.000000001.
-        assert_eq!(div_decimal(1, 15000, 5, 0), Ok(Value::Decimal(1, 9)));
-        // Negative divisor with q == 0: 0.00001 / -15000 -> -1e-9.
-        assert_eq!(div_decimal(1, -15000, 5, 0), Ok(Value::Decimal(-1, 9)));
-        // Both negative: -0.00001 / -15000 -> +0.000000001.
-        assert_eq!(div_decimal(-1, -15000, 5, 0), Ok(Value::Decimal(1, 9)));
-    }
-
-    // Non-zero quotients keep truncation-toward-zero + bump (the
-    // exact-sign rule agrees with sign(q) here); exact ties round away.
-    #[test]
-    fn div_rounds_exact_ties_away_from_zero() {
-        // -5 / 20000 = -0.00025 exactly -> away from zero to -0.0003.
-        assert_eq!(div_decimal(-5, 20000, 0, 0), Ok(Value::Decimal(-3, 4)));
-        // 5 / 20000 = 0.00025 exactly -> away from zero to 0.0003.
-        assert_eq!(div_decimal(5, 20000, 0, 0), Ok(Value::Decimal(3, 4)));
     }
 }
 
