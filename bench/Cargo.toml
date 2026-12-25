@@ -22,3 +22,7 @@ orkv-columnar = { path = "/root/orkv/crates/orkv-columnar" }
 orkv-io = { path = "/root/orkv/crates/orkv-io" }
 serde_json = "1"
 turso = { version = "=0.9.0-pre.2", default-features = false, optional = true }
+
+[dev-dependencies]
+futures = "0.3"
+lapin = { version = "4", default-features = false, features = ["tokio"] }

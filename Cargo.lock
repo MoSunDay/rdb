@@ -3450,6 +3450,8 @@ name = "rdb-bench"
 version = "0.3.0"
 dependencies = [
  "bytes",
+ "futures",
+ "lapin",
  "orkv-cluster",
  "orkv-columnar",
  "orkv-core",
