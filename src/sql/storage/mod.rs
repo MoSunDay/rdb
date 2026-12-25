@@ -8,6 +8,7 @@ pub mod gc;
 pub mod latest;
 pub mod replicate;
 pub mod row;
+pub mod row_project;
 pub mod row_proj;
 pub mod schema;
 pub mod schema_cache;

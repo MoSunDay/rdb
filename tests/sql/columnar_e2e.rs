@@ -11,9 +11,13 @@
 use crate::common;
 
 use common::mysql::{
-    connect_root, ddl, seed_insert, wait_table, ER_NOT_SUPPORTED_YET, ER_NO_SUCH_TABLE,
+    connect_root, ddl, ER_NOT_SUPPORTED_YET, ER_NO_SUCH_TABLE,
 };
-use common::{spawn_node_mysql, start_sql_cluster, wait_leader, wait_mysql_ready, wait_resp_ready};
+use common::{spawn_node_mysql, wait_mysql_ready, wait_resp_ready};
+#[cfg(feature = "legacy-raft")]
+use common::mysql::{seed_insert, wait_table};
+#[cfg(feature = "legacy-raft")]
+use common::{start_sql_cluster, wait_leader};
 use mysql_async::prelude::*;
 use mysql_async::Value as MVal;
 
@@ -182,6 +186,7 @@ async fn single_node_columnar_lifecycle() {
     node.kill_now();
 }
 
+#[cfg(feature = "legacy-raft")]
 #[tokio::test]
 async fn cluster_columnar_segments_spread_and_gather() {
     let dir = std::env::temp_dir().join(format!("rdb-columnar-cluster-{}", std::process::id()));

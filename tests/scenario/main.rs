@@ -17,8 +17,10 @@ mod scenario_auction_ladder_zrange_e2e;
 mod scenario_auction_standby_bzpop_e2e;
 mod scenario_audience_scan_retire_e2e;
 mod scenario_audit_archive_e2e;
+#[cfg(feature = "legacy-raft")]
 mod scenario_bank_2pc_cluster_e2e;
 mod scenario_bank_reconciliation_fullouter_e2e;
+#[cfg(feature = "turso-engine")]
 mod scenario_bi_session_handshake_e2e;
 mod scenario_blackfriday_pipeline_e2e;
 mod scenario_border_screening_subquery_e2e;
@@ -30,6 +32,7 @@ mod scenario_chat_offline_e2e;
 mod scenario_checkout_watch_e2e;
 mod scenario_checkpoint_dr_e2e;
 mod scenario_clinic_slots_e2e;
+#[cfg(feature = "legacy-raft")]
 mod scenario_cluster_migrate_list_e2e;
 mod scenario_config_center_e2e;
 mod scenario_consumer_fleet_churn_e2e;
@@ -52,6 +55,7 @@ mod scenario_draft_editor_rollback_e2e;
 mod scenario_election_ballots_e2e;
 mod scenario_energy_settlement_ledger_e2e;
 mod scenario_es_bulk_reindex_e2e;
+#[cfg(feature = "legacy-raft")]
 mod scenario_es_health_init_census_e2e;
 mod scenario_event_platform_topic_admin_e2e;
 mod scenario_event_sourcing_e2e;
@@ -100,15 +104,19 @@ mod scenario_log_pipeline_e2e;
 mod scenario_loyalty_tier_sunset_e2e;
 mod scenario_loyalty_upsert_e2e;
 mod scenario_media_archive_e2e;
+#[cfg(feature = "legacy-raft")]
 mod scenario_metrics_census_raft_kv_e2e;
 mod scenario_metrics_rollup_e2e;
+#[cfg(feature = "legacy-raft")]
 mod scenario_multistore_failover_e2e;
 mod scenario_namespace_rebrand_e2e;
 mod scenario_nightshift_handoff_blmove_e2e;
 mod scenario_object_store_hardening_e2e;
+#[cfg(feature = "legacy-raft")]
 mod scenario_observability_drill_e2e;
 mod scenario_omnichannel_setops_e2e;
 mod scenario_ops_console_server_e2e;
+#[cfg(feature = "legacy-raft")]
 mod scenario_ops_dashboard_cluster_e2e;
 mod scenario_order_history_prepared_pagination_e2e;
 mod scenario_order_intake_sequences_e2e;
@@ -125,6 +133,7 @@ mod scenario_profile_merge_vector_attrs_e2e;
 mod scenario_push_news_e2e;
 mod scenario_rate_limit_token_bucket_e2e;
 mod scenario_reco_vector_e2e;
+#[cfg(feature = "legacy-raft")]
 mod scenario_redirect_metrics_backup_e2e;
 mod scenario_regulatory_typed_report_e2e;
 mod scenario_rename_typed_families_e2e;
@@ -135,6 +144,7 @@ mod scenario_risk_control_e2e;
 mod scenario_rocksmq_http_contract_e2e;
 mod scenario_roster_groupconcat_e2e;
 mod scenario_s3_expect_continue_incomplete_e2e;
+#[cfg(feature = "turso-engine")]
 mod scenario_saas_dual_engine_turso_e2e;
 mod scenario_saga_compensation_e2e;
 mod scenario_sales_report_cte_e2e;
@@ -148,16 +158,20 @@ mod scenario_session_flag_matrix_e2e;
 mod scenario_session_profile_e2e;
 mod scenario_shard_route_xpick_e2e;
 mod scenario_shift_schedule_datetime_e2e;
+#[cfg(feature = "legacy-raft")]
 mod scenario_slot_dryrun_asking_e2e;
+#[cfg(feature = "legacy-raft")]
 mod scenario_slot_migration_drill_e2e;
 mod scenario_smartmeter_grid_e2e;
 mod scenario_social_feed_e2e;
 mod scenario_social_union_feed_e2e;
 mod scenario_sports_playoff_seeding_e2e;
+#[cfg(feature = "turso-engine")]
 mod scenario_sql_conjunct_join_null_e2e;
 mod scenario_sql_dr_checkpoint_e2e;
 mod scenario_sql_multirow_insert_e2e;
 mod scenario_sql_pk_lookup_plan_e2e;
+#[cfg(feature = "legacy-raft")]
 mod scenario_sqlrpc_twopc_e2e;
 mod scenario_stale_consumer_triage_e2e;
 mod scenario_starrocks_vendor_contract_e2e;
@@ -172,6 +186,7 @@ mod scenario_tenant_token_sasl_e2e;
 mod scenario_ticket_redelivery_e2e;
 mod scenario_ticket_seats_e2e;
 mod scenario_topic_admin_validation_e2e;
+#[cfg(feature = "turso-engine")]
 mod scenario_turso_tenant_lifecycle_e2e;
 mod scenario_url_shortener_slug_e2e;
 mod scenario_vector_capacity_gauge_e2e;
@@ -181,6 +196,7 @@ mod scenario_video_streaming_range_e2e;
 mod scenario_visual_search_knn_e2e;
 mod scenario_visual_sql_ann_e2e;
 mod scenario_waitlist_lpos_lmpop_dispatch_e2e;
+#[cfg(feature = "turso-engine")]
 mod scenario_warehouse_schema_migration_e2e;
 mod scenario_warehouse_wave_pick_e2e;
 mod scenario_warranty_ttl_fences_e2e;

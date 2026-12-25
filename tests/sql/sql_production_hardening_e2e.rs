@@ -357,6 +357,7 @@ async fn sql_correctness_three_way_join_datetime_like_ann_and_prepared_limits() 
     assert_eq!(one(&mut c, "SELECT 42").await, s("42"));
 }
 
+#[cfg(feature = "legacy-raft")]
 #[tokio::test]
 async fn cluster_2pc_aborted_unique_update_preserves_live_unique_key() {
     let dir = tempfile::tempdir().expect("tempdir");

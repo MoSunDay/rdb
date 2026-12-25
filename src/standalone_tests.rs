@@ -17,7 +17,7 @@ fn opts() -> StandaloneOpts {
         pg_port: None,
         amqp_port: None,
         storage_backend: rdb::store::default_backend_name().to_string(),
-        disable_legacy_raft: false,
+        disable_legacy_raft: !cfg!(feature = "legacy-raft"),
     }
 }
 

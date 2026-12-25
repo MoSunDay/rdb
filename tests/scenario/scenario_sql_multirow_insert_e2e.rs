@@ -33,7 +33,12 @@ const RESERVE_BATCH: i64 = 64;
 fn seq_step(floor: i64, autos: usize) -> (Vec<i64>, i64) {
     let base = floor.max(1);
     let ids: Vec<i64> = (0..autos as i64).map(|k| base + k).collect();
-    (ids, (base + autos as i64).max(base + RESERVE_BATCH))
+    let next = if cfg!(feature = "legacy-raft") {
+        (base + autos as i64).max(base + RESERVE_BATCH)
+    } else {
+        base + autos as i64
+    };
+    (ids, next)
 }
 
 /// One manifest candidate as typed by the loader: (ref_code, units text).

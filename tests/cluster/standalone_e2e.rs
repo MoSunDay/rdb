@@ -463,7 +463,12 @@ async fn standalone_boots_every_protocol_and_restarts_idempotently() {
     assert!(contains_bytes(nodes.as_bytes(), b"0-16383"), "{nodes}");
 
     // All 9 protocol planes + /healthz + /readyz + /admin/backup.
-    probe_all_nine_protocols_and_control(&mut s, &token, "cluster", "snap1").await;
+    let expected_mode = if cfg!(feature = "legacy-raft") {
+        "cluster"
+    } else {
+        "standalone_no_raft"
+    };
+    probe_all_nine_protocols_and_control(&mut s, &token, expected_mode, "snap1").await;
 
     // Restart idempotence: same dir + port -> same token, data intact.
     s.kill_now();
@@ -534,6 +539,7 @@ async fn standalone_disable_legacy_raft_with_unix_socket_and_backup() {
     s2.alive("zero-raft restart end");
 }
 
+#[cfg(feature = "legacy-raft")]
 #[tokio::test]
 async fn standalone_refuses_to_downgrade_a_multi_node_store() {
     let dir = tempfile::tempdir().expect("tempdir");

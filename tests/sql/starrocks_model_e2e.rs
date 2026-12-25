@@ -118,6 +118,7 @@ async fn spawn(dir: &Path) -> ProcNode {
 /// `advance_to` raises each node's read point past commits closed on
 /// other coordinators). Failures are ignored: the caller only polls
 /// for convergence afterwards.
+#[cfg(feature = "legacy-raft")]
 async fn advance_read_points(nodes: &[ProcNode]) {
     for node in nodes {
         let mut c = connect(node).await;
@@ -284,6 +285,7 @@ async fn starrocks_models_single_node() {
 /// set; reads from every node must show exactly one visible row per pk
 /// with the new value -- the replace travels through the slot owners
 /// via the 2PC commit path.
+#[cfg(feature = "legacy-raft")]
 #[tokio::test]
 async fn starrocks_pk_upsert_three_node_cluster() {
     let dir = std::env::temp_dir().join(format!("rdb-sr-cluster-{}", std::process::id()));
@@ -377,6 +379,7 @@ async fn starrocks_pk_upsert_three_node_cluster() {
 /// of 10 rows; every node must read back 30 rows with the key set
 /// 0..30 EXACTLY ONCE. A repeated key appends (count grows, no pk
 /// dedup) and UPDATE vetoes as an append-only violation.
+#[cfg(feature = "legacy-raft")]
 #[tokio::test]
 async fn starrocks_duplicate_model_three_node_cluster() {
     let dir = std::env::temp_dir().join(format!("rdb-sr-dup-cluster-{}", std::process::id()));

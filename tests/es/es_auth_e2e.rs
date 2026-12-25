@@ -21,13 +21,13 @@ use crate::es_common;
 
 use std::time::{Duration, Instant};
 
+#[cfg(feature = "legacy-raft")]
 use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 use common::{
-    cluster_init, cmd_one_shot, contains_bytes, spawn_node_es, wait_cluster_nodes_list_all,
-    wait_leader, wait_resp_ready, ProcNode, TOKEN,
+    spawn_node_es, wait_resp_ready,
 };
 use es_common::{http, json_body};
 
@@ -95,6 +95,12 @@ async fn http_auth(
 
 /// Poll GET / (no header) until it answers 200; `(0, "")` means the
 /// es listener is not accepting yet. Only used on token-LESS nodes.
+#[cfg(feature = "legacy-raft")]
+use common::{
+    cluster_init, cmd_one_shot, contains_bytes, wait_cluster_nodes_list_all, wait_leader, ProcNode, TOKEN,
+};
+
+#[cfg(feature = "legacy-raft")]
 async fn wait_es_root(node: &ProcNode, secs: u64) {
     let deadline = Instant::now() + Duration::from_secs(secs);
     loop {
@@ -196,6 +202,7 @@ async fn bearer_gate_covers_the_whole_surface() {
 
 /// The exact `slot_check` reason text (owner addr = the owner's RESP
 /// bind, the address ES fan-out clients must target next).
+#[cfg(feature = "legacy-raft")]
 fn routing_reason(index: &str, slot: u16, owner_resp: &str) -> String {
     format!(
         "index '{index}' maps to slot {slot} owned by '{owner_resp}'; \
@@ -206,12 +213,14 @@ fn routing_reason(index: &str, slot: u16, owner_resp: &str) -> String {
 /// Equal 2-node bands: 16384 / 2 = 8192 slots per node, stable_addrs
 /// order [resp0, resp1] -> slots <= 8192 on node0, the rest (the last
 /// node absorbs the remainder) on node1.
+#[cfg(feature = "legacy-raft")]
 fn band_of(slot: u16) -> usize {
     usize::from(slot > 8192)
 }
 
 /// A short single-letter index name whose slot lands in `band`
 /// (brute force; a 26-letter miss is ~2^-26 per band).
+#[cfg(feature = "legacy-raft")]
 fn find_index_in_band(band: usize) -> (String, u16) {
     for c in b'a'..=b'z' {
         let name = (c as char).to_string();
@@ -229,6 +238,7 @@ fn find_index_in_band(band: usize) -> (String, u16) {
 /// of the per-process 3s topology resync ticker, and with a not-yet-
 /// synced (empty) stable list the router's Go-compatible fallback is
 /// Local -- the ES slot_check would then wrongly serve the write.
+#[cfg(feature = "legacy-raft")]
 async fn wait_routes_remote(node: &ProcNode, key: &str, owner_resp: &str, secs: u64) {
     let deadline = Instant::now() + Duration::from_secs(secs);
     loop {
@@ -246,6 +256,7 @@ async fn wait_routes_remote(node: &ProcNode, key: &str, owner_resp: &str, secs: 
     }
 }
 
+#[cfg(feature = "legacy-raft")]
 #[tokio::test]
 async fn remote_slot_requests_answer_routing_exception() {
     let dir = std::env::temp_dir().join(format!("rdb-es-route-{}", std::process::id()));

@@ -42,9 +42,10 @@ async fn wait_metrics(node: &common::ProcNode, secs: u64) -> Vec<u8> {
     let deadline = Instant::now() + Duration::from_secs(secs);
     loop {
         let resp = http_get(&node.monitor, "/metrics").await;
+        let need_raft = cfg!(feature = "legacy-raft");
         let ok = contains_bytes(&resp, b"HTTP/1.1 200 OK")
             && contains_bytes(&resp, b"rdb_command_latency_bucket")
-            && contains_bytes(&resp, b"raft_stats{status=");
+            && (!need_raft || contains_bytes(&resp, b"raft_stats{status="));
         if ok {
             return resp;
         }
@@ -88,9 +89,16 @@ async fn metrics_endpoint_serves_prometheus_families_and_404() {
         "latency histogram missing: {}",
         String::from_utf8_lossy(&body)
     );
+    #[cfg(feature = "legacy-raft")]
     assert!(
         contains_bytes(&body, &b"raft_stats{status=\"Leader\"} 1"[..]),
         "a lone bootstrapped node must export Leader=1: {}",
+        String::from_utf8_lossy(&body)
+    );
+    #[cfg(not(feature = "legacy-raft"))]
+    assert!(
+        contains_bytes(&body, b"orkv_op_latency_quantile_us"),
+        "default ORkv node must export orkv metrics: {}",
         String::from_utf8_lossy(&body)
     );
     // Zero-initialized lite gauges are exported even in normal mode.

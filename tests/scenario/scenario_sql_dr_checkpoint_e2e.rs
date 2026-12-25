@@ -231,6 +231,7 @@ async fn checkpoint_restores_sql_and_resp_after_total_loss() {
             std::fs::remove_file(entry.path()).expect("wipe kv file");
         }
     }
+    #[cfg(feature = "legacy-raft")]
     assert!(data_dir.join("raft").is_dir(), "raft state preserved");
 
     // e) Restore + respawn + validate, all inside the perf gate.

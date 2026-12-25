@@ -12,7 +12,7 @@ use tokio::net::TcpStream;
 use crate::common;
 use common::mysql::{spawn_node_mysql_yaml, PASS};
 use common::{
-    cmd_one_shot, raw_exchange, spawn_node_sql, wait_leader, wait_mysql_ready, wait_resp_ready,
+    cmd_one_shot, wait_mysql_ready, wait_resp_ready,
     TOKEN,
 };
 
@@ -94,13 +94,22 @@ async fn allow_ip_list_enforces_across_resp_http_and_mysql() {
     wait_mysql_ready(&allow_node, 15).await;
     let ping = cmd_one_shot(&allow_node.resp, TOKEN, &[b"PING"]).await;
     assert_eq!(ping, b"+PONG", "{}", allow_node.ctx());
-    let http_ok = http_get_raw(&allow_node.http, &format!("/get?key=x&raft-token={TOKEN}")).await;
+    let http_path = if cfg!(feature = "legacy-raft") {
+        format!("/get?key=x&raft-token={TOKEN}")
+    } else {
+        "/healthz".to_string()
+    };
+    let http_ok = http_get_raw(&allow_node.http, &http_path).await;
     assert!(http_ok.starts_with("HTTP/1.1 200"), "{http_ok}");
     let mut mc = common::mysql_root_conn(&allow_node, PASS).await;
     let val: Option<i64> = mc.query_first("SELECT 1").await.expect("SELECT 1");
     assert_eq!(val, Some(1));
 }
 
+#[cfg(feature = "legacy-raft")]
+use common::{raw_exchange, spawn_node_sql, wait_leader};
+
+#[cfg(feature = "legacy-raft")]
 #[tokio::test]
 async fn raft_tcp_sql_rpc_http_and_resp_reject_unauth_and_malformed_frames() {
     let dir = tempfile::tempdir().expect("tempdir");

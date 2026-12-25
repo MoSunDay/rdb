@@ -46,6 +46,7 @@ pub mod returning;
 pub mod scan;
 pub(crate) mod scan_stream;
 pub mod select;
+pub mod select_shape;
 pub(crate) mod select_agg_fast;
 mod select_count;
 pub(crate) mod select_group_fast;

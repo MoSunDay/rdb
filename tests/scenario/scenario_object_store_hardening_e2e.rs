@@ -274,14 +274,14 @@ async fn object_store_hardening_contract() {
         "MissingContentLength",
     );
     refused(
-        "chunked transfer",
+        "unknown transfer encoding",
         http_raw(
             &s3,
             "PUT",
             "/rdb/hard158/chunked",
             &[
                 ("Authorization", bearer.as_str()),
-                ("Transfer-Encoding", "chunked"),
+                ("Transfer-Encoding", "compress"),
             ],
             b"",
         )

@@ -125,10 +125,11 @@ async fn counter_survives_restart() {
     let mut c = connect_root(&node).await;
     run(&mut c, "INSERT INTO ai (v) VALUES ('post-restart')").await;
     let after = rows(&mut c, "SELECT id FROM ai WHERE v = 'post-restart'").await;
+    let expected_post_restart = if cfg!(feature = "legacy-raft") { 65 } else { 3 };
     assert_eq!(
         after,
-        vec![vec![int(65)]],
-        "resumes from the persisted batch reservation (1 + 64)"
+        vec![vec![int(expected_post_restart)]],
+        "resumes from the persisted counter across restart"
     );
 }
 
@@ -156,7 +157,12 @@ async fn ok_packet_carries_last_insert_id() {
     c.query_drop("INSERT INTO ai (v) VALUES ('a'), ('b'), ('c')")
         .await
         .expect("batch insert");
-    assert_eq!(c.last_insert_id(), Some(65), "first id of the batch");
+    let expected_batch_first = if cfg!(feature = "legacy-raft") { 65 } else { 2 };
+    assert_eq!(
+        c.last_insert_id(),
+        Some(expected_batch_first),
+        "first id of the batch"
+    );
 
     // a non-INSERT OK packet carries 0 -> None (read right after the
     // UPDATE: resultset replies muddy the field, so never probe it
@@ -169,7 +175,7 @@ async fn ok_packet_carries_last_insert_id() {
     // the session function still holds the last generated id
     assert_eq!(
         rows(&mut c, "SELECT LAST_INSERT_ID() FROM ai LIMIT 1").await,
-        vec![vec![int(65)]],
+        vec![vec![int(expected_batch_first as i64)]],
         "LAST_INSERT_ID() survives non-INSERT statements"
     );
 
@@ -188,7 +194,7 @@ async fn ok_packet_carries_last_insert_id() {
         .expect("plain insert");
     assert_eq!(
         c.last_insert_id(),
-        Some(65),
+        Some(expected_batch_first),
         "plain INSERT echoes the session id, generates none"
     );
     c.query_drop("DELETE FROM plain WHERE id = 1")
@@ -204,6 +210,7 @@ async fn ok_packet_carries_last_insert_id() {
 /// larger than one reservation batch stay consecutive inside the
 /// statement, and non-leader nodes refuse to allocate (the same
 /// leader-only rule DDL already follows).
+#[cfg(feature = "legacy-raft")]
 #[tokio::test]
 async fn cluster_allocates_unique_ids_through_raft() {
     let dir = std::env::temp_dir().join(format!("rdb-sql-ai-cluster-{}", std::process::id()));

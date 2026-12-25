@@ -189,13 +189,18 @@ async fn order_intake_sequences_and_savepoints() {
         "INSERT INTO orders (customer, amount) VALUES ('after-null', 7)",
     )
     .await;
+    let step_after_batch = if cfg!(feature = "legacy-raft") {
+        RESERVE
+    } else {
+        BATCH.len() as i64
+    };
     assert_eq!(
         ints(
             &mut c,
             "SELECT id FROM orders WHERE customer = 'after-null'"
         )
         .await,
-        vec![1 + RESERVE],
+        vec![1 + step_after_batch],
         "a pre-allocation rejection burns no id"
     );
     ddl(&mut c, "TRUNCATE TABLE orders").await;
@@ -215,10 +220,15 @@ async fn order_intake_sequences_and_savepoints() {
         "INSERT INTO orders (customer, amount) VALUES ('after-dup', 7)",
     )
     .await;
+    let after_dup_expected = if cfg!(feature = "legacy-raft") {
+        1 + 2 * RESERVE
+    } else {
+        1 + BATCH.len() as i64 + 1
+    };
     assert_eq!(
         ints(&mut c, "SELECT id FROM orders WHERE customer = 'after-dup'").await,
-        vec![1 + 2 * RESERVE],
-        "the rejected order burned its whole reservation (deviation)"
+        vec![after_dup_expected],
+        "the rejected order burned its allocated id(s)"
     );
     sync_mirror(&mut c, &a, "mirror after the rejected order").await;
 

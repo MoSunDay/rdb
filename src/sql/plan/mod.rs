@@ -17,6 +17,7 @@
 
 pub mod bounds;
 pub mod range;
+pub mod range_merge;
 pub mod range_scan;
 
 pub use range::plan_query;
