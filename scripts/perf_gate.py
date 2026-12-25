@@ -299,6 +299,38 @@ def evaluate_opt10_gates(metrics: Dict[str, Any]) -> List[str]:
     return failures
 
 
+
+V5_STORAGE_THRESHOLDS: Dict[str, Any] = {
+    "lz4_wire_savings_min_pct": 30.0,
+    "epoch_fence_reject_min_pct": 100.0,
+    "ha5_dual_kill_rpo_zero": 1.0,
+    "ha7_dual_kill_rpo_zero": 1.0,
+    "orkv_sa_after_gc_max": 2.5,
+    "orkv_gc_reclaim_min_pct": 15.0,
+    "orkv_cold_restart_2gb_max_ms": 5000.0,
+}
+
+
+def evaluate_v5_storage_gates(metrics: Dict[str, Any]) -> List[str]:
+    failures: List[str] = []
+    checks = [
+        ("lz4_wire_savings_pct", ">=", V5_STORAGE_THRESHOLDS["lz4_wire_savings_min_pct"]),
+        ("epoch_fence_reject_pct", ">=", V5_STORAGE_THRESHOLDS["epoch_fence_reject_min_pct"]),
+        ("ha5_dual_kill_rpo_zero", ">=", V5_STORAGE_THRESHOLDS["ha5_dual_kill_rpo_zero"]),
+        ("ha7_dual_kill_rpo_zero", ">=", V5_STORAGE_THRESHOLDS["ha7_dual_kill_rpo_zero"]),
+        ("orkv_sa_after_gc", "<=", V5_STORAGE_THRESHOLDS["orkv_sa_after_gc_max"]),
+        ("orkv_gc_reclaim_pct", ">=", V5_STORAGE_THRESHOLDS["orkv_gc_reclaim_min_pct"]),
+        ("orkv_cold_restart_2gb_ms", "<=", V5_STORAGE_THRESHOLDS["orkv_cold_restart_2gb_max_ms"]),
+    ]
+    for key, op, limit in checks:
+        if key not in metrics:
+            continue
+        val = float(metrics[key])
+        if (op == "<=" and val > limit) or (op == ">=" and val < limit):
+            failures.append(f"v5_storage.{key}={val} failed gate {op} {limit}")
+    return failures
+
+
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="rdb + ORkv standalone/embedded/HA perf gate")
     p.add_argument("--rdb-bin", default="target/release/rdb")
@@ -312,6 +344,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--min-qps", action="append", default=[])
     p.add_argument("--skip-turso", action="store_true")
     p.add_argument("--opt10-json", default="", help="Optional Initiative-10 metrics JSON to gate")
+    p.add_argument("--v5-storage-json", default="", help="Optional V5 cluster & physical storage metrics JSON to gate")
     p.add_argument("--out", default="", help="Optional JSON output path")
     return p.parse_args()
 
@@ -347,6 +380,9 @@ def main() -> int:
         if args.opt10_json:
             opt10_metrics = json.loads(Path(args.opt10_json).read_text(encoding="utf-8"))
             failures.extend(evaluate_opt10_gates(opt10_metrics))
+        if args.v5_storage_json:
+            v5_metrics = json.loads(Path(args.v5_storage_json).read_text(encoding="utf-8"))
+            failures.extend(evaluate_v5_storage_gates(v5_metrics))
         report = {
             "ok": not failures,
             "clients": args.clients,
