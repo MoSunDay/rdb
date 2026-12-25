@@ -11,6 +11,7 @@ pub(crate) mod func_forms;
 pub(crate) mod func_sig;
 /// Pre-parse TRIM default-remstr expansion (sqlparser grammar gap).
 pub(crate) mod index_hint;
+pub(crate) mod insert_fast;
 pub(crate) mod order_keys;
 pub(crate) mod order_limit;
 pub(crate) mod placeholder;

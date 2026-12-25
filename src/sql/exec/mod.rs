@@ -46,7 +46,11 @@ pub mod returning;
 pub mod scan;
 pub(crate) mod scan_stream;
 pub mod select;
+pub(crate) mod select_agg_fast;
 mod select_count;
+pub(crate) mod select_group_fast;
+#[cfg(test)]
+mod select_group_fast_tests;
 pub mod select_fast;
 pub mod sequence;
 /// Session scalar functions (DATABASE()/USER()/CONNECTION_ID()):

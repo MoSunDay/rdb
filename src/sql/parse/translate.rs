@@ -19,6 +19,9 @@ use crate::sql::storage::schema::{Engine, KeyModel};
 
 /// Parse one SQL string (MySQL dialect with SQLite fallback).
 pub fn parse_statement(sql: &str) -> SqlResult<Statement> {
+    if let Some(fast_ins) = super::insert_fast::try_fast_parse_insert(sql) {
+        return Ok(fast_ins);
+    }
     if let Some(ctrl) = super::translate_pragma::try_parse_sqlite_control(sql)? {
         return Ok(ctrl);
     }

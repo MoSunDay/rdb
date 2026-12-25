@@ -87,9 +87,24 @@ pub async fn insert(
     // BEFORE any write (pre-statement snapshot for same-table reads).
     let cell_rows: Vec<Vec<Value>> = match &source {
         InsertSource::Values(rows) => {
+            let all_lits = rows
+                .iter()
+                .all(|r| r.iter().all(|e| matches!(e, crate::sql::parse::ast::Expr::Lit(_))));
             let mut out = Vec::with_capacity(rows.len());
-            for exprs in rows {
-                out.push(eval_cells(&schema, exprs)?);
+            if all_lits {
+                for exprs in rows {
+                    let mut row = Vec::with_capacity(exprs.len());
+                    for e in exprs {
+                        if let crate::sql::parse::ast::Expr::Lit(v) = e {
+                            row.push(v.clone());
+                        }
+                    }
+                    out.push(row);
+                }
+            } else {
+                for exprs in rows {
+                    out.push(eval_cells(&schema, exprs)?);
+                }
             }
             out
         }

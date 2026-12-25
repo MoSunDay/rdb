@@ -49,21 +49,6 @@ pub async fn run(
             (shared.sql_ts.now(), None)
         }
     };
-    let clean_read = txn.is_none_or(|t| {
-        t.writes.is_empty() && t.staged_ddl.is_empty() && t.staged_schemas.is_empty()
-    });
-    if clean_read {
-        if let Some(res) =
-            crate::sql::exec::select_fast::try_fast_select(shared, read_ts, txn.is_none(), &q)
-        {
-            return res;
-        }
-        if let Some(res) =
-            crate::sql::exec::select_count::try_fast_count(shared, read_ts, txn.is_none(), &q)
-        {
-            return res;
-        }
-    }
     let ctes = CteScope::default();
     run_at(shared, read_ts, txn, &q, &ctes).await
 }
@@ -84,6 +69,17 @@ pub async fn run_at(
     // CTE / derived sides are local relations, never gatherable.
     if q.lock.is_some() && gather::headline(shared, &q.from).is_some() {
         return Err(latch::cluster_veto());
+    }
+    let from_shadowed = matches!(&q.from, TableRef::Table { name, .. } if ctes.lookup(name).is_some());
+    let clean_read = !from_shadowed
+        && txn.is_none_or(|t| t.writes.is_empty() && t.staged_ddl.is_empty() && t.staged_schemas.is_empty());
+    if clean_read {
+        if let Some(res) = crate::sql::exec::select_fast::try_fast_select(shared, read_ts, txn.is_none(), q) {
+            return res;
+        }
+        if let Some(res) = crate::sql::exec::select_count::try_fast_count(shared, read_ts, txn.is_none(), q) {
+            return res;
+        }
     }
     // Hoist subqueries (scalar -> literal, IN (SELECT ...) -> IN list)
     // before anything downstream sees the tree: the filter feeds the

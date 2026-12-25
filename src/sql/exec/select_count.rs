@@ -33,8 +33,26 @@ pub(crate) fn try_fast_count(
     is_autocommit: bool,
     q: &Query,
 ) -> Option<FastCountOut> {
-    if !q.group_by.is_empty() || q.having.is_some() || q.lock.is_some() || q.items.len() != 1 {
+    if !q.group_by.is_empty() {
+        return crate::sql::exec::select_group_fast::try_fast_group_count(
+            shared,
+            read_ts,
+            is_autocommit,
+            q,
+        );
+    }
+    if let Some(proj_out) =
+        crate::sql::exec::select_agg_fast::try_fast_filtered_project(shared, read_ts, q)
+    {
+        return Some(proj_out);
+    }
+    if q.having.is_some() || q.lock.is_some() || q.items.len() != 1 {
         return None;
+    }
+    if let Some(agg_out) =
+        crate::sql::exec::select_agg_fast::try_fast_scalar_agg(shared, read_ts, q)
+    {
+        return Some(agg_out);
     }
     let col_name = match &q.items[0] {
         SelectItem::Expr {

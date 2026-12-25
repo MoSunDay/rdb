@@ -358,9 +358,29 @@ pub(crate) async fn build_and_allocate(
     };
     let ai = explicit_ai.or(implicit_pk);
     let zero_triggers_auto = explicit_ai.is_some();
+    let all_visible = columns.is_empty() && schema.columns.iter().all(|c| c.name != "_rdb_rowid");
+    let ncols = schema.columns.len();
     let mut full_rows = Vec::with_capacity(cell_rows.len());
-    for cells in cell_rows {
-        full_rows.push(build_row_values(schema, columns, cells, ai)?);
+    if all_visible {
+        for mut cells in cell_rows {
+            if cells.len() == ncols {
+                for (i, col) in schema.columns.iter().enumerate() {
+                    let raw = std::mem::replace(&mut cells[i], Value::Null);
+                    let v = coerce(raw, col.sql_type)?;
+                    if Some(i) != ai {
+                        check_not_null(&v, &col.name, col.nullable)?;
+                    }
+                    cells[i] = v;
+                }
+                full_rows.push(cells);
+            } else {
+                full_rows.push(build_row_values(schema, columns, cells, ai)?);
+            }
+        }
+    } else {
+        for cells in cell_rows {
+            full_rows.push(build_row_values(schema, columns, cells, ai)?);
+        }
     }
     if let Some(idx) = ai {
         let first_auto;

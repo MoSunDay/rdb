@@ -304,6 +304,40 @@ fn keys_equal(a: &[std::borrow::Cow<'_, Value>], b: &[Value]) -> bool {
 
 pub fn execute(l: &Source, r: &Source, plan: &HashJoinPlan) -> SqlResult<Vec<Vec<Value>>> {
     let mut hash_buf = Vec::with_capacity(plan.pairs.len() * 16);
+    // Fast single-Int-column INNER JOIN path (13-2): direct HashMap<i64, Vec<usize>>
+    // skips Cow/key_bytes/SipHash/cmp_values and pre-sizes combined row Vec once.
+    if !plan.right_outer && plan.pairs.len() == 1 {
+        if let (EquiSide::Col(lp), EquiSide::Col(rp)) = (&plan.pairs[0].left, &plan.pairs[0].right) {
+            let l_int = matches!(l.scope.type_at(*lp), Some(crate::sql::storage::schema::SqlType::Int));
+            let r_int = matches!(r.scope.type_at(*rp), Some(crate::sql::storage::schema::SqlType::Int));
+            if l_int && r_int {
+                let mut map: HashMap<i64, Vec<usize>> = HashMap::with_capacity(r.rows.len());
+                for (i, rr) in r.rows.iter().enumerate() {
+                    if let Value::Int(k) = rr[*rp] {
+                        map.entry(k).or_default().push(i);
+                    }
+                }
+                let mut rows = Vec::with_capacity(l.rows.len());
+                for lr in &l.rows {
+                    let Value::Int(k) = lr[*lp] else { continue };
+                    let Some(cands) = map.get(&k) else { continue };
+                    for &ri in cands {
+                        let rr = &r.rows[ri];
+                        let mut combined = Vec::with_capacity(lr.len() + rr.len());
+                        combined.extend_from_slice(lr);
+                        combined.extend_from_slice(rr);
+                        if let Some(f) = &plan.residual {
+                            if !truthy(&eval(f, &plan.scope, &combined)?)? {
+                                continue;
+                            }
+                        }
+                        rows.push(combined);
+                    }
+                }
+                return Ok(rows);
+            }
+        }
+    }
 
     // T08: For INNER JOIN, adaptively build hash table on the smaller side
     // (`l.rows.len() < r.rows.len()`) while preserving exact `(li, ri)` order.
