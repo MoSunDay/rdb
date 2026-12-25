@@ -23,12 +23,14 @@ pub struct Waiter {
 /// Root-key -> FIFO waiter queue.
 pub struct WaitHub {
     inner: Mutex<HashMap<Vec<u8>, VecDeque<Arc<Waiter>>>>,
+    pub pubsub: Arc<crate::resp::pubsub::PubSubHub>,
 }
 
 impl WaitHub {
     pub fn new() -> WaitHub {
         WaitHub {
             inner: Mutex::new(HashMap::new()),
+            pubsub: Arc::new(crate::resp::pubsub::new_hub()),
         }
     }
 }

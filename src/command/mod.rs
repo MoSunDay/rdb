@@ -108,6 +108,8 @@ pub type Handler = for<'a> fn(&'a mut Ctx<'_>) -> HandlerFuture<'a>;
 pub fn lookup(name: &str) -> Option<Handler> {
     match name {
         "ping" => Some(|ctx| Box::pin(string::ping(ctx))),
+        "publish" => Some(|ctx| Box::pin(crate::resp::pubsub_cmd::cmd_publish(ctx))),
+        "pubsub" => Some(|ctx| Box::pin(crate::resp::pubsub_cmd::cmd_pubsub(ctx))),
         "quit" => Some(|ctx| Box::pin(string::quit(ctx))),
         "auth" => Some(|ctx| Box::pin(client_cmd::auth_cmd(ctx))),
         "hello" => Some(|ctx| Box::pin(client_cmd::hello(ctx))),

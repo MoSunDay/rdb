@@ -8,6 +8,9 @@
 pub mod client;
 pub mod codec;
 pub mod conn;
+pub mod pipeline_batch;
+pub mod pubsub;
+pub mod pubsub_cmd;
 pub mod resp3;
 
 use std::sync::Arc;

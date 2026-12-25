@@ -30,3 +30,5 @@ mod vectorset_e2e;
 mod wire_families_e2e;
 mod zset_e2e;
 mod zset_more_e2e;
+
+mod resp_pubsub_pipeline_e2e;

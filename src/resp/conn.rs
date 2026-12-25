@@ -121,7 +121,7 @@ async fn handle_conn_inner(sock: TcpStream, shared: Arc<state::Shared>) {
     let (mut rd, mut wr) = sock.into_split();
     let mut buf: Vec<u8> = Vec::with_capacity(1024);
     let mut out: Vec<u8> = Vec::with_capacity(1024);
-    let mut chunk = [0u8; 4096];
+    let mut chunk = vec![0u8; 65_536];
     let mut authed = false;
     // Per-connection transaction + RESP protocol state; dropped with the socket.
     let mut conn_state = ConnState {
@@ -129,13 +129,35 @@ async fn handle_conn_inner(sock: TcpStream, shared: Arc<state::Shared>) {
         peer_addr,
         ..ConnState::default()
     };
+    let mut pubsub_sess = super::pubsub::new_session(client_id, Arc::clone(&shared.wait_hub.pubsub));
     // ONE cumulative pre-auth clock, started at connect: every
     // unauthenticated read below shares it, so slow-dribble clients
     // cannot reset the deadline per read. Meaningless once authed.
     let preauth_started = std::time::Instant::now();
 
     loop {
-        let n = if authed {
+        let n = if authed && super::pubsub::is_active(&pubsub_sess) {
+            tokio::select! {
+                biased;
+                maybe_msg = super::pubsub::recv_push(&mut pubsub_sess) => {
+                    let Some(msg) = maybe_msg else { return; };
+                    super::pubsub::append_push_msg(&mut out, &msg, conn_state.proto_ver);
+                    while let Some(more) = super::pubsub::try_recv_push(&mut pubsub_sess) {
+                        super::pubsub::append_push_msg(&mut out, &more, conn_state.proto_ver);
+                        if out.len() >= OUT_FLUSH_THRESHOLD { break; }
+                    }
+                    if write_all_timed(&mut wr, &out).await.is_err() {
+                        return;
+                    }
+                    out.clear();
+                    continue;
+                }
+                res = rd.read(&mut chunk) => match res {
+                    Ok(0) | Err(_) => return,
+                    Ok(n) => n,
+                },
+            }
+        } else if authed {
             match rd.read(&mut chunk).await {
                 Ok(0) | Err(_) => return, // EOF or socket error (redcon: close)
                 Ok(n) => n,
@@ -178,77 +200,112 @@ async fn handle_conn_inner(sock: TcpStream, shared: Arc<state::Shared>) {
             return;
         }
 
-        // Drain ALL complete commands currently buffered (pipelining).
-        let mut close = false;
+        // Parse all complete commands currently buffered (pipelining + write coalescing).
+        let mut parsed_cmds: Vec<Vec<Vec<u8>>> = Vec::new();
         loop {
             match codec::parse_command(&buf) {
                 codec::ParseOutcome::Incomplete => break,
                 codec::ParseOutcome::ProtocolError { msg, .. } => {
-                    // Go redcon: `-ERR <protocol msg>` then close.
                     codec::append_error(&mut out, &format!("ERR {msg}"));
                     let _ = wr.write_all(&out).await;
                     return;
                 }
                 codec::ParseOutcome::Complete { args, consumed } => {
                     buf.drain(..consumed);
-                    // A blocking command parks INSIDE dispatch; replies
-                    // already buffered for earlier pipelined commands
-                    // must reach the socket first or they are held
-                    // hostage until the pop returns (flush-per-batch is
-                    // too coarse once the batch itself blocks).
-                    let blocking = !conn_state.in_multi()
-                        && authed
-                        && args
-                            .first()
-                            .is_some_and(|a| may_block(&String::from_utf8_lossy(a).to_lowercase()));
-                    if blocking && !out.is_empty() {
-                        if write_all_timed(&mut wr, &out).await.is_err() {
-                            return;
-                        }
-                        out.clear();
-                    }
-                    if blocking {
-                        let cancelled = tokio::select! {
-                            biased;
-                            _ = process_command(
-                                &shared,
-                                args,
-                                &mut authed,
-                                &mut conn_state,
-                                &mut out,
-                                &mut close,
-                            ) => false,
-                            _ = wait_peer_eof(&rd) => true,
-                        };
-                        if cancelled {
-                            return;
-                        }
-                    } else {
-                        process_command(
-                            &shared,
-                            args,
-                            &mut authed,
-                            &mut conn_state,
-                            &mut out,
-                            &mut close,
-                        )
-                        .await;
-                    }
-                    if close {
-                        break;
-                    }
-                    // Bound `out` while draining a huge pipeline: flush
-                    // the buffered replies once they cross the threshold,
-                    // instead of holding the whole batch in memory. The
-                    // close path breaks above and still gets its final
-                    // flush (reply-then-close) below.
+                    parsed_cmds.push(args);
+                }
+            }
+        }
+
+        let mut close = false;
+        let mut idx = 0usize;
+        while idx < parsed_cmds.len() {
+            // Fast path: coalesce >= 2 consecutive plain SET commands into ONE atomic WriteBatch!
+            if authed && !conn_state.in_multi() && !super::pubsub::is_active(&pubsub_sess) {
+                let run_len = super::pipeline_batch::eligible_set_run_len(&shared, &parsed_cmds[idx..]);
+                if run_len >= 2 {
+                    super::pipeline_batch::exec_set_run(
+                        &shared,
+                        &parsed_cmds[idx..idx + run_len],
+                        &mut conn_state,
+                        &mut out,
+                    )
+                    .await;
+                    idx += run_len;
                     if out.len() >= OUT_FLUSH_THRESHOLD {
                         if write_all_timed(&mut wr, &out).await.is_err() {
                             return;
                         }
                         out.clear();
                     }
+                    continue;
                 }
+            }
+
+            let args = std::mem::take(&mut parsed_cmds[idx]);
+            idx += 1;
+
+            if authed && !conn_state.in_multi()
+                && super::pubsub::try_handle_conn_cmd(
+                    &mut pubsub_sess,
+                    &args,
+                    conn_state.proto_ver,
+                    &mut out,
+                    &mut close,
+                )
+            {
+                if close {
+                    break;
+                }
+                continue;
+            }
+
+            let blocking = !conn_state.in_multi()
+                && authed
+                && args
+                    .first()
+                    .is_some_and(|a| may_block(&String::from_utf8_lossy(a).to_lowercase()));
+            if blocking && !out.is_empty() {
+                if write_all_timed(&mut wr, &out).await.is_err() {
+                    return;
+                }
+                out.clear();
+            }
+            if blocking {
+                let cancelled = tokio::select! {
+                    biased;
+                    _ = process_command(
+                        &shared,
+                        args,
+                        &mut authed,
+                        &mut conn_state,
+                        &mut out,
+                        &mut close,
+                    ) => false,
+                    _ = wait_peer_eof(&rd) => true,
+                };
+                if cancelled {
+                    return;
+                }
+            } else {
+                process_command(
+                    &shared,
+                    args,
+                    &mut authed,
+                    &mut conn_state,
+                    &mut out,
+                    &mut close,
+                )
+                .await;
+            }
+            if close {
+                break;
+            }
+            if out.len() >= OUT_FLUSH_THRESHOLD {
+                if write_all_timed(&mut wr, &out).await.is_err() {
+                    return;
+                }
+                out.clear();
             }
         }
 
