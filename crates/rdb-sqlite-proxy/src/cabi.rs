@@ -45,9 +45,9 @@ pub struct Sqlite3Handle {
 /// Opaque `sqlite3_stmt*` prepared statement handle.
 pub struct Sqlite3Stmt {
     pub(crate) db: *mut Sqlite3Handle,
-    sql: String,
+    pub(crate) sql: String,
     pub(crate) params: Vec<RdbValue>,
-    executed: bool,
+    pub(crate) executed: bool,
     pub(crate) result: Option<ProxyQueryResult>,
     pub(crate) row_idx: isize,
     pub(crate) col_names: Vec<CString>,
@@ -297,7 +297,9 @@ pub unsafe extern "C" fn sqlite3_prepare_v3(
     let raw = if n_byte < 0 {
         CStr::from_ptr(z_sql).to_bytes()
     } else {
-        slice::from_raw_parts(z_sql as *const u8, n_byte as usize)
+        let s_raw = slice::from_raw_parts(z_sql as *const u8, n_byte as usize);
+        let nul = s_raw.iter().position(|&b| b == 0).unwrap_or(s_raw.len());
+        &s_raw[..nul]
     };
     let Ok(full) = std::str::from_utf8(raw) else {
         return set_db_error(&mut *db, SQLITE_ERROR, "invalid UTF-8 SQL");
@@ -326,7 +328,7 @@ pub unsafe extern "C" fn sqlite3_prepare_v3(
 
 #[no_mangle]
 pub unsafe extern "C" fn sqlite3_step(stmt: *mut Sqlite3Stmt) -> c_int {
-    if stmt.is_null() {
+    if stmt.is_null() || (*stmt).db.is_null() {
         return SQLITE_MISUSE;
     }
     let st = &mut *stmt;

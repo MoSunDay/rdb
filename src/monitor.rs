@@ -365,6 +365,7 @@ pub async fn serve_filtered(
         if !crate::utils::ip_allowed(&allow_ips, peer) {
             continue;
         }
+        let _ = sock.set_nodelay(true);
         let Ok(permit) = Arc::clone(&sem).try_acquire_owned() else {
             continue;
         };

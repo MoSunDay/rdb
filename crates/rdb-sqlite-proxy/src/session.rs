@@ -17,6 +17,7 @@ use tokio::sync::Mutex;
 use crate::descriptor::{
     open_or_create_descriptor, remove_proxy_file, resolve_auth_token, ProxyDescriptor,
 };
+use crate::sql_lex::{is_mutating_sql, split_sql_statements};
 
 static SHARED_RT: OnceLock<Runtime> = OnceLock::new();
 
@@ -312,47 +313,4 @@ fn build_transport(ep: RdbEndpoint, database: Option<String>) -> Result<HranaTra
     }
 }
 
-fn is_mutating_sql(sql: &str) -> bool {
-    let first = sql
-        .split_whitespace()
-        .next()
-        .unwrap_or("")
-        .to_ascii_uppercase();
-    matches!(
-        first.as_str(),
-        "INSERT" | "UPDATE" | "DELETE" | "REPLACE" | "CREATE" | "DROP" | "ALTER" | "TRUNCATE"
-    )
-}
-
-/// Split a `;`-delimited SQL script cleanly while respecting single/double quotes.
-pub fn split_sql_statements(script: &str) -> Vec<String> {
-    let mut stmts = Vec::new();
-    let mut cur = String::new();
-    let mut in_sq = false;
-    let mut in_dq = false;
-    for ch in script.chars() {
-        match ch {
-            '\'' if !in_dq => {
-                in_sq = !in_sq;
-                cur.push(ch);
-            }
-            '"' if !in_sq => {
-                in_dq = !in_dq;
-                cur.push(ch);
-            }
-            ';' if !in_sq && !in_dq => {
-                let t = cur.trim();
-                if !t.is_empty() {
-                    stmts.push(t.to_string());
-                }
-                cur.clear();
-            }
-            _ => cur.push(ch),
-        }
-    }
-    let tail = cur.trim();
-    if !tail.is_empty() {
-        stmts.push(tail.to_string());
-    }
-    stmts
-}
+// Lexical SQL splitting & read-only guard live in `crate::sql_lex`.

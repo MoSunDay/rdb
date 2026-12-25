@@ -60,6 +60,7 @@ pub async fn serve_on_with_auth(
                 if !utils::ip_allowed(&allow_ips, peer) {
                     continue;
                 }
+                let _ = stream.set_nodelay(true);
                 let Ok(permit) = Arc::clone(&sem).try_acquire_owned() else {
                     eprintln!("rcache raft rpc: connection limit ({MAX_CONNS}) reached");
                     continue;

@@ -118,6 +118,7 @@ pub async fn serve_on_filtered(
                 if !utils::ip_allowed(&allow_ips, peer) {
                     continue;
                 }
+                let _ = stream.set_nodelay(true);
                 let Ok(permit) = Arc::clone(&sem).try_acquire_owned() else {
                     eprintln!("rcache http: connection limit ({MAX_HTTP_CONNS}) reached");
                     continue;

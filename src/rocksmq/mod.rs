@@ -82,6 +82,7 @@ pub async fn serve(listener: TcpListener, shared: Arc<Shared>) -> ! {
                 if !crate::utils::ip_allowed(&shared.conf.ip_list, peer) {
                     continue;
                 }
+                let _ = sock.set_nodelay(true);
                 let shared = shared.clone();
                 tokio::spawn(handle_conn(sock, shared));
             }

@@ -84,6 +84,15 @@ pub unsafe extern "C" fn sqlite3_bind_text(
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn sqlite3_clear_bindings(stmt: *mut Sqlite3Stmt) -> c_int {
+    if stmt.is_null() {
+        return SQLITE_MISUSE;
+    }
+    (*stmt).params.clear();
+    SQLITE_OK
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn sqlite3_bind_blob(
     stmt: *mut Sqlite3Stmt,
     idx: c_int,
@@ -202,8 +211,10 @@ pub unsafe extern "C" fn sqlite3_column_blob(stmt: *mut Sqlite3Stmt, col: c_int)
     if stmt.is_null() {
         return ptr::null();
     }
+    static EMPTY_BLOB: [u8; 1] = [0];
     match current_cell(&*stmt, col) {
-        Some(RdbValue::Blob(b)) if !b.is_empty() => b.as_ptr() as *const c_void,
+        Some(RdbValue::Blob(b)) if b.is_empty() => EMPTY_BLOB.as_ptr() as *const c_void,
+        Some(RdbValue::Blob(b)) => b.as_ptr() as *const c_void,
         Some(RdbValue::Text(_)) => sqlite3_column_text(stmt, col) as *const c_void,
         _ => ptr::null(),
     }
@@ -234,17 +245,49 @@ pub(crate) fn value_to_cstring(v: &RdbValue) -> Option<CString> {
 }
 
 pub(crate) fn split_first_stmt(input: &str) -> (String, usize) {
-    let mut in_sq = false;
-    let mut in_dq = false;
-    for (idx, ch) in input.char_indices() {
-        match ch {
-            '\'' if !in_dq => in_sq = !in_sq,
-            '"' if !in_sq => in_dq = !in_dq,
-            ';' if !in_sq && !in_dq => {
-                return (input[..idx].trim().to_string(), idx + 1);
-            }
-            _ => {}
+    crate::sql_lex::split_first_stmt(input)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cabi::{sqlite3_reset, sqlite3_step, Sqlite3Stmt};
+    use crate::session::ProxyQueryResult;
+
+    #[test]
+    fn reset_preserves_bindings_and_clear_bindings_empties_them() {
+        let mut st = Sqlite3Stmt {
+            db: ptr::null_mut(),
+            sql: "SELECT ?".into(),
+            params: Vec::new(),
+            executed: true,
+            result: None,
+            row_idx: 0,
+            col_names: Vec::new(),
+            text_cache: Vec::new(),
+        };
+        unsafe {
+            assert_eq!(sqlite3_bind_int(&mut st, 1, 42), SQLITE_OK);
+            assert_eq!(sqlite3_reset(&mut st), SQLITE_OK);
+            assert_eq!(st.params, vec![RdbValue::Integer(42)]);
+            assert!(!st.executed);
+            assert_eq!(sqlite3_clear_bindings(&mut st), SQLITE_OK);
+            assert!(st.params.is_empty());
+            // NULL handle safety
+            assert_eq!(sqlite3_step(ptr::null_mut()), SQLITE_MISUSE);
+            assert_eq!(sqlite3_step(&mut st), SQLITE_MISUSE);
+            assert_eq!(sqlite3_reset(ptr::null_mut()), SQLITE_MISUSE);
+            assert_eq!(sqlite3_clear_bindings(ptr::null_mut()), SQLITE_MISUSE);
+            // Empty BLOB returns non-null pointer with 0 bytes
+            st.result = Some(ProxyQueryResult {
+                columns: vec!["b".into()],
+                rows: vec![vec![RdbValue::Blob(Vec::new())]],
+                affected: 0,
+                last_insert_rowid: None,
+            });
+            st.row_idx = 0;
+            assert!(!sqlite3_column_blob(&mut st, 0).is_null());
+            assert_eq!(sqlite3_column_bytes(&mut st, 0), 0);
         }
     }
-    (input.trim().to_string(), input.len())
 }
