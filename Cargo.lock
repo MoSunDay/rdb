@@ -3451,10 +3451,13 @@ version = "0.3.0"
 dependencies = [
  "bytes",
  "orkv-cluster",
+ "orkv-columnar",
  "orkv-core",
+ "orkv-io",
  "orkv-lsm",
  "orkv-search",
  "rdb",
+ "serde_json",
  "sha1",
  "tokio",
  "turso",
