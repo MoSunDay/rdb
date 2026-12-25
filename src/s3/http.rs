@@ -234,56 +234,71 @@ async fn handle_conn(mut sock: TcpStream, ctx: Arc<Ctx>) {
         .await;
     }
     // ---- framing ----
-    if head.headers.iter().any(|(n, _)| n == "transfer-encoding") {
-        return reply_and_close(
-            &mut sock,
-            error_reply(
-                501,
-                "NotImplemented",
-                "chunked transfer encoding is not supported",
-                "/",
-            ),
-        )
-        .await;
-    }
-    let len = if head.method == "PUT" {
-        match head.content_length {
-            Some(n) => n,
-            None => {
+    let te = head
+        .headers
+        .iter()
+        .find(|(n, _)| n == "transfer-encoding")
+        .map(|(_, v)| v.trim().to_ascii_lowercase());
+    let framing = match te.as_deref() {
+        Some(v) if v == "chunked" || v.ends_with(", chunked") => {
+            super::http_chunked::BodyFraming::Chunked
+        }
+        Some(_) => {
+            return reply_and_close(
+                &mut sock,
+                error_reply(
+                    501,
+                    "NotImplemented",
+                    "only chunked transfer encoding is supported",
+                    "/",
+                ),
+            )
+            .await;
+        }
+        None => {
+            let len = if head.method == "PUT" {
+                match head.content_length {
+                    Some(n) => n,
+                    None => {
+                        return reply_and_close(
+                            &mut sock,
+                            error_reply(
+                                411,
+                                "MissingContentLength",
+                                "PUT requires a Content-Length header",
+                                "/",
+                            ),
+                        )
+                        .await
+                    }
+                }
+            } else if head.method == "POST" {
+                head.content_length.unwrap_or(0)
+            } else {
+                0
+            };
+            if len > MAX_BODY_BYTES {
                 return reply_and_close(
                     &mut sock,
                     error_reply(
-                        411,
-                        "MissingContentLength",
-                        "PUT requires a Content-Length header",
+                        413,
+                        "EntityTooLarge",
+                        "request body exceeds the 1 GiB limit",
                         "/",
                     ),
                 )
-                .await
+                .await;
             }
+            super::http_chunked::BodyFraming::Fixed(len)
         }
-    } else if head.method == "POST" {
-        head.content_length.unwrap_or(0)
-    } else {
-        0
     };
-    if len > MAX_BODY_BYTES {
-        return reply_and_close(
-            &mut sock,
-            error_reply(
-                413,
-                "EntityTooLarge",
-                "request body exceeds the 1 GiB limit",
-                "/",
-            ),
-        )
-        .await;
-    }
     let expects_continue = head
         .headers
         .iter()
         .any(|(n, v)| n == "expect" && v.eq_ignore_ascii_case("100-continue"));
-    if expects_continue && len > 0 {
+    let has_body = matches!(framing, super::http_chunked::BodyFraming::Chunked)
+        || matches!(framing, super::http_chunked::BodyFraming::Fixed(n) if n > 0);
+    if expects_continue && has_body {
         let _ = tokio::time::timeout(
             WRITE_TIMEOUT,
             sock.write_all(b"HTTP/1.1 100 Continue\r\n\r\n"),
@@ -292,7 +307,7 @@ async fn handle_conn(mut sock: TcpStream, ctx: Arc<Ctx>) {
     }
     // ---- route ----
     let rep = match build_req(&head) {
-        Ok(req) => super::router::route(&ctx, req, &mut sock, &mut leftover, len).await,
+        Ok(req) => super::router::route(&ctx, req, &mut sock, &mut leftover, framing).await,
         Err(e) => error_reply(400, "BadRequest", &e, "/"),
     };
     let _ = write_response(&mut sock, &rep, head.method == "HEAD").await;

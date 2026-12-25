@@ -12,8 +12,9 @@ use tokio::net::TcpStream;
 
 use super::http::{
     error_reply, method_not_allowed, valid_header_value, xml_reply, Body, Ctx, Req, Response,
-    BODY_TIMEOUT, CHUNK,
+    BODY_TIMEOUT, CHUNK, MAX_BODY_BYTES,
 };
+use super::http_chunked::{read_chunked_to_file, BodyFraming};
 use super::object::{self, ObjectMeta};
 use super::{http_date, parse_range, xml, Range};
 
@@ -25,11 +26,11 @@ pub(crate) async fn route(
     req: Req,
     sock: &mut TcpStream,
     leftover: &mut Vec<u8>,
-    len: u64,
+    framing: BodyFraming,
 ) -> Response {
     match req.key.as_deref() {
         None | Some("") => bucket_route(ctx, &req).await,
-        Some(key) => object_route(ctx, &req, key, sock, leftover, len).await,
+        Some(key) => object_route(ctx, &req, key, sock, leftover, framing).await,
     }
 }
 
@@ -58,7 +59,7 @@ async fn bucket_route(ctx: &Ctx, req: &Req) -> Response {
         );
     }
     match req.method.as_str() {
-        "GET" if req.q("uploads").is_some() => super::multipart::list_uploads(ctx, req, &resource),
+        "GET" if req.q("uploads").is_some() => super::multipart::list_uploads(ctx, req, &resource).await,
         "GET" => list_objects(ctx, req, &resource).await,
         "PUT" => match object::create_bucket(&ctx.store, &req.bucket) {
             Ok(true) => empty_reply(200),
@@ -82,45 +83,36 @@ async fn bucket_route(ctx: &Ctx, req: &Req) -> Response {
                 )
             }
         }
-        "DELETE" => delete_bucket(ctx, req, &resource),
+        "DELETE" => delete_bucket(ctx, req, &resource).await,
         _ => method_not_allowed(&resource),
     }
 }
 
 /// DELETE /{bucket}: 404 unknown, 409 non-empty, 204 on success.
-fn delete_bucket(ctx: &Ctx, req: &Req, resource: &str) -> Response {
-    if !object::bucket_exists(&ctx.store, &req.bucket) {
-        return error_reply(
-            404,
-            "NoSuchBucket",
-            "the specified bucket does not exist",
-            resource,
-        );
-    }
-    // Non-empty check first so `remove_dir`'s refusal is only the
-    // second line of defense (see object::delete_bucket).
-    let occupied = match object::list(&ctx.store, &req.bucket, "", "", 1) {
-        Ok(p) => !p.objects.is_empty() || !p.common_prefixes.is_empty(),
-        Err(e) => return internal(&e, resource),
-    };
-    if occupied {
-        return error_reply(
-            409,
-            "BucketNotEmpty",
-            "the bucket contains objects",
-            resource,
-        );
-    }
-    match object::delete_bucket(&ctx.store, &req.bucket) {
-        Ok(()) => empty_reply(204),
-        // raced with a PUT between the check and the delete: same 409
-        Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => error_reply(
-            409,
-            "BucketNotEmpty",
-            "the bucket contains objects",
-            resource,
-        ),
-        Err(e) => internal(&e, resource),
+async fn delete_bucket(ctx: &Ctx, req: &Req, resource: &str) -> Response {
+    let store = ctx.store.clone();
+    let bucket = req.bucket.clone();
+    let outcome = tokio::task::spawn_blocking(move || {
+        if !object::bucket_exists(&store, &bucket) {
+            return Ok(Err(404u16));
+        }
+        let page = object::list(&store, &bucket, "", "", 1)?;
+        if !page.objects.is_empty() || !page.common_prefixes.is_empty() {
+            return Ok(Err(409u16));
+        }
+        match object::delete_bucket(&store, &bucket) {
+            Ok(()) => Ok(Ok(())),
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => Ok(Err(409u16)),
+            Err(e) => Err(e),
+        }
+    })
+    .await;
+    match outcome {
+        Ok(Ok(Ok(()))) => empty_reply(204),
+        Ok(Ok(Err(404))) => error_reply(404, "NoSuchBucket", "the specified bucket does not exist", resource),
+        Ok(Ok(Err(_))) => error_reply(409, "BucketNotEmpty", "the bucket contains objects", resource),
+        Ok(Err(e)) => internal(&e, resource),
+        Err(e) => error_reply(500, "InternalError", &e.to_string(), resource),
     }
 }
 
@@ -253,7 +245,7 @@ async fn object_route(
     key: &str,
     sock: &mut TcpStream,
     leftover: &mut Vec<u8>,
-    len: u64,
+    framing: BodyFraming,
 ) -> Response {
     let resource = format!("/{}/{}", req.bucket, key);
     if !object::valid_bucket_name(&req.bucket) || !object::valid_key(key) {
@@ -265,15 +257,18 @@ async fn object_route(
         );
     }
     if req.q("uploads").is_some() || req.q("uploadId").is_some() {
-        return super::multipart::route_object(ctx, req, key, sock, leftover, len, &resource).await;
+        return super::multipart::route_object(ctx, req, key, sock, leftover, framing, &resource).await;
     }
     match req.method.as_str() {
-        "PUT" => put_object(ctx, req, key, sock, leftover, len, &resource).await,
+        "PUT" => put_object(ctx, req, key, sock, leftover, framing, &resource).await,
         "GET" => get_object(ctx, req, key, &resource),
         "HEAD" => head_object(ctx, req, key, &resource),
         // S3 DELETE is idempotent: a missing object still answers 204.
         "DELETE" => {
-            let _ = object::delete(&ctx.store, &req.bucket, key);
+            let store = ctx.store.clone();
+            let bucket = req.bucket.clone();
+            let key = key.to_string();
+            let _ = tokio::task::spawn_blocking(move || object::delete(&store, &bucket, &key)).await;
             empty_reply(204)
         }
         _ => method_not_allowed(&resource),
@@ -289,78 +284,66 @@ async fn put_object(
     key: &str,
     sock: &mut TcpStream,
     leftover: &mut Vec<u8>,
-    len: u64,
+    framing: BodyFraming,
     resource: &str,
 ) -> Response {
-    let (tmp, final_path) = match object::stage_paths(&ctx.store, &req.bucket, key) {
-        Ok(pair) => pair,
-        Err(e) => return internal(&e, resource),
-    };
-    // Reject control bytes up front: the stored Content-Type is
-    // echoed verbatim in GET/HEAD heads, and a bare CR/LF there would
-    // split the response (header injection).
     let content_type = req
         .header("content-type")
         .unwrap_or("application/octet-stream")
         .to_string();
     if !valid_header_value(&content_type) {
-        let _ = std::fs::remove_file(&tmp);
-        return error_reply(
-            400,
-            "InvalidArgument",
-            "content-type must not contain control characters",
-            resource,
-        );
+        return error_reply(400, "InvalidArgument", "content-type must not contain control characters", resource);
     }
     let expected_md5 = match req.header("content-md5") {
         Some(raw) => match decode_base64_md5(raw) {
             Some(digest) => Some(digest),
-            None => {
-                let _ = std::fs::remove_file(&tmp);
-                return error_reply(
-                    400,
-                    "InvalidDigest",
-                    "The Content-MD5 you specified was invalid.",
-                    resource,
-                );
-            }
+            None => return error_reply(400, "InvalidDigest", "The Content-MD5 you specified was invalid.", resource),
         },
         None => None,
     };
-    match read_body_to_file(sock, leftover, len, &tmp).await {
+    let store = ctx.store.clone();
+    let bucket = req.bucket.clone();
+    let key_s = key.to_string();
+    let (tmp, final_path) = match tokio::task::spawn_blocking(move || object::stage_paths(&store, &bucket, &key_s)).await {
+        Ok(Ok(pair)) => pair,
+        Ok(Err(e)) => return internal(&e, resource),
+        Err(e) => return error_reply(500, "InternalError", &e.to_string(), resource),
+    };
+    let read_res = match framing {
+        BodyFraming::Fixed(len) => read_body_to_file(sock, leftover, len, &tmp).await,
+        BodyFraming::Chunked => read_chunked_to_file(sock, leftover, &tmp, MAX_BODY_BYTES)
+            .await
+            .map(|(etag, digest, _)| (etag, digest)),
+    };
+    match read_res {
         Ok((etag, digest)) => {
             if let Some(want) = expected_md5 {
                 if want != digest {
-                    let _ = std::fs::remove_file(&tmp);
-                    return error_reply(
-                        400,
-                        "BadDigest",
-                        "The Content-MD5 you specified did not match what we received.",
-                        resource,
-                    );
+                    let _ = tokio::fs::remove_file(&tmp).await;
+                    return error_reply(400, "BadDigest", "The Content-MD5 you specified did not match what we received.", resource);
                 }
             }
-            match object::commit(&final_path, &tmp, &etag, &content_type) {
-                Ok(()) => Response {
+            let (dst_c, tmp_c, etag_c, ct_c) = (final_path, tmp.clone(), etag.clone(), content_type);
+            match tokio::task::spawn_blocking(move || object::commit(&dst_c, &tmp_c, &etag_c, &ct_c)).await {
+                Ok(Ok(())) => Response {
                     status: 200,
                     content_type: "application/xml".into(),
                     headers: vec![("ETag".into(), etag)],
                     body: Body::Empty,
                 },
-                Err(e) => {
-                    let _ = std::fs::remove_file(&tmp);
+                Ok(Err(e)) => {
+                    let _ = tokio::fs::remove_file(&tmp).await;
                     internal(&e, resource)
+                }
+                Err(e) => {
+                    let _ = tokio::fs::remove_file(&tmp).await;
+                    error_reply(500, "InternalError", &e.to_string(), resource)
                 }
             }
         }
         Err(e) => {
-            let _ = std::fs::remove_file(&tmp); // never leave staging behind
-            error_reply(
-                400,
-                "IncompleteBody",
-                &format!("request body read failed: {e}"),
-                resource,
-            )
+            let _ = tokio::fs::remove_file(&tmp).await;
+            error_reply(400, "IncompleteBody", &format!("request body read failed: {e}"), resource)
         }
     }
 }

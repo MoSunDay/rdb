@@ -12,6 +12,7 @@ use std::time::UNIX_EPOCH;
 use md5::{Digest, Md5};
 
 /// Root handle: just the store root path.
+#[derive(Clone)]
 pub struct ObjectStore {
     pub(crate) root: PathBuf,
 }
@@ -120,7 +121,12 @@ pub fn delete_bucket(store: &ObjectStore, bucket: &str) -> io::Result<()> {
     if !keys.is_empty() {
         return Err(invalid("bucket not empty"));
     }
-    fs::remove_dir_all(&root)
+    fs::remove_dir_all(&root)?;
+    let mp_dir = store.root.join(".multipart").join(bucket);
+    if mp_dir.exists() {
+        let _ = fs::remove_dir_all(&mp_dir);
+    }
+    Ok(())
 }
 
 /// All bucket names (first-level directories, `.`-prefixed skipped).

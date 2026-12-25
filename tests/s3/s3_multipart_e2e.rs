@@ -195,3 +195,97 @@ async fn s3_multipart_full_lifecycle_and_security() {
     .await;
     assert_eq!(st, 404, "traversal must be rejected: {}", String::from_utf8_lossy(&body));
 }
+
+
+async fn send_chunked(http: &str, method: &str, path: &str, chunks: &[&[u8]]) -> (u16, String, Vec<u8>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+    let mut sock = TcpStream::connect(http).await.expect("connect s3");
+    let mut raw = format!(
+        "{method} {path} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {}\r\nTransfer-Encoding: chunked\r\n\r\n",
+        crate::fixture::TOKEN
+    )
+    .into_bytes();
+    for c in chunks {
+        raw.extend_from_slice(format!("{:x}\r\n", c.len()).as_bytes());
+        raw.extend_from_slice(c);
+        raw.extend_from_slice(b"\r\n");
+    }
+    raw.extend_from_slice(b"0\r\n\r\n");
+    sock.write_all(&raw).await.expect("write chunked");
+    let mut resp = Vec::new();
+    let mut buf = [0u8; 4096];
+    while let Ok(n) = sock.read(&mut buf).await {
+        if n == 0 {
+            break;
+        }
+        resp.extend_from_slice(&buf[..n]);
+    }
+    crate::client::split_response(&resp)
+}
+
+#[tokio::test]
+async fn s3_chunked_put_multipart_sdk_xml_and_delete_bucket_cleanup() {
+    let dir = dir_for("s3_hardening_14_2");
+    let mut node = spawn_s3_node(&dir);
+    let http = node.http.clone();
+    wait_accepting(&mut node, &http, "s3 http").await;
+
+    let (st, _, _) = s3(&http, "PUT", "/chunkbkt", &[], b"").await;
+    assert_eq!(st, 200);
+
+    // 1. Chunked PUT object
+    let (st, h, body) = send_chunked(&http, "PUT", "/chunkbkt/stream.bin", &[b"hello ", b"chunked ", b"s3!"]).await;
+    assert_eq!(st, 200, "chunked put: {h} {}", String::from_utf8_lossy(&body));
+    let (st, _, got) = s3(&http, "GET", "/chunkbkt/stream.bin", &[], b"").await;
+    assert_eq!(st, 200);
+    assert_eq!(got, b"hello chunked s3!");
+
+    // 2. Chunked UploadPart + SDK namespaced/attributed CompleteMultipartUpload XML
+    let (st, _, body) = s3(&http, "POST", "/chunkbkt/mp.bin?uploads", &[], b"").await;
+    assert_eq!(st, 200);
+    let init_xml = String::from_utf8_lossy(&body);
+    let uid = xml_text(&init_xml, "UploadId").expect("uid").to_string();
+
+    let (st, hp, _) = send_chunked(
+        &http,
+        "PUT",
+        &format!("/chunkbkt/mp.bin?partNumber=1&uploadId={uid}"),
+        &[b"PART1-", b"CHUNKED"],
+    )
+    .await;
+    assert_eq!(st, 200, "chunked part: {hp}");
+    let etag1 = header_val(&hp, "etag").expect("part1 etag");
+
+    let sdk_xml = format!(
+        "<s3:CompleteMultipartUpload xmlns:s3=\"http://s3.amazonaws.com/doc/2006-03-01/\">\
+         <s3:Part xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">\
+         <s3:PartNumber> 1 </s3:PartNumber><s3:ETag>{etag1}</s3:ETag>\
+         </s3:Part></s3:CompleteMultipartUpload>"
+    );
+    let (st, _, cbody) = send_chunked(
+        &http,
+        "POST",
+        &format!("/chunkbkt/mp.bin?uploadId={uid}"),
+        &[sdk_xml.as_bytes()],
+    )
+    .await;
+    assert_eq!(st, 200, "sdk xml complete: {}", String::from_utf8_lossy(&cbody));
+    let (st, _, got) = s3(&http, "GET", "/chunkbkt/mp.bin", &[], b"").await;
+    assert_eq!(st, 200);
+    assert_eq!(got, b"PART1-CHUNKED");
+
+    // 3. Delete bucket cleans up orphaned .multipart/<bucket> directory
+    let (st, _, _) = s3(&http, "POST", "/chunkbkt/abandoned.bin?uploads", &[], b"").await;
+    assert_eq!(st, 200);
+    let mp_dir = std::path::Path::new(&dir).join("s3data").join(".multipart").join("chunkbkt");
+    assert!(mp_dir.exists(), "expected staging dir before bucket delete");
+
+    let (st, _, _) = s3(&http, "DELETE", "/chunkbkt/stream.bin", &[], b"").await;
+    assert_eq!(st, 204);
+    let (st, _, _) = s3(&http, "DELETE", "/chunkbkt/mp.bin", &[], b"").await;
+    assert_eq!(st, 204);
+    let (st, _, _) = s3(&http, "DELETE", "/chunkbkt", &[], b"").await;
+    assert_eq!(st, 204);
+    assert!(!mp_dir.exists(), "delete_bucket must clean .multipart/<bucket>");
+}

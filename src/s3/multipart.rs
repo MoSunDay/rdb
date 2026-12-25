@@ -1,6 +1,8 @@
-//! S3 Multipart Upload HTTP handlers (`13-4`):
+//! S3 Multipart Upload HTTP handlers (`13-4` / `14-2`):
 //! `CreateMultipartUpload`, `UploadPart`, `CompleteMultipartUpload`,
 //! `AbortMultipartUpload`, `ListParts`, and `ListMultipartUploads`.
+//! Supports both fixed `Content-Length` and `Transfer-Encoding: chunked`, and
+//! offloads all blocking filesystem + `sync_all()` work to `spawn_blocking`.
 
 use std::fs;
 
@@ -9,7 +11,9 @@ use tokio::net::TcpStream;
 
 use super::http::{
     error_reply, method_not_allowed, valid_header_value, xml_reply, Body, Ctx, Req, Response,
+    MAX_BODY_BYTES,
 };
+use super::http_chunked::{read_chunked_bytes, read_chunked_to_file, BodyFraming};
 use super::multipart_store::{
     assemble_parts, load_upload_meta, new_upload_id, part_bin_path, part_meta_path,
     read_body_bytes, scan_parts, scan_uploads, upload_dir, write_json_atomic, PartSidecar,
@@ -45,12 +49,12 @@ pub(crate) async fn route_object(
     key: &str,
     sock: &mut TcpStream,
     leftover: &mut Vec<u8>,
-    len: u64,
+    framing: BodyFraming,
     resource: &str,
 ) -> Response {
     if req.q("uploads").is_some() {
         return if req.method == "POST" {
-            create_upload(ctx, req, key, resource)
+            create_upload(ctx, req, key, resource).await
         } else {
             method_not_allowed(resource)
         };
@@ -59,28 +63,36 @@ pub(crate) async fn route_object(
         return method_not_allowed(resource);
     };
     match req.method.as_str() {
-        "PUT" => upload_part(ctx, req, key, upload_id, sock, leftover, len, resource).await,
-        "POST" => complete_upload(ctx, req, key, upload_id, sock, leftover, len, resource).await,
-        "DELETE" => abort_upload(ctx, req, key, upload_id, resource),
-        "GET" => list_parts(ctx, req, key, upload_id, resource),
+        "PUT" => upload_part(ctx, req, key, upload_id, sock, leftover, framing, resource).await,
+        "POST" => complete_upload(ctx, req, key, upload_id, sock, leftover, framing, resource).await,
+        "DELETE" => abort_upload(ctx, req, key, upload_id, resource).await,
+        "GET" => list_parts(ctx, req, key, upload_id, resource).await,
         _ => method_not_allowed(resource),
     }
 }
 
 /// `GET /{bucket}?uploads`: ListMultipartUploads.
-pub(crate) fn list_uploads(ctx: &Ctx, req: &Req, resource: &str) -> Response {
-    if !object::bucket_exists(&ctx.store, &req.bucket) {
-        return no_such_bucket(resource);
+pub(crate) async fn list_uploads(ctx: &Ctx, req: &Req, resource: &str) -> Response {
+    let store = ctx.store.clone();
+    let bucket = req.bucket.clone();
+    let prefix = req.q("prefix").unwrap_or("").to_string();
+    let prefix_c = prefix.clone();
+    let bucket_c = bucket.clone();
+    match tokio::task::spawn_blocking(move || {
+        if !object::bucket_exists(&store, &bucket_c) {
+            return None;
+        }
+        Some(scan_uploads(&store, &bucket_c, &prefix_c))
+    })
+    .await
+    {
+        Ok(Some(uploads)) => xml_reply(200, list_uploads_result(&bucket, &prefix, &uploads)),
+        Ok(None) => no_such_bucket(resource),
+        Err(e) => error_reply(500, "InternalError", &e.to_string(), resource),
     }
-    let prefix = req.q("prefix").unwrap_or("");
-    let uploads = scan_uploads(&ctx.store, &req.bucket, prefix);
-    xml_reply(200, list_uploads_result(&req.bucket, prefix, &uploads))
 }
 
-fn create_upload(ctx: &Ctx, req: &Req, key: &str, resource: &str) -> Response {
-    if !object::bucket_exists(&ctx.store, &req.bucket) {
-        return no_such_bucket(resource);
-    }
+async fn create_upload(ctx: &Ctx, req: &Req, key: &str, resource: &str) -> Response {
     let content_type = req
         .header("content-type")
         .unwrap_or("application/octet-stream")
@@ -94,23 +106,38 @@ fn create_upload(ctx: &Ctx, req: &Req, key: &str, resource: &str) -> Response {
         );
     }
     let upload_id = new_upload_id();
-    let Some(udir) = upload_dir(&ctx.store, &req.bucket, &upload_id) else {
-        return error_reply(400, "InvalidArgument", "invalid upload target", resource);
-    };
-    if let Err(e) = fs::create_dir_all(&udir) {
-        return internal(&e, resource);
+    let store = ctx.store.clone();
+    let bucket = req.bucket.clone();
+    let key_s = key.to_string();
+    let uid_c = upload_id.clone();
+    match tokio::task::spawn_blocking(move || {
+        if !object::bucket_exists(&store, &bucket) {
+            return Ok(Err(404u16));
+        }
+        let Some(udir) = upload_dir(&store, &bucket, &uid_c) else {
+            return Ok(Err(400u16));
+        };
+        fs::create_dir_all(&udir)?;
+        let meta = UploadMeta {
+            bucket,
+            key: key_s,
+            content_type,
+            initiated_ms: now_ms(),
+        };
+        if let Err(e) = write_json_atomic(&udir.join("meta.json"), &meta) {
+            let _ = fs::remove_dir_all(&udir);
+            return Err(e);
+        }
+        Ok(Ok(()))
+    })
+    .await
+    {
+        Ok(Ok(Ok(()))) => xml_reply(200, initiate_result(&req.bucket, key, &upload_id)),
+        Ok(Ok(Err(404))) => no_such_bucket(resource),
+        Ok(Ok(Err(_))) => error_reply(400, "InvalidArgument", "invalid upload target", resource),
+        Ok(Err(e)) => internal(&e, resource),
+        Err(e) => error_reply(500, "InternalError", &e.to_string(), resource),
     }
-    let meta = UploadMeta {
-        bucket: req.bucket.clone(),
-        key: key.to_string(),
-        content_type,
-        initiated_ms: now_ms(),
-    };
-    if let Err(e) = write_json_atomic(&udir.join("meta.json"), &meta) {
-        let _ = fs::remove_dir_all(&udir);
-        return internal(&e, resource);
-    }
-    xml_reply(200, initiate_result(&req.bucket, key, &upload_id))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -121,13 +148,17 @@ async fn upload_part(
     upload_id: &str,
     sock: &mut TcpStream,
     leftover: &mut Vec<u8>,
-    len: u64,
+    framing: BodyFraming,
     resource: &str,
 ) -> Response {
     let Some(udir) = upload_dir(&ctx.store, &req.bucket, upload_id) else {
         return no_such_upload(resource);
     };
-    if load_upload_meta(&udir, &req.bucket, key).is_none() {
+    let (udir_c, bucket_c, key_c) = (udir.clone(), req.bucket.clone(), key.to_string());
+    let exists = tokio::task::spawn_blocking(move || load_upload_meta(&udir_c, &bucket_c, &key_c).is_some())
+        .await
+        .unwrap_or(false);
+    if !exists {
         return no_such_upload(resource);
     }
     let part_num = match req.q("partNumber").and_then(|s| s.parse::<u32>().ok()) {
@@ -157,11 +188,17 @@ async fn upload_part(
     };
     let tmp = udir.join(format!("part_{part_num:05}.tmp"));
     let dst = part_bin_path(&udir, part_num);
-    match read_body_to_file(sock, leftover, len, &tmp).await {
-        Ok((etag, digest)) => {
+    let read_res = match framing {
+        BodyFraming::Fixed(len) => read_body_to_file(sock, leftover, len, &tmp)
+            .await
+            .map(|(etag, digest)| (etag, digest, len)),
+        BodyFraming::Chunked => read_chunked_to_file(sock, leftover, &tmp, MAX_BODY_BYTES).await,
+    };
+    match read_res {
+        Ok((etag, digest, part_size)) => {
             if let Some(want) = expected_md5 {
                 if want != digest {
-                    let _ = fs::remove_file(&tmp);
+                    let _ = tokio::fs::remove_file(&tmp).await;
                     return error_reply(
                         400,
                         "BadDigest",
@@ -170,29 +207,39 @@ async fn upload_part(
                     );
                 }
             }
-            if let Err(e) = fs::rename(&tmp, &dst) {
-                let _ = fs::remove_file(&tmp);
-                return internal(&e, resource);
-            }
             let sidecar = PartSidecar {
                 part_number: part_num,
                 etag: etag.clone(),
                 md5_hex: hex::encode(digest),
-                size: len,
+                size: part_size,
                 last_modified_ms: now_ms(),
             };
-            if let Err(e) = write_json_atomic(&part_meta_path(&udir, part_num), &sidecar) {
-                return internal(&e, resource);
-            }
-            Response {
-                status: 200,
-                content_type: "application/xml".into(),
-                headers: vec![("ETag".into(), etag)],
-                body: Body::Empty,
+            let meta_p = part_meta_path(&udir, part_num);
+            let tmp_c = tmp.clone();
+            match tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+                fs::rename(&tmp_c, &dst)?;
+                write_json_atomic(&meta_p, &sidecar)
+            })
+            .await
+            {
+                Ok(Ok(())) => Response {
+                    status: 200,
+                    content_type: "application/xml".into(),
+                    headers: vec![("ETag".into(), etag)],
+                    body: Body::Empty,
+                },
+                Ok(Err(e)) => {
+                    let _ = tokio::fs::remove_file(&tmp).await;
+                    internal(&e, resource)
+                }
+                Err(e) => {
+                    let _ = tokio::fs::remove_file(&tmp).await;
+                    error_reply(500, "InternalError", &e.to_string(), resource)
+                }
             }
         }
         Err(e) => {
-            let _ = fs::remove_file(&tmp);
+            let _ = tokio::fs::remove_file(&tmp).await;
             error_reply(400, "IncompleteBody", &format!("part body read failed: {e}"), resource)
         }
     }
@@ -206,113 +253,133 @@ async fn complete_upload(
     upload_id: &str,
     sock: &mut TcpStream,
     leftover: &mut Vec<u8>,
-    len: u64,
+    framing: BodyFraming,
     resource: &str,
 ) -> Response {
     let Some(udir) = upload_dir(&ctx.store, &req.bucket, upload_id) else {
         return no_such_upload(resource);
     };
-    let Some(meta) = load_upload_meta(&udir, &req.bucket, key) else {
+    let (udir_c, bucket_c, key_c) = (udir.clone(), req.bucket.clone(), key.to_string());
+    let Some(meta) = tokio::task::spawn_blocking(move || load_upload_meta(&udir_c, &bucket_c, &key_c))
+        .await
+        .ok()
+        .flatten()
+    else {
         return no_such_upload(resource);
     };
-    if len > MAX_COMPLETE_XML_BYTES {
-        return error_reply(400, "MalformedXML", "CompleteMultipartUpload XML too large", resource);
-    }
-    let body = match read_body_bytes(sock, leftover, len).await {
-        Ok(b) => b,
-        Err(e) => {
-            return error_reply(
-                400,
-                "IncompleteBody",
-                &format!("failed to read complete XML: {e}"),
-                resource,
-            );
+    let body = match framing {
+        BodyFraming::Fixed(len) => {
+            if len > MAX_COMPLETE_XML_BYTES {
+                return error_reply(400, "MalformedXML", "CompleteMultipartUpload XML too large", resource);
+            }
+            match read_body_bytes(sock, leftover, len).await {
+                Ok(b) => b,
+                Err(e) => {
+                    return error_reply(400, "IncompleteBody", &format!("failed to read complete XML: {e}"), resource);
+                }
+            }
         }
+        BodyFraming::Chunked => match read_chunked_bytes(sock, leftover, MAX_COMPLETE_XML_BYTES).await {
+            Ok(b) => b,
+            Err(e) => {
+                return error_reply(400, "IncompleteBody", &format!("failed to read chunked XML: {e}"), resource);
+            }
+        },
     };
     let req_parts = match multipart_xml::parse_complete_xml(&body) {
         Ok(p) => p,
         Err(e) => return error_reply(400, "MalformedXML", &e, resource),
     };
-    let mut part_files = Vec::with_capacity(req_parts.len());
-    let mut md5_concat = Vec::with_capacity(req_parts.len() * 16);
-    let mut prev_num = 0u32;
-    for cp in &req_parts {
-        if cp.part_number == 0 || cp.part_number > MAX_PART_NUMBER {
-            return error_reply(400, "InvalidPart", "part number out of range", resource);
+    let store = ctx.store.clone();
+    let bucket_s = req.bucket.clone();
+    let key_s = key.to_string();
+    let res_s = resource.to_string();
+    let res = tokio::task::spawn_blocking(move || -> Result<String, Response> {
+        let mut part_files = Vec::with_capacity(req_parts.len());
+        let mut md5_concat = Vec::with_capacity(req_parts.len() * 16);
+        let mut prev_num = 0u32;
+        for cp in &req_parts {
+            if cp.part_number == 0 || cp.part_number > MAX_PART_NUMBER {
+                return Err(error_reply(400, "InvalidPart", "part number out of range", &res_s));
+            }
+            if cp.part_number <= prev_num {
+                return Err(error_reply(400, "InvalidPartOrder", "The list of parts was not in ascending order.", &res_s));
+            }
+            prev_num = cp.part_number;
+            let raw = fs::read(part_meta_path(&udir, cp.part_number))
+                .map_err(|_| error_reply(400, "InvalidPart", "specified part was not found", &res_s))?;
+            let sidecar: PartSidecar = serde_json::from_slice(&raw)
+                .map_err(|_| error_reply(400, "InvalidPart", "corrupt part metadata", &res_s))?;
+            if sidecar.etag.trim().trim_matches('"') != cp.etag.trim().trim_matches('"') {
+                return Err(error_reply(400, "InvalidPart", "part ETag mismatch", &res_s));
+            }
+            let raw_md5 = hex::decode(&sidecar.md5_hex)
+                .map_err(|_| error_reply(400, "InvalidPart", "corrupt part digest", &res_s))?;
+            md5_concat.extend_from_slice(&raw_md5);
+            part_files.push(part_bin_path(&udir, cp.part_number));
         }
-        if cp.part_number <= prev_num {
-            return error_reply(
-                400,
-                "InvalidPartOrder",
-                "The list of parts was not in ascending order.",
-                resource,
-            );
-        }
-        prev_num = cp.part_number;
-        let Ok(raw) = fs::read(part_meta_path(&udir, cp.part_number)) else {
-            return error_reply(400, "InvalidPart", "specified part was not found", resource);
-        };
-        let Ok(sidecar) = serde_json::from_slice::<PartSidecar>(&raw) else {
-            return error_reply(400, "InvalidPart", "corrupt part metadata", resource);
-        };
-        if sidecar.etag.trim().trim_matches('"') != cp.etag.trim().trim_matches('"') {
-            return error_reply(400, "InvalidPart", "part ETag mismatch", resource);
-        }
-        let Ok(raw_md5) = hex::decode(&sidecar.md5_hex) else {
-            return error_reply(400, "InvalidPart", "corrupt part digest", resource);
-        };
-        md5_concat.extend_from_slice(&raw_md5);
-        part_files.push(part_bin_path(&udir, cp.part_number));
-    }
-    let composite_etag = format!("\"{}-{}\"", hex::encode(Md5::digest(&md5_concat)), part_files.len());
-    let (tmp_final, dst_final) = match object::stage_paths(&ctx.store, &req.bucket, key) {
-        Ok(pair) => pair,
-        Err(e) => return internal(&e, resource),
-    };
-    let tmp_clone = tmp_final.clone();
-    match tokio::task::spawn_blocking(move || assemble_parts(&part_files, &tmp_clone)).await {
-        Ok(Ok(())) => {}
-        Ok(Err(e)) => {
+        let composite_etag = format!("\"{}-{}\"", hex::encode(Md5::digest(&md5_concat)), part_files.len());
+        let (tmp_final, dst_final) = object::stage_paths(&store, &bucket_s, &key_s).map_err(|e| internal(&e, &res_s))?;
+        if let Err(e) = assemble_parts(&part_files, &tmp_final) {
             let _ = fs::remove_file(&tmp_final);
-            return internal(&e, resource);
+            return Err(internal(&e, &res_s));
         }
-        Err(e) => {
+        if let Err(e) = object::commit(&dst_final, &tmp_final, &composite_etag, &meta.content_type) {
             let _ = fs::remove_file(&tmp_final);
-            return error_reply(500, "InternalError", &e.to_string(), resource);
+            return Err(internal(&e, &res_s));
         }
-    }
-    if let Err(e) = object::commit(&dst_final, &tmp_final, &composite_etag, &meta.content_type) {
-        let _ = fs::remove_file(&tmp_final);
-        return internal(&e, resource);
-    }
-    let _ = fs::remove_dir_all(&udir);
-    let xml_body = complete_result(resource, &req.bucket, key, &composite_etag);
-    Response {
-        status: 200,
-        content_type: "application/xml".into(),
-        headers: vec![("ETag".into(), composite_etag)],
-        body: Body::Bytes(xml_body.into_bytes()),
+        let _ = fs::remove_dir_all(&udir);
+        Ok(composite_etag)
+    })
+    .await;
+    match res {
+        Ok(Ok(composite_etag)) => {
+            let xml_body = complete_result(resource, &req.bucket, key, &composite_etag);
+            Response {
+                status: 200,
+                content_type: "application/xml".into(),
+                headers: vec![("ETag".into(), composite_etag)],
+                body: Body::Bytes(xml_body.into_bytes()),
+            }
+        }
+        Ok(Err(resp)) => resp,
+        Err(e) => error_reply(500, "InternalError", &e.to_string(), resource),
     }
 }
 
-fn abort_upload(ctx: &Ctx, req: &Req, key: &str, upload_id: &str, resource: &str) -> Response {
+async fn abort_upload(ctx: &Ctx, req: &Req, key: &str, upload_id: &str, resource: &str) -> Response {
     let Some(udir) = upload_dir(&ctx.store, &req.bucket, upload_id) else {
         return no_such_upload(resource);
     };
-    if load_upload_meta(&udir, &req.bucket, key).is_none() {
-        return no_such_upload(resource);
+    let (bucket, key_s) = (req.bucket.clone(), key.to_string());
+    match tokio::task::spawn_blocking(move || {
+        if load_upload_meta(&udir, &bucket, &key_s).is_none() {
+            return false;
+        }
+        let _ = fs::remove_dir_all(&udir);
+        true
+    })
+    .await
+    {
+        Ok(true) => empty_reply(204),
+        Ok(false) => no_such_upload(resource),
+        Err(e) => error_reply(500, "InternalError", &e.to_string(), resource),
     }
-    let _ = fs::remove_dir_all(&udir);
-    empty_reply(204)
 }
 
-fn list_parts(ctx: &Ctx, req: &Req, key: &str, upload_id: &str, resource: &str) -> Response {
+async fn list_parts(ctx: &Ctx, req: &Req, key: &str, upload_id: &str, resource: &str) -> Response {
     let Some(udir) = upload_dir(&ctx.store, &req.bucket, upload_id) else {
         return no_such_upload(resource);
     };
-    if load_upload_meta(&udir, &req.bucket, key).is_none() {
-        return no_such_upload(resource);
+    let (bucket, key_s) = (req.bucket.clone(), key.to_string());
+    match tokio::task::spawn_blocking(move || {
+        load_upload_meta(&udir, &bucket, &key_s)?;
+        Some(scan_parts(&udir))
+    })
+    .await
+    {
+        Ok(Some(parts)) => xml_reply(200, list_parts_result(&req.bucket, key, upload_id, &parts)),
+        Ok(None) => no_such_upload(resource),
+        Err(e) => error_reply(500, "InternalError", &e.to_string(), resource),
     }
-    let parts = scan_parts(&udir);
-    xml_reply(200, list_parts_result(&req.bucket, key, upload_id, &parts))
 }

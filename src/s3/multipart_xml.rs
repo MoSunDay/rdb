@@ -103,17 +103,15 @@ pub fn list_uploads_result(bucket: &str, prefix: &str, uploads: &[UploadInfo]) -
     out
 }
 
-/// Parse `<CompleteMultipartUpload><Part><PartNumber>N</PartNumber><ETag>E</ETag></Part>...</CompleteMultipartUpload>`.
+/// Parse `<CompleteMultipartUpload>` XML (supports AWS/MinIO SDK attributes and namespace prefixes).
 pub fn parse_complete_xml(raw: &[u8]) -> Result<Vec<CompletedPart>, String> {
     let text = std::str::from_utf8(raw).map_err(|_| "XML body must be UTF-8".to_string())?;
     let mut parts = Vec::new();
     let mut rest = text;
-    while let Some(start) = rest.find("<Part>") {
-        let after = &rest[start + "<Part>".len()..];
-        let end = after
-            .find("</Part>")
-            .ok_or_else(|| "unclosed <Part> element".to_string())?;
-        let block = &after[..end];
+    while let Some((_, after_open)) = find_open_tag(rest, "Part") {
+        let Some((block, after_close)) = split_until_close(after_open, "Part") else {
+            return Err("unclosed <Part> element".to_string());
+        };
         let num_str = extract_tag(block, "PartNumber")
             .ok_or_else(|| "missing <PartNumber> in <Part>".to_string())?;
         let part_number = num_str
@@ -124,7 +122,7 @@ pub fn parse_complete_xml(raw: &[u8]) -> Result<Vec<CompletedPart>, String> {
             .ok_or_else(|| "missing <ETag> in <Part>".to_string())?;
         let etag = unescape_basic(raw_etag.trim());
         parts.push(CompletedPart { part_number, etag });
-        rest = &after[end + "</Part>".len()..];
+        rest = after_close;
     }
     if parts.is_empty() {
         return Err("CompleteMultipartUpload XML contains no <Part> elements".to_string());
@@ -132,12 +130,48 @@ pub fn parse_complete_xml(raw: &[u8]) -> Result<Vec<CompletedPart>, String> {
     Ok(parts)
 }
 
-fn extract_tag<'a>(block: &'a str, tag: &str) -> Option<&'a str> {
-    let open = format!("<{tag}>");
-    let close = format!("</{tag}>");
-    let s = block.find(&open)? + open.len();
-    let e = block[s..].find(&close)?;
-    Some(&block[s..s + e])
+fn matches_local_name(raw_name: &str, local: &str) -> bool {
+    let bare = raw_name.rsplit_once(':').map_or(raw_name, |(_, rhs)| rhs);
+    bare == local
+}
+
+fn find_open_tag<'a>(s: &'a str, local: &str) -> Option<(usize, &'a str)> {
+    let mut off = 0;
+    while let Some(rel) = s[off..].find('<') {
+        let idx = off + rel;
+        let tail = &s[idx + 1..];
+        let gt = tail.find('>')?;
+        let inside = tail[..gt].trim();
+        if !inside.starts_with('/') && !inside.starts_with('?') && !inside.starts_with('!') && !inside.ends_with('/') {
+            let name = inside.split_whitespace().next().unwrap_or("");
+            if matches_local_name(name, local) {
+                return Some((idx, &tail[gt + 1..]));
+            }
+        }
+        off = idx + 1 + gt + 1;
+    }
+    None
+}
+
+fn split_until_close<'a>(s: &'a str, local: &str) -> Option<(&'a str, &'a str)> {
+    let mut off = 0;
+    while let Some(rel) = s[off..].find("</") {
+        let idx = off + rel;
+        let tail = &s[idx + 2..];
+        let gt = tail.find('>')?;
+        let name = tail[..gt].trim();
+        if matches_local_name(name, local) {
+            return Some((&s[..idx], &tail[gt + 1..]));
+        }
+        off = idx + 2 + gt + 1;
+    }
+    None
+}
+
+fn extract_tag<'a>(block: &'a str, local: &str) -> Option<&'a str> {
+    let (_, after) = find_open_tag(block, local)?;
+    let (content, _) = split_until_close(after, local)?;
+    Some(content)
 }
 
 fn unescape_basic(s: &str) -> String {
@@ -173,5 +207,19 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn parses_namespaced_and_attributed_sdk_xml() {
+        let body = br#"<s3:CompleteMultipartUpload xmlns:s3="http://s3.amazonaws.com/doc/2006-03-01/">
+            <s3:Part xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+                <s3:PartNumber> 1 </s3:PartNumber>
+                <s3:ETag>&quot;aaa111&quot;</s3:ETag>
+            </s3:Part>
+        </s3:CompleteMultipartUpload>"#;
+        let parts = parse_complete_xml(body).expect("parse sdk xml");
+        assert_eq!(parts.len(), 1);
+        assert_eq!(parts[0].part_number, 1);
+        assert_eq!(parts[0].etag, r#""aaa111""#);
     }
 }
