@@ -603,30 +603,34 @@ async fn commit_inner(shared: &Shared, txn: &Txn, sync_level: i64) -> SqlResult<
     let idx = commit_index_ops(shared, txn, &schemas)?;
     let mut metas = Vec::new();
     let batch_bytes = if txn.appends.is_empty() {
-        // Co-locate begin_commit + batch build + sync WAL write + finish_now inside
-        // one blocking task so ts allocation order matches GroupCommitWal queue order,
-        // eliminating cross-batch head-of-line stalls in await_visible().
-        let store = Arc::clone(&shared.store);
-        let oracle = Arc::clone(&shared.sql_ts);
-        let writes = txn.writes.clone();
-        let read_ts = txn.read_ts;
-        let stripe0 = stripes.first().copied();
-        let (target_ts, bytes) = tokio::task::spawn_blocking(move || -> SqlResult<(u64, usize)> {
-            let total = writes.len() as u64;
-            let (ts, mut hg) = oracle.begin_commit(total, read_ts);
-            let mut batch = build_commit_batch(&writes, &schemas, ts.clone())?;
-            crate::sql::index::maintain::apply_ops(&mut batch, idx);
-            floor::stamp_stripe(&mut batch, stripe0, ts.end - 1);
-            let bytes = batch.size_in_bytes();
-            ops::batch_write(&store, batch).map_err(SqlError::from)?;
-            let target = hg.finish_now();
-            Ok((target, bytes))
-        })
-        .await
-        .map_err(|e| SqlError::from(e.to_string()))??;
+        let mut seq_batch = WriteBatch::default();
+        let local_seq_updates = crate::sql::exec::sequence::stage_local_sequences_in_batch(
+            shared,
+            &txn.staged_sequences,
+            &mut seq_batch,
+        );
+        let res = super::group_commit::commit_sql_txn(
+            Arc::clone(&shared.store),
+            Arc::clone(&shared.sql_ts),
+            super::group_commit::PendingSqlTxn {
+                writes: txn.writes.clone(),
+                schemas,
+                idx,
+                extra_batch: seq_batch,
+                read_ts: txn.read_ts,
+                stripe0: stripes.first().copied(),
+            },
+            sync_level,
+        )
+        .await?;
+        let (target_ts, bytes, wave_sz) = (res.target_ts, res.bytes, res.wave_len);
+        let seq_atomic = local_seq_updates.is_some();
+        if let Some(updates) = local_seq_updates {
+            crate::sql::exec::sequence::apply_local_sequence_updates(shared, updates);
+        }
         drop(_write_guard);
         shared.sql_ts.await_visible(target_ts).await;
-        (bytes, 1usize, false)
+        (bytes, wave_sz.max(1), seq_atomic)
     } else {
         // Rows and columnar appends share ONE ts range and publish in one
         // atomic batch: rows take the head, one ts per columnar table's

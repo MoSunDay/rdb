@@ -50,6 +50,7 @@ pub struct Oracle {
     horizon_notify: tokio::sync::Notify,
     /// Shared 16-shard LRU SQL AST cache (T09), scoped to one `Shared` instance.
     ast_cache: crate::sql::parse::ast_cache::AstCache,
+    group_commit: std::sync::Arc<super::group_commit::SqlGroupCommitter>,
 }
 
 /// RAII handle that releases an in-flight commit timestamp on drop and advances
@@ -105,12 +106,18 @@ impl Oracle {
             committed_hi: AtomicU64::new(0),
             horizon_notify: tokio::sync::Notify::new(),
             ast_cache: crate::sql::parse::ast_cache::AstCache::default(),
+            group_commit: std::sync::Arc::new(super::group_commit::new_group_committer()),
         }
     }
 
     /// Shared sharded LRU SQL AST cache scoped to this `Shared` instance.
     pub fn ast_cache(&self) -> &crate::sql::parse::ast_cache::AstCache {
         &self.ast_cache
+    }
+
+    /// Shared Leader-Follower SQL group committer (`13-1`).
+    pub fn group_committer(&self) -> std::sync::Arc<super::group_commit::SqlGroupCommitter> {
+        std::sync::Arc::clone(&self.group_commit)
     }
 
     /// Sharded per-key commit latch table (never hold across remote RPCs).

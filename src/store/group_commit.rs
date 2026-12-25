@@ -17,8 +17,8 @@ use super::ops;
 use super::rocksdb::{Store, SyncMode};
 
 const COALESCE_WINDOW: Duration = Duration::from_micros(200);
-const MAX_WAVE_BATCHES: usize = 32;
-const MAX_WAVE_BYTES: usize = 512 * 1024;
+const MAX_WAVE_BATCHES: usize = 64;
+const MAX_WAVE_BYTES: usize = 2 * 1024 * 1024;
 
 struct PendingCommit {
     batch: WriteBatch,
@@ -54,8 +54,7 @@ pub async fn commit_sql_batch(
     let coalescer = match &*store {
         #[cfg(feature = "backend-orkv")]
         Store::Orkv(s)
-            if sync_level <= 1
-                && super::orkv_store::open_sync_mode(s) == SyncMode::Full
+            if super::orkv_store::open_sync_mode(s) == SyncMode::Full
                 && !super::orkv_store::has_write_dispatcher(s) =>
         {
             super::orkv_store::group_commit_coalescer(s)
@@ -90,7 +89,7 @@ pub async fn commit_sql_batch(
         let store_bg = Arc::clone(&store);
         let coal_bg = Arc::clone(&coalescer);
         tokio::spawn(async move {
-            run_flush_waves(store_bg, coal_bg, !hit_threshold).await;
+            run_flush_waves(store_bg, coal_bg, sync_level <= 1 && !hit_threshold).await;
         });
     }
     rx.await
