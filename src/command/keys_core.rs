@@ -267,6 +267,9 @@ pub async fn delete_records(
                     if family == codec::STREAM_FAMILY {
                         shared.lite.stream_reaped(&prefix, key);
                     }
+                    if family == codec::SEARCH_FAMILY {
+                        crate::search::hot_cache::invalidate(&shared.store, &prefix, key);
+                    }
                     true
                 })
         }
@@ -294,6 +297,8 @@ pub async fn apply_ttl(
         return Ok(false);
     }
     let mut batch = WriteBatch::default();
+    let search_touched = matches!(&state, KeyState::Enveloped { kind, .. }
+        if codec::family_of(*kind) == Some(codec::SEARCH_FAMILY));
     let mut stream_deleted = false;
     if new_ms <= now {
         delete_batch(&mut batch, Some(&shared.store), &prefix, key, &state);
@@ -322,6 +327,9 @@ pub async fn apply_ttl(
             // EXPIRE delete path.
             if stream_deleted {
                 shared.lite.stream_reaped(&prefix, key);
+            }
+            if search_touched {
+                crate::search::hot_cache::invalidate(&shared.store, &prefix, key);
             }
             true
         })
@@ -356,7 +364,12 @@ pub async fn persist_key(
             expire::set_ttl_entries(&mut batch, &prefix, root, expire_ms, 0);
             ops::batch_write_async(Arc::clone(&shared.store), batch)
                 .await
-                .map(|_| true)
+                .map(|_| {
+                    if kind == codec::KIND_SEARCH_META {
+                        crate::search::hot_cache::invalidate(&shared.store, &prefix, key);
+                    }
+                    true
+                })
         }
     }
 }

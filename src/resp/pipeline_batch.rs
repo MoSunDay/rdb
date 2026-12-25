@@ -99,21 +99,55 @@ pub async fn exec_set_run(
         guards.push(latch::lock(&shared.latch, lk).await);
     }
 
-    // Batch-check existing raw keys via single multi_get_physical to clear any non-string / TTL family.
-    let phys_keys: Vec<Vec<u8>> = unique_lkeys
-        .values()
-        .map(|k| codec::string_key(prefix, k))
-        .collect();
-    let existing = store::multi_get_physical(&shared.store, &phys_keys).unwrap_or_default();
-    let mut cleared: HashMap<&[u8], bool> = HashMap::with_capacity(unique_lkeys.len());
-    let mut batch = WriteBatch::default();
-
-    for ((_, key), raw_opt) in unique_lkeys.iter().zip(existing) {
-        if raw_opt.is_some() {
-            let st = keys_core::resolve_arc(&shared.store, prefix, key, now);
-            string::clear_key_family(&mut batch, prefix, key, &st);
+    // Probe BOTH raw string key AND every typed-family meta root in ONE multi_get_physical
+    // so overwriting a Hash/ZSet/List/Set/Stream/HLL/Search/TTL-String never leaves dual-type keys.
+    let meta_kinds = codec::meta_kinds();
+    let stride = 1 + meta_kinds.len();
+    let mut probe_keys: Vec<Vec<u8>> = Vec::with_capacity(unique_lkeys.len() * stride);
+    for key in unique_lkeys.values() {
+        probe_keys.push(codec::string_key(prefix, key));
+        for &kind in meta_kinds {
+            probe_keys.push(codec::data_key(prefix, kind, key));
         }
-        cleared.insert(*key, true);
+    }
+    let existing = match store::multi_get_physical(&shared.store, &probe_keys) {
+        Ok(v) if v.len() == probe_keys.len() => v,
+        _ => {
+            drop(guards);
+            let per_cmd_ms = start.elapsed().as_secs_f64() * 1000.0 / parsed.len() as f64;
+            for _ in 0..parsed.len() {
+                append_error(out, "ERR: set key failed");
+                crate::monitor::observe_latency(&shared.monitor, state::mode_label(shared.mode), "set", false, per_cmd_ms);
+            }
+            return;
+        }
+    };
+
+    let mut batch = WriteBatch::default();
+    let mut search_invalidations: Vec<Vec<u8>> = Vec::new();
+    for ((_, key), slot_slice) in unique_lkeys.iter().zip(existing.chunks_exact(stride)) {
+        let mut had_typed = false;
+        for (&kind, opt_val) in meta_kinds.iter().zip(&slot_slice[1..]) {
+            if let Some(val) = opt_val {
+                let (expire_ms, payload) = codec::decode_envelope(val);
+                let st = keys_core::KeyState::Enveloped {
+                    kind,
+                    expire_ms,
+                    payload: payload.to_vec(),
+                };
+                string::clear_key_family(&mut batch, prefix, key, &st);
+                if kind == codec::KIND_SEARCH_META {
+                    search_invalidations.push(key.to_vec());
+                }
+                had_typed = true;
+            }
+        }
+        if !had_typed {
+            if let Some(raw_val) = &slot_slice[0] {
+                let st = keys_core::KeyState::RawString { value: raw_val.clone() };
+                string::clear_key_family(&mut batch, prefix, key, &st);
+            }
+        }
     }
 
     // Keep last-write-wins semantics for duplicate keys inside the same pipeline burst.
@@ -123,12 +157,16 @@ pub async fn exec_set_run(
     }
     for (idx, p) in parsed.iter().enumerate() {
         if last_idx.get(p.key).copied() == Some(idx) {
-            let _ = cleared.get(p.key);
             string::write_string_record(&mut batch, prefix, p.key, p.val, p.deadline_ms);
         }
     }
 
     let res = store::batch_write_async(Arc::clone(&shared.store), batch).await;
+    if res.is_ok() {
+        for sk in &search_invalidations {
+            crate::search::hot_cache::invalidate(&shared.store, prefix, sk);
+        }
+    }
     drop(guards);
 
     // Clear any WATCH state just like single SET (`wrote = true`).

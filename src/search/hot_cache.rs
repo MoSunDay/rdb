@@ -12,9 +12,10 @@ use std::sync::{Arc, OnceLock};
 use dashmap::DashMap;
 use serde_json::Value;
 
-use crate::store::{self, Store};
+use crate::ds::{codec, expire};
+use crate::store::{self, ops, Store};
 
-use super::index_codec::{DocRecord, PostEntry, TermStat};
+use super::index_codec::{meta_key, DocRecord, PostEntry, TermStat};
 
 const MAX_CACHED_INDEXES: usize = 64;
 const MAX_DOCS_PER_INDEX: usize = 100_000;
@@ -34,6 +35,7 @@ type VectorList = Arc<Vec<(Vec<u8>, Vec<f64>)>>;
 
 /// Cached read-only snapshot for a single `(store, prefix, index)` tuple.
 pub struct IndexHotCache {
+    expire_ms: u64,
     docs: DashMap<Vec<u8>, Option<Arc<DocRecord>>>,
     postings: DashMap<TermKey, PostingList>,
     termstats: DashMap<TermKey, TermStat>,
@@ -41,13 +43,22 @@ pub struct IndexHotCache {
     vectors: OnceLock<(u64, VectorList)>,
 }
 
-fn new_index_cache() -> IndexHotCache {
+fn new_index_cache(expire_ms: u64) -> IndexHotCache {
     IndexHotCache {
+        expire_ms,
         docs: DashMap::new(),
         postings: DashMap::new(),
         termstats: DashMap::new(),
         sources: DashMap::new(),
         vectors: OnceLock::new(),
+    }
+}
+
+fn load_index_expire_ms(store: &Store, prefix: &[u8], index: &[u8]) -> u64 {
+    let key = meta_key(prefix, index);
+    match ops::get_physical(store, &key) {
+        Ok(Some(raw)) => codec::decode_envelope(&raw).0,
+        _ => 0,
     }
 }
 
@@ -68,16 +79,31 @@ fn cache_key(store: &Store, prefix: &[u8], index: &[u8]) -> CacheKey {
 fn get_or_create(store: &Store, prefix: &[u8], index: &[u8]) -> Arc<IndexHotCache> {
     let key = cache_key(store, prefix, index);
     let map = global_cache();
+    let now = expire::now_ms();
     if let Some(entry) = map.get(&key) {
-        return Arc::clone(entry.value());
+        let exp = entry.value().expire_ms;
+        if exp == 0 || !expire::is_expired(exp, now) {
+            return Arc::clone(entry.value());
+        }
+        drop(entry);
+        map.remove(&key);
+    }
+    let expire_ms = load_index_expire_ms(store, prefix, index);
+    let created = Arc::new(new_index_cache(expire_ms));
+    if expire_ms > 0 && expire::is_expired(expire_ms, now) {
+        return created;
     }
     if map.len() >= MAX_CACHED_INDEXES {
         if let Some(victim) = map.iter().next().map(|e| e.key().clone()) {
             map.remove(&victim);
         }
     }
-    let created = Arc::new(new_index_cache());
     map.entry(key).or_insert(created).clone()
+}
+
+/// Evict every cached index snapshot across all stores (called by `FLUSHDB`).
+pub fn clear_all() {
+    global_cache().clear();
 }
 
 /// Immediately evict the cached snapshot for `(store, prefix, index)`.

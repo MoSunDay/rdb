@@ -335,7 +335,9 @@ fn eval_phrase(
                 let dl = doclen_of(ctx, &docid);
                 let mut score = 0.0;
                 for (i, entries) in per_term.iter().enumerate() {
-                    let e = entries.iter().find(|e| e.docid == docid).unwrap();
+                    let Some(e) = entries.iter().find(|e| e.docid == docid) else {
+                        continue;
+                    };
                     score += term_score(
                         e.tf,
                         stats[i].df,

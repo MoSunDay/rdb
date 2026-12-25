@@ -141,3 +141,92 @@ async fn resp_pubsub_exact_pattern_resp3_cleanup_and_pipeline_set() {
     drop(shared);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pipeline_set_clears_cross_type_families_and_triggers_watch_conflict() {
+    let dir = std::env::temp_dir().join(format!(
+        "rdb-14-1-pipe-xtype-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let shared = build_shared(&dir);
+    let listener = resp::bind("127.0.0.1:0").expect("bind");
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(resp::serve(listener, Arc::clone(&shared)));
+
+    let mut c1 = TcpStream::connect(addr).await.unwrap();
+    c1.write_all(&enc(&["AUTH", TOK])).await.unwrap();
+    assert!(read_chunk(&mut c1).await.contains("+OK"));
+
+    let mut c2 = TcpStream::connect(addr).await.unwrap();
+    c2.write_all(&enc(&["AUTH", TOK])).await.unwrap();
+    assert!(read_chunk(&mut c2).await.contains("+OK"));
+
+    // Seed non-string families + TTL string
+    for cmd in [
+        &["HSET", "k_hash", "f1", "v1"][..],
+        &["ZADD", "k_zset", "1", "m1"][..],
+        &["LPUSH", "k_list", "item1"][..],
+        &["SET", "k_ttl", "old", "EX", "60"][..],
+    ] {
+        c1.write_all(&enc(cmd)).await.unwrap();
+        let _ = read_chunk(&mut c1).await;
+    }
+
+    // c1 WATCHes k_hash and queues a MULTI/EXEC transaction
+    c1.write_all(&enc(&["WATCH", "k_hash"])).await.unwrap();
+    assert!(read_chunk(&mut c1).await.contains("+OK"));
+    c1.write_all(&enc(&["MULTI"])).await.unwrap();
+    assert!(read_chunk(&mut c1).await.contains("+OK"));
+    c1.write_all(&enc(&["SET", "k_hash", "from_tx"])).await.unwrap();
+    assert!(read_chunk(&mut c1).await.contains("+QUEUED"));
+
+    // c2 overwrites all 4 keys in ONE pipelined SET burst
+    let mut pipe = Vec::new();
+    pipe.extend_from_slice(&enc(&["SET", "k_hash", "str1"]));
+    pipe.extend_from_slice(&enc(&["SET", "k_zset", "str2"]));
+    pipe.extend_from_slice(&enc(&["SET", "k_list", "str3"]));
+    pipe.extend_from_slice(&enc(&["SET", "k_ttl", "str4"]));
+    c2.write_all(&pipe).await.unwrap();
+    let mut ack = Vec::new();
+    while ack.len() < 20 {
+        let mut buf = [0u8; 256];
+        let n = tokio::time::timeout(Duration::from_secs(3), c2.read(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        ack.extend_from_slice(&buf[..n]);
+    }
+    assert_eq!(String::from_utf8_lossy(&ack).matches("+OK\r\n").count(), 4);
+
+    // c1 EXEC must abort due to WATCH conflict
+    c1.write_all(&enc(&["EXEC"])).await.unwrap();
+    assert_eq!(read_chunk(&mut c1).await, "*-1\r\n", "WATCH must detect pipeline SET");
+
+    // Verify zero dual-type corruption and cleared TTL
+    for (k, want) in [("k_hash", "str1"), ("k_zset", "str2"), ("k_list", "str3"), ("k_ttl", "str4")] {
+        c2.write_all(&enc(&["TYPE", k])).await.unwrap();
+        assert_eq!(read_chunk(&mut c2).await, "+string\r\n", "TYPE mismatch for {k}");
+        c2.write_all(&enc(&["GET", k])).await.unwrap();
+        assert!(read_chunk(&mut c2).await.contains(want), "GET mismatch for {k}");
+    }
+    c2.write_all(&enc(&["HGETALL", "k_hash"])).await.unwrap();
+    assert!(read_chunk(&mut c2).await.contains("WRONGTYPE"));
+    c2.write_all(&enc(&["ZRANGE", "k_zset", "0", "-1"])).await.unwrap();
+    assert!(read_chunk(&mut c2).await.contains("WRONGTYPE"));
+    c2.write_all(&enc(&["LRANGE", "k_list", "0", "-1"])).await.unwrap();
+    assert!(read_chunk(&mut c2).await.contains("WRONGTYPE"));
+    c2.write_all(&enc(&["TTL", "k_ttl"])).await.unwrap();
+    assert_eq!(read_chunk(&mut c2).await, ":-1\r\n");
+
+    srv.abort();
+    drop(shared);
+    let _ = std::fs::remove_dir_all(&dir);
+}

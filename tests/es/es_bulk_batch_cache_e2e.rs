@@ -129,3 +129,37 @@ async fn es_bulk_single_batch_and_hot_cache_strong_consistency() {
     assert_eq!(st, 200);
     assert!(ids_of(&json_body(&body)).is_empty(), "stale cache after delete!");
 }
+
+
+#[tokio::test]
+async fn es_hot_cache_respects_passive_ttl_expiry() {
+    let (node, addr) = spawn_es_ready("es_ttl_cache_14_1").await;
+    let mapping = json!({"mappings": {"properties": {"title": {"type": "text"}}}}).to_string();
+    let (st, body) = http(&addr, "PUT", "/idx_ttl", Some(&mapping)).await;
+    assert_eq!(st, 200, "create: {body}");
+
+    let nd = "{\"index\":{\"_index\":\"idx_ttl\",\"_id\":\"d0\"}}\n{\"title\":\"ephemeral orkv doc\"}\n\
+              {\"index\":{\"_index\":\"idx_ttl\",\"_id\":\"d1\"}}\n{\"title\":\"ephemeral second\"}\n";
+    let (st, body) = http(&addr, "POST", "/_bulk", Some(nd)).await;
+    assert_eq!(st, 200, "bulk: {body}");
+
+    // Warm up hot_cache
+    let q = json!({"query": {"match": {"title": "ephemeral"}}, "size": 5}).to_string();
+    let (st, body) = http(&addr, "POST", "/idx_ttl/_search", Some(&q)).await;
+    assert_eq!(st, 200);
+    assert_eq!(ids_of(&json_body(&body)).len(), 2);
+
+    // Apply short TTL via RESP PEXPIRE and wait past expiry
+    let rep = crate::common::cmd_one_shot(
+        &node.resp,
+        crate::common::TOKEN,
+        &[b"PEXPIRE", b"idx_ttl", b"150"],
+    )
+    .await;
+    assert_eq!(String::from_utf8_lossy(&rep).trim(), ":1");
+    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+
+    // Must return 404 index_not_found_exception (zero stale hot_cache read)
+    let (st, body) = http(&addr, "POST", "/idx_ttl/_search", Some(&q)).await;
+    assert_eq!(st, 404, "expired index must not serve stale cache: {body}");
+}

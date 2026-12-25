@@ -254,7 +254,9 @@ fn text_term_bytes(raw: &[u8]) -> Vec<u8> {
         Ok(s) => {
             let toks = tokenize(s);
             if toks.len() == 1 {
-                toks.into_iter().next().unwrap().into_bytes()
+                toks.into_iter()
+                    .next()
+                    .map_or_else(|| s.to_lowercase().into_bytes(), String::into_bytes)
             } else {
                 s.to_lowercase().into_bytes()
             }

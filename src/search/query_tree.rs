@@ -155,8 +155,11 @@ pub fn parse_query_tree(
                 match (or_pending, acc.last_mut()) {
                     (true, Some(QueryNode::Or(v))) => v.push(node),
                     (true, Some(_)) => {
-                        let prev = acc.pop().unwrap();
-                        acc.push(QueryNode::Or(vec![prev, node]));
+                        if let Some(prev) = acc.pop() {
+                            acc.push(QueryNode::Or(vec![prev, node]));
+                        } else {
+                            acc.push(node);
+                        }
                     }
                     _ => acc.push(node), // leading `OR` with no left side: lenient
                 }
@@ -166,7 +169,7 @@ pub fn parse_query_tree(
     }
     Ok(Some(match acc.len() {
         0 => QueryNode::And(Vec::new()), // empty query: matches nothing (v1)
-        1 => acc.pop().unwrap(),
+        1 => acc.pop().unwrap_or_else(|| QueryNode::And(Vec::new())),
         _ => QueryNode::And(acc),
     }))
 }
@@ -316,9 +319,9 @@ fn body_to_node(field: Option<Vec<u8>>, body: Body) -> Option<QueryNode> {
             let toks = tokenize(&s);
             match toks.len() {
                 0 => None, // noise-only phrase contributes nothing (v1 skip)
-                1 => Some(QueryNode::Term {
+                1 => toks.into_iter().next().map(|t| QueryNode::Term {
                     field,
-                    term: toks.into_iter().next().unwrap().into_bytes(),
+                    term: t.into_bytes(),
                     raw: s.into_bytes(),
                 }),
                 _ => Some(QueryNode::Phrase {
@@ -334,9 +337,9 @@ fn body_to_node(field: Option<Vec<u8>>, body: Body) -> Option<QueryNode> {
                 return None;
             }
             if prefix && toks.len() == 1 {
-                return Some(QueryNode::Prefix {
+                return toks.into_iter().next().map(|t| QueryNode::Prefix {
                     field,
-                    prefix: toks.into_iter().next().unwrap().into_bytes(),
+                    prefix: t.into_bytes(),
                     raw: stem.into_bytes(),
                 });
             }
@@ -347,7 +350,7 @@ fn body_to_node(field: Option<Vec<u8>>, body: Body) -> Option<QueryNode> {
                 term: t.into_bytes(),
                 raw: stem.clone().into_bytes(),
             });
-            let first = terms.next().unwrap();
+            let first = terms.next()?;
             Some(match terms.next() {
                 None => first,
                 Some(second) => {

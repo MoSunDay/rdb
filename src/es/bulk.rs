@@ -87,7 +87,9 @@ fn parse_action_line(line: &str) -> Result<BulkOp, String> {
     if obj.len() != 1 {
         return Err("action line must carry exactly one action".to_string());
     }
-    let (action, meta) = obj.iter().next().unwrap();
+    let Some((action, meta)) = obj.iter().next() else {
+        return Err("action line must carry exactly one action".to_string());
+    };
     if !matches!(action.as_str(), "index" | "create" | "delete" | "update") {
         return Err(format!("unknown bulk action '{action}'"));
     }
