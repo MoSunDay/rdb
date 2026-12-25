@@ -16,6 +16,7 @@ pub mod aggs;
 pub mod aggs_eval;
 pub mod aliases;
 pub mod bulk;
+pub mod bulk_batch;
 pub mod dsl;
 pub mod eval;
 pub mod exec;

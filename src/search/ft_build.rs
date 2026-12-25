@@ -92,7 +92,10 @@ pub async fn ft_build(ctx: &mut Ctx<'_>) {
         seed,
     ) {
         Ok(batch) => match ctx.commit(batch).await {
-            Ok(()) => append_string(ctx.out, "OK"),
+            Ok(()) => {
+                super::hot_cache::invalidate(&ctx.shared.store, &ctx.prefix_key, &index);
+                append_string(ctx.out, "OK");
+            }
             Err(_) => append_error(ctx.out, "ERR: ft.build failed"),
         },
         Err(e) => append_error(ctx.out, &e),

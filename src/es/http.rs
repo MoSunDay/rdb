@@ -48,6 +48,7 @@ pub async fn serve(listener: TcpListener, shared: Arc<Shared>, token: String) {
                 if !crate::utils::ip_allowed(&shared.conf.ip_list, peer) {
                     continue;
                 }
+                let _ = sock.set_nodelay(true);
                 let shared = shared.clone();
                 let token = token.clone();
                 tokio::spawn(handle_conn(sock, shared, token));
@@ -244,8 +245,15 @@ async fn write_reply(sock: &mut TcpStream, rep: &Reply, keep_alive: bool) -> std
         rep.body.len(),
         conn
     );
-    sock.write_all(head.as_bytes()).await?;
-    sock.write_all(&rep.body).await?;
+    if rep.body.len() <= 256 * 1024 {
+        let mut buf = Vec::with_capacity(head.len() + rep.body.len());
+        buf.extend_from_slice(head.as_bytes());
+        buf.extend_from_slice(&rep.body);
+        sock.write_all(&buf).await?;
+    } else {
+        sock.write_all(head.as_bytes()).await?;
+        sock.write_all(&rep.body).await?;
+    }
     Ok(())
 }
 

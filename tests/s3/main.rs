@@ -4,6 +4,7 @@ mod client;
 #[path = "../common/mod.rs"]
 mod common;
 mod fixture;
+mod s3_multipart_e2e;
 
 use client::{
     all_tags, ckpt_ids_on_disk, ckpt_ids_over_s3, push_unique, put, s3, split_response, xml_text,

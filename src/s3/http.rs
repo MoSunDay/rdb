@@ -77,6 +77,7 @@ pub async fn serve(listener: TcpListener, shared: Arc<Shared>) {
                 if !crate::utils::ip_allowed(&shared.conf.ip_list, peer) {
                     continue;
                 }
+                let _ = sock.set_nodelay(true);
                 let Ok(permit) = sem.clone().try_acquire_owned() else {
                     continue;
                 };
@@ -261,6 +262,8 @@ async fn handle_conn(mut sock: TcpStream, ctx: Arc<Ctx>) {
                 .await
             }
         }
+    } else if head.method == "POST" {
+        head.content_length.unwrap_or(0)
     } else {
         0
     };

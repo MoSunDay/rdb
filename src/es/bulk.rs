@@ -23,7 +23,7 @@ pub struct BulkOp {
     pub id: String,
 }
 
-const MAX_ID_LEN: usize = 512;
+pub(super) const MAX_ID_LEN: usize = 512;
 const MAX_INDEX_LEN: usize = 255;
 
 /// Upper bound on parsed (action, source) pairs per `_bulk` request:
@@ -127,7 +127,44 @@ pub async fn run_bulk(shared: &Shared, default_index: &str, body: &[u8]) -> Repl
     }
     let mut items = Vec::with_capacity(ops.len());
     let mut errors = false;
-    for (op, source) in ops {
+    let mut idx_pos = 0usize;
+    while idx_pos < ops.len() {
+        let first_idx = if ops[idx_pos].0.index.is_empty() {
+            default_index
+        } else {
+            ops[idx_pos].0.index.as_str()
+        };
+        if valid_name(first_idx, MAX_INDEX_LEN)
+            && super::bulk_batch::can_batch_action(&ops[idx_pos].0.action)
+        {
+            let mut run_end = idx_pos + 1;
+            while run_end < ops.len() && (run_end - idx_pos) < super::bulk_batch::CHUNK_MAX {
+                let cur_idx = if ops[run_end].0.index.is_empty() {
+                    default_index
+                } else {
+                    ops[run_end].0.index.as_str()
+                };
+                if cur_idx == first_idx
+                    && super::bulk_batch::can_batch_action(&ops[run_end].0.action)
+                {
+                    run_end += 1;
+                } else {
+                    break;
+                }
+            }
+            if run_end - idx_pos >= 2 {
+                if let Some((chunk_items, chunk_err)) =
+                    super::bulk_batch::exec_chunk(shared, first_idx, &ops[idx_pos..run_end]).await
+                {
+                    items.extend(chunk_items);
+                    errors |= chunk_err;
+                    idx_pos = run_end;
+                    continue;
+                }
+            }
+        }
+        let (op, source) = &ops[idx_pos];
+        idx_pos += 1;
         let index = if op.index.is_empty() {
             default_index.to_string()
         } else {
@@ -146,7 +183,7 @@ pub async fn run_bulk(shared: &Shared, default_index: &str, body: &[u8]) -> Repl
         }
         match op.action.as_str() {
             "update" => {
-                let Some(src) = source else {
+                let Some(src) = source.as_deref() else {
                     continue;
                 };
                 if !valid_name(&op.id, MAX_ID_LEN) {
@@ -160,7 +197,7 @@ pub async fn run_bulk(shared: &Shared, default_index: &str, body: &[u8]) -> Repl
                     ));
                     continue;
                 }
-                match super::ops_ext::update_doc(shared, &index, &op.id, &src).await {
+                match super::ops_ext::update_doc(shared, &index, &op.id, src).await {
                     Ok(true) => items.push(reply::bulk_item(
                         &op.action,
                         &index,
@@ -214,7 +251,7 @@ pub async fn run_bulk(shared: &Shared, default_index: &str, body: &[u8]) -> Repl
                 }
             },
             act => {
-                let Some(src) = source else {
+                let Some(src) = source.as_deref() else {
                     continue; // parser guarantees a source for index/create
                 };
                 // `_id` may be omitted for index/create (server-generated); a
@@ -238,7 +275,7 @@ pub async fn run_bulk(shared: &Shared, default_index: &str, body: &[u8]) -> Repl
                 } else {
                     (op.id.clone(), act == "create")
                 };
-                match write::put_doc(shared, &index, &id, &src, create_only).await {
+                match write::put_doc(shared, &index, &id, src, create_only).await {
                     Ok(true) => items.push(reply::bulk_item(
                         &op.action,
                         &index,

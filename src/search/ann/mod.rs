@@ -141,6 +141,11 @@ pub fn build_batch(
     Ok(batch)
 }
 
+/// Check whether a built ANN centroid table exists for `(index, field)`.
+pub fn has_centroid_table(store: &Store, prefix: &[u8], index: &[u8], field: &[u8]) -> bool {
+    read_table(store, prefix, index, field).ok().flatten().is_some()
+}
+
 #[allow(clippy::too_many_arguments)] // explicit slices beat a param struct here
 /// KNN over the vector field: SPANN probe + exact rerank when the
 /// centroid table exists, exact brute-force scan otherwise (small
@@ -214,10 +219,15 @@ fn brute_force(
     query: &[f64],
     k: usize,
 ) -> Result<Vec<(Vec<u8>, f64)>, String> {
-    let docs = scan_vec_docs(store, prefix, index, dim)?;
+    let docs = super::hot_cache::get_or_load_vectors(store, prefix, index, dim, || {
+        Ok(scan_vec_docs(store, prefix, index, dim)?
+            .into_iter()
+            .map(|d| (d.docid, d.vector))
+            .collect())
+    })?;
     let mut top = TopK::new(k);
-    for d in &docs {
-        top.push(&d.docid, -vecmath::l2(&d.vector, query));
+    for (docid, vector) in docs.iter() {
+        top.push(docid, -vecmath::l2(vector, query));
     }
     Ok(top
         .finish()

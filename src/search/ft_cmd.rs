@@ -211,7 +211,10 @@ pub async fn ft_create(ctx: &mut Ctx<'_>) {
     let mut batch = WriteBatch::default();
     ft_index::put_meta(&mut batch, &ctx.prefix_key, &index, &meta);
     match ctx.commit(batch).await {
-        Ok(()) => append_string(ctx.out, "OK"),
+        Ok(()) => {
+            super::hot_cache::invalidate(&ctx.shared.store, &ctx.prefix_key, &index);
+            append_string(ctx.out, "OK");
+        }
         Err(_) => append_error(ctx.out, "ERR: ft.create failed"),
     }
 }
@@ -412,7 +415,10 @@ pub async fn ft_add(ctx: &mut Ctx<'_>) {
         &positions,
     ) {
         Ok(batch) => match ctx.commit(batch).await {
-            Ok(()) => append_int(ctx.out, 1),
+            Ok(()) => {
+                super::hot_cache::invalidate(&ctx.shared.store, &ctx.prefix_key, &index);
+                append_int(ctx.out, 1);
+            }
             Err(_) => append_error(ctx.out, "ERR: ft.add failed"),
         },
         Err(e) => append_error(ctx.out, &e),
@@ -444,7 +450,10 @@ pub async fn ft_del(ctx: &mut Ctx<'_>) {
     };
     match ft_index::build_del_batch(&ctx.shared.store, &ctx.prefix_key, &index, &meta, &docid) {
         Ok(Some(batch)) => match ctx.commit(batch).await {
-            Ok(()) => append_int(ctx.out, 1),
+            Ok(()) => {
+                super::hot_cache::invalidate(&ctx.shared.store, &ctx.prefix_key, &index);
+                append_int(ctx.out, 1);
+            }
             Err(_) => append_error(ctx.out, "ERR: ft.del failed"),
         },
         Ok(None) => append_int(ctx.out, 0),
@@ -474,7 +483,10 @@ pub async fn ft_drop(ctx: &mut Ctx<'_>) {
             let mut batch = WriteBatch::default();
             ft_index::delete_family(&mut batch, &ctx.prefix_key, &index, meta.expire_ms);
             match ctx.commit(batch).await {
-                Ok(()) => append_int(ctx.out, 1),
+                Ok(()) => {
+                    super::hot_cache::invalidate(&ctx.shared.store, &ctx.prefix_key, &index);
+                    append_int(ctx.out, 1);
+                }
                 Err(_) => append_error(ctx.out, "ERR: ft.drop failed"),
             }
         }

@@ -21,8 +21,10 @@ use serde_json::Value;
 use crate::search::ann;
 use crate::search::bm25::{term_score, TopK};
 use crate::search::ft_index::{
-    read_doc, read_posting, read_termstat, vector_field, FieldType, IndexMeta,
+    read_doc_arc, read_posting_arc, read_termstat, vector_field, FieldType, IndexMeta,
 };
+use crate::search::hot_cache;
+use crate::search::index_codec::PostEntry;
 use crate::search::index_codec::doc_range;
 use crate::search::tokenize::tokenize;
 use crate::search::vecmath;
@@ -167,7 +169,7 @@ fn doclen_of(ctx: &mut EvalCtx, docid: &[u8]) -> u64 {
     if let Some(&l) = ctx.doclens.get(docid) {
         return l;
     }
-    let l = read_doc(ctx.store, ctx.prefix, ctx.index, docid)
+    let l = read_doc_arc(ctx.store, ctx.prefix, ctx.index, docid)
         .ok()
         .flatten()
         .map_or(1, |r| r.doclen.max(1));
@@ -197,44 +199,47 @@ fn eval_match(
         return Ok(Scored::default());
     }
     let fb = field.as_bytes();
-    let mut per_term: Vec<(u64, HashMap<Vec<u8>, u64>)> = Vec::with_capacity(terms.len());
+    let mut postings: Vec<(u64, std::sync::Arc<Vec<PostEntry>>)> = Vec::with_capacity(terms.len());
     for t in terms {
         let stat = read_termstat(ctx.store, ctx.prefix, ctx.index, fb, t)?;
-        let posting = read_posting(ctx.store, ctx.prefix, ctx.index, fb, t)?;
+        let posting = read_posting_arc(ctx.store, ctx.prefix, ctx.index, fb, t)?;
         if stat.df == 0 || posting.is_empty() {
             if *op == BoolOp::And {
                 return Ok(Scored::default());
             }
             continue;
         }
-        let tfm = posting.into_iter().map(|e| (e.docid, e.tf)).collect();
-        per_term.push((stat.df, tfm));
+        postings.push((stat.df, posting));
     }
-    if per_term.is_empty() {
+    if postings.is_empty() {
         return Ok(Scored::default());
     }
     let mut docs = HashMap::new();
     if *op == BoolOp::And {
-        let mut ids: HashSet<Vec<u8>> = per_term[0].1.keys().cloned().collect();
+        let per_term: Vec<(u64, HashMap<&[u8], u64>)> = postings
+            .iter()
+            .map(|(df, p)| (*df, p.iter().map(|e| (e.docid.as_slice(), e.tf)).collect()))
+            .collect();
+        let mut ids: HashSet<&[u8]> = per_term[0].1.keys().copied().collect();
         for (_, tfm) in &per_term[1..] {
             ids.retain(|d| tfm.contains_key(d));
         }
         for d in ids {
-            let dl = doclen_of(ctx, &d);
+            let dl = doclen_of(ctx, d);
             let sc = per_term
                 .iter()
                 .map(|(df, tfm)| {
-                    term_score(tfm[&d], *df, dl, ctx.avgdl, ctx.n, ctx.meta.k1, ctx.meta.b)
+                    term_score(tfm[d], *df, dl, ctx.avgdl, ctx.n, ctx.meta.k1, ctx.meta.b)
                 })
                 .sum();
-            docs.insert(d, sc);
+            docs.insert(d.to_vec(), sc);
         }
     } else {
-        for (df, tfm) in &per_term {
-            for (d, tf) in tfm {
-                let dl = doclen_of(ctx, d);
-                *docs.entry(d.clone()).or_insert(0.0) +=
-                    term_score(*tf, *df, dl, ctx.avgdl, ctx.n, ctx.meta.k1, ctx.meta.b);
+        for (df, posting) in &postings {
+            for e in posting.iter() {
+                let dl = doclen_of(ctx, &e.docid);
+                *docs.entry(e.docid.clone()).or_insert(0.0) +=
+                    term_score(e.tf, *df, dl, ctx.avgdl, ctx.n, ctx.meta.k1, ctx.meta.b);
             }
         }
     }
@@ -277,10 +282,8 @@ fn eval_term(ctx: &mut EvalCtx, field: &str, value: &TermValue) -> Result<Scored
         }
         // KEYWORD: exact bytes, constant_score 1.0 (v1 deviation).
         (Some(FieldType::Keyword), TermValue::Bytes(b)) => {
-            let docs = read_posting(ctx.store, ctx.prefix, ctx.index, field.as_bytes(), b)?
-                .into_iter()
-                .map(|e| (e.docid, 1.0))
-                .collect();
+            let posting = read_posting_arc(ctx.store, ctx.prefix, ctx.index, field.as_bytes(), b)?;
+            let docs = posting.iter().map(|e| (e.docid.clone(), 1.0)).collect();
             Ok(Scored { docs })
         }
         // NUMERIC: f64 doc-value equality (exact LE roundtrip).
@@ -484,7 +487,7 @@ pub(super) fn run_knn(
             let candidates = eval(ctx, p)?.docs;
             let mut top = TopK::new(knn.k);
             for docid in candidates.keys() {
-                if let Ok(Some(rec)) = read_doc(ctx.store, ctx.prefix, ctx.index, docid) {
+                if let Ok(Some(rec)) = read_doc_arc(ctx.store, ctx.prefix, ctx.index, docid) {
                     if rec.vector.len() == dim as usize {
                         let l2 = vecmath::l2(&rec.vector, &knn.vector);
                         top.push(docid, 1.0 / (1.0 + l2));
@@ -503,10 +506,13 @@ pub(super) fn run_knn(
 /// Parsed source of a doc record; invalid JSON -> None (never fails
 /// the query).
 pub(super) fn load_source(ctx: &EvalCtx, docid: &[u8]) -> Option<Value> {
-    let rec = read_doc(ctx.store, ctx.prefix, ctx.index, docid)
-        .ok()
-        .flatten()?;
-    serde_json::from_slice(&rec.doc).ok()
+    hot_cache::get_or_load_source(ctx.store, ctx.prefix, ctx.index, docid, || {
+        let rec = read_doc_arc(ctx.store, ctx.prefix, ctx.index, docid)
+            .ok()
+            .flatten()?;
+        serde_json::from_slice(&rec.doc).ok()
+    })
+    .map(|arc| (*arc).clone())
 }
 
 #[cfg(test)]

@@ -25,6 +25,9 @@
 
 pub mod checkpoint;
 pub mod http;
+pub mod multipart;
+pub mod multipart_store;
+pub mod multipart_xml;
 pub mod object;
 pub mod router;
 pub mod xml;

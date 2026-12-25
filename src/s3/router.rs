@@ -58,6 +58,7 @@ async fn bucket_route(ctx: &Ctx, req: &Req) -> Response {
         );
     }
     match req.method.as_str() {
+        "GET" if req.q("uploads").is_some() => super::multipart::list_uploads(ctx, req, &resource),
         "GET" => list_objects(ctx, req, &resource).await,
         "PUT" => match object::create_bucket(&ctx.store, &req.bucket) {
             Ok(true) => empty_reply(200),
@@ -263,6 +264,9 @@ async fn object_route(
             &resource,
         );
     }
+    if req.q("uploads").is_some() || req.q("uploadId").is_some() {
+        return super::multipart::route_object(ctx, req, key, sock, leftover, len, &resource).await;
+    }
     match req.method.as_str() {
         "PUT" => put_object(ctx, req, key, sock, leftover, len, &resource).await,
         "GET" => get_object(ctx, req, key, &resource),
@@ -363,7 +367,7 @@ async fn put_object(
 
 /// Drain `leftover`, then the socket, into `tmp` in CHUNK-sized reads
 /// under BODY_TIMEOUT; returns the quoted-md5 etag.
-async fn read_body_to_file(
+pub(super) async fn read_body_to_file(
     sock: &mut TcpStream,
     leftover: &mut Vec<u8>,
     len: u64,
@@ -490,7 +494,7 @@ fn base_object_headers(meta: &ObjectMeta) -> Vec<(String, String)> {
 
 // ---- reply helpers -------------------------------------------------------
 
-fn empty_reply(status: u16) -> Response {
+pub(super) fn empty_reply(status: u16) -> Response {
     Response {
         status,
         content_type: "application/xml".to_string(),
@@ -515,7 +519,7 @@ fn file_reply(
     }
 }
 
-fn internal(e: &std::io::Error, resource: &str) -> Response {
+pub(super) fn internal(e: &std::io::Error, resource: &str) -> Response {
     error_reply(500, "InternalError", &e.to_string(), resource)
 }
 
@@ -555,7 +559,7 @@ fn etag_matches(header: &str, etag: &str) -> bool {
     })
 }
 
-fn decode_base64_md5(raw: &str) -> Option<[u8; 16]> {
+pub(super) fn decode_base64_md5(raw: &str) -> Option<[u8; 16]> {
     let bytes = raw.trim().as_bytes();
     if bytes.len() != 24 || bytes[22] != b'=' || bytes[23] != b'=' {
         return None;

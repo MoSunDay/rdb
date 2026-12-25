@@ -144,6 +144,7 @@ pub async fn create_index(shared: &Shared, index: &str, body: &[u8]) -> Result<b
     ops::batch_write_async(Arc::clone(&shared.store), batch)
         .await
         .map_err(EsErr::from)?;
+    crate::search::hot_cache::invalidate(&shared.store, &prefix, key);
     Ok(true)
 }
 
@@ -183,6 +184,7 @@ pub async fn drop_index(shared: &Shared, index: &str) -> Result<bool, EsErr> {
     ops::batch_write_async(Arc::clone(&shared.store), batch)
         .await
         .map_err(EsErr::from)?;
+    crate::search::hot_cache::invalidate(&shared.store, &prefix, key);
     Ok(true)
 }
 
@@ -211,7 +213,7 @@ pub async fn put_doc(
         IndexState::Present(meta) => meta,
     };
     let old =
-        ft_index::read_doc(&shared.store, &prefix, key, docid.as_bytes()).map_err(EsErr::from)?;
+        ft_index::read_doc_raw(&shared.store, &prefix, key, docid.as_bytes()).map_err(EsErr::from)?;
     if create_only && old.is_some() {
         return Err(EsErr::new(
             409,
@@ -240,6 +242,7 @@ pub async fn put_doc(
     ops::batch_write_async(Arc::clone(&shared.store), batch)
         .await
         .map_err(EsErr::from)?;
+    crate::search::hot_cache::invalidate(&shared.store, &prefix, key);
     Ok(old.is_none())
 }
 
@@ -268,6 +271,7 @@ pub async fn del_doc(shared: &Shared, index: &str, docid: &str) -> Result<Option
             ops::batch_write_async(Arc::clone(&shared.store), batch)
                 .await
                 .map_err(EsErr::from)?;
+            crate::search::hot_cache::invalidate(&shared.store, &prefix, key);
             Ok(Some(()))
         }
     }

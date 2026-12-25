@@ -7,6 +7,8 @@
 //! Callers hold the index-key latch across build+commit (the command
 //! layer's job, same contract as every typed family).
 
+use std::sync::Arc;
+
 use crate::store::WriteBatch;
 
 use crate::ds::codec::{encode_envelope, SEARCH_FAMILY};
@@ -42,9 +44,11 @@ pub fn put_meta(batch: &mut WriteBatch, prefix: &[u8], index: &[u8], meta: &Inde
     let root = meta_key(prefix, index);
     batch.put(&root, encode_envelope(meta.expire_ms, &encode_meta(meta)));
     expire::set_ttl_entries(batch, prefix, root, meta.expire_ms, meta.expire_ms);
+    super::hot_cache::invalidate_by_index(prefix, index);
 }
 
-pub fn read_doc(
+/// Uncached direct doc read for write-path RMW builders.
+pub fn read_doc_raw(
     store: &Store,
     prefix: &[u8],
     index: &[u8],
@@ -59,11 +63,32 @@ pub fn read_doc(
     }
 }
 
+pub fn read_doc_arc(
+    store: &Store,
+    prefix: &[u8],
+    index: &[u8],
+    docid: &[u8],
+) -> Result<Option<Arc<DocRecord>>, String> {
+    super::hot_cache::get_or_load_doc(store, prefix, index, docid, || {
+        read_doc_raw(store, prefix, index, docid)
+    })
+}
+
+pub fn read_doc(
+    store: &Store,
+    prefix: &[u8],
+    index: &[u8],
+    docid: &[u8],
+) -> Result<Option<DocRecord>, String> {
+    Ok(read_doc_arc(store, prefix, index, docid)?.map(|a| (*a).clone()))
+}
+
 /// One term's posting list (empty when the term is unseen). Dual
 /// read: the v2 record (kind 0x1A, positions) first, falling back to
 /// v1 (kind 0x15, empty positions) for terms untouched since the
 /// positions landed.
-pub fn read_posting(
+/// Uncached direct posting read for write-path RMW builders.
+pub fn read_posting_raw(
     store: &Store,
     prefix: &[u8],
     index: &[u8],
@@ -79,8 +104,31 @@ pub fn read_posting(
     }
 }
 
+pub fn read_posting_arc(
+    store: &Store,
+    prefix: &[u8],
+    index: &[u8],
+    field: &[u8],
+    term: &[u8],
+) -> Result<Arc<Vec<PostEntry>>, String> {
+    super::hot_cache::get_or_load_posting(store, prefix, index, field, term, || {
+        read_posting_raw(store, prefix, index, field, term)
+    })
+}
+
+pub fn read_posting(
+    store: &Store,
+    prefix: &[u8],
+    index: &[u8],
+    field: &[u8],
+    term: &[u8],
+) -> Result<Vec<PostEntry>, String> {
+    Ok((*read_posting_arc(store, prefix, index, field, term)?).clone())
+}
+
 /// df/total_tf of one term (zeros when unseen).
-pub fn read_termstat(
+/// Uncached direct termstat read for write-path RMW builders.
+pub fn read_termstat_raw(
     store: &Store,
     prefix: &[u8],
     index: &[u8],
@@ -92,6 +140,18 @@ pub fn read_termstat(
         None => Ok(TermStat { df: 0, total_tf: 0 }),
         Some(v) => decode_termstat(&v).ok_or_else(|| "corrupt termstat".to_string()),
     }
+}
+
+pub fn read_termstat(
+    store: &Store,
+    prefix: &[u8],
+    index: &[u8],
+    field: &[u8],
+    term: &[u8],
+) -> Result<TermStat, String> {
+    super::hot_cache::get_or_load_termstat(store, prefix, index, field, term, || {
+        read_termstat_raw(store, prefix, index, field, term)
+    })
 }
 
 /// Build the single batch that adds-or-replaces `docid` with `rec`
@@ -116,7 +176,7 @@ pub fn build_add_batch(
     numvals: &[(Vec<u8>, f64)],
     positions: &[(Vec<u8>, Vec<u8>, Vec<u64>)],
 ) -> Result<WriteBatch, String> {
-    let old = read_doc(store, prefix, index, docid)?;
+    let old = read_doc_raw(store, prefix, index, docid)?;
     let mut batch = WriteBatch::default();
 
     // -- postings: deltas of new-vs-old per (field, term) --
@@ -153,14 +213,14 @@ pub fn build_add_batch(
                     .map(|t| t.tf)
             })
             .unwrap_or(0);
-        let mut entries = read_posting(store, prefix, index, &field, &term)?;
+        let mut entries = read_posting_raw(store, prefix, index, &field, &term)?;
         // this doc's fresh positions (empty = keyword field / unknown)
         let pos: &[u64] = positions
             .iter()
             .find(|(f, t, _)| f == &field && t == &term)
             .map_or(&[], |(_, _, p)| p);
         upsert_by_delta(&mut entries, docid, tf_delta, old_tf, pos);
-        let mut stat = read_termstat(store, prefix, index, &field, &term)?;
+        let mut stat = read_termstat_raw(store, prefix, index, &field, &term)?;
         stat.df = (stat.df as i64 + df_delta).max(0) as u64;
         stat.total_tf = (stat.total_tf as i64 + tf_delta).max(0) as u64;
         let pkey = posting_key(prefix, index, &field, &term);
@@ -275,14 +335,14 @@ pub fn build_del_batch(
     meta: &IndexMeta,
     docid: &[u8],
 ) -> Result<Option<WriteBatch>, String> {
-    let Some(old) = read_doc(store, prefix, index, docid)? else {
+    let Some(old) = read_doc_raw(store, prefix, index, docid)? else {
         return Ok(None);
     };
     let mut batch = WriteBatch::default();
     for t in &old.terms {
-        let mut entries = read_posting(store, prefix, index, &t.field, &t.term)?;
+        let mut entries = read_posting_raw(store, prefix, index, &t.field, &t.term)?;
         remove_posting(&mut entries, docid);
-        let mut stat = read_termstat(store, prefix, index, &t.field, &t.term)?;
+        let mut stat = read_termstat_raw(store, prefix, index, &t.field, &t.term)?;
         stat.df = stat.df.saturating_sub(1);
         stat.total_tf = stat.total_tf.saturating_sub(t.tf);
         let pkey = posting_key(prefix, index, &t.field, &t.term);
@@ -367,5 +427,6 @@ pub fn text_fields(meta: &IndexMeta) -> Vec<Vec<u8>> {
 /// covers text AND ANN records plus the TTL index entry.
 pub fn delete_family(batch: &mut WriteBatch, prefix: &[u8], index: &[u8], expire_ms: u64) {
     super::index_codec::delete_family_entries(batch, prefix, index, expire_ms);
+    super::hot_cache::invalidate_by_index(prefix, index);
     let _ = SEARCH_FAMILY; // span asserted by codec::family_delete_ranges
 }
