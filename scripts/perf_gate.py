@@ -331,6 +331,51 @@ def evaluate_v5_storage_gates(metrics: Dict[str, Any]) -> List[str]:
     return failures
 
 
+GAP13_THRESHOLDS: Dict[str, Any] = {
+    "sql_full_64c_min_tps": 3000.0,
+    "sql_complex_3way_join_max_ms": 3.5,
+    "cg_repos_list_max_ms": 12.0,
+    "cg_batch_200_min_rows_per_s": 135000.0,
+    "cg_symbols_search_max_ms": 0.5,
+    "resp_pipe16_set_min_ops_per_s": 7500.0,
+    "resp_pipe64_set_min_ops_per_s": 15000.0,
+    "resp_pubsub_min_ops_per_s": 3000.0,
+    "s3_multipart_ok": 1.0,
+    "es_bulk_5k_min_docs_per_s": 1500.0,
+    "es_bm25_p50_max_ms": 15.0,
+    "es_knn_p50_max_ms": 15.0,
+    "es_hybrid_p50_max_ms": 15.0,
+}
+
+
+def evaluate_gap13_gates(metrics: Dict[str, Any]) -> List[str]:
+    data = metrics.get("gap13_metrics", metrics)
+    failures: List[str] = []
+    checks = [
+        ("sql_full_64c_tps", ">=", GAP13_THRESHOLDS["sql_full_64c_min_tps"]),
+        ("sql_complex_3way_join_p50_ms", "<=", GAP13_THRESHOLDS["sql_complex_3way_join_max_ms"]),
+        ("cg_repos_list_p50_ms", "<=", GAP13_THRESHOLDS["cg_repos_list_max_ms"]),
+        ("cg_batch_200_rows_per_s", ">=", GAP13_THRESHOLDS["cg_batch_200_min_rows_per_s"]),
+        ("cg_symbols_search_p50_ms", "<=", GAP13_THRESHOLDS["cg_symbols_search_max_ms"]),
+        ("resp_pipe16_set_ops_per_s", ">=", GAP13_THRESHOLDS["resp_pipe16_set_min_ops_per_s"]),
+        ("resp_pipe64_set_ops_per_s", ">=", GAP13_THRESHOLDS["resp_pipe64_set_min_ops_per_s"]),
+        ("resp_pubsub_ops_per_s", ">=", GAP13_THRESHOLDS["resp_pubsub_min_ops_per_s"]),
+        ("s3_multipart_ok", ">=", GAP13_THRESHOLDS["s3_multipart_ok"]),
+        ("es_bulk_5k_docs_per_s", ">=", GAP13_THRESHOLDS["es_bulk_5k_min_docs_per_s"]),
+        ("es_bm25_p50_ms", "<=", GAP13_THRESHOLDS["es_bm25_p50_max_ms"]),
+        ("es_knn_p50_ms", "<=", GAP13_THRESHOLDS["es_knn_p50_max_ms"]),
+        ("es_hybrid_p50_ms", "<=", GAP13_THRESHOLDS["es_hybrid_p50_max_ms"]),
+    ]
+    for key, op, limit in checks:
+        if key not in data:
+            failures.append(f"gap13.{key} missing from metrics JSON")
+            continue
+        val = float(data[key])
+        if (op == "<=" and val > limit) or (op == ">=" and val < limit):
+            failures.append(f"gap13.{key}={val} failed gate {op} {limit}")
+    return failures
+
+
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="rdb + ORkv standalone/embedded/HA perf gate")
     p.add_argument("--rdb-bin", default="target/release/rdb")
@@ -345,6 +390,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--skip-turso", action="store_true")
     p.add_argument("--opt10-json", default="", help="Optional Initiative-10 metrics JSON to gate")
     p.add_argument("--v5-storage-json", default="", help="Optional V5 cluster & physical storage metrics JSON to gate")
+    p.add_argument("--gap13-json", default="", help="Optional Initiative-13 gap-closure metrics JSON to gate")
     p.add_argument("--out", default="", help="Optional JSON output path")
     return p.parse_args()
 
@@ -383,6 +429,9 @@ def main() -> int:
         if args.v5_storage_json:
             v5_metrics = json.loads(Path(args.v5_storage_json).read_text(encoding="utf-8"))
             failures.extend(evaluate_v5_storage_gates(v5_metrics))
+        if args.gap13_json:
+            gap13_metrics = json.loads(Path(args.gap13_json).read_text(encoding="utf-8"))
+            failures.extend(evaluate_gap13_gates(gap13_metrics))
         report = {
             "ok": not failures,
             "clients": args.clients,

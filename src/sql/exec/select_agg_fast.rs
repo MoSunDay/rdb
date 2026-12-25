@@ -216,6 +216,22 @@ pub(crate) fn try_fast_filtered_project(
         (_, _, Some(ci), Expr::Lit(v)) => (ci, v),
         _ => return None,
     };
+    let fcol_name = &schema.columns[fcol_idx].name;
+    let has_usable_index = schema
+        .pk
+        .first()
+        .is_some_and(|pk| pk.eq_ignore_ascii_case(fcol_name))
+        || schema.indexes.iter().any(|idx| {
+            idx.vector.is_none()
+                && idx.predicate.is_none()
+                && idx
+                    .effective_columns()
+                    .first()
+                    .is_some_and(|c| c.expr_sql.is_none() && c.name.eq_ignore_ascii_case(fcol_name))
+        });
+    if has_usable_index {
+        return None;
+    }
     if matches!(flit, Value::Null) {
         return None;
     }
