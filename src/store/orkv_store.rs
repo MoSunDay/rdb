@@ -444,6 +444,11 @@ pub fn batch_write(store: &OrkvStore, batch: WriteBatch) -> Result<(), String> {
 /// Stage A of ORkv Aether 2-stage ELR commit (`15-1`): runs in ~3-5us inside
 /// commit latches (WAL pwrite + MemTable apply, zero fsync) and returns a
 /// [`orkv_lsm::write::StagedWrite`] handle for lock-free Stage B `fdatasync`.
+/// Whether this store supports 2-stage ELR commit (standalone SyncMode::Full).
+pub fn supports_elr(store: &OrkvStore) -> bool {
+    !store.has_dispatch.load(Ordering::Acquire) && store.open_sync == SyncMode::Full
+}
+
 pub fn stage_batch_elr(
     store: &OrkvStore,
     batch: WriteBatch,

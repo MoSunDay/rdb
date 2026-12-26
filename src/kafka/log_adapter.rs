@@ -15,8 +15,9 @@ use crate::lite::entries::scan_entries;
 use crate::lite::{model, offset};
 use crate::state::{self, Shared};
 use crate::storage_port::keyspace::log_partition_prefix;
+use crate::kafka::fast_path;
 use crate::storage_port::multimodel::{
-    log_append, log_truncate_before, mq_meta_delete, mq_meta_get, mq_meta_put, mq_meta_scan,
+    log_append_staged, log_truncate_before, mq_meta_delete, mq_meta_get, mq_meta_put, mq_meta_scan,
 };
 use crate::storage_port::types::LogAppendInput;
 use crate::storage_port::StoragePort;
@@ -96,6 +97,7 @@ pub fn set_topic_compression(port: &StoragePort, topic: &str, mode: TopicCompres
     if let Ok(raw) = serde_json::to_vec(&mode) {
         let _ = mq_meta_put(port, CFG_NS, topic.as_bytes(), &raw);
     }
+    fast_path::invalidate_topic(topic);
 }
 
 pub fn load_partition_meta(port: &StoragePort, topic: &str, partition: i32) -> PartitionLogMeta {
@@ -127,8 +129,11 @@ pub fn effective_bounds(
     (low, low.saturating_add(lite_len))
 }
 
-/// Mirror produced records to `StoragePort::LogPort` and persist updated watermark.
-pub fn record_produce(
+/// Mirror produced records to `StoragePort::LogPort` (DMA-staged in standalone
+/// since Lite LSM already committed `RPO=0`) and persist `PartitionLogMeta`
+/// only when `last_codec` changes (`15-4`).
+pub fn record_produce_fast(
+    store: &crate::store::Store,
     port: &StoragePort,
     topic: &str,
     partition: i32,
@@ -137,12 +142,52 @@ pub fn record_produce(
     codec: u8,
 ) -> Result<(), String> {
     if partition >= 0 && !entries.is_empty() {
-        let _ = log_append(port, topic, partition as u32, entries);
+        let _ = log_append_staged(port, topic, partition as u32, entries);
     }
-    let mut wm = load_partition_meta(port, topic, partition);
+    let mut wm = fast_path::get_or_load_part_meta(store, topic, partition, || {
+        load_partition_meta(port, topic, partition)
+    });
+    let codec_changed = wm.last_codec != codec;
     wm.next_offset = wm.next_offset.max(new_high);
     wm.last_codec = codec;
-    save_partition_meta(port, topic, partition, wm)
+    if codec_changed {
+        save_partition_meta(port, topic, partition, wm)?;
+    }
+    Ok(())
+}
+
+/// Cached `effective_bounds` using `fast_path` watermark cache (`15-4`).
+pub fn effective_bounds_cached(
+    store: &crate::store::Store,
+    port: &StoragePort,
+    topic: &str,
+    partition: i32,
+    lite_len: u64,
+) -> (u64, u64) {
+    let low = fast_path::get_or_load_part_meta(store, topic, partition, || {
+        load_partition_meta(port, topic, partition)
+    })
+    .low_watermark;
+    (low, low.saturating_add(lite_len))
+}
+
+/// Cached `effective_fetch_codec` using `fast_path` topic compression cache (`15-4`).
+pub fn effective_fetch_codec_cached(
+    store: &crate::store::Store,
+    port: &StoragePort,
+    topic: &str,
+    partition: i32,
+) -> u8 {
+    match fast_path::get_or_load_compression(store, topic, || load_topic_compression(port, topic)) {
+        TopicCompression::None => 0,
+        TopicCompression::Gzip => 1,
+        TopicCompression::Snappy => 2,
+        TopicCompression::Lz4 => 3,
+        TopicCompression::Producer => fast_path::get_or_load_part_meta(store, topic, partition, || {
+            load_partition_meta(port, topic, partition)
+        })
+        .last_codec,
+    }
 }
 
 /// Codec id (`0=none, 1=gzip, 2=snappy, 3=lz4`) for Fetch response encoding.
@@ -158,6 +203,7 @@ pub fn effective_fetch_codec(port: &StoragePort, topic: &str, partition: i32) ->
 
 /// Remove persisted watermark & topic config rows when a topic is deleted.
 pub fn cleanup_topic(port: &StoragePort, topic: &str, partitions: &[i32]) {
+    fast_path::invalidate_topic(topic);
     let _ = mq_meta_delete(port, CFG_NS, topic.as_bytes());
     for &p in partitions {
         let _ = mq_meta_delete(port, WM_NS, &wm_key(topic, p));
@@ -166,6 +212,7 @@ pub fn cleanup_topic(port: &StoragePort, topic: &str, partitions: &[i32]) {
 
 /// Clear all Kafka log-watermark and topic-config metadata (`FLUSHDB`).
 pub fn clear_all(port: &StoragePort) {
+    fast_path::clear_all();
     for ns in [WM_NS, CFG_NS] {
         if let Ok(rows) = mq_meta_scan(port, ns) {
             for (k, _) in rows {
@@ -287,6 +334,7 @@ async fn delete_records_one(
     if save_partition_meta(&port, topic, partition, wm).is_err() {
         return (-1, errors::UNKNOWN_SERVER_ERROR);
     }
+    fast_path::on_delete_records(&shared.store, topic, partition, wm);
     if partition >= 0 {
         let _ = log_truncate_before(&port, topic, partition as u32, target);
     }

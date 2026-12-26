@@ -35,15 +35,17 @@ use crate::store::WriteBatch;
 use crate::ds::{expire, latch, wait};
 use crate::kafka::errors;
 use crate::kafka::frame::{put_array_len, put_i16, put_i32, put_i64, put_string, Reader};
+use crate::kafka::fast_path;
 use crate::kafka::idempotent;
 use crate::kafka::log_adapter;
 use crate::kafka::mapping;
-use crate::kafka::record::{compression_of, parse_batch, Record, RecordHeaders};
+use crate::kafka::record::{compression_of, parse_batch, RecordHeaders};
+#[cfg(test)]
+use crate::kafka::record::Record;
 use crate::lite::{model, offset, stat_bump};
 use crate::monitor;
 use crate::state::{self, Shared};
 use crate::storage_port::types::LogAppendInput;
-use crate::store::ops;
 
 /// One requested topic-partition with its raw RecordBatch bytes.
 struct Target {
@@ -142,7 +144,6 @@ async fn produce_one(
     };
     let raw = target.records.as_deref().ok_or(errors::CORRUPT_MESSAGE)?; // null records: nothing to append
     let batch = parse_batch(raw).map_err(classify_parse_err)?;
-    let fields: Vec<Vec<(Vec<u8>, Vec<u8>)>> = batch.records.iter().map(record_fields).collect();
 
     let mut stream = parent.clone();
     stream.push(b'/');
@@ -150,7 +151,7 @@ async fn produce_one(
     let mkey = model::meta_key(&prefix, &stream);
     let _guard = latch::lock(&shared.latch, &mkey).await;
     let now = expire::now_ms();
-    let read = model::read_meta(&shared.store, &prefix, &stream, Some(shared.lite.as_ref()))
+    let read = model::read_meta_published(&shared.store, &prefix, &stream, Some(shared.lite.as_ref()))
         .map_err(|_| errors::UNKNOWN_SERVER_ERROR)?;
     let (meta, fresh) = match read {
         model::MetaRead::Live(m) => (m, false),
@@ -174,16 +175,20 @@ async fn produce_one(
     )? {
         return Ok(dup_base);
     }
-    let (_, cur_high) = log_adapter::effective_bounds(&port, topic, target.partition, meta.len);
+    let (_, cur_high) = log_adapter::effective_bounds_cached(
+        &shared.store,
+        &port,
+        topic,
+        target.partition,
+        meta.len,
+    );
     let base = cur_high as i64;
-    if fields.is_empty() {
+    if batch.records.is_empty() {
         return Ok(base); // empty batch: a no-op probe, no meta touch
     }
-    // Ids come from the arrival clock (auto_id bumps seq within a ms);
-    // Kafka record timestamps are not carried into entry ids.
-    let mut ids = Vec::with_capacity(fields.len());
+    let mut ids = Vec::with_capacity(batch.records.len());
     let mut last = (!fresh).then_some(meta.last_id());
-    for _ in 0..fields.len() {
+    for _ in 0..batch.records.len() {
         let id = model::auto_id(last, now).ok_or(errors::UNKNOWN_SERVER_ERROR)?;
         ids.push(id);
         last = Some(id);
@@ -192,7 +197,7 @@ async fn produce_one(
     next.last_ms = ids.last().map(|i| i.ms).unwrap_or(0);
     next.last_seq = ids.last().map(|i| i.seq).unwrap_or(0);
     next.len += ids.len() as u64;
-    let old_expire = if fresh {
+    let old_expire = if fresh || meta.idle_ms == 0 {
         0
     } else {
         model::current_expire(&shared.store, &prefix, &stream)
@@ -204,29 +209,73 @@ async fn produce_one(
 
     let mut wb = WriteBatch::default();
     wb.put(&mkey, model::encode_meta_at(&next, new_expire));
-    for (id, pairs) in ids.iter().zip(&fields) {
-        let flat: Vec<(&[u8], &[u8])> = pairs
-            .iter()
-            .map(|(f, v)| (f.as_slice(), v.as_slice()))
-            .collect();
+    for (id, rec) in ids.iter().zip(&batch.records) {
         wb.put(
             model::entry_key(&prefix, &stream, *id),
-            model::encode_entry(&flat),
+            fast_path::encode_record_entry(rec),
         );
     }
-    expire::set_ttl_entries(&mut wb, &prefix, mkey.clone(), old_expire, new_expire);
-    // Await commit while holding the stream latch even for acks=0 so a
-    // subsequent produce cannot race and reuse entry IDs; wire reply is
-    // still suppressed by the caller.
-    if ops::batch_write_async(Arc::clone(&shared.store), wb)
-        .await
-        .is_err()
-    {
-        if !fire_and_forget {
-            return Err(errors::UNKNOWN_SERVER_ERROR);
-        }
-        return Ok(base);
+    if old_expire != new_expire {
+        expire::set_ttl_entries(&mut wb, &prefix, mkey.clone(), old_expire, new_expire);
     }
+    let codec = compression_of(batch.attributes);
+    let new_high = (base as u64).saturating_add(ids.len() as u64);
+
+    // Aether 2-stage ELR commit (`15-4`): Stage A (~15us WAL+MemTable) runs inside the
+    // partition latch, then we release the latch BEFORE Stage B `fdatasync` so concurrent
+    // same-partition producers coalesce into ONE shared fsync with strict RPO=0.
+    #[cfg(feature = "backend-orkv")]
+    let staged_elr = {
+        #[allow(irrefutable_let_patterns)]
+        if let crate::store::Store::Orkv(orkv) = &*shared.store {
+            if crate::store::orkv_store::supports_elr(orkv) {
+                match crate::store::orkv_store::stage_batch_elr(orkv, wb) {
+                    Ok(Some(st)) => Some(st),
+                    _ => {
+                        if !fire_and_forget {
+                            return Err(errors::UNKNOWN_SERVER_ERROR);
+                        }
+                        return Ok(base);
+                    }
+                }
+            } else {
+                if crate::resp::write_group_commit::commit_resp_batch(Arc::clone(&shared.store), wb)
+                    .await
+                    .is_err()
+                {
+                    if !fire_and_forget {
+                        return Err(errors::UNKNOWN_SERVER_ERROR);
+                    }
+                    return Ok(base);
+                }
+                None
+            }
+        } else {
+            if crate::resp::write_group_commit::commit_resp_batch(Arc::clone(&shared.store), wb)
+                .await
+                .is_err()
+            {
+                if !fire_and_forget {
+                    return Err(errors::UNKNOWN_SERVER_ERROR);
+                }
+                return Ok(base);
+            }
+            None
+        }
+    };
+    #[cfg(not(feature = "backend-orkv"))]
+    let staged_elr: Option<()> = {
+        if crate::resp::write_group_commit::commit_resp_batch(Arc::clone(&shared.store), wb)
+            .await
+            .is_err()
+        {
+            if !fire_and_forget {
+                return Err(errors::UNKNOWN_SERVER_ERROR);
+            }
+            return Ok(base);
+        }
+        None
+    };
 
     let log_inputs: Vec<LogAppendInput> = batch
         .records
@@ -248,14 +297,26 @@ async fn produce_one(
                 .collect(),
         })
         .collect();
-    let new_high = (base as u64).saturating_add(ids.len() as u64);
-    let _ = log_adapter::record_produce(
+    let _ = log_adapter::record_produce_fast(
+        &shared.store,
         &port,
         topic,
         target.partition,
         &log_inputs,
         new_high,
-        compression_of(batch.attributes),
+        codec,
+    );
+    fast_path::on_produce(
+        &shared.store,
+        topic,
+        target.partition,
+        meta.len,
+        meta.last_id(),
+        next.len,
+        new_high,
+        codec,
+        &ids,
+        &batch.records,
     );
     let _ = idempotent::record_idempotent_batch(
         &port,
@@ -267,6 +328,27 @@ async fn produce_one(
         batch.records.len(),
         base,
     );
+    drop(_guard);
+
+    #[cfg(feature = "backend-orkv")]
+    if let Some(staged) = staged_elr {
+        let store_b = Arc::clone(&shared.store);
+        let durable = tokio::task::spawn_blocking(move || {
+            #[allow(irrefutable_let_patterns)]
+            if let crate::store::Store::Orkv(orkv) = &*store_b {
+                crate::store::orkv_store::wait_staged_durable(orkv, staged)
+            } else {
+                Ok(())
+            }
+        })
+        .await;
+        if !matches!(durable, Ok(Ok(()))) {
+            if !fire_and_forget {
+                return Err(errors::UNKNOWN_SERVER_ERROR);
+            }
+            return Ok(base);
+        }
+    }
     if fresh {
         shared
             .lite
@@ -307,6 +389,7 @@ pub(super) fn classify_parse_err(e: String) -> i16 {
 }
 
 /// Record -> Lite field pairs (see the module map).
+#[cfg(test)]
 pub(super) fn record_fields(rec: &Record) -> Vec<(Vec<u8>, Vec<u8>)> {
     let mut out: Vec<(Vec<u8>, Vec<u8>)> = Vec::with_capacity(3);
     if let Some(k) = &rec.key {
@@ -331,7 +414,7 @@ pub(super) fn record_fields(rec: &Record) -> Vec<(Vec<u8>, Vec<u8>)> {
 /// raw string) stay unambiguously readable -- an `"n"` string is
 /// never reinterpreted as hex.
 /// Inverse: [`parse_headers_json`].
-fn headers_json(headers: &[(Vec<u8>, Option<Vec<u8>>)]) -> String {
+pub(crate) fn headers_json(headers: &[(Vec<u8>, Option<Vec<u8>>)]) -> String {
     let mut out = String::from("[");
     for (i, (name, val)) in headers.iter().enumerate() {
         if i > 0 {

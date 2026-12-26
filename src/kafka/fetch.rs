@@ -34,7 +34,7 @@ use std::time::{Duration, Instant};
 
 use crate::ds::wait;
 use crate::kafka::errors;
-use crate::kafka::fetch_records::collect_records_at;
+use crate::kafka::fast_path;
 use crate::kafka::frame::{
     put_array_len, put_bytes, put_i16, put_i32, put_i64, put_null_array_len, put_string, Reader,
 };
@@ -324,10 +324,13 @@ fn read_partition(
     fetch_offset: i64,
     budget: i32,
 ) -> Result<PartOut, String> {
-    let len = mapping::latest_ordinal(&shared.store, prefix, stream)?
-        .ok_or_else(|| "stream vanished".to_string())?;
+    let meta = match model::read_meta(&shared.store, prefix, stream, Some(shared.lite.as_ref()))? {
+        model::MetaRead::Live(m) => m,
+        _ => return Err("stream vanished".to_string()),
+    };
     let port = state::storage_port(shared);
-    let (lwm, hwm) = log_adapter::effective_bounds(&port, topic, partition, len);
+    let (lwm, hwm) =
+        log_adapter::effective_bounds_cached(&shared.store, &port, topic, partition, meta.len);
     if fetch_offset < lwm as i64 || fetch_offset > hwm as i64 {
         return Ok(PartOut {
             partition,
@@ -338,11 +341,15 @@ fn read_partition(
         });
     }
     let rel_ordinal = (fetch_offset as u64).saturating_sub(lwm);
-    let codec = log_adapter::effective_fetch_codec(&port, topic, partition);
-    let records = collect_records_at(
+    let codec = log_adapter::effective_fetch_codec_cached(&shared.store, &port, topic, partition);
+    let records = fast_path::collect_records_fast(
         &shared.store,
+        topic,
+        partition,
         prefix,
         stream,
+        meta.len,
+        meta.last_id(),
         rel_ordinal,
         fetch_offset,
         codec,
@@ -361,7 +368,8 @@ fn read_partition(
 /// throttle v1+, error_code v7+ BEFORE session_id v7+, and
 /// preferred_read_replica v11+ -- never written for classic v10).
 fn fetch_body(version: i16, topics: &[(String, Vec<PartOut>)]) -> Vec<u8> {
-    let mut out = Vec::new();
+    let rec_total: usize = topics.iter().flat_map(|(_, ps)| ps.iter()).map(|p| p.records.len() + 64).sum();
+    let mut out = Vec::with_capacity(64 + rec_total);
     if version >= 1 {
         put_i32(&mut out, 0); // throttle_time_ms
     }

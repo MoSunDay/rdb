@@ -35,8 +35,31 @@ const fn build_table() -> [u32; 256] {
 
 static CRC32C_TABLE: [u32; 256] = build_table();
 
-/// CRC-32C (iSCSI) of `data`; table-driven, no external crate.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse4.2")]
+unsafe fn crc32c_sse42(data: &[u8]) -> u32 {
+    use std::arch::x86_64::{_mm_crc32_u64, _mm_crc32_u8};
+    let mut crc: u64 = 0xFFFF_FFFF;
+    let (chunks, rem) = data.as_chunks::<8>();
+    for c in chunks {
+        crc = _mm_crc32_u64(crc, u64::from_le_bytes(*c));
+    }
+    let mut crc32 = crc as u32;
+    for &b in rem {
+        crc32 = _mm_crc32_u8(crc32, b);
+    }
+    !crc32
+}
+
+/// CRC-32C (iSCSI) of `data`; uses hardware SSE4.2 on x86_64 with table fallback.
 pub fn crc32c(data: &[u8]) -> u32 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::is_x86_feature_detected!("sse4.2") {
+            // SAFETY: runtime feature check guarantees SSE4.2 support.
+            return unsafe { crc32c_sse42(data) };
+        }
+    }
     let mut crc = 0xFFFF_FFFFu32;
     for &b in data {
         crc = CRC32C_TABLE[((crc ^ b as u32) & 0xFF) as usize] ^ (crc >> 8);
@@ -265,9 +288,18 @@ pub fn build_idempotent_batch(
     records: &[BatchRecord<'_>],
 ) -> Vec<u8> {
     use crate::kafka::frame::{put_i16, put_i32, put_i64, put_i8, put_varint};
-    let mut rec_bytes = Vec::new();
+    let est: usize = records
+        .iter()
+        .map(|r| {
+            24 + r.key.map_or(0, <[u8]>::len)
+                + r.value.map_or(0, <[u8]>::len)
+                + r.headers.len() * 16
+        })
+        .sum();
+    let mut rec_bytes = Vec::with_capacity(est);
+    let mut rec = Vec::with_capacity(256);
     for (delta, r) in records.iter().enumerate() {
-        let mut rec = Vec::new();
+        rec.clear();
         put_i8(&mut rec, 0); // record attributes
         put_varint(&mut rec, r.timestamp_delta);
         put_varint(&mut rec, delta as i64); // offset_delta
@@ -312,6 +344,77 @@ pub fn build_idempotent_batch(
     put_i32(&mut out, (4 + 1 + 4 + body.len()) as i32); // batch_length
     put_i32(&mut out, 0); // partition_leader_epoch
     put_i8(&mut out, 2); // magic
+    out.extend_from_slice(&crc.to_be_bytes());
+    out.extend_from_slice(&body);
+    out
+}
+
+/// Append one v2 record into `rec_bytes` using a reusable `scratch` buffer (`15-4`).
+pub fn append_v2_record(
+    rec_bytes: &mut Vec<u8>,
+    scratch: &mut Vec<u8>,
+    delta: usize,
+    ts_delta: i64,
+    key: Option<&[u8]>,
+    value: Option<&[u8]>,
+    headers: &[(Vec<u8>, Option<Vec<u8>>)],
+) {
+    use crate::kafka::frame::{put_i8, put_varint};
+    scratch.clear();
+    put_i8(scratch, 0);
+    put_varint(scratch, ts_delta);
+    put_varint(scratch, delta as i64);
+    put_varint_bytes(scratch, key);
+    put_varint_bytes(scratch, value);
+    put_varint(scratch, headers.len() as i64);
+    for (name, val) in headers {
+        put_varint(scratch, name.len() as i64);
+        scratch.extend_from_slice(name);
+        put_varint_bytes(scratch, val.as_deref());
+    }
+    put_varint(rec_bytes, scratch.len() as i64);
+    rec_bytes.extend_from_slice(scratch);
+}
+
+/// Wrap pre-encoded v2 record bytes into a complete framed RecordBatch v2 (`15-4`).
+pub fn finish_batch_from_records(
+    base_offset: i64,
+    first_timestamp: i64,
+    max_ts: i64,
+    count: usize,
+    codec: u8,
+    rec_bytes: Vec<u8>,
+) -> Vec<u8> {
+    use crate::kafka::frame::{put_i16, put_i32, put_i64, put_i8};
+    let (eff_codec, payload) = if codec != 0 && count > 0 {
+        #[cfg(feature = "kafka-codecs")]
+        match crate::kafka::codec::compress_batch(codec, &rec_bytes) {
+            Ok(compressed) => (codec, compressed),
+            Err(_) => (0, rec_bytes),
+        }
+        #[cfg(not(feature = "kafka-codecs"))]
+        {
+            (0, rec_bytes)
+        }
+    } else {
+        (0, rec_bytes)
+    };
+    let mut body = Vec::with_capacity(40 + payload.len());
+    put_i16(&mut body, (eff_codec & 0x7) as i16);
+    put_i32(&mut body, count.saturating_sub(1) as i32);
+    put_i64(&mut body, first_timestamp);
+    put_i64(&mut body, max_ts);
+    put_i64(&mut body, -1);
+    put_i16(&mut body, -1);
+    put_i32(&mut body, -1);
+    put_i32(&mut body, count as i32);
+    body.extend_from_slice(&payload);
+    let crc = crc32c(&body);
+    let mut out = Vec::with_capacity(12 + 4 + 1 + 4 + body.len());
+    put_i64(&mut out, base_offset);
+    put_i32(&mut out, (4 + 1 + 4 + body.len()) as i32);
+    put_i32(&mut out, 0);
+    put_i8(&mut out, 2);
     out.extend_from_slice(&crc.to_be_bytes());
     out.extend_from_slice(&body);
     out

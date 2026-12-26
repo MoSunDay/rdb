@@ -1,0 +1,249 @@
+{
+  "todo": "15-4",
+  "title": "Kafka Wire & AMQP 零拷贝整批直通 LogPort 与偏移热缓存",
+  "durability_disclosure": {
+    "kafka_produce": "acks=1 via cross-connection Leader-Follower GroupCommitSync fdatasync on ORkv LSM (RPO=0) + DMA-staged orkv-log mirror + sparse anchor/hot-ring cache",
+    "kafka_fetch": "O(1) sparse ordinal->EntryId anchor seek + sequential cursor + tail hot-ring cache verified against live (meta.len, meta.last_id())",
+    "amqp_lapin": "Official Rust lapin v4 over AMQP 0-9-1 with BytesMut outbound frame coalescing, zero-alloc sweep_expired, and SIGKILL durable queue RPO=0 recovery"
+  },
+  "kafka_rdb_bench": {
+    "kafka_prod_c8": {
+      "ops": 1796500,
+      "errors": 0,
+      "wall_s": 6.002,
+      "ops_per_sec": 299300.1,
+      "avg_ms": 2.6,
+      "p50_ms": 2.459,
+      "p99_ms": 5.965,
+      "max_ms": 16.08,
+      "exit_code": 0
+    },
+    "kafka_fetch_c8": {
+      "ops": 14372016,
+      "errors": 0,
+      "wall_s": 6.037,
+      "ops_per_sec": 2380528.8,
+      "avg_ms": 84.849,
+      "p50_ms": 20.483,
+      "p99_ms": 502.014,
+      "max_ms": 502.333,
+      "exit_code": 0
+    },
+    "kafka_prod_c1": {
+      "ops": 251400,
+      "errors": 0,
+      "wall_s": 5.0,
+      "ops_per_sec": 50277.8,
+      "avg_ms": 1.935,
+      "p50_ms": 1.74,
+      "p99_ms": 4.032,
+      "max_ms": 8.863,
+      "exit_code": 0
+    },
+    "kafka_fetch_c1": {
+      "ops": 251402,
+      "errors": 0,
+      "wall_s": 5.065,
+      "ops_per_sec": 49636.1,
+      "avg_ms": 266.534,
+      "p50_ms": 500.568,
+      "p99_ms": 502.093,
+      "max_ms": 502.093,
+      "exit_code": 0
+    }
+  },
+  "deep_multiprotocol_lapin_and_sigkill": {
+    "kafka_wire": {
+      "batch_sizes": {
+        "1KB": {
+          "ops": 640,
+          "errors": 0,
+          "elapsed_s": 0.12,
+          "ops_per_s": 5350.3,
+          "p50_ms": 1.326,
+          "p95_ms": 2.585,
+          "p99_ms": 4.62,
+          "p999_ms": 4.62,
+          "max_ms": 4.62,
+          "mb_per_s": 0.7
+        },
+        "64KB": {
+          "ops": 2560,
+          "errors": 0,
+          "elapsed_s": 0.084,
+          "ops_per_s": 30461.6,
+          "p50_ms": 1.865,
+          "p95_ms": 3.959,
+          "p99_ms": 3.996,
+          "p999_ms": 3.996,
+          "max_ms": 3.996,
+          "mb_per_s": 29.7
+        },
+        "256KB": {
+          "ops": 1280,
+          "errors": 0,
+          "elapsed_s": 0.112,
+          "ops_per_s": 11449.8,
+          "p50_ms": 5.332,
+          "p95_ms": 10.105,
+          "p99_ms": 10.105,
+          "p999_ms": 10.105,
+          "max_ms": 10.105,
+          "mb_per_s": 44.7
+        }
+      },
+      "compression_codecs_64kb": {
+        "none": {
+          "ops": 1920,
+          "errors": 0,
+          "elapsed_s": 0.062,
+          "ops_per_s": 30751.9,
+          "p50_ms": 1.842,
+          "p95_ms": 4.166,
+          "p99_ms": 4.495,
+          "p999_ms": 4.495,
+          "max_ms": 4.495,
+          "wire_batch_bytes": 66173
+        },
+        "gzip": {
+          "ops": 1920,
+          "errors": 0,
+          "elapsed_s": 0.074,
+          "ops_per_s": 25972.2,
+          "p50_ms": 2.305,
+          "p95_ms": 4.029,
+          "p99_ms": 4.91,
+          "p999_ms": 4.91,
+          "max_ms": 4.91,
+          "wire_batch_bytes": 716
+        },
+        "snappy": {
+          "ops": 1920,
+          "errors": 0,
+          "elapsed_s": 0.072,
+          "ops_per_s": 26629.1,
+          "p50_ms": 2.22,
+          "p95_ms": 4.136,
+          "p99_ms": 5.949,
+          "p999_ms": 5.949,
+          "max_ms": 5.949,
+          "wire_batch_bytes": 3406
+        },
+        "lz4": {
+          "ops": 1920,
+          "errors": 0,
+          "elapsed_s": 0.066,
+          "ops_per_s": 28981.7,
+          "p50_ms": 2.042,
+          "p95_ms": 3.041,
+          "p99_ms": 4.57,
+          "p999_ms": 4.57,
+          "max_ms": 4.57,
+          "wire_batch_bytes": 607
+        }
+      },
+      "idempotent_producer_id": 1,
+      "partition_fanout_idempotent": {
+        "p1": {
+          "ops": 1024,
+          "errors": 0,
+          "elapsed_s": 0.133,
+          "ops_per_s": 7709.5,
+          "p50_ms": 1.722,
+          "p95_ms": 3.847,
+          "p99_ms": 6.998,
+          "p999_ms": 6.998,
+          "max_ms": 6.998
+        },
+        "p8": {
+          "ops": 1024,
+          "errors": 0,
+          "elapsed_s": 0.169,
+          "ops_per_s": 6064.7,
+          "p50_ms": 1.657,
+          "p95_ms": 9.481,
+          "p99_ms": 14.107,
+          "p999_ms": 14.107,
+          "max_ms": 14.107
+        },
+        "p32": {
+          "ops": 1024,
+          "errors": 0,
+          "elapsed_s": 0.251,
+          "ops_per_s": 4077.2,
+          "p50_ms": 3.738,
+          "p95_ms": 6.676,
+          "p99_ms": 14.967,
+          "p999_ms": 14.967,
+          "max_ms": 14.967
+        }
+      },
+      "consumer_group_offset_commit_fetch": {
+        "ops": 20,
+        "errors": 0,
+        "elapsed_s": 0.04,
+        "ops_per_s": 496.0,
+        "p50_ms": 1.954,
+        "p95_ms": 2.982,
+        "p99_ms": 2.982,
+        "p999_ms": 2.982,
+        "max_ms": 2.982
+      }
+    },
+    "amqp_lapin": {
+      "exchanges_and_confirms": {
+        "direct": {
+          "ops": 300,
+          "errors": 0,
+          "elapsed_s": 0.006,
+          "ops_per_s": 46373.3,
+          "p50_ms": 0.021,
+          "p95_ms": 0.024,
+          "p99_ms": 0.027,
+          "p999_ms": 0.033,
+          "max_ms": 0.033
+        },
+        "topic": {
+          "ops": 300,
+          "errors": 0,
+          "elapsed_s": 0.006,
+          "ops_per_s": 47988.2,
+          "p50_ms": 0.021,
+          "p95_ms": 0.022,
+          "p99_ms": 0.026,
+          "p999_ms": 0.047,
+          "max_ms": 0.047
+        },
+        "fanout": {
+          "ops": 300,
+          "errors": 0,
+          "elapsed_s": 0.004,
+          "ops_per_s": 77387.5,
+          "p50_ms": 0.013,
+          "p95_ms": 0.015,
+          "p99_ms": 0.019,
+          "p999_ms": 0.02,
+          "max_ms": 0.02
+        },
+        "persistent_confirmed_200": {
+          "ops": 200,
+          "errors": 0,
+          "elapsed_s": 0.238,
+          "ops_per_s": 839.1,
+          "p50_ms": 1.185,
+          "p95_ms": 1.373,
+          "p99_ms": 1.456,
+          "p999_ms": 3.937,
+          "max_ms": 3.937
+        }
+      },
+      "sigkill_recovery": {
+        "published_persistent": 200,
+        "recovered_after_sigkill": 200,
+        "zero_loss": true,
+        "restart_ready_ms": 51.53,
+        "full_200_msg_drain_ms": 58.49
+      }
+    }
+  }
+}

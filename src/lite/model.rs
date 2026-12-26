@@ -384,15 +384,15 @@ impl MetaRead {
 /// purge is written back by the next 200ms flush round onto the deleted
 /// family, and the same-name `XGROUP CREATE` is then permanently
 /// BUSYGROUP (XINFO cannot even see the orphan: it needs live meta).
-pub fn read_meta(
+fn decode_meta_raw(
     store: &Store,
     prefix: &[u8],
     stream: &[u8],
     lite: Option<&super::Runtime>,
-) -> Result<MetaRead, String> {
-    let raw = match crate::store::ops::get_physical(store, &meta_key(prefix, stream))? {
-        None => return Ok(MetaRead::Missing),
-        Some(v) => v,
+    raw: Option<Vec<u8>>,
+) -> MetaRead {
+    let Some(raw) = raw else {
+        return MetaRead::Missing;
     };
     let (expire_ms, body) = codec::decode_envelope(&raw);
     if expire::is_expired(expire_ms, expire::now_ms()) {
@@ -400,11 +400,32 @@ pub fn read_meta(
         if let Some(rt) = lite {
             rt.stream_reaped(prefix, stream);
         }
-        return Ok(MetaRead::Purged);
+        return MetaRead::Purged;
     }
-    Ok(serde_json::from_slice(body)
+    serde_json::from_slice(body)
         .ok()
-        .map_or(MetaRead::Missing, MetaRead::Live))
+        .map_or(MetaRead::Missing, MetaRead::Live)
+}
+
+pub fn read_meta(
+    store: &Store,
+    prefix: &[u8],
+    stream: &[u8],
+    lite: Option<&super::Runtime>,
+) -> Result<MetaRead, String> {
+    let raw = crate::store::ops::get_physical(store, &meta_key(prefix, stream))?;
+    Ok(decode_meta_raw(store, prefix, stream, lite, raw))
+}
+
+/// Read stream meta at `published_seq` (sees Stage-A ELR writes under partition latch, `15-4`).
+pub fn read_meta_published(
+    store: &Store,
+    prefix: &[u8],
+    stream: &[u8],
+    lite: Option<&super::Runtime>,
+) -> Result<MetaRead, String> {
+    let raw = crate::store::ops::get_physical_published(store, &meta_key(prefix, stream))?;
+    Ok(decode_meta_raw(store, prefix, stream, lite, raw))
 }
 
 /// Read one group record; lazily purges an idle-expired stream first.

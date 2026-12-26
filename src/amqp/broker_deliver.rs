@@ -223,6 +223,9 @@ pub(super) fn sweep_expired(rt: &AmqpRuntime, vhost: &str, qname: &str) {
         let mut qb = bucket
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !qb.msgs.iter().any(|m| m.expires_ms.is_some_and(|e| now >= e)) {
+            return;
+        }
         let mut exp = Vec::new();
         let mut kept = VecDeque::with_capacity(qb.msgs.len());
         while let Some(m) = qb.msgs.pop_front() {

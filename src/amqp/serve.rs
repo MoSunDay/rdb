@@ -1,6 +1,7 @@
 //! AMQP 0-9-1 TCP listener, heartbeat loop, multi-channel frame assembly & method dispatch (04-4).
 
 use std::collections::{BTreeMap, BTreeSet};
+use bytes::BytesMut;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -113,12 +114,24 @@ async fn handle_conn(mut sock: TcpStream, rt: Arc<AmqpRuntime>, expected_token: 
             let secs = (hb_secs / 2).max(1) as u64;
             tokio::time::interval(Duration::from_secs(secs))
         });
+        let mut out = BytesMut::with_capacity(16 * 1024);
         loop {
             tokio::select! {
                 msg = rx.recv() => match msg {
                     Some(bytes) => {
-                        if wr.write_all(&bytes).await.is_err() {
+                        out.clear();
+                        out.extend_from_slice(&bytes);
+                        while out.len() < 64 * 1024 {
+                            match rx.try_recv() {
+                                Ok(more) => out.extend_from_slice(&more),
+                                Err(_) => break,
+                            }
+                        }
+                        if wr.write_all(&out).await.is_err() {
                             break;
+                        }
+                        if out.capacity() > 256 * 1024 {
+                            out = BytesMut::with_capacity(16 * 1024);
                         }
                     }
                     None => break,

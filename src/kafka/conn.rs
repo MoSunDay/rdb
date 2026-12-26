@@ -9,6 +9,7 @@
 //! ApiVersions itself always answers, so every client bootstrap works.
 
 use std::sync::atomic::{AtomicI64, Ordering};
+use bytes::{BufMut, BytesMut};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -18,7 +19,7 @@ use tokio::net::TcpStream;
 use crate::kafka::coordinator::{self, CoordRuntime};
 use crate::kafka::errors;
 use crate::kafka::fetch;
-use crate::kafka::frame::{parse_req_header, put_i32, put_resp_header, Reader};
+use crate::kafka::frame::{parse_req_header, put_resp_header, Reader};
 use crate::kafka::handshake;
 use crate::kafka::{admin, sasl};
 use crate::kafka::{admin_configs, admin_topics};
@@ -98,7 +99,8 @@ pub async fn handle_conn(sock: TcpStream, shared: Arc<Shared>, coord: Arc<CoordR
         .map(|a| a.ip().to_string())
         .unwrap_or_else(|_| "unknown".to_string());
     let (mut rd, mut wr) = sock.into_split();
-    let mut payload: Vec<u8> = Vec::new();
+    let mut payload = BytesMut::with_capacity(16 * 1024);
+    let mut out = BytesMut::with_capacity(16 * 1024);
     // SASL PLAIN gate (per connection): a non-empty `kafka_token`
     // holds every non-handshake api behind one successful
     // SaslAuthenticate; an empty token starts authenticated (zero
@@ -161,7 +163,7 @@ pub async fn handle_conn(sock: TcpStream, shared: Arc<Shared>, coord: Arc<CoordR
             }
         };
         if payload.capacity() > SHRINK_THRESHOLD {
-            payload = Vec::new();
+            payload = BytesMut::with_capacity(16 * 1024);
         }
         let Some(reply) = reply else {
             continue;
@@ -170,14 +172,19 @@ pub async fn handle_conn(sock: TcpStream, shared: Arc<Shared>, coord: Arc<CoordR
             eprintln!("[kafka] reply exceeds i32::MAX bytes; closing connection");
             return;
         };
-        let mut out = Vec::with_capacity(reply.len() + 4);
-        put_i32(&mut out, reply_len);
+        out.clear();
+        out.reserve(reply.len() + 4);
+        out.put_i32(reply_len);
         out.extend_from_slice(&reply);
-        match tokio::time::timeout(WRITE_TIMEOUT, async {
+        let wr_res = tokio::time::timeout(WRITE_TIMEOUT, async {
             wr.write_all(&out).await?;
             wr.flush().await
         })
-        .await
+        .await;
+        if out.capacity() > SHRINK_THRESHOLD {
+            out = BytesMut::with_capacity(16 * 1024);
+        }
+        match wr_res
         {
             Ok(Ok(())) => {}
             Ok(Err(e)) => {

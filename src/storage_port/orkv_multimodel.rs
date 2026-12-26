@@ -13,7 +13,7 @@ use orkv_columnar::{
     htap_ingest_rows, AggQuery, ColValue, GroupAggRow, HtapTable, QueryStats, TableSchema,
 };
 use orkv_jsonb::JsonPathIndexSpec;
-use orkv_log::{log_trim_before_offset, log_watermarks, AppendPayload};
+use orkv_log::{log_append_async_range, log_trim_before_offset, log_watermarks, AppendPayload};
 use orkv_search::{
     hybrid_add_doc, hybrid_commit, hybrid_delete_doc, FtsQuery, FusionMode, HnswConfig, HybridHit,
     HybridIndex, TokenizerConfig,
@@ -152,6 +152,38 @@ pub fn log_append(
         .collect();
     let assigned = orkv_log_append(db, &stream, 1, &payloads).map_err(map_orkv_err)?;
     Ok(assigned.first().map(|(off, _)| *off).unwrap_or(0))
+}
+
+/// Stage a batch into `orkv-log`'s 2 MiB DMA ring without an extra serial
+/// `fdatasync` when the primary Lite LSM write has already synced (`15-4`).
+/// Falls back to synchronous `repl_log_append` in cluster mode.
+pub fn log_append_staged(
+    handle: &OrkvHandle,
+    topic: &str,
+    partition: u32,
+    entries: &[LogAppendInput],
+) -> PortResult<u64> {
+    if handle_has_cluster_dispatch(handle) {
+        return repl_log_append(handle, topic, partition, entries);
+    }
+    let db = borrow_db(handle)?;
+    let stream = orkv_stream_name(topic, partition);
+    if entries.is_empty() {
+        return Ok(log_bounds(handle, topic, partition)?.next_offset);
+    }
+    let payloads: Vec<AppendPayload> = entries
+        .iter()
+        .map(|e| AppendPayload {
+            ts_ms: e.ts_ms.max(0) as u64,
+            flags: (e.flags & 0xff) as u8,
+            key: Bytes::copy_from_slice(&e.key),
+            value: Bytes::copy_from_slice(&e.value),
+            headers: encode_headers(&e.headers),
+        })
+        .collect();
+    let (range, _ticket) =
+        log_append_async_range(&db.log, &stream, 1, &payloads).map_err(map_orkv_err)?;
+    Ok(range.first_offset)
 }
 
 pub fn log_fetch(

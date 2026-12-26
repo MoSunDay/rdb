@@ -14,123 +14,16 @@
 //! store pass so a huge partition is walked incrementally.
 
 use crate::kafka::produce::parse_headers_json;
-use crate::kafka::record::{build_batch_with_codec, BatchRecord, RecordHeaders};
-use crate::lite::entries::scan_entries;
-use crate::lite::model;
-use crate::store::Store;
+use crate::ds::codec;
+use crate::kafka::record::RecordHeaders;
 
-/// Entries decoded per store chunk while walking a partition.
-pub(super) const WALK_CHUNK: usize = 256;
+pub(crate) type BorrowedKv<'a> = (Option<&'a [u8]>, Option<&'a [u8]>);
 
-/// Marker header (null value) replayed on envelope-fallback records:
-/// the stored pairs were not a produce shape, so the exact bytes ride
-/// in the value JSON instead of the key/value/header slots.
-///
-/// Collision semantics (user header WINS): a produce-shaped record
-/// carrying a genuine header literally named `rdb-envelope` is
-/// replayed verbatim -- no marker is added -- while only the fallback
-/// synthesizes this header (always null-valued and always the ONLY
-/// header on the record). The two therefore never mix on one record,
-/// but a client cannot tell a lone null `rdb-envelope` user header
-/// from a fallback marker: the marker is advisory, and clients that
-/// rely on it should not produce headers under this reserved name
-/// (documented in features/kafka-front.md).
 pub(super) const ENVELOPE_MARKER: &str = "rdb-envelope";
 
 /// One entry flattened to its Kafka record shape (arrival ms +
 /// key/value/headers; header names are raw bytes).
-struct RawRec {
-    ms: u64,
-    key: Option<Vec<u8>>,
-    value: Option<Vec<u8>>,
-    headers: RecordHeaders,
-}
-
-/// Decoded record shape shared by the decode paths: key bytes, value
-/// bytes and headers (names as raw bytes).
 type DecodedFields = (Option<Vec<u8>>, Option<Vec<u8>>, RecordHeaders);
-
-/// Walk entries from `from_ordinal`, capped by a byte budget; at least
-/// one record survives whenever the budget is positive (the Kafka
-/// rule -- a cap never yields an empty-but-nonempty log read).
-/// Walk entries from relative `from_ordinal`, stamping physical `base_offset`
-/// and optional compression `codec` (`0=none, 1=gzip, 2=snappy, 3=lz4`).
-pub(super) fn collect_records_at(
-    store: &Store,
-    prefix: &[u8],
-    stream: &[u8],
-    from_ordinal: u64,
-    base_offset: i64,
-    codec: u8,
-    budget: usize,
-) -> Result<Vec<u8>, String> {
-    let mut after = model::MIN_ID;
-    let mut ordinal = 0u64;
-    let mut used = 0usize;
-    let mut recs: Vec<RawRec> = Vec::new();
-    'walk: loop {
-        let chunk = scan_entries(store, prefix, stream, after, WALK_CHUNK)?;
-        if chunk.is_empty() {
-            break;
-        }
-        let mut last = after;
-        for e in &chunk {
-            if ordinal >= from_ordinal {
-                let (key, value, headers) = decode_fields(&e.fields);
-                // Budget over the DECODED record (key + value + each
-                // header's name/value + framing slack) so header
-                // inflation cannot quietly blow past fetch max_bytes;
-                // the envelope fallback's value already carries its
-                // raw bytes, so it budgets itself.
-                let size = 64
-                    + key.as_deref().map_or(0, |k| k.len())
-                    + value.as_deref().map_or(0, |v| v.len())
-                    + headers
-                        .iter()
-                        .map(|(n, v)| n.len() + v.as_deref().map_or(0, |b| b.len()) + 8)
-                        .sum::<usize>();
-                if !recs.is_empty() && used + size > budget {
-                    break 'walk;
-                }
-                used += size;
-                recs.push(RawRec {
-                    ms: e.id.ms,
-                    key,
-                    value,
-                    headers,
-                });
-            }
-            ordinal += 1;
-            last = e.id;
-        }
-        if chunk.len() < WALK_CHUNK {
-            break;
-        }
-        after = last;
-    }
-    // Batch identity: base_offset = the requested ordinal, first
-    // timestamp = the first entry's arrival ms (deltas per entry).
-    // No records -> NO batch bytes at all (a 0-length record set is
-    // the broker's EOF shape, cheaper than shipping an empty batch).
-    if recs.is_empty() {
-        return Ok(Vec::new());
-    }
-    let base_ms = recs.first().map(|r| r.ms as i64).unwrap_or(0);
-    let batch: Vec<BatchRecord<'_>> = recs
-        .iter()
-        .map(|r| BatchRecord {
-            timestamp_delta: r.ms as i64 - base_ms,
-            key: r.key.as_deref(),
-            value: r.value.as_deref(),
-            headers: r
-                .headers
-                .iter()
-                .map(|(n, v)| (n.as_slice(), v.as_deref()))
-                .collect(),
-        })
-        .collect();
-    Ok(build_batch_with_codec(base_offset, base_ms, &batch, codec))
-}
 
 /// Inverse of `produce::record_fields`: entry pairs back to a Kafka
 /// record's key/value/headers.
@@ -146,6 +39,10 @@ pub(super) fn collect_records_at(
 ///   [`ENVELOPE_MARKER`] header (names are hex too, so even a
 ///   non-UTF-8 field name round-trips byte-exact; a plain Kafka
 ///   client never produces exotic shapes).
+pub(crate) fn decode_fields_into(fields: Vec<(Vec<u8>, Vec<u8>)>) -> DecodedFields {
+    decode_fields(&fields)
+}
+
 pub(super) fn decode_fields(fields: &[(Vec<u8>, Vec<u8>)]) -> DecodedFields {
     fn name(p: &(Vec<u8>, Vec<u8>)) -> &[u8] {
         p.0.as_slice()
@@ -228,4 +125,45 @@ fn envelope_record(fields: &[(Vec<u8>, Vec<u8>)]) -> DecodedFields {
         Some(json.into_bytes()),
         vec![(ENVELOPE_MARKER.as_bytes().to_vec(), None)],
     )
+}
+
+/// Zero-allocation fast decoder for standard headerless Kafka Lite entries
+/// (`[("k", k), ("v"|"__null__", v)]` or `[("v"|"__null__", v)]`).
+#[inline]
+pub(crate) fn decode_borrowed_fast(raw: &[u8]) -> Option<BorrowedKv<'_>> {
+    let (_, body) = codec::decode_envelope(raw);
+    let n = u32::from_be_bytes(body.get(0..4)?.try_into().ok()?) as usize;
+    if n == 0 || n > 2 {
+        return None;
+    }
+    let mut i = 4usize;
+    let mut take = |len: usize| -> Option<&[u8]> {
+        let s = body.get(i..i + len)?;
+        i += len;
+        Some(s)
+    };
+    let f0_len = u32::from_be_bytes(take(4)?.try_into().ok()?) as usize;
+    let f0 = take(f0_len)?;
+    let v0_len = u32::from_be_bytes(take(4)?.try_into().ok()?) as usize;
+    let v0 = take(v0_len)?;
+    if n == 1 {
+        return match f0 {
+            b"v" => Some((None, Some(v0))),
+            b"__null__" => Some((None, None)),
+            _ => None,
+        };
+    }
+    let f1_len = u32::from_be_bytes(take(4)?.try_into().ok()?) as usize;
+    let f1 = take(f1_len)?;
+    let v1_len = u32::from_be_bytes(take(4)?.try_into().ok()?) as usize;
+    let v1 = take(v1_len)?;
+    if f0 == b"k" {
+        match f1 {
+            b"v" => Some((Some(v0), Some(v1))),
+            b"__null__" => Some((Some(v0), None)),
+            _ => None,
+        }
+    } else {
+        None
+    }
 }

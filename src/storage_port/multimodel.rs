@@ -99,6 +99,22 @@ pub fn log_append(
     }
 }
 
+/// Stage a batch onto `LogPort` without a redundant second `fdatasync` when
+/// standalone primary storage already durably committed (`15-4`).
+pub fn log_append_staged(
+    port: &StoragePort,
+    topic: &str,
+    partition: u32,
+    entries: &[LogAppendInput],
+) -> PortResult<u64> {
+    match port {
+        #[cfg(feature = "backend-orkv")]
+        StoragePort::Orkv(h) => super::orkv_multimodel::log_append_staged(h, topic, partition, entries),
+        #[cfg(feature = "backend-rocksdb")]
+        StoragePort::LegacyRocks(_) => log_append(port, topic, partition, entries),
+    }
+}
+
 /// Fetch up to `max_records` starting at monotonic `start_offset`.
 pub fn log_fetch(
     port: &StoragePort,

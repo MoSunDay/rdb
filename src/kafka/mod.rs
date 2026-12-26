@@ -33,6 +33,7 @@ mod codec_tests;
 pub mod conn;
 pub mod coordinator;
 pub mod errors;
+pub mod fast_path;
 pub mod fetch;
 pub mod fetch_records;
 #[cfg(test)]
