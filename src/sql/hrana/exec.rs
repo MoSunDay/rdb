@@ -445,7 +445,10 @@ pub async fn run_pipeline_pinned(
                     Err(error) => StreamResult::Error { error },
                 }
             }
-            other => run_stream_req(shared, sess, other, &mut closed).await,
+            other => {
+                *stmt_cache = None;
+                run_stream_req(shared, sess, other, &mut closed).await
+            }
         };
         results.push(res);
     }
@@ -487,6 +490,20 @@ async fn exec_stmt_cached(
                         raw_sql,
                     )
                     .map_err(|e| sql_error_to_hrana(&e))?;
+                    let cacheable = matches!(
+                        cached.stmt.as_ref(),
+                        Statement::Select(_)
+                            | Statement::Insert { .. }
+                            | Statement::Update { .. }
+                            | Statement::Delete { .. }
+                            | Statement::Begin
+                            | Statement::Commit
+                            | Statement::Rollback
+                    );
+                    if !cacheable {
+                        *stmt_cache = None;
+                        return exec_stmt(shared, sess, stmt).await;
+                    }
                     let mut parsed = (*cached.stmt).clone();
                     if let Some(ref ns) = sess.db_ns {
                         rewrite_stmt_for_namespace(&mut parsed, ns, &sess.attached_dbs);
@@ -524,5 +541,6 @@ async fn exec_stmt_cached(
             }
         }
     }
+    *stmt_cache = None;
     exec_stmt(shared, sess, stmt).await
 }

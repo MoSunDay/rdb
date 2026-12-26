@@ -90,6 +90,45 @@ pub(crate) fn expr_has_session_func(expr: &Expr) -> bool {
     }
 }
 
+pub(crate) fn expr_has_row_count_func(expr: &Expr) -> bool {
+    match expr {
+        Expr::Func { name, args } => {
+            (args.is_empty()
+                && (name.eq_ignore_ascii_case("row_count")
+                    || name.eq_ignore_ascii_case("changes")
+                    || name.eq_ignore_ascii_case("total_changes")))
+                || args.iter().any(expr_has_row_count_func)
+        }
+        Expr::Not(x)
+        | Expr::Neg(x)
+        | Expr::InHashSet { expr: x, .. }
+        | Expr::IsNull { expr: x, .. }
+        | Expr::Cast { expr: x, .. } => expr_has_row_count_func(x),
+        Expr::BinaryOp { left, right, .. } => {
+            expr_has_row_count_func(left) || expr_has_row_count_func(right)
+        }
+        Expr::Between { expr, low, high, .. } => {
+            expr_has_row_count_func(expr)
+                || expr_has_row_count_func(low)
+                || expr_has_row_count_func(high)
+        }
+        Expr::InList { expr, list, .. } => {
+            expr_has_row_count_func(expr) || list.iter().any(expr_has_row_count_func)
+        }
+        Expr::Like { expr, pattern, .. } => {
+            expr_has_row_count_func(expr) || expr_has_row_count_func(pattern)
+        }
+        Expr::Case { operand, branches, else_expr } => {
+            operand.as_deref().is_some_and(expr_has_row_count_func)
+                || branches
+                    .iter()
+                    .any(|(w, t)| expr_has_row_count_func(w) || expr_has_row_count_func(t))
+                || else_expr.as_deref().is_some_and(expr_has_row_count_func)
+        }
+        _ => false,
+    }
+}
+
 pub(crate) fn query_has_session_func(q: &Query) -> bool {
     !matches!(&q.from, TableRef::Table { .. } | TableRef::NoTable)
         || q.items.iter().any(|it| match it {

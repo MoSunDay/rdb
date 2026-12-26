@@ -307,12 +307,12 @@ async fn handle_rdbp_stream<S: AsyncRead + AsyncWrite + Unpin>(
     rt: &HranaRuntime,
     peer_host: &str,
 ) {
-    use super::baton::{checkout_session, InFlightGuard};
+    use super::baton::{checkout_pinned_session, PinnedSessionGuard};
     let expected_tok = effective_token(&shared.conf);
     let local_uds_noauth = peer_host == "unix" && expected_tok.is_empty();
     let mut out_frame: Vec<u8> = Vec::with_capacity(512);
     let mut tmp = [0u8; 4096];
-    let mut pinned: Option<(String, Option<String>, InFlightGuard<'_>)> = None;
+    let mut pinned: Option<(String, Option<String>, PinnedSessionGuard<'_>)> = None;
     let mut stmt_cache: Option<StreamStmtCache> = None;
     let stream_baton_id = format!(
         "rdbp-{}",
@@ -336,9 +336,9 @@ async fn handle_rdbp_stream<S: AsyncRead + AsyncWrite + Unpin>(
         }
         let total = 8 + payload_len;
         while buf.len() < total {
-            match sock.read(&mut tmp).await {
-                Ok(0) | Err(_) => return,
-                Ok(n) => buf.extend_from_slice(&tmp[..n]),
+            match tokio::time::timeout(BODY_TIMEOUT, sock.read(&mut tmp)).await {
+                Ok(Ok(0)) | Ok(Err(_)) | Err(_) => return,
+                Ok(Ok(n)) => buf.extend_from_slice(&tmp[..n]),
             }
         }
 
@@ -387,32 +387,36 @@ async fn handle_rdbp_stream<S: AsyncRead + AsyncWrite + Unpin>(
                                     };
                                     if can_use_pinned {
                                         if pinned.is_none() {
-                                            match checkout_session(
+                                            match checkout_pinned_session(
                                                 &shared.sql_ts,
                                                 rt,
-                                                None,
                                                 peer_host,
                                                 db_ns.clone(),
                                             ) {
-                                                Ok(s) => {
+                                                Ok(guard) => {
                                                     pinned = Some((
                                                         stream_baton_id.clone(),
                                                         db_ns,
-                                                        InFlightGuard {
-                                                            oracle: &shared.sql_ts,
-                                                            session: Some(s),
-                                                        },
+                                                        guard,
                                                     ));
                                                 }
                                                 Err(err) => {
+                                                    let st = if err.code == "STREAM_LIMIT" {
+                                                        503u16
+                                                    } else {
+                                                        400u16
+                                                    };
                                                     let msg = serde_json::to_vec(&err).unwrap_or_default();
                                                     out_frame.clear();
                                                     out_frame.extend_from_slice(b"RDBP");
-                                                    out_frame.extend_from_slice(&400u16.to_le_bytes());
+                                                    out_frame.extend_from_slice(&st.to_le_bytes());
                                                     out_frame.extend_from_slice(&(msg.len() as u32).to_le_bytes());
                                                     out_frame.extend_from_slice(&msg);
                                                     buf.drain(..total);
-                                                    if sock.write_all(&out_frame).await.is_err() {
+                                                    if tokio::time::timeout(WRITE_TIMEOUT, sock.write_all(&out_frame))
+                                                        .await
+                                                        .is_err()
+                                                    {
                                                         return;
                                                     }
                                                     continue;
@@ -421,22 +425,37 @@ async fn handle_rdbp_stream<S: AsyncRead + AsyncWrite + Unpin>(
                                         }
                                         let (b_id, _, guard) = pinned.as_mut().expect("pinned");
                                         let sess = guard.session.as_mut().expect("pinned sess");
-                                        let (closed, results) =
-                                            run_pipeline_pinned(shared, sess, parsed, &mut stmt_cache)
-                                                .await;
-                                        let next_baton = if closed {
-                                            pinned = None;
-                                            stmt_cache = None;
-                                            None
-                                        } else {
-                                            Some(b_id.clone())
-                                        };
-                                        let resp = super::proto::PipelineResp {
-                                            baton: next_baton,
-                                            base_url: None,
-                                            results,
-                                        };
-                                        (200u16, encode_pipeline_resp(&resp))
+                                        match tokio::time::timeout(
+                                            QUERY_TIMEOUT,
+                                            run_pipeline_pinned(shared, sess, parsed, &mut stmt_cache),
+                                        )
+                                        .await
+                                        {
+                                            Ok((closed, results)) => {
+                                                let next_baton = if closed {
+                                                    pinned = None;
+                                                    stmt_cache = None;
+                                                    None
+                                                } else {
+                                                    Some(b_id.clone())
+                                                };
+                                                let resp = super::proto::PipelineResp {
+                                                    baton: next_baton,
+                                                    base_url: None,
+                                                    results,
+                                                };
+                                                (200u16, encode_pipeline_resp(&resp))
+                                            }
+                                            Err(_) => {
+                                                pinned = None;
+                                                stmt_cache = None;
+                                                let err = super::proto::hrana_err(
+                                                    "TIMEOUT",
+                                                    "pipeline execution timed out",
+                                                );
+                                                (408u16, serde_json::to_vec(&err).unwrap_or_default())
+                                            }
+                                        }
                                     } else {
                                         match run_pipeline_in_db(shared, rt, parsed, peer_host, db_ns).await {
                                             PipelineOutcome::Ok(resp) => (200u16, encode_pipeline_resp(&resp)),
@@ -463,7 +482,10 @@ async fn handle_rdbp_stream<S: AsyncRead + AsyncWrite + Unpin>(
         out_frame.extend_from_slice(&status.to_le_bytes());
         out_frame.extend_from_slice(&(body.len() as u32).to_le_bytes());
         out_frame.extend_from_slice(&body);
-        if sock.write_all(&out_frame).await.is_err() {
+        if !matches!(
+            tokio::time::timeout(WRITE_TIMEOUT, sock.write_all(&out_frame)).await,
+            Ok(Ok(()))
+        ) {
             return;
         }
     }

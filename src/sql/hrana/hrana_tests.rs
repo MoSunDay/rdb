@@ -245,3 +245,47 @@ fn hrana_auth_is_fail_closed_and_gzip_cap_enforced() {
     );
     assert_eq!(maybe_decompress_gzip(&hdrs, gz, 4).unwrap_err().status, 413);
 }
+
+#[test]
+fn rdbp_pinned_sessions_enforce_max_sessions_quota_and_release_on_drop() {
+    use std::sync::atomic::Ordering;
+    use super::baton::{checkout_pinned_session, checkout_session, checkin_session};
+
+    let oracle = Oracle::new();
+    let rt = create_runtime(2, Duration::from_secs(60));
+
+    let g1 = checkout_pinned_session(&oracle, &rt, "unix", None).expect("pinned slot 1");
+    let g2 = checkout_pinned_session(&oracle, &rt, "unix", None).expect("pinned slot 2");
+    assert_eq!(rt.active_pinned.load(Ordering::Acquire), 2);
+
+    // 3rd pinned session must be rejected with STREAM_LIMIT.
+    let err_p = checkout_pinned_session(&oracle, &rt, "unix", None)
+        .err()
+        .expect("3rd pinned must fail");
+    assert_eq!(err_p.code, "STREAM_LIMIT");
+
+    // HTTP baton checkin must also respect active_pinned against max_sessions.
+    let s3 = checkout_session(&oracle, &rt, None, "127.0.0.1", None).unwrap();
+    let err_h = checkin_session(&oracle, &rt, s3).unwrap_err();
+    assert_eq!(err_h.code, "STREAM_LIMIT");
+
+    // Dropping one pinned guard immediately frees capacity for both pinned & HTTP batons.
+    drop(g1);
+    assert_eq!(rt.active_pinned.load(Ordering::Acquire), 1);
+    let s4 = checkout_session(&oracle, &rt, None, "127.0.0.1", None).unwrap();
+    let tok = checkin_session(&oracle, &rt, s4).expect("checkin succeeds after drop");
+    assert!(rt.sessions.contains_key(&tok));
+
+    // Now sessions(1) + active_pinned(1) == 2 => next pinned must fail until drop.
+    let err_p2 = checkout_pinned_session(&oracle, &rt, "unix", None)
+        .err()
+        .expect("full with 1 HTTP + 1 pinned");
+    assert_eq!(err_p2.code, "STREAM_LIMIT");
+
+    drop(g2);
+    assert_eq!(rt.active_pinned.load(Ordering::Acquire), 0);
+    let g3 = checkout_pinned_session(&oracle, &rt, "unix", None).expect("slot freed");
+    assert_eq!(rt.active_pinned.load(Ordering::Acquire), 1);
+    drop(g3);
+    assert_eq!(rt.active_pinned.load(Ordering::Acquire), 0);
+}

@@ -3,7 +3,7 @@
 //! idle-TTL MVCC snapshot / row-latch cleanup.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -35,10 +35,27 @@ pub struct BatonSession {
 /// Shared sharded Hrana session registry owned by one listener.
 pub struct HranaRuntime {
     pub sessions: DashMap<String, BatonSession>,
+    pub active_pinned: AtomicUsize,
     pub max_sessions: usize,
     pub idle_ttl: Duration,
     pub next_conn_id: AtomicI64,
     pub baton_seq: AtomicU64,
+}
+
+/// RAII guard for a stream-pinned `RDBP` session counted against `rt.max_sessions` (`18-1`).
+pub struct PinnedSessionGuard<'a> {
+    pub oracle: &'a Oracle,
+    pub rt: &'a HranaRuntime,
+    pub session: Option<BatonSession>,
+}
+
+impl Drop for PinnedSessionGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(mut sess) = self.session.take() {
+            rollback_session(self.oracle, &mut sess.sql_sess);
+        }
+        self.rt.active_pinned.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 /// RAII guard guaranteeing that any open MVCC transaction on a checked-out
@@ -61,11 +78,62 @@ impl Drop for InFlightGuard<'_> {
 pub fn create_runtime(max_sessions: usize, idle_ttl: Duration) -> Arc<HranaRuntime> {
     Arc::new(HranaRuntime {
         sessions: DashMap::new(),
+        active_pinned: AtomicUsize::new(0),
         max_sessions: max_sessions.max(1),
         idle_ttl,
         next_conn_id: AtomicI64::new(1),
         baton_seq: AtomicU64::new(1),
     })
+}
+
+/// Reserve one pinned session slot against `rt.max_sessions` (sweeping expired
+/// DashMap sessions if full) and return an RAII [`PinnedSessionGuard`].
+pub fn checkout_pinned_session<'a>(
+    oracle: &'a Oracle,
+    rt: &'a HranaRuntime,
+    peer_host: &str,
+    db_ns: Option<String>,
+) -> Result<PinnedSessionGuard<'a>, HranaError> {
+    let mut reserved = false;
+    for attempt in 0..2 {
+        loop {
+            let pinned = rt.active_pinned.load(Ordering::Acquire);
+            if rt.sessions.len() + pinned >= rt.max_sessions {
+                break;
+            }
+            if rt
+                .active_pinned
+                .compare_exchange_weak(pinned, pinned + 1, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                reserved = true;
+                break;
+            }
+        }
+        if reserved {
+            break;
+        }
+        if attempt == 0 {
+            sweep_expired(oracle, rt);
+        }
+    }
+    if !reserved {
+        return Err(hrana_err(
+            "STREAM_LIMIT",
+            "maximum concurrent Hrana baton sessions reached",
+        ));
+    }
+    match checkout_session(oracle, rt, None, peer_host, db_ns) {
+        Ok(sess) => Ok(PinnedSessionGuard {
+            oracle,
+            rt,
+            session: Some(sess),
+        }),
+        Err(err) => {
+            rt.active_pinned.fetch_sub(1, Ordering::AcqRel);
+            Err(err)
+        }
+    }
 }
 
 /// Roll back any open MVCC transaction on `sess`, unregistering its snapshot
@@ -171,12 +239,12 @@ pub fn checkin_session(
 ) -> Result<String, HranaError> {
     sess.last_used = Instant::now();
     let tok = generate_baton(&rt.baton_seq);
-    if rt.sessions.len() < rt.max_sessions {
+    if rt.sessions.len() + rt.active_pinned.load(Ordering::Acquire) < rt.max_sessions {
         rt.sessions.insert(tok.clone(), sess);
         return Ok(tok);
     }
     sweep_expired(oracle, rt);
-    if rt.sessions.len() >= rt.max_sessions {
+    if rt.sessions.len() + rt.active_pinned.load(Ordering::Acquire) >= rt.max_sessions {
         rollback_session(oracle, &mut sess.sql_sess);
         return Err(hrana_err(
             "STREAM_LIMIT",

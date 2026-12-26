@@ -373,7 +373,7 @@ pub async fn execute(
     enforce_sql_cluster_fence(shared, &stmt)?;
     let start = std::time::Instant::now();
     let kind = stmt.metric_kind();
-    let is_row_count_query = matches!(&stmt, Statement::Select(q) if q.items.iter().any(|it| matches!(it, crate::sql::parse::ast::SelectItem::Expr { expr: crate::sql::parse::ast::Expr::Func { name, .. }, .. } if name.eq_ignore_ascii_case("row_count") || name.eq_ignore_ascii_case("changes") || name.eq_ignore_ascii_case("total_changes"))));
+    let is_row_count_query = matches!(&stmt, Statement::Select(q) if q.items.iter().any(|it| matches!(it, crate::sql::parse::ast::SelectItem::Expr { expr, .. } if session_funcs::expr_has_row_count_func(expr))));
     let skip_subst = matches!(
         &stmt,
         Statement::Insert {

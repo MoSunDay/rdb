@@ -344,3 +344,98 @@ async fn projected_scan_inside_explicit_read_tx_preserves_all_rows() {
     assert_eq!(res3.rows[0][1], EmbeddedValue::Integer(6));
     conn.execute("COMMIT", &[]).await.unwrap();
 }
+
+#[tokio::test]
+async fn insert_stream_preserves_hwm_query_only_changes_and_point_int_update_guards() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = EmbeddedDb::open(dir.path().join("stream_18_1.rdb"), EmbeddedOpts::default()).unwrap();
+    let conn = db.connect();
+    conn.execute_batch(
+        "CREATE TABLE items(id INT PRIMARY KEY, v INT, name TEXT);
+         CREATE INDEX idx_items_name ON items(name);",
+    )
+    .await
+    .unwrap();
+
+    // 1. Multi-row literal INSERT >= 64 bytes whose 2nd row has a type mismatch ('oops' for INT):
+    //    must fall back cleanly WITHOUT poisoning monotone_pk_hwm to 12.
+    let bad = conn
+        .execute(
+            "INSERT INTO items VALUES (10, 1, 'alpha_long_row'), (11, 'oops', 'beta_long_row'), (12, 3, 'gamma_long_row')",
+            &[],
+        )
+        .await;
+    assert!(bad.is_err(), "type-mismatched bulk INSERT must error");
+
+    // 2. Insert PK 10 normally, then attempt bulk INSERT starting at PK 10:
+    //    duplicate PK MUST still be rejected (proving HWM was not poisoned).
+    conn.execute("INSERT INTO items VALUES (10, 1, 'row10')", &[])
+        .await
+        .unwrap();
+    let dup = conn
+        .execute(
+            "INSERT INTO items VALUES (10, 2, 'dup_long_row_10'), (11, 2, 'ok_long_row_11'), (12, 3, 'ok_long_row_12')",
+            &[],
+        )
+        .await;
+    assert!(dup.is_err(), "duplicate PK 10 must be rejected after fallback");
+
+    // 3. Valid streaming bulk INSERT under PRAGMA synchronous = FULL (ELR path)
+    //    must update CHANGES() and TOTAL_CHANGES().
+    conn.execute("PRAGMA synchronous = FULL", &[]).await.unwrap();
+    let n = conn
+        .execute(
+            "INSERT INTO items VALUES (100, 10, 'r100_stream'), (101, 20, 'r101_stream'), (102, 30, 'r102_stream'), (103, 40, 'r103_stream')",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(n, 4);
+    let ch = conn.query("SELECT CHANGES(), TOTAL_CHANGES()", &[]).await.unwrap();
+    assert_eq!(ch.rows[0][0], EmbeddedValue::Integer(4));
+    assert_eq!(ch.rows[0][1], EmbeddedValue::Integer(5));
+    // Nested CHANGES() expression must also preserve last_row_count.
+    let ch2 = conn.query("SELECT CHANGES() + 0", &[]).await.unwrap();
+    assert_eq!(ch2.rows[0][0], EmbeddedValue::Integer(4));
+    let ch3 = conn.query("SELECT CHANGES()", &[]).await.unwrap();
+    assert_eq!(ch3.rows[0][0], EmbeddedValue::Integer(4));
+
+    // 4. PRAGMA query_only = ON must reject both streaming bulk INSERT and fast point UPDATE.
+    conn.execute("PRAGMA query_only = ON", &[]).await.unwrap();
+    let ro_ins = conn
+        .execute(
+            "INSERT INTO items VALUES (200, 1, 'ro_row_200'), (201, 2, 'ro_row_201'), (202, 3, 'ro_row_202')",
+            &[],
+        )
+        .await;
+    assert!(ro_ins.is_err(), "query_only must block streaming bulk INSERT");
+    let ro_upd = conn
+        .execute("UPDATE items SET v = v + 1 WHERE id = 100", &[])
+        .await;
+    assert!(ro_upd.is_err(), "query_only must block fast point UPDATE");
+    let cnt = conn.query("SELECT COUNT(*) FROM items", &[]).await.unwrap();
+    assert_eq!(cnt.rows[0][0], EmbeddedValue::Integer(5));
+
+    // 5. Disable query_only: fast point UPDATE + strict_pk no-op count + i64 overflow fallback.
+    conn.execute("PRAGMA query_only = OFF", &[]).await.unwrap();
+    assert_eq!(
+        conn.execute("UPDATE items SET v = v + 5 WHERE id = 100", &[])
+            .await
+            .unwrap(),
+        1
+    );
+    let v100 = conn.query("SELECT v FROM items WHERE id = 100", &[]).await.unwrap();
+    assert_eq!(v100.rows[0][0], EmbeddedValue::Integer(15));
+    // No-op UPDATE on strict_pk embedded session still reports 1 matched row.
+    assert_eq!(
+        conn.execute("UPDATE items SET v = 15 WHERE id = 100", &[])
+            .await
+            .unwrap(),
+        1
+    );
+    // Overflow fallback: v = i64::MAX then v + 1 must not panic.
+    conn.execute("UPDATE items SET v = 9223372036854775807 WHERE id = 101", &[])
+        .await
+        .unwrap();
+    let _ = conn.execute("UPDATE items SET v = v + 1 WHERE id = 101", &[]).await;
+}

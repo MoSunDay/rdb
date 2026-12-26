@@ -193,15 +193,17 @@ pub async fn conn_run(
                 .await
                 .map_err(|e| map_sql_error(&e))?
         } else if !conn.db.read_only
+            && !sess.pragmas.query_only
             && sess.txn.is_none()
             && core.len() >= 64
             && matches!(core.as_bytes()[0], b'I' | b'i')
         {
             if let Some(fast_out) = crate::sql::exec::insert_stream::try_direct_bulk_insert_sql(
                 &conn.db.shared,
-                &sess,
+                &mut sess,
                 core,
             )
+            .await
             .map_err(|e| map_sql_error(&e))?
             {
                 fast_out

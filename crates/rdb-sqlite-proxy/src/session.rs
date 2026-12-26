@@ -70,7 +70,7 @@ pub struct SqliteFileProxy {
     pub read_only: bool,
     transport: Arc<HranaTransport>,
     #[cfg(unix)]
-    sync_uds: Option<std::sync::Mutex<SyncUdsRdbpConn>>,
+    sync_uds: Option<Arc<std::sync::Mutex<SyncUdsRdbpConn>>>,
     baton: std::sync::Mutex<Option<String>>,
     last_changes: AtomicU64,
     last_rowid: AtomicI64,
@@ -104,10 +104,12 @@ impl SqliteFileProxy {
         let transport = build_transport(ep, Some(descriptor.database_id.clone()))?;
         #[cfg(unix)]
         let sync_uds = match &transport.kind {
-            TransportKind::Unix { path } => Some(std::sync::Mutex::new(SyncUdsRdbpConn::new(
-                path.clone(),
-                transport.token.clone(),
-                transport.database.clone(),
+            TransportKind::Unix { path } => Some(Arc::new(std::sync::Mutex::new(
+                SyncUdsRdbpConn::new(
+                    path.clone(),
+                    transport.token.clone(),
+                    transport.database.clone(),
+                ),
             ))),
             _ => None,
         };
@@ -143,6 +145,8 @@ impl SqliteFileProxy {
     }
 
     /// Async single parameterized statement execution over persistent Hrana baton.
+    /// On `unix://`, shares the pinned `SyncUdsRdbpConn` with `execute_sync` (`18-1`)
+    /// so mixed sync/async transactions never hit `400 BadBaton`.
     pub async fn execute_async(
         &self,
         sql: &str,
@@ -154,6 +158,21 @@ impl SqliteFileProxy {
             ));
         }
         let cur_baton = self.baton.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        #[cfg(unix)]
+        let out = if let Some(uds_mu) = &self.sync_uds {
+            let uds = Arc::clone(uds_mu);
+            let sql_owned = sql.to_string();
+            let params_owned = params.to_vec();
+            tokio::task::spawn_blocking(move || {
+                let mut conn = uds.lock().unwrap_or_else(|e| e.into_inner());
+                hrana_execute_sync_uds(&mut conn, cur_baton.as_deref(), true, &sql_owned, &params_owned)
+            })
+            .await
+            .map_err(|e| RdbError::Io(format!("sync_uds execute join: {e}")))??
+        } else {
+            hrana_execute(&self.transport, cur_baton.as_deref(), true, sql, params).await?
+        };
+        #[cfg(not(unix))]
         let out = hrana_execute(&self.transport, cur_baton.as_deref(), true, sql, params).await?;
         *self.baton.lock().unwrap_or_else(|e| e.into_inner()) = out.baton;
         if is_dml_sql(sql) || out.affected > 0 {
@@ -183,6 +202,23 @@ impl SqliteFileProxy {
             ));
         }
         let cur_baton = self.baton.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        #[cfg(unix)]
+        let out = if let Some(uds_mu) = &self.sync_uds {
+            let uds = Arc::clone(uds_mu);
+            let owned: Vec<(String, Vec<RdbValue>)> =
+                stmts.iter().map(|(s, p)| ((*s).to_string(), p.clone())).collect();
+            tokio::task::spawn_blocking(move || {
+                let refs: Vec<(&str, Vec<RdbValue>)> =
+                    owned.iter().map(|(s, p)| (s.as_str(), p.clone())).collect();
+                let mut conn = uds.lock().unwrap_or_else(|e| e.into_inner());
+                hrana_execute_pipeline_sync_uds(&mut conn, cur_baton.as_deref(), true, &refs)
+            })
+            .await
+            .map_err(|e| RdbError::Io(format!("sync_uds pipeline join: {e}")))??
+        } else {
+            hrana_execute_pipeline(&self.transport, cur_baton.as_deref(), true, stmts).await?
+        };
+        #[cfg(not(unix))]
         let out = hrana_execute_pipeline(&self.transport, cur_baton.as_deref(), true, stmts).await?;
         *self.baton.lock().unwrap_or_else(|e| e.into_inner()) = out.baton;
         for ((stmt_sql, _), res) in stmts.iter().zip(&out.results) {
@@ -391,6 +427,18 @@ impl SqliteFileProxy {
             return;
         }
         let tok = self.baton.lock().unwrap_or_else(|e| e.into_inner()).take();
+        #[cfg(unix)]
+        if let Some(uds_mu) = &self.sync_uds {
+            let uds = Arc::clone(uds_mu);
+            let _ = tokio::task::spawn_blocking(move || {
+                uds.lock().unwrap_or_else(|e| e.into_inner()).close_stream();
+            })
+            .await;
+            if self.descriptor.ephemeral_memory {
+                let _ = hrana_drop_database(&self.transport).await;
+            }
+            return;
+        }
         if let Some(b) = tok {
             hrana_close_baton(&self.transport, &b).await;
         }
@@ -429,7 +477,12 @@ impl Drop for SqliteFileProxy {
         if self.closed.swap(true, Ordering::AcqRel) {
             return;
         }
-        let tok = self.baton.get_mut().unwrap_or_else(|e| e.into_inner()).take();
+        let mut tok = self.baton.get_mut().unwrap_or_else(|e| e.into_inner()).take();
+        #[cfg(unix)]
+        if let Some(uds_mu) = &self.sync_uds {
+            uds_mu.lock().unwrap_or_else(|e| e.into_inner()).close_stream();
+            tok = None;
+        }
         let transport = Arc::clone(&self.transport);
         let drop_mem = self.descriptor.ephemeral_memory;
         if tok.is_some() || drop_mem {

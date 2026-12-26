@@ -378,6 +378,12 @@ pub(crate) async fn try_fast_point_int_update(
     use crate::sql::parse::ast::{BinOp, Expr};
     use crate::sql::storage::schema::SqlType;
 
+    if sess.pragmas.query_only {
+        return Err(SqlError::new(
+            crate::sql::parse::error::ErrorCode::Unknown,
+            "attempt to write a readonly database (query_only)",
+        ));
+    }
     let pk_indices = schema.pk_indices();
     if pk_indices.len() != 1 || schema.columns[pk_indices[0]].sql_type != SqlType::Int {
         return Ok(None);

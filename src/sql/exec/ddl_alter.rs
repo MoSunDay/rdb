@@ -668,6 +668,7 @@ pub(crate) async fn add_column(
             nullable: column.nullable,
             default: column.default.clone(),
         });
+        schema.raw_sql = None;
         Ok(DdlPlan {
             mutations: vec![CatalogMutation::Put(schema)],
             schema: None,

@@ -1,0 +1,413 @@
+=== 1. CLIPPY ===
+    Checking rdb v0.3.0 (/root/rdb)
+    Checking rdb-sql-client v0.3.0 (/root/rdb/crates/rdb-sql-client)
+    Checking rdb-bench v0.3.0 (/root/rdb/bench)
+    Checking rdb-migrate v0.3.0 (/root/rdb/crates/rdb-migrate)
+    Checking rdb-sqlite-proxy v0.3.0 (/root/rdb/crates/rdb-sqlite-proxy)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 9.36s
+warning: the following packages contain code that will be rejected by a future version of Rust: proc-macro-error2 v2.0.1
+note: to see what the problems were, use the option `--future-incompat-report`, or run `cargo report future-incompatibilities --id 1`
+=== 2. LIB TESTS (embedded::|sql::exec::|sql::hrana::) ===
+   Compiling rdb v0.3.0 (/root/rdb)
+   Compiling rdb-sql-client v0.3.0 (/root/rdb/crates/rdb-sql-client)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 19.49s
+warning: the following packages contain code that will be rejected by a future version of Rust: proc-macro-error2 v2.0.1
+note: to see what the problems were, use the option `--future-incompat-report`, or run `cargo report future-incompatibilities --id 1`
+     Running unittests src/lib.rs (target/debug/build/rdb/3863f2831e870e94/out/rdb-3863f2831e870e94)
+
+running 5 tests
+test embedded::embedded_tests::projected_scan_inside_explicit_read_tx_preserves_all_rows ... ok
+test embedded::embedded_tests::insert_stream_preserves_hwm_query_only_changes_and_point_int_update_guards ... ok
+test embedded::embedded_tests::t09_t12_shared_ast_cache_sync_modes_and_batched_fk_check ... ok
+test embedded::embedded_tests::embedded_open_reopen_reader_backup_and_concurrent_mvcc ... ok
+test embedded::embedded_tests::sync_mode_normal_50_restart_persistence_stress ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 1497 filtered out; finished in 0.21s
+
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.16s
+warning: the following packages contain code that will be rejected by a future version of Rust: proc-macro-error2 v2.0.1
+note: to see what the problems were, use the option `--future-incompat-report`, or run `cargo report future-incompatibilities --id 1`
+     Running unittests src/lib.rs (target/debug/build/rdb/3863f2831e870e94/out/rdb-3863f2831e870e94)
+
+running 285 tests
+test sql::exec::agg::agg_tests::coalesce_wraps_the_empty_group_sum ... ok
+test sql::exec::agg::agg_tests::func_without_agg_passes_through_untouched ... ok
+test sql::exec::agg::agg_tests::nested_abs_wraps_the_group_avg ... ok
+test sql::exec::agg::agg_tests::min_max_count_over_decimals ... ok
+test sql::exec::agg::agg_tests::group_concat_joins_with_separator ... ok
+test sql::exec::agg::agg_tests::round_wraps_the_group_sum ... ok
+test sql::exec::agg::agg_tests::sum_decimal_aligns_scales_and_lifts_ints ... ok
+test sql::exec::agg::agg_tests::sum_decimal_overflow_is_loud ... ok
+test sql::exec::agg::agg_tests::sum_decimal_with_double_coarsens ... ok
+test sql::exec::agg::agg_tests::sum_int_overflow_is_loud ... ok
+test sql::exec::ddl::starrocks_tests::build_schema_model_engine_matrix ... ok
+test sql::exec::ddl::starrocks_tests::build_schema_starrocks_pk_model ... ok
+test sql::exec::ddl::starrocks_tests::build_schema_starrocks_dup_keeps_nullability ... ok
+test sql::exec::ddl::starrocks_tests::build_schema_validates_distribution ... ok
+test sql::exec::ddl::tests::build_schema_composite_pk_rejects_auto_increment ... ok
+test sql::exec::ddl::tests::build_schema_composite_pk_type_guards ... ok
+test sql::exec::ddl::tests::build_schema_guards_decimal_pk_and_columnar ... ok
+test sql::exec::ddl::tests::build_schema_validates_auto_increment ... ok
+test sql::exec::ddl::tests::build_schema_validates_body ... ok
+test sql::exec::ddl::tests::composite_pk_table_round_trip_and_parse_guards ... ok
+test sql::exec::ddl::vector_tests::build_schema_rejects_vector_pk_and_columnar ... ok
+test sql::exec::ddl::tests::create_lookup_drop_round_trip ... ok
+test sql::exec::ddl::vector_tests::ddl_rejects_bad_vector_spellings ... ok
+test sql::exec::ddl::tests::create_table_with_decimal_column_round_trip ... ok
+test sql::exec::ddl::tests::create_auto_increment_table_persists_counter ... ok
+test sql::exec::ddl::tests::table_ids_stay_monotone_across_drop_recreate ... ok
+test sql::exec::ddl::tests::create_and_drop_index_keeps_ids_stable ... ok
+test sql::exec::ddl::starrocks_tests::starrocks_ddl_persists_model_in_catalog ... ok
+test sql::exec::ddl::tests::drop_columnar_table_purges_segments ... ok
+test sql::exec::ddl_alter::tests::rename_rejections ... ok
+test sql::exec::ddl_alter::tests::truncate_missing_table_errors ... ok
+test sql::exec::expr::tests::cmp_temporal_domains ... ok
+test sql::exec::expr::tests::coerce_temporal_cross_domain ... ok
+test sql::exec::expr::tests::coerce_temporal_strings_and_ints ... ok
+test sql::exec::expr::tests::coerce_types ... ok
+test sql::exec::expr::tests::decimal_tests::cmp_datetime_and_date_preserves_operand_order ... ok
+test sql::exec::expr::tests::decimal_tests::cmp_decimal_domains ... ok
+test sql::exec::expr::tests::decimal_tests::coerce_decimal_columns ... ok
+test sql::exec::expr::tests::decimal_tests::coerce_decimal_precision_bounds ... ok
+test sql::exec::expr::tests::decimal_tests::coerce_vector_literals_and_dimension_gate ... ok
+test sql::exec::expr::tests::decimal_tests::deeply_nested_expr_returns_error_instead_of_stack_overflow ... ok
+test sql::exec::expr::tests::decimal_tests::eval_decimal_arith_and_truthy ... ok
+test sql::exec::expr::tests::decimal_tests::eval_division_decimal_scale_and_rounding ... ok
+test sql::exec::expr::tests::decimal_tests::like_propagates_null_operands ... ok
+test sql::exec::expr::tests::decimal_tests::vector_comparisons_equal_only ... ok
+test sql::exec::expr::tests::eval_arith_and_compare ... ok
+test sql::exec::expr::tests::eval_bitops_through_binop ... ok
+test sql::exec::expr::tests::eval_int_overflow_is_loud ... ok
+test sql::exec::expr::tests::eval_like_patterns ... ok
+test sql::exec::expr::tests::eval_logical_xor_three_valued ... ok
+test sql::exec::expr::tests::eval_neg_extremes ... ok
+test sql::exec::expr::tests::eval_null_safe_equality ... ok
+test sql::exec::expr::tests::eval_null_semantics ... ok
+test sql::exec::expr::tests::in_null_semantics ... ok
+test sql::exec::expr::tests::not_null_is_null ... ok
+test sql::exec::expr::tests::temporal_arith_errors_loudly ... ok
+test sql::exec::expr_decimal_wide::tests::div_rounds_away_from_zero_by_exact_quotient_sign ... ok
+test sql::exec::expr_decimal_wide::tests::div_rounds_exact_ties_away_from_zero ... ok
+test sql::exec::expr_decimal_wide::tests::exact_decimal_vs_f64_and_int_and_decimal_extremes ... ok
+test sql::exec::expr_decimal_wide::tests::wide_div_keeps_exact_precision_and_errors_only_on_real_overflow ... ok
+test sql::exec::expr_like::tests::ascii_ci_like_matches_escapes_and_unicode ... ok
+test sql::exec::expr_like::tests::empty_string_and_pattern ... ok
+test sql::exec::expr_like::tests::escapes_bind_the_next_pattern_char ... ok
+test sql::exec::expr_like::tests::long_inputs_walk_the_dp_without_recursion ... ok
+test sql::exec::expr_like::tests::wildcard_runs_and_single_chars ... ok
+test sql::exec::func::control::tests::case_and_cast_compose_with_the_executor ... ok
+test sql::exec::func::control::tests::case_searched_and_simple_forms ... ok
+test sql::exec::func::control::tests::case_short_circuits_then_branches ... ok
+test sql::exec::func::control::tests::cast_char_truncates_chars ... ok
+test sql::exec::func::control::tests::cast_decimal_reuses_column_coercion ... ok
+test sql::exec::func::control::tests::cast_signed_matrix ... ok
+test sql::exec::func::control::tests::cast_unsigned_bounds ... ok
+test sql::exec::func::control::tests::coalesce_first_non_null ... ok
+test sql::exec::func::control::tests::if_is_lazy_and_treats_null_as_false ... ok
+test sql::exec::func::control::tests::ifnull_returns_first_non_null_lazily ... ok
+test sql::exec::func::control::tests::nullif_nulls_on_equality ... ok
+test sql::exec::func::control::tests::version_is_the_crate_version ... ok
+test sql::exec::func::datetime::tests::clock_functions_smoke ... ok
+test sql::exec::func::datetime::tests::curtime_renders_hms_text ... ok
+test sql::exec::func::datetime::tests::date_extracts_date_part ... ok
+test sql::exec::func::datetime::tests::year_month_day_extraction ... ok
+test sql::exec::func::datetime_more::tests::date_add_mirrors_str_and_int_inputs ... ok
+test sql::exec::func::datetime_more::tests::date_add_units ... ok
+test sql::exec::func::datetime_more::tests::date_format_common_specifiers ... ok
+test sql::exec::func::datetime_more::tests::datediff_sign_follows_order ... ok
+test sql::exec::func::datetime_more::tests::unix_timestamp_pair ... ok
+test sql::exec::func::meta::tests::lazy_control_and_reducer_typing ... ok
+test sql::exec::func::meta::tests::mirroring_entries_follow_their_input ... ok
+test sql::exec::func::numeric::tests::abs_keeps_scale_and_guards_min ... ok
+test sql::exec::func::numeric::tests::bitops_use_u64_two_complement_semantics ... ok
+test sql::exec::func::numeric::tests::ceil_floor_mirror_the_input_domain ... ok
+test sql::exec::func::numeric::tests::round_half_away_from_zero ... ok
+test sql::exec::func::numeric::tests::round_int_and_double_domains ... ok
+test sql::exec::func::numeric::tests::round_truncate_null_scale_is_null ... ok
+test sql::exec::func::numeric::tests::truncate_cuts_toward_zero ... ok
+test sql::exec::func::numeric::wp5_numeric_tests::wp5_checked_arithmetic_and_string_caps_never_panic ... ok
+test sql::exec::func::numeric_more::tests::greatest_arity_errors ... ok
+test sql::exec::func::numeric_more::tests::greatest_least_null_and_type_widening ... ok
+test sql::exec::func::numeric_more::tests::mod_matches_the_operator ... ok
+test sql::exec::func::numeric_more::tests::pow_bounds_large_exponents ... ok
+test sql::exec::func::numeric_more::tests::pow_sqrt_sign ... ok
+test sql::exec::func::string::tests::concat_coerces_and_propagates_null ... ok
+test sql::exec::func::string::tests::concat_ws_skips_nulls_but_null_sep_is_null ... ok
+test sql::exec::func::string::tests::hex_unhex_roundtrip ... ok
+test sql::exec::func::string::tests::left_right_count_characters ... ok
+test sql::exec::func::string::tests::length_counts_bytes_char_length_counts_chars ... ok
+test sql::exec::ddl_alter::tests::rename_is_catalog_only_data_and_counter_survive ... ok
+test sql::exec::func::string::tests::repeat_and_reverse ... ok
+test sql::exec::ddl_alter::tests::truncate_rejected_inside_txn_and_not_rollbackable_after ... ok
+test sql::exec::func::string::tests::upper_lower_fold_ascii_and_beyond ... ok
+test sql::exec::func::string::tests::regexp_matches_bytes_case_sensitively ... ok
+test sql::exec::func::string::tests::value_text_renders_every_domain ... ok
+test sql::exec::func::string_more::tests::locate_and_instr_are_one_search ... ok
+test sql::exec::func::string_more::tests::lpad_rpad_truncate_repeat_and_null_pad ... ok
+test sql::exec::func::string_more::tests::replace_and_empty_from ... ok
+test sql::exec::func::string_more::tests::substring_one_based_with_negative_pos ... ok
+test sql::exec::func::string_more::tests::trim_spaces_and_remstr_forms ... ok
+test sql::exec::func::tests::dispatch_owns_names_exclusively ... ok
+test sql::exec::func::vector::tests::distance_metrics_reference_points ... ok
+test sql::exec::func::vector::tests::distance_null_and_arity ... ok
+test sql::exec::func::vector::tests::distance_rejects_bad_metric_and_dim_mismatch ... ok
+test sql::exec::func::vector::tests::family_owns_only_its_names ... ok
+test sql::exec::ddl_alter::tests::truncate_columnar_table_purges_segments_and_fresh_id ... ok
+test sql::exec::func::vector::tests::string_to_vector_parses_and_aliases ... ok
+test sql::exec::func::vector::tests::vector_dim_counts_elements ... ok
+test sql::exec::func::vector::tests::vector_to_string_canonicalizes_and_aliases ... ok
+test sql::exec::ddl_alter::tests::alter_table_add_and_drop_index_reuses_index_paths ... ok
+test sql::exec::ddl::vector_tests::create_table_with_vector_column_round_trip ... ok
+test sql::exec::ddl_alter::tests::truncate_wipes_rows_resets_auto_increment_and_index_entries ... ok
+test sql::exec::func::string::tests::repeat_caps_the_result_at_the_packet_maximum ... ok
+test sql::exec::insert_select::tests::columnar_target_rejects_insert_select ... ok
+test sql::exec::insert_select::tests::select_source_enforces_not_null ... ok
+test sql::exec::render::tests::explain_join_and_direct ... ok
+test sql::exec::render::tests::explain_renders_case_cast_regexp_operators ... ok
+test sql::exec::render::tests::explain_renders_multi_line_headline_in_order ... ok
+test sql::exec::render::tests::explain_replaces_headline_with_the_access_line ... ok
+test sql::exec::render::tests::explain_select_lines ... ok
+test sql::exec::render::tests::expr_display_rendering ... ok
+test sql::exec::insert_select::tests::insert_set_normalizes_to_values ... ok
+test sql::exec::insert_select::tests::same_table_reads_pre_statement_snapshot ... ok
+test sql::exec::insert_select::tests::select_source_stages_into_txn_and_rolls_back ... ok
+test sql::exec::insert_select::tests::shares_row_construction_with_values ... ok
+test sql::exec::insert_select::tests::select_source_respects_conflict_actions ... ok
+test sql::exec::scan::scan_pk::tests::nested_joins_preserve_left_join_null_semantics_and_pushdown_guards ... ok
+test sql::exec::scan::tests::cross_join_is_full_product ... ok
+test sql::exec::scan::tests::full_join_keeps_both_sides_unmatched ... ok
+test sql::exec::scan::scan_pk::tests::pk_range_early_limit_guards_distinct_group_having_and_agg ... ok
+test sql::exec::scan::tests::left_join_null_extends_unmatched_left_rows ... ok
+test sql::exec::scan::tests::resolve_reports_ambiguity ... ok
+test sql::exec::scan::tests::materialize_nested_loop_join_with_on ... ok
+test sql::exec::scan::tests::outer_join_widens_nullability_of_the_extended_side ... ok
+test sql::exec::scan::tests::materialize_single_table_reads_catalog ... ok
+test sql::exec::ddl::vector_tests::ddl_rejects_vector_key_usages ... ok
+test sql::exec::scan::tests::right_join_null_extends_unmatched_right_rows ... ok
+test sql::exec::scan::tests::visible_rows_are_ordered_by_pk ... ok
+test sql::exec::scan::tests::using_unknown_column_fails_with_bad_field ... ok
+test sql::exec::scan::tests::visible_rows_snapshot_and_tombstones ... ok
+test sql::exec::scan::tests::using_compares_named_columns_cell_wise ... ok
+test sql::exec::select::tests::alias_beats_source_column_in_order_by ... ok
+test sql::exec::select::tests::case_cast_regexp_operators_execute ... ok
+test sql::exec::select::tests::explain_and_alias_metadata ... ok
+test sql::exec::select::tests::explain_headline_prefers_gather_in_cluster_mode ... ok
+test sql::exec::select::tests::from_dual_behaves_like_no_from ... ok
+test sql::exec::select::tests::group_by_aggregates_and_empty_global ... ok
+test sql::exec::select::tests::group_by_ordinal_groups_by_output_column ... ok
+test sql::exec::select::tests::group_by_resolves_select_aliases ... ok
+test sql::exec::select::tests::having_alias_filters_groups ... ok
+test sql::exec::select::tests::join_qualified_columns_and_ambiguity ... ok
+test sql::exec::select::tests::order_by_ordinal_out_of_range_errors ... ok
+test sql::exec::select::tests::limit_and_offset_placeholders_bind_and_run ... ok
+test sql::exec::select::tests::order_by_alias_sorts_by_projection ... ok
+test sql::exec::select::tests::order_by_ordinal_sorts_by_output_column ... ok
+test sql::exec::select::tests::result_type_pins_literals_and_typed_functions ... ok
+test sql::exec::select::tests::limit_offset_and_distinct ... ok
+test sql::exec::select::tests::part_b_function_families_execute ... ok
+test sql::exec::select::tests::select_now_metadata_is_datetime ... ok
+test sql::exec::scan::tests::interval_walk_isolates_tables_and_keeps_pk_order ... ok
+test sql::exec::select_group_fast_tests::fast_insert_parser_handles_literals_and_defers_complex_sql ... ok
+test sql::exec::select::tests::order_by_treats_null_as_smallest ... ok
+test sql::exec::sequence::tests::explicit_values_bump_the_floor ... ok
+test sql::exec::select::tests::where_drops_null_comparands ... ok
+test sql::exec::select_group_fast_tests::index_only_group_by_count_and_projected_scalar_agg_accuracy ... ok
+test sql::exec::sequence::tests::insert_path::batch_reservation_persists_through_raft ... ok
+test sql::exec::select_group_fast_tests::bulk_indexed_delete_preserves_counts_indexes_reinsert_and_restart ... ok
+test sql::exec::sequence::tests::insert_path::with_session_last_insert_id_isolates_concurrent_tasks ... ok
+test sql::exec::sequence::tests::last_insert_id_value_set_and_get ... ok
+test sql::exec::sequence::tests::null_and_zero_auto_allocate_consecutively ... ok
+test sql::exec::sequence::tests::persist_target_reserves_batches ... ok
+test sql::exec::session_funcs::tests::end_to_end_through_execute_with_fake_session ... ok
+test sql::exec::session_funcs::tests::reexecution_sees_the_new_database ... ok
+test sql::exec::session_funcs::tests::substitutes_inside_filters_and_subqueries ... ok
+test sql::exec::session_funcs::tests::substitutes_odku_assignments ... ok
+test sql::exec::session_funcs::tests::substitutes_the_three_families ... ok
+test sql::exec::session_funcs::tests::substitutes_update_and_delete_order_by ... ok
+test sql::exec::set_ops::set_ops_tests::except_all_subtracts_multiplicities ... ok
+test sql::exec::set_ops::set_ops_tests::except_distinct_drops_right_rows ... ok
+test sql::exec::set_ops::set_ops_tests::intersect_all_keeps_min_multiplicities_in_left_order ... ok
+test sql::exec::set_ops::set_ops_tests::intersect_distinct_dedups_and_keeps_common_rows ... ok
+test sql::exec::set_ops::set_ops_tests::setop_arity_and_type_errors_name_the_operator ... ok
+test sql::exec::set_ops::set_ops_tests::setops_widen_before_row_equality ... ok
+test sql::exec::select_count::tests::streaming_count_and_filtered_wide_scan_preserve_mvcc_and_limits ... ok
+test sql::exec::set_ops::set_ops_tests::sql_intersect_distinct_and_all ... ok
+test sql::exec::set_ops::set_ops_tests::sql_except_distinct_and_all ... ok
+test sql::exec::set_ops::set_ops_tests::union_all_concatenates_and_keeps_duplicates ... ok
+test sql::exec::set_ops::set_ops_tests::union_arity_mismatch_and_type_widen ... ok
+test sql::exec::set_ops::set_ops_tests::union_distinct_dedups_rows_and_nulls ... ok
+test sql::exec::set_ops::set_ops_tests::union_widens_date_to_datetime_and_lifts_cells ... ok
+test sql::exec::scan::tests::walk_and_interval_paths_agree ... ok
+test sql::exec::show::tests::show_columns_shape ... ok
+test sql::exec::scan::scan_pk::tests::t05_t08_mget_unique_in_and_lower_like_join ... ok
+test sql::exec::show::tests::show_databases_lists_default_and_session_db ... ok
+test sql::exec::set_ops::set_ops_tests::sql_mixed_chain_and_tail ... ok
+test sql::exec::sequence::tests::insert_path::explicit_value_bumps_persisted_counter ... ok
+test sql::exec::show::tests::show_variables_and_status_with_like_filter ... ok
+test sql::exec::show::tests::show_create_table_renders_starrocks_and_columnar_models ... ok
+test sql::exec::sequence::tests::insert_path::insert_allocates_for_missing_null_and_zero ... ok
+test sql::exec::func::string_more::tests::lpad_rpad_caps_the_result_at_the_packet_maximum ... ok
+test sql::exec::show::tests::show_indexes_lists_pk_and_secondary ... ok
+test sql::exec::show::tests::show_tables_lists_created_tables_with_db_column ... ok
+test sql::exec::subquery::subquery_tests::correlated_exists_is_a_semijoin ... ok
+test sql::exec::sequence::tests::insert_path::concurrent_inserts_never_share_ids_when_apply_lags ... ok
+test sql::exec::show::tests::show_create_table_renders_deterministic_round_trip_ddl ... ok
+test sql::exec::subquery::subquery_tests::correlated_inside_setop_arm_binds_per_arm ... ok
+test sql::exec::subquery::subquery_tests::correlated_in_and_not_in ... ok
+test sql::exec::subquery::subquery_tests::correlated_join_condition_rejects_loudly ... ok
+test sql::exec::subquery::subquery_tests::correlated_scalar_multi_row_is_error_1242_style ... ok
+test sql::exec::subquery::subquery_tests::correlated_nests_two_levels ... ok
+test sql::exec::subquery::subquery_tests::correlated_scalar_in_projection_and_filter ... ok
+test sql::exec::subquery::subquery_tests::genuinely_outer_refs_still_bind_and_memoize ... ok
+test sql::exec::topn::tests::hash_val_normalizes_neg_zero_and_nan ... ok
+test sql::exec::topn::tests::top_n_heap_matches_full_sort ... ok
+test sql::exec::subquery::subquery_tests::derived_table_columns_shadow_outer_names ... ok
+test sql::exec::subquery::subquery_tests::inner_unqualified_name_binds_inner_table_not_outer ... ok
+test sql::exec::subquery::subquery_tests::not_in_empty_set_and_null_traps ... ok
+test sql::exec::subquery::subquery_tests::subquery_cte_output_shadows_outer_names ... ok
+test sql::exec::subquery::subquery_tests::uncorrelated_scalar_and_in_still_fold ... ok
+test sql::exec::subquery::subquery_tests::uncorrelated_exists_folds_to_boolean ... ok
+test sql::exec::subquery::subquery_tests::unresolvable_names_stay_honest_errors ... ok
+test sql::exec::upsert::tests::columnar_rejects_odku_and_replace ... ok
+test sql::exec::upsert::tests::auto_increment_burns_on_odku_update_branch ... ok
+test sql::exec::upsert::tests::cluster_mode_rejects_odku_and_replace ... ok
+test sql::exec::upsert::tests::odku_freed_unique_value_is_reusable_within_one_statement ... ok
+test sql::exec::upsert::tests::odku_pk_move_onto_live_row_is_1062 ... ok
+test sql::exec::upsert::tests::odku_affected_rows_matrix ... ok
+test sql::exec::upsert::tests::odku_pk_change_migrates_row_and_index_entries ... ok
+test sql::exec::upsert::tests::odku_unique_preemption_errors_at_statement_in_txn ... ok
+test sql::exec::upsert::tests::odku_unique_preemption_is_1062_same_statement ... ok
+test sql::exec::upsert::tests::odku_unique_index_conflict_takes_update_branch ... ok
+test sql::exec::vector_ann::tests::push_bounded_keeps_smallest_distances ... ok
+test sql::exec::upsert::tests::odku_unknown_assignment_column_is_1054 ... ok
+test sql::exec::upsert::tests::odku_unique_value_moves_between_rows_of_one_statement ... ok
+test sql::exec::upsert::tests::odku_updates_rollback_in_txn ... ok
+test sql::exec::upsert::tests::odku_values_references_and_arith ... ok
+test sql::exec::vector_knn::tests::explain_line_names_the_collector ... ok
+test sql::exec::vector_knn::tests::cosine_topk_with_scan_order_ties ... ok
+test sql::exec::vector_knn::tests::matcher_declines_non_knn_shapes ... ok
+test sql::exec::vector_knn::tests::declined_shapes_fall_back_but_stay_correct ... ok
+test sql::exec::upsert::tests::replace_freed_unique_value_spares_the_innocent_owner ... ok
+test sql::exec::vector_knn::tests::dimension_mismatch_is_loud ... ok
+test sql::exec::upsert::tests::replace_then_unique_values_are_reusable ... ok
+test sql::exec::upsert::tests::replace_deletes_every_conflict_and_counts ... ok
+test sql::exec::vector_knn::tests::euclidean_and_dot_pick_different_neighbors ... ok
+test sql::exec::vector_knn::tests::null_distance_rows_ride_first ... ok
+test sql::exec::vector_knn::tests::filter_and_offset_still_apply ... ok
+test sql::exec::vector_knn::tests::swapped_operand_position_matches ... ok
+test sql::exec::vector_knn::tests::projection_evaluates_for_winners_only ... ok
+test sql::exec::write::tests::delete_honors_filter_and_limit ... ok
+test sql::exec::write::tests::date_primary_key_round_trips_through_row_codec ... ok
+test sql::exec::write::tests::insert_enforces_not_null_and_pk ... ok
+test sql::exec::write::tests::insert_coerces_vector_literals_and_dimension_gate ... ok
+test sql::exec::write::tests::duplicate_pk_in_one_batch_last_wins ... ok
+test sql::exec::write::tests::create_unique_index_backfills_and_enforces_on_insert ... ok
+test sql::exec::write::tests::insert_writes_physical_versions ... ok
+test sql::exec::write::tests::older_read_ts_sees_older_version ... ok
+test sql::exec::write::tests::pk_model_txn_stages_collapse_at_commit ... ok
+test sql::exec::write::tests::pk_model_insert_upserts_and_moves_unique_entries ... ok
+test sql::exec::write::tests::txn_staging_merges_own_writes_and_reads_at_read_ts ... ok
+test sql::exec::write::tests::temporal_columns_coerce_strings_and_reject_garbage ... ok
+test sql::exec::write::tests::txn_commit_flushes_and_rollback_discards ... ok
+test sql::exec::write::tests::update_pk_move_onto_live_row_is_1062 ... ok
+test sql::exec::write::tests::update_assignments_and_matching ... ok
+test sql::exec::write::tests::update_pk_change_tombstones_old_key ... ok
+test sql::exec::write::tests::update_pk_self_assign_and_vacated_moves_stay_silent ... ok
+test sql::exec::write::tests::update_two_rows_same_target_pk_is_1062 ... ok
+test sql::exec::write::tests::update_vacated_target_pk_within_statement_is_allowed ... ok
+
+test result: ok. 285 passed; 0 failed; 0 ignored; 0 measured; 1217 filtered out; finished in 2.71s
+
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.20s
+warning: the following packages contain code that will be rejected by a future version of Rust: proc-macro-error2 v2.0.1
+note: to see what the problems were, use the option `--future-incompat-report`, or run `cargo report future-incompatibilities --id 1`
+     Running unittests src/lib.rs (target/debug/build/rdb/3863f2831e870e94/out/rdb-3863f2831e870e94)
+
+running 7 tests
+test sql::hrana::hrana_tests::eval_batch_cond_covers_all_hrana_v2_v3_combinators ... ok
+test sql::hrana::hrana_tests::split_sql_sequence_respects_quotes_comments_and_triggers ... ok
+test sql::hrana::hrana_tests::rewrite_params_handles_positional_indexed_named_quotes_and_casts ... ok
+test sql::hrana::hrana_tests::hrana_auth_is_fail_closed_and_gzip_cap_enforced ... ok
+test sql::hrana::hrana_tests::base64_and_hrana_value_round_trip ... ok
+test sql::hrana::hrana_tests::rdbp_pinned_sessions_enforce_max_sessions_quota_and_release_on_drop ... ok
+test sql::hrana::hrana_tests::baton_ttl_and_drop_guard_release_mvcc_snapshots ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 1495 filtered out; finished in 0.00s
+
+=== 3. CLIENT + PROXY TESTS ===
+   Compiling rdb v0.3.0 (/root/rdb)
+   Compiling rdb-sql-client v0.3.0 (/root/rdb/crates/rdb-sql-client)
+   Compiling rdb-sqlite-proxy v0.3.0 (/root/rdb/crates/rdb-sqlite-proxy)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 9.93s
+warning: the following packages contain code that will be rejected by a future version of Rust: proc-macro-error2 v2.0.1
+note: to see what the problems were, use the option `--future-incompat-report`, or run `cargo report future-incompatibilities --id 1`
+     Running unittests src/lib.rs (target/debug/build/rdb-sql-client/6139fe8d87960a39/out/rdb_sql_client-6139fe8d87960a39)
+
+running 8 tests
+test hrana_bin_codec::tests::binary_req_and_resp_roundtrip_all_value_types ... ok
+test tests::parse_database_url_handles_all_modes ... ok
+test hrana_wire_tests::chunked_and_gzip_hrana_response_decode ... ok
+test hrana_wire_tests::drop_remote_connection_closes_baton ... ok
+test tests::read_preference_routes_replicas_for_reads_and_primary_for_writes ... ok
+test tests::rdb_database_memory_params_tx_and_concurrent_connections ... ok
+test hrana_wire_tests::https_uses_tls_never_plaintext ... ok
+test tests::t13_t16_keepalive_pool_pipeline_and_typed_codec_over_tcp ... ok
+
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.08s
+
+     Running unittests src/lib.rs (target/debug/build/rdb-sqlite-proxy/bd7edaaf87808a7b/out/rdb_sqlite_proxy-bd7edaaf87808a7b)
+
+running 3 tests
+test sql_lex::tests::splits_statements_ignoring_semicolons_in_comments_and_quotes ... ok
+test cabi_bind::tests::reset_preserves_bindings_and_clear_bindings_empties_them ... ok
+test sql_lex::tests::detects_comment_and_cte_and_pragma_write_bypasses ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/proxy_e2e.rs (target/debug/build/rdb-sqlite-proxy/d3be9f712d7968ec/out/proxy_e2e-d3be9f712d7968ec)
+
+running 3 tests
+test cabi_sqlite3_exec_callback_abort_stops_later_statements_and_preserves_changes ... ok
+test multi_file_isolation_tx_concurrency_drop_and_vacuum_into_e2e ... ok
+test unix_uds_mixed_sync_async_tx_ddl_cache_and_session_limit_e2e ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.41s
+
+   Doc-tests rdb_sql_client
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests rdb_sqlite_proxy
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+=== 4. SCENARIO TESTS ===
+   Compiling rdb v0.3.0 (/root/rdb)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 5.07s
+warning: the following packages contain code that will be rejected by a future version of Rust: proc-macro-error2 v2.0.1
+note: to see what the problems were, use the option `--future-incompat-report`, or run `cargo report future-incompatibilities --id 1`
+     Running tests/scenario/main.rs (target/debug/build/rdb/ff1e06da75731ded/out/scenario-ff1e06da75731ded)
+
+running 1 test
+test scenario_order_intake_sequences_e2e::order_intake_sequences_and_savepoints ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 158 filtered out; finished in 0.30s
+
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.15s
+warning: the following packages contain code that will be rejected by a future version of Rust: proc-macro-error2 v2.0.1
+note: to see what the problems were, use the option `--future-incompat-report`, or run `cargo report future-incompatibilities --id 1`
+     Running tests/scenario/main.rs (target/debug/build/rdb/ff1e06da75731ded/out/scenario-ff1e06da75731ded)
+
+running 1 test
+test scenario_sql_multirow_insert_e2e::sql_multirow_insert ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 158 filtered out; finished in 0.29s
+
+=== 5. STATIC GATES ===
+FILES_OVER_800=0
+FORBIDDEN_DEPS=NONE
+ALL_18_1_GATES_PASSED
