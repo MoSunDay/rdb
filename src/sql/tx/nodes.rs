@@ -53,7 +53,7 @@ pub struct NodeBinds {
 /// needs the matching sql_rpc port). Missing when that node has not
 /// registered yet.
 pub fn binds_by_resp(raft: &RwLock<RaftState>, resp_addr: &str) -> Option<NodeBinds> {
-    let r = raft.read().unwrap();
+    let r = raft.read().unwrap_or_else(std::sync::PoisonError::into_inner);
     parse_registry(&state::raft_get(&r, SQL_NODES_KEY))
         .into_values()
         .find(|b| b.resp == resp_addr)
@@ -81,7 +81,7 @@ pub fn merged_registry(current: &str, binds: &NodeBinds) -> Option<String> {
 /// Current leader's control-API address from the local registry view
 /// (`RaftState.leader_addr` -> `sql_nodes[addr].http`).
 pub fn leader_http_addr(raft: &RwLock<RaftState>) -> Option<String> {
-    let r = raft.read().unwrap();
+    let r = raft.read().unwrap_or_else(std::sync::PoisonError::into_inner);
     let leader = r.leader_addr.clone();
     if leader.is_empty() {
         return None;
@@ -96,7 +96,7 @@ pub fn leader_http_addr(raft: &RwLock<RaftState>) -> Option<String> {
 /// One self-registration round: `false` = leader-gated off or the entry
 /// is already current (no raft write).
 pub async fn register_once(deps: &ClusterTsDeps) -> Result<bool, String> {
-    if !deps.raft.read().unwrap().is_leader {
+    if !deps.raft.read().unwrap_or_else(std::sync::PoisonError::into_inner).is_leader {
         return Ok(false);
     }
     register_foreign(deps, &deps.binds).await
@@ -107,7 +107,7 @@ pub async fn register_once(deps: &ClusterTsDeps) -> Result<bool, String> {
 /// is already current (no raft write).
 pub async fn register_foreign(deps: &ClusterTsDeps, binds: &NodeBinds) -> Result<bool, String> {
     let current = {
-        let r = deps.raft.read().unwrap();
+        let r = deps.raft.read().unwrap_or_else(std::sync::PoisonError::into_inner);
         if !r.is_leader {
             return Err("not leader".into());
         }
@@ -121,7 +121,7 @@ pub async fn register_foreign(deps: &ClusterTsDeps, binds: &NodeBinds) -> Result
         value: merged,
     };
     let ticket = {
-        let mut r = deps.raft.write().unwrap();
+        let mut r = deps.raft.write().unwrap_or_else(std::sync::PoisonError::into_inner);
         state::raft_apply_start(&mut r, &entry)?
     };
     state::raft_apply_await(ticket).await?;
@@ -132,7 +132,7 @@ pub async fn register_foreign(deps: &ClusterTsDeps, binds: &NodeBinds) -> Result
 /// through raft; followers forward them to the current leader over
 /// `/sql/nodes` so 2PC routing can resolve their sql_rpc port.
 async fn register_round(deps: &ClusterTsDeps) {
-    let is_leader = deps.raft.read().unwrap().is_leader;
+    let is_leader = deps.raft.read().unwrap_or_else(std::sync::PoisonError::into_inner).is_leader;
     let out = if is_leader {
         register_once(deps).await.map(|_| ())
     } else {
@@ -157,7 +157,7 @@ pub fn spawn_register(deps: ClusterTsDeps) {
         let mut fast = tokio::time::interval(READY_POLL_INTERVAL);
         fast.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         fast.tick().await; // consume the immediate first tick
-        while !deps.topo.read().unwrap().cluster_ready {
+        while !deps.topo.read().unwrap_or_else(std::sync::PoisonError::into_inner).cluster_ready {
             fast.tick().await;
         }
         // The ready edge itself: register this round, then keep the
@@ -167,7 +167,7 @@ pub fn spawn_register(deps: ClusterTsDeps) {
         ticker.tick().await; // Go sleeps before the first registration
         loop {
             ticker.tick().await;
-            if !deps.topo.read().unwrap().cluster_ready {
+            if !deps.topo.read().unwrap_or_else(std::sync::PoisonError::into_inner).cluster_ready {
                 continue;
             }
             register_round(&deps).await;
@@ -203,7 +203,7 @@ pub async fn route_register(
     if binds.raft.is_empty() {
         return ("200 OK", "missing raft bind\n".to_string());
     }
-    if !deps.deps().raft.read().unwrap().is_leader {
+    if !deps.deps().raft.read().unwrap_or_else(std::sync::PoisonError::into_inner).is_leader {
         return ("404 Not Found", "not leader\n".to_string());
     }
     // register_foreign is leader-gated and no-op-skips; a forwarded

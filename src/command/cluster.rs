@@ -21,7 +21,7 @@ use crate::utils;
 /// Gate first, exactly as Go: before the cluster is ready only `init`/`INIT`
 /// may run; every other subcommand (including `help`) is rejected.
 pub async fn handle(ctx: &mut Ctx<'_>) {
-    let ready = ctx.shared.topology.read().unwrap().cluster_ready;
+    let ready = ctx.shared.topology.read().unwrap_or_else(std::sync::PoisonError::into_inner).cluster_ready;
     if !ready {
         if let Some(first) = ctx.args.first() {
             if first.as_slice() != b"init" && first.as_slice() != b"INIT" {
@@ -184,10 +184,10 @@ fn render_range((start, end): (u16, u16)) -> String {
 }
 
 fn cluster_info(ctx: &mut Ctx<'_>) {
-    let topo = ctx.shared.topology.read().unwrap();
+    let topo = ctx.shared.topology.read().unwrap_or_else(std::sync::PoisonError::into_inner);
     let ready = topo.cluster_ready;
     let size = topo.stable_addrs.len();
-    let raft = ctx.shared.raft.read().unwrap();
+    let raft = ctx.shared.raft.read().unwrap_or_else(std::sync::PoisonError::into_inner);
     // Go concatenates the stat strings: epoch = stats["term"] + stats["commit_index"].
     let epoch = format!(
         "{}{}",
@@ -211,7 +211,7 @@ fn cluster_info(ctx: &mut Ctx<'_>) {
 }
 
 fn cluster_nodes(ctx: &mut Ctx<'_>) {
-    let topo = ctx.shared.topology.read().unwrap();
+    let topo = ctx.shared.topology.read().unwrap_or_else(std::sync::PoisonError::into_inner);
     let addrs = topo.stable_addrs.clone();
     let ranges = attributed_ranges(&topo);
     drop(topo);
@@ -242,7 +242,7 @@ fn cluster_nodes(ctx: &mut Ctx<'_>) {
 }
 
 fn cluster_slots(ctx: &mut Ctx<'_>) {
-    let topo = ctx.shared.topology.read().unwrap();
+    let topo = ctx.shared.topology.read().unwrap_or_else(std::sync::PoisonError::into_inner);
     let addrs = topo.stable_addrs.clone();
     let ranges = attributed_ranges(&topo);
     drop(topo);
@@ -296,7 +296,7 @@ fn sql_nodes_seed_entry(shared: &Shared) -> Option<rtypes::RaftLogEntryData> {
         sql_rpc: shared.conf.sql_rpc_bind.clone(),
     };
     let current = {
-        let raft = shared.raft.read().unwrap();
+        let raft = shared.raft.read().unwrap_or_else(std::sync::PoisonError::into_inner);
         state::raft_get(&raft, SQL_NODES_KEY)
     };
     merged_registry(&current, &binds).map(|value| rtypes::RaftLogEntryData {
@@ -313,7 +313,7 @@ async fn cluster_init(ctx: &mut Ctx<'_>) {
     // Go: snapshot the leader via LeaderWithID() and refuse when this node
     // is not the leader.
     {
-        let raft = ctx.shared.raft.read().unwrap();
+        let raft = ctx.shared.raft.read().unwrap_or_else(std::sync::PoisonError::into_inner);
         if ctx.shared.conf.raft_tcp_address != raft.leader_addr {
             append_error(ctx.out, &format!("Leader addr: {}", raft.leader_addr));
             return;
@@ -327,7 +327,7 @@ async fn cluster_init(ctx: &mut Ctx<'_>) {
     // write guard covers only the non-blocking start and is DROPPED
     // before the await (see raft_set).
     let started = {
-        let mut raft = ctx.shared.raft.write().unwrap();
+        let mut raft = ctx.shared.raft.write().unwrap_or_else(std::sync::PoisonError::into_inner);
         state::raft_apply_start(&mut raft, &entry)
     };
     let result = match started {
@@ -345,7 +345,7 @@ async fn cluster_init(ctx: &mut Ctx<'_>) {
             // re-covers it); the reply stays the Go-parity `done`.
             if let Some(entry) = sql_nodes_seed_entry(ctx.shared) {
                 let seeded = {
-                    let mut raft = ctx.shared.raft.write().unwrap();
+                    let mut raft = ctx.shared.raft.write().unwrap_or_else(std::sync::PoisonError::into_inner);
                     state::raft_apply_start(&mut raft, &entry)
                 };
                 let seeded = match seeded {

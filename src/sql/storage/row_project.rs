@@ -230,12 +230,14 @@ pub(crate) fn decode_payload(mut rest: &[u8], ty: SqlType) -> Result<(Value, &[u
         SqlType::Int => {
             let (raw, r) = split8(rest, "int")?;
             rest = r;
-            Value::Int(i64::from_be_bytes(raw.try_into().unwrap()))
+            let arr: [u8; 8] = raw.try_into().map_err(|_| "int payload truncated".to_string())?;
+            Value::Int(i64::from_be_bytes(arr))
         }
         SqlType::Double => {
             let (raw, r) = split8(rest, "double")?;
             rest = r;
-            Value::Double(f64::from_bits(u64::from_be_bytes(raw.try_into().unwrap())))
+            let arr: [u8; 8] = raw.try_into().map_err(|_| "double payload truncated".to_string())?;
+            Value::Double(f64::from_bits(u64::from_be_bytes(arr)))
         }
         // Fixed-width 1 + 16 bytes; the stored scale must equal the
         // schema's (see `encode_payload`).
@@ -246,23 +248,25 @@ pub(crate) fn decode_payload(mut rest: &[u8], ty: SqlType) -> Result<(Value, &[u
             }
             let (raw, r) = r.split_at_checked(16).ok_or("decimal payload truncated")?;
             rest = r;
-            Value::Decimal(i128::from_be_bytes(raw.try_into().unwrap()), *s)
+            let arr: [u8; 16] = raw.try_into().map_err(|_| "decimal payload truncated".to_string())?;
+            Value::Decimal(i128::from_be_bytes(arr), *s)
         }
         SqlType::Date => {
             let (raw, r) = split8(rest, "date")?;
             rest = r;
-            Value::Date(i64::from_be_bytes(raw.try_into().unwrap()))
+            let arr: [u8; 8] = raw.try_into().map_err(|_| "date payload truncated".to_string())?;
+            Value::Date(i64::from_be_bytes(arr))
         }
         SqlType::DateTime => {
             let (raw, r) = split8(rest, "datetime")?;
             rest = r;
-            Value::DateTime(i64::from_be_bytes(raw.try_into().unwrap()))
+            let arr: [u8; 8] = raw.try_into().map_err(|_| "datetime payload truncated".to_string())?;
+            Value::DateTime(i64::from_be_bytes(arr))
         }
         SqlType::VarChar | SqlType::Blob => {
-            if rest.len() < 4 {
-                return Err("varlen payload truncated".into());
-            }
-            let len = u32::from_be_bytes(rest[..4].try_into().unwrap()) as usize;
+            let (len_bytes, _) = rest.split_at_checked(4).ok_or("varlen payload truncated")?;
+            let len_arr: [u8; 4] = len_bytes.try_into().map_err(|_| "varlen payload truncated".to_string())?;
+            let len = u32::from_be_bytes(len_arr) as usize;
             if rest.len() < 4 + len {
                 return Err("varlen payload shorter than length".into());
             }

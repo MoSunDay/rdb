@@ -1,0 +1,127 @@
+{
+  "todo": "20-4",
+  "todo_id": "pt-01MASB9DKAR0PDQVXQE91TBAZR",
+  "clippy_workspace_all_targets_warnings": 0,
+  "workspace_test_suites_non_empty": 19,
+  "workspace_tests_passed": 2299,
+  "workspace_tests_failed": 0,
+  "files_over_800": 0,
+  "files_over_700": [],
+  "forbidden_default_deps": [],
+  "high_watermark_splits": [
+    {
+      "file": "src/resp/pipeline_batch.rs",
+      "before_lines": 761,
+      "after_lines": 536,
+      "submodule": "src/resp/pipeline_batch_tests.rs",
+      "submodule_lines": 227
+    },
+    {
+      "file": "src/sql/exec/ddl.rs",
+      "before_lines": 738,
+      "after_lines": 492,
+      "submodule": "src/sql/exec/ddl_schema.rs",
+      "submodule_lines": 257
+    },
+    {
+      "file": "src/sql/exec/sequence.rs",
+      "before_lines": 733,
+      "after_lines": 409,
+      "submodule": "src/sql/exec/sequence_tests.rs",
+      "submodule_lines": 326
+    },
+    {
+      "file": "src/sql/exec/write_tests.rs",
+      "before_lines": 726,
+      "after_lines": 424,
+      "submodule": "src/sql/exec/write_tests_extra.rs",
+      "submodule_lines": 309
+    },
+    {
+      "file": "src/sql/exec/select_fast.rs",
+      "before_lines": 719,
+      "after_lines": 541,
+      "submodule": "src/sql/exec/select_fast_wire.rs",
+      "submodule_lines": 185
+    },
+    {
+      "file": "src/sql/parse/ast.rs",
+      "before_lines": 713,
+      "after_lines": 503,
+      "submodule": "src/sql/parse/ast_expr.rs",
+      "submodule_lines": 218
+    },
+    {
+      "file": "src/sql/exec/txn_ddl.rs",
+      "before_lines": 708,
+      "after_lines": 492,
+      "submodule": "src/sql/exec/txn_ddl_commit.rs",
+      "submodule_lines": 226
+    },
+    {
+      "file": "src/s3/http.rs",
+      "before_lines": 699,
+      "after_lines": 496,
+      "submodule": "src/s3/http_parse.rs",
+      "submodule_lines": 210
+    }
+  ],
+  "unwrap_expect_cleanup": [
+    {
+      "file": "src/monitor.rs",
+      "before_non_test_unwrap_expect": 26,
+      "after_non_test_unwrap_expect": 0
+    },
+    {
+      "file": "src/monitor_sql.rs",
+      "before_non_test_unwrap_expect": 18,
+      "after_non_test_unwrap_expect": 0
+    },
+    {
+      "file": "src/sql/exec/txn_ddl.rs",
+      "before_non_test_unwrap_expect": 12,
+      "after_non_test_unwrap_expect": 0
+    },
+    {
+      "file": "src/sql/exec/txn_ddl_commit.rs",
+      "before_non_test_unwrap_expect": 0,
+      "after_non_test_unwrap_expect": 0
+    },
+    {
+      "file": "src/command/cluster_slot.rs",
+      "before_non_test_unwrap_expect": 10,
+      "after_non_test_unwrap_expect": 0
+    },
+    {
+      "file": "src/sql/tx/nodes.rs",
+      "before_non_test_unwrap_expect": 9,
+      "after_non_test_unwrap_expect": 0
+    },
+    {
+      "file": "src/command/cluster.rs",
+      "before_non_test_unwrap_expect": 9,
+      "after_non_test_unwrap_expect": 0
+    },
+    {
+      "file": "src/sql/columnar/mod.rs",
+      "before_non_test_unwrap_expect": 7,
+      "after_non_test_unwrap_expect": 0
+    },
+    {
+      "file": "src/sql/storage/row_project.rs",
+      "before_non_test_unwrap_expect": 6,
+      "after_non_test_unwrap_expect": 0
+    },
+    {
+      "file": "src/sql/columnar/decode.rs",
+      "before_non_test_unwrap_expect": 5,
+      "after_non_test_unwrap_expect": 0
+    },
+    {
+      "file": "src/store/backup.rs",
+      "before_non_test_unwrap_expect": 0,
+      "after_non_test_unwrap_expect": 0
+    }
+  ],
+  "total_non_test_unwraps_removed": 102
+}

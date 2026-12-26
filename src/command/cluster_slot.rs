@@ -51,7 +51,7 @@ pub async fn cluster_set_slot(ctx: &mut Ctx<'_>) {
                 );
                 return;
             };
-            ctx.shared.migrating.write().unwrap().insert(slot, addr);
+            ctx.shared.migrating.write().unwrap_or_else(std::sync::PoisonError::into_inner).insert(slot, addr);
             append_string(ctx.out, "OK");
         }
         b"IMPORTING" => {
@@ -69,12 +69,12 @@ pub async fn cluster_set_slot(ctx: &mut Ctx<'_>) {
                 );
                 return;
             };
-            ctx.shared.importing.write().unwrap().insert(slot, addr);
+            ctx.shared.importing.write().unwrap_or_else(std::sync::PoisonError::into_inner).insert(slot, addr);
             append_string(ctx.out, "OK");
         }
         b"STABLE" => {
-            ctx.shared.migrating.write().unwrap().remove(&slot);
-            ctx.shared.importing.write().unwrap().remove(&slot);
+            ctx.shared.migrating.write().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&slot);
+            ctx.shared.importing.write().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&slot);
             append_string(ctx.out, "OK");
         }
         b"NODE" => {
@@ -93,7 +93,7 @@ pub async fn cluster_set_slot(ctx: &mut Ctx<'_>) {
                 return;
             };
             let entry = {
-                let mut owners = ctx.shared.topology.read().unwrap().owner_map.clone();
+                let mut owners = ctx.shared.topology.read().unwrap_or_else(std::sync::PoisonError::into_inner).owner_map.clone();
                 owners.insert(slot, addr.clone());
                 rtypes::RaftLogEntryData {
                     key: topology::OWNER_MAP_KEY.to_string(),
@@ -104,7 +104,7 @@ pub async fn cluster_set_slot(ctx: &mut Ctx<'_>) {
             // instead of returning a silent `+OK`; non-leaders fall back to
             // the optimistic local update (the leader receives `NODE` too).
             let started = {
-                let mut raft = ctx.shared.raft.write().unwrap();
+                let mut raft = ctx.shared.raft.write().unwrap_or_else(std::sync::PoisonError::into_inner);
                 state::raft_apply_start(&mut raft, &entry)
             };
             match started {
@@ -123,11 +123,11 @@ pub async fn cluster_set_slot(ctx: &mut Ctx<'_>) {
             ctx.shared
                 .topology
                 .write()
-                .unwrap()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .owner_map
                 .insert(slot, addr);
-            ctx.shared.migrating.write().unwrap().remove(&slot);
-            ctx.shared.importing.write().unwrap().remove(&slot);
+            ctx.shared.migrating.write().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&slot);
+            ctx.shared.importing.write().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&slot);
             append_string(ctx.out, "OK");
         }
         _ => {
@@ -142,7 +142,7 @@ pub async fn cluster_set_slot(ctx: &mut Ctx<'_>) {
 /// stable topology; `None` when unknown.
 fn node_id_to_addr(ctx: &Ctx<'_>, id: &[u8]) -> Option<String> {
     let id = String::from_utf8_lossy(id);
-    let topo = ctx.shared.topology.read().unwrap();
+    let topo = ctx.shared.topology.read().unwrap_or_else(std::sync::PoisonError::into_inner);
     topo.stable_addrs
         .iter()
         .find(|a| utils::md5_with40(a) == id.as_ref())

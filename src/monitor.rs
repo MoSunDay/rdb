@@ -48,44 +48,38 @@ pub struct Collector {
     registry: Registry,
 }
 
-pub fn new_collector() -> Collector {
+pub fn try_new_collector() -> Result<Collector, prometheus::Error> {
     // Go: prometheus.LinearBuckets(5, 25, 8) -> 5,30,55,80,105,130,155,180.
     let buckets: Vec<f64> = (0..8).map(|i| 5.0 + 25.0 * i as f64).collect();
     let latency = HistogramVec::new(
         HistogramOpts::new("rdb_command_latency", "rdb command latency(millisecond)")
             .buckets(buckets),
         &["type", "mode", "ack"],
-    )
-    .expect("histogram");
+    )?;
     let raft_status =
-        GaugeVec::new(Opts::new("raft_stats", "raft stats"), &["status"]).expect("gauge");
+        GaugeVec::new(Opts::new("raft_stats", "raft stats"), &["status"])?;
     let lite_messages = CounterVec::new(
         Opts::new("rdb_lite_messages", "lite mode message operations"),
         &["op"],
-    )
-    .expect("counter");
+    )?;
     let lite_streams = GaugeVec::new(
         Opts::new("rdb_lite_streams", "lite mode stream counts"),
         &["kind"],
-    )
-    .expect("gauge");
+    )?;
     let lite_offset_dirty =
-        Gauge::new("rdb_lite_offset_dirty", "lite group offsets pending flush").expect("gauge");
+        Gauge::new("rdb_lite_offset_dirty", "lite group offsets pending flush")?;
     let lite_backlog = Gauge::new(
         "rdb_lite_backlog",
         "lite unacked pending stream entries (PEL) across consumer groups",
-    )
-    .expect("gauge");
+    )?;
     let lite_dlq_depth = Gauge::new(
         "rdb_lite_dlq_depth",
         "lite dead-letter stream entry depth (summed)",
-    )
-    .expect("gauge");
+    )?;
     let tx_events = CounterVec::new(
         Opts::new("rdb_tx_events", "redis multi/exec transaction events"),
         &["event"],
-    )
-    .expect("counter");
+    )?;
     // ms-scale buckets: replays include at least one fsync commit.
     let tx_commit_latency = Histogram::with_opts(
         HistogramOpts::new(
@@ -93,8 +87,7 @@ pub fn new_collector() -> Collector {
             "multi/exec replay latency (millisecond)",
         )
         .buckets(vec![1.0, 5.0, 25.0, 100.0, 500.0, 2000.0]),
-    )
-    .expect("histogram");
+    )?;
     // SQL: same bucket shape as the RESP histogram keeps dashboards uniform.
     let sql_buckets: Vec<f64> = (0..8).map(|i| 5.0 + 25.0 * i as f64).collect();
     let sql_query_latency = HistogramVec::new(
@@ -104,15 +97,13 @@ pub fn new_collector() -> Collector {
         )
         .buckets(sql_buckets.clone()),
         &["kind"],
-    )
-    .expect("sql histogram");
+    )?;
     let sql_tx_active =
-        Gauge::new("rdb_sql_tx_active", "sql transactions in flight").expect("gauge");
+        Gauge::new("rdb_sql_tx_active", "sql transactions in flight")?;
     let sql_tx_total = CounterVec::new(
         Opts::new("rdb_sql_tx_total", "sql transaction outcomes"),
         &["outcome"],
-    )
-    .expect("counter");
+    )?;
     // Kafka front: same bucket shape as the SQL histogram keeps
     // dashboards uniform.
     let kafka_api_latency = HistogramVec::new(
@@ -122,51 +113,37 @@ pub fn new_collector() -> Collector {
         )
         .buckets(sql_buckets.clone()),
         &["api"],
-    )
-    .expect("kafka histogram");
+    )?;
     let registry = Registry::new();
     registry
-        .register(Box::new(latency.clone()))
-        .expect("reg latency");
+        .register(Box::new(latency.clone()))?;
     registry
-        .register(Box::new(raft_status.clone()))
-        .expect("reg raft_stats");
+        .register(Box::new(raft_status.clone()))?;
     registry
-        .register(Box::new(lite_messages.clone()))
-        .expect("reg lite_messages");
+        .register(Box::new(lite_messages.clone()))?;
     registry
-        .register(Box::new(lite_streams.clone()))
-        .expect("reg lite_streams");
+        .register(Box::new(lite_streams.clone()))?;
     registry
-        .register(Box::new(lite_offset_dirty.clone()))
-        .expect("reg lite_offset_dirty");
+        .register(Box::new(lite_offset_dirty.clone()))?;
     registry
-        .register(Box::new(lite_backlog.clone()))
-        .expect("reg lite_backlog");
+        .register(Box::new(lite_backlog.clone()))?;
     registry
-        .register(Box::new(lite_dlq_depth.clone()))
-        .expect("reg lite_dlq_depth");
+        .register(Box::new(lite_dlq_depth.clone()))?;
     registry
-        .register(Box::new(tx_events.clone()))
-        .expect("reg tx_events");
+        .register(Box::new(tx_events.clone()))?;
     registry
-        .register(Box::new(tx_commit_latency.clone()))
-        .expect("reg tx_commit_latency");
+        .register(Box::new(tx_commit_latency.clone()))?;
     registry
-        .register(Box::new(kafka_api_latency.clone()))
-        .expect("reg kafka_api_latency");
+        .register(Box::new(kafka_api_latency.clone()))?;
     for event in ["queued", "commits", "aborts", "conflicts"] {
         tx_events.with_label_values(&[event]).inc_by(0.0);
     }
     registry
-        .register(Box::new(sql_query_latency.clone()))
-        .expect("reg sql_query_latency");
+        .register(Box::new(sql_query_latency.clone()))?;
     registry
-        .register(Box::new(sql_tx_active.clone()))
-        .expect("reg sql_tx_active");
+        .register(Box::new(sql_tx_active.clone()))?;
     registry
-        .register(Box::new(sql_tx_total.clone()))
-        .expect("reg sql_tx_total");
+        .register(Box::new(sql_tx_total.clone()))?;
     sql_tx_total.with_label_values(&["commit"]).inc_by(0.0);
     sql_tx_total.with_label_values(&["abort"]).inc_by(0.0);
     // Zero-initialize the labeled lite gauges so every series is present in
@@ -174,7 +151,7 @@ pub fn new_collector() -> Collector {
     lite_streams.with_label_values(&["live"]).set(0.0);
     lite_streams.with_label_values(&["reaped"]).set(0.0);
     let sql_storage = crate::monitor_sql::register(&registry);
-    Collector {
+    Ok(Collector {
         latency,
         raft_status,
         lite_messages,
@@ -193,6 +170,13 @@ pub fn new_collector() -> Collector {
         #[cfg(feature = "backend-orkv")]
         cluster_slot: std::sync::RwLock::new(None),
         registry,
+    })
+}
+
+pub fn new_collector() -> Collector {
+    match try_new_collector() {
+        Ok(c) => c,
+        Err(e) => unreachable!("static prometheus descriptor invalid: {e}"),
     }
 }
 

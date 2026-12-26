@@ -18,7 +18,7 @@ pub struct SqlStorageMetrics {
 }
 
 /// Build and register all SQL/storage observability series on `registry`.
-pub fn register(registry: &Registry) -> SqlStorageMetrics {
+pub fn try_register(registry: &Registry) -> Result<SqlStorageMetrics, prometheus::Error> {
     let commit_buckets = vec![
         0.0001, 0.00025, 0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.5, 1.0,
     ];
@@ -28,8 +28,7 @@ pub fn register(registry: &Registry) -> SqlStorageMetrics {
             "SQL commit duration in seconds (validation + batch write)",
         )
         .buckets(commit_buckets),
-    )
-    .expect("sql_commit_duration histogram");
+    )?;
 
     let lock_buckets = vec![
         0.00001, 0.00005, 0.0001, 0.0005, 0.001, 0.005, 0.01, 0.05, 0.2, 0.5,
@@ -40,20 +39,17 @@ pub fn register(registry: &Registry) -> SqlStorageMetrics {
             "SQL commit latch acquisition wait duration in seconds",
         )
         .buckets(lock_buckets),
-    )
-    .expect("sql_lock_wait histogram");
+    )?;
 
     let sql_scan_path = CounterVec::new(
         Opts::new("rdb_sql_scan_path_total", "SQL table access path counters"),
         &["path"],
-    )
-    .expect("sql_scan_path counter");
+    )?;
 
     let sql_plan_cache = CounterVec::new(
         Opts::new("rdb_sql_plan_cache_total", "SQL AST/plan cache lookups"),
         &["result"],
-    )
-    .expect("sql_plan_cache counter");
+    )?;
 
     let group_commit_batch_size = Histogram::with_opts(
         HistogramOpts::new(
@@ -61,23 +57,19 @@ pub fn register(registry: &Registry) -> SqlStorageMetrics {
             "RocksDB group commit merged WriteBatch count",
         )
         .buckets(vec![1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0, 128.0]),
-    )
-    .expect("group_commit_batch_size histogram");
+    )?;
 
     let store_write_bytes = Counter::new(
         "rdb_store_write_bytes_total",
         "Total bytes committed through RocksDB WriteBatch",
-    )
-    .expect("store_write_bytes counter");
+    )?;
 
     let repl_lag_seqs = Gauge::new(
         "rdb_repl_lag_seqs",
         "Replication lag in RocksDB WAL sequence numbers",
-    )
-    .expect("repl_lag_seqs gauge");
+    )?;
 
-    let repl_epoch = Gauge::new("rdb_repl_epoch", "Current replication fencing epoch")
-        .expect("repl_epoch gauge");
+    let repl_epoch = Gauge::new("rdb_repl_epoch", "Current replication fencing epoch")?;
 
     let repl_role = GaugeVec::new(
         Opts::new(
@@ -85,36 +77,26 @@ pub fn register(registry: &Registry) -> SqlStorageMetrics {
             "Replication role indicator (primary|replica|standalone)",
         ),
         &["role"],
-    )
-    .expect("repl_role gauge");
+    )?;
 
     registry
-        .register(Box::new(sql_commit_duration.clone()))
-        .expect("reg sql_commit_duration");
+        .register(Box::new(sql_commit_duration.clone()))?;
     registry
-        .register(Box::new(sql_lock_wait.clone()))
-        .expect("reg sql_lock_wait");
+        .register(Box::new(sql_lock_wait.clone()))?;
     registry
-        .register(Box::new(sql_scan_path.clone()))
-        .expect("reg sql_scan_path");
+        .register(Box::new(sql_scan_path.clone()))?;
     registry
-        .register(Box::new(sql_plan_cache.clone()))
-        .expect("reg sql_plan_cache");
+        .register(Box::new(sql_plan_cache.clone()))?;
     registry
-        .register(Box::new(group_commit_batch_size.clone()))
-        .expect("reg group_commit_batch_size");
+        .register(Box::new(group_commit_batch_size.clone()))?;
     registry
-        .register(Box::new(store_write_bytes.clone()))
-        .expect("reg store_write_bytes");
+        .register(Box::new(store_write_bytes.clone()))?;
     registry
-        .register(Box::new(repl_lag_seqs.clone()))
-        .expect("reg repl_lag_seqs");
+        .register(Box::new(repl_lag_seqs.clone()))?;
     registry
-        .register(Box::new(repl_epoch.clone()))
-        .expect("reg repl_epoch");
+        .register(Box::new(repl_epoch.clone()))?;
     registry
-        .register(Box::new(repl_role.clone()))
-        .expect("reg repl_role");
+        .register(Box::new(repl_role.clone()))?;
 
     for path in [
         "pk_lookup",
@@ -135,7 +117,7 @@ pub fn register(registry: &Registry) -> SqlStorageMetrics {
         repl_role.with_label_values(&[role]).set(0.0);
     }
 
-    SqlStorageMetrics {
+    Ok(SqlStorageMetrics {
         sql_commit_duration,
         sql_lock_wait,
         sql_scan_path,
@@ -145,6 +127,13 @@ pub fn register(registry: &Registry) -> SqlStorageMetrics {
         repl_lag_seqs,
         repl_epoch,
         repl_role,
+    })
+}
+
+pub fn register(registry: &Registry) -> SqlStorageMetrics {
+    match try_register(registry) {
+        Ok(m) => m,
+        Err(e) => unreachable!("static sql prometheus descriptor invalid: {e}"),
     }
 }
 

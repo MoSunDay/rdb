@@ -56,7 +56,7 @@ impl Registry {
     pub fn segments(&self, table_id: u32) -> Vec<SegmentMeta> {
         self.inner
             .read()
-            .unwrap()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(&table_id)
             .cloned()
             .unwrap_or_default()
@@ -64,7 +64,7 @@ impl Registry {
 
     /// Upsert by `(table_id, segment_id)`, keeping the sorted order.
     pub fn insert(&self, meta: &SegmentMeta) {
-        let mut map = self.inner.write().unwrap();
+        let mut map = self.inner.write().unwrap_or_else(std::sync::PoisonError::into_inner);
         let list = map.entry(meta.table_id).or_default();
         match list.binary_search_by_key(&meta.segment_id, |m| m.segment_id) {
             Ok(i) => list[i] = meta.clone(),
@@ -74,7 +74,7 @@ impl Registry {
 
     /// Drop the listed segments of one table (2PC abort, drop table).
     pub fn remove(&self, table_id: u32, segment_ids: &[u64]) {
-        let mut map = self.inner.write().unwrap();
+        let mut map = self.inner.write().unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(list) = map.get_mut(&table_id) {
             list.retain(|m| !segment_ids.contains(&m.segment_id));
             if list.is_empty() {
@@ -85,14 +85,14 @@ impl Registry {
 
     /// Forget every segment of one table.
     pub fn drop_table(&self, table_id: u32) {
-        self.inner.write().unwrap().remove(&table_id);
+        self.inner.write().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&table_id);
     }
 
     /// Every meta, sorted by `(table_id, segment_id)`.
     pub fn all(&self) -> Vec<SegmentMeta> {
         self.inner
             .read()
-            .unwrap()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .values()
             .flatten()
             .cloned()
@@ -103,7 +103,7 @@ impl Registry {
     pub fn max_table_id(&self) -> u32 {
         self.inner
             .read()
-            .unwrap()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .keys()
             .next_back()
             .copied()
@@ -148,7 +148,7 @@ static REGISTRIES: std::sync::LazyLock<std::sync::Mutex<RegistryMap>> =
 /// The registry of `shared`'s instance (rebuilt on first use).
 pub fn registry_of(shared: &crate::state::Shared) -> Arc<Registry> {
     let key = (shared.conf.store_path.clone(), shared.conf.bind.clone());
-    let mut map = REGISTRIES.lock().unwrap();
+    let mut map = REGISTRIES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     map.entry(key)
         .or_insert_with(|| rebuild(&shared.store))
         .clone()

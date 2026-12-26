@@ -95,12 +95,10 @@ fn read_payload(buf: &mut &[u8], ty: SqlType) -> Result<Value, String> {
             1 => Value::Bool(true),
             _ => return Err("corrupt page: bool payload".to_string()),
         },
-        SqlType::Int => Value::Int(i64::from_be_bytes(take(buf, 8)?.try_into().unwrap())),
-        SqlType::Double => Value::Double(f64::from_bits(u64::from_be_bytes(
-            take(buf, 8)?.try_into().unwrap(),
-        ))),
-        SqlType::Date => Value::Date(i64::from_be_bytes(take(buf, 8)?.try_into().unwrap())),
-        SqlType::DateTime => Value::DateTime(i64::from_be_bytes(take(buf, 8)?.try_into().unwrap())),
+        SqlType::Int => Value::Int(i64::from_be_bytes(take_arr::<8>(buf)?)),
+        SqlType::Double => Value::Double(f64::from_bits(u64::from_be_bytes(take_arr::<8>(buf)?))),
+        SqlType::Date => Value::Date(i64::from_be_bytes(take_arr::<8>(buf)?)),
+        SqlType::DateTime => Value::DateTime(i64::from_be_bytes(take_arr::<8>(buf)?)),
         // Defensive: DDL rejects DECIMAL and VECTOR columns on
         // columnar tables; a page claiming to hold one is
         // corrupt-by-construction.
@@ -123,8 +121,14 @@ fn take<'a>(buf: &mut &'a [u8], n: usize) -> Result<&'a [u8], String> {
     Ok(head)
 }
 
+fn take_arr<const N: usize>(buf: &mut &[u8]) -> Result<[u8; N], String> {
+    take(buf, N)?
+        .try_into()
+        .map_err(|_| "corrupt page".to_string())
+}
+
 fn read_u32(buf: &mut &[u8]) -> Result<u32, String> {
-    Ok(u32::from_be_bytes(take(buf, 4)?.try_into().unwrap()))
+    Ok(u32::from_be_bytes(take_arr::<4>(buf)?))
 }
 
 fn read_bytes<'a>(buf: &mut &'a [u8]) -> Result<&'a [u8], String> {

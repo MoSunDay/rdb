@@ -4,6 +4,7 @@
 //! columnar engine / foreign-key constraints).
 
 use super::*;
+use crate::sql::exec::show;
 use crate::sql::parse::ast::Statement;
 use crate::sql::parse::error::ErrorCode;
 use crate::sql::parse::parse_statement;
