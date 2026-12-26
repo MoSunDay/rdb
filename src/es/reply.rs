@@ -145,6 +145,70 @@ pub fn doc_deleted(index: &str, id: &str, deleted: bool) -> Reply {
 /// `_search` reply envelope around an [`ExecResult`]: total is the
 /// pre-window match count, `max_score`/`_score` follow the executor's
 /// sort-first-key rule (null for field sorts).
+/// Serialize an ES `_search` response directly into `buf` with zero intermediate
+/// `serde_json::Map`/`Value` cloning (`21-3`). Used by both `_search` and `_msearch`.
+pub fn write_search_body_into(
+    buf: &mut Vec<u8>,
+    index: &str,
+    result: &ExecResult,
+    took_ms: u128,
+    status_field: Option<u16>,
+) {
+    buf.extend_from_slice(br#"{"took":"#);
+    buf.extend_from_slice(took_ms.to_string().as_bytes());
+    buf.extend_from_slice(br#","timed_out":false,"_shards":{"total":1,"successful":1,"skipped":0,"failed":0},"hits":{"total":{"value":"#);
+    buf.extend_from_slice(result.total.to_string().as_bytes());
+    buf.extend_from_slice(if result.total_exact {
+        br#","relation":"eq"},"max_score":"#
+    } else {
+        br#","relation":"gte"},"max_score":"#
+    });
+    match result.max_score {
+        Some(f) if f.is_finite() => { let _ = serde_json::to_writer(&mut *buf, &f); }
+        _ => buf.extend_from_slice(b"null"),
+    }
+    buf.extend_from_slice(br#","hits":["#);
+    for (i, h) in result.hits.iter().enumerate() {
+        if i > 0 { buf.push(b','); }
+        buf.extend_from_slice(br#"{"_index":"#);
+        let _ = serde_json::to_writer(&mut *buf, index);
+        buf.extend_from_slice(br#","_id":"#);
+        let _ = serde_json::to_writer(&mut *buf, &*String::from_utf8_lossy(&h.docid));
+        buf.extend_from_slice(br#","_score":"#);
+        match h.score {
+            Some(f) if f.is_finite() => { let _ = serde_json::to_writer(&mut *buf, &f); }
+            _ => buf.extend_from_slice(b"null"),
+        }
+        buf.extend_from_slice(br#","_source":"#);
+        let _ = serde_json::to_writer(&mut *buf, &h.source);
+        if let Some(hl) = &h.highlight {
+            buf.extend_from_slice(br#","highlight":"#);
+            let _ = serde_json::to_writer(&mut *buf, hl);
+        }
+        buf.push(b'}');
+    }
+    buf.extend_from_slice(b"]}}");
+    if let Some(aggs) = &result.aggregations {
+        buf.pop();
+        buf.extend_from_slice(br#","aggregations":"#);
+        let _ = serde_json::to_writer(&mut *buf, aggs);
+        buf.push(b'}');
+    }
+    if let Some(st) = status_field {
+        buf.pop();
+        buf.extend_from_slice(br#","status":"#);
+        buf.extend_from_slice(st.to_string().as_bytes());
+        buf.push(b'}');
+    }
+}
+
+/// Zero-clone `_search` reply (`21-3`).
+pub fn search_fast(index: &str, result: &ExecResult, took_ms: u128) -> Reply {
+    let mut buf = Vec::with_capacity(256 + result.hits.len() * 160);
+    write_search_body_into(&mut buf, index, result, took_ms, None);
+    Reply { status: 200, content_type: "application/json", body: buf }
+}
+
 pub fn search(index: &str, result: &ExecResult, took_ms: u128) -> Reply {
     let hits: Vec<Value> = result
         .hits

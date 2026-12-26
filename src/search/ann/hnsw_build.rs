@@ -78,6 +78,9 @@ pub fn hnsw_with_capacity(
 }
 
 pub fn hnsw_from_matrix(mat: &VectorMatrix, metric: HnswMetric, params: HnswParams) -> HnswIndex {
+    if mat.len() >= 1_024 {
+        return super::super::hnsw_par_build::hnsw_from_matrix_parallel(mat, metric, params);
+    }
     let n = mat.len();
     let mut idx = hnsw_with_capacity(mat.dim, metric, params, n);
     for i in 0..n {

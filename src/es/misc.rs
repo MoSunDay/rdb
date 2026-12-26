@@ -163,7 +163,7 @@ pub fn search_endpoint(shared: &Shared, index: &str, body: &[u8], took_start: In
     };
     let prefix = legacy_guard::key_prefix_for(shared, index.as_bytes());
     match exec::execute(&shared.store, &prefix, index.as_bytes(), &meta, &plan) {
-        Ok(result) => reply::search(index, &result, took_start.elapsed().as_millis()),
+        Ok(result) => reply::search_fast(index, &result, took_start.elapsed().as_millis()),
         Err(e) => reply::error(
             500,
             "search_phase_execution_exception",

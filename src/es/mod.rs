@@ -26,6 +26,7 @@ pub mod http;
 pub mod http_chunked;
 pub mod mapping;
 pub mod misc;
+pub mod msearch;
 pub mod ops_ext;
 pub mod opts;
 pub mod reply;

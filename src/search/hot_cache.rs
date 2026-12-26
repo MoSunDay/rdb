@@ -18,7 +18,8 @@ use crate::search::index_codec::posting::{remove_posting, upsert_posting};
 use crate::search::index_codec::{meta_key, DocRecord, PostEntry, TermStat};
 use crate::search::slot_table::DocSlotTable;
 use crate::search::ann::hnsw::{self, HnswIndex, HnswMetric, HnswParams};
-use crate::search::ann::hnsw_persist;
+use crate::search::ann::{hnsw_par_build, hnsw_persist};
+use crate::search::ann::hnsw_sq8::HnswSq8Index;
 use crate::search::vecmath::{VectorMatrix, VectorSetRow};
 use crate::store::{self, ops, Store};
 
@@ -50,6 +51,7 @@ pub struct IndexHotCache {
     sources: DashMap<Vec<u8>, Option<Arc<Value>>>,
     vectors: RwLock<Option<(u64, Arc<VectorMatrix>)>>,
     hnsw: RwLock<Option<(u64, u8, Arc<HnswIndex>)>>,
+    hnsw_sq8: RwLock<Option<(u64, u8, Arc<HnswSq8Index>)>>,
     all_docids: RwLock<Option<DocIdList>>,
     slot_table: RwLock<Option<Arc<DocSlotTable>>>,
     slot_epoch: AtomicU64,
@@ -66,6 +68,7 @@ fn new_index_cache(expire_ms: u64) -> IndexHotCache {
         sources: DashMap::new(),
         vectors: RwLock::new(None),
         hnsw: RwLock::new(None),
+        hnsw_sq8: RwLock::new(None),
         all_docids: RwLock::new(None),
         slot_table: RwLock::new(None),
         slot_epoch: AtomicU64::new(1),
@@ -462,6 +465,7 @@ where
     let built = Arc::new(VectorMatrix::from_doc_vectors(dim as usize, loader()?));
     *idx.vectors.write() = Some((dim, Arc::clone(&built)));
     *idx.hnsw.write() = None;
+    *idx.hnsw_sq8.write() = None;
     Ok(built)
 }
 
@@ -485,7 +489,41 @@ where
     let built = Arc::new(VectorMatrix::from_vectorset_rows(dim as usize, loader()?));
     *idx.vectors.write() = Some((dim, Arc::clone(&built)));
     *idx.hnsw.write() = None;
+    *idx.hnsw_sq8.write() = None;
     Ok(built)
+}
+
+/// Lookup, cold-load (`RDBHNSW2`/`RDBHNSW1`), or parallel-build a compact SQ8 HNSW graph (`21-3`).
+pub fn get_or_build_hnsw_sq8(
+    store: &Store,
+    prefix: &[u8],
+    index: &[u8],
+    field: &[u8],
+    mat: &VectorMatrix,
+    metric: HnswMetric,
+) -> Arc<HnswSq8Index> {
+    let idx = get_index_cache(store, prefix, index);
+    let dim = mat.dim as u64;
+    let mcode = metric as u8;
+    if let Some((cdim, cm, cached)) = idx.hnsw_sq8.read().as_ref() {
+        if *cdim == dim && *cm == mcode && cached.levels.len() == mat.len() {
+            return Arc::clone(cached);
+        }
+    }
+    let fp = hnsw_persist::corpus_fingerprint(&mat.docids, mat.dim, &mat.data_f32);
+    let skey = hnsw_persist::hnsw_snapshot_key(prefix, index, field);
+    let built = match hnsw_persist::load_hnsw_sq8_from_store(store, &skey, fp) {
+        Ok(Some(loaded)) if loaded.metric == metric && loaded.levels.len() == mat.len() => {
+            Arc::new(loaded)
+        }
+        _ => {
+            let fresh = hnsw_par_build::hnsw_sq8_from_matrix_parallel(mat, metric, HnswParams::default());
+            let _ = hnsw_persist::save_hnsw_sq8_to_store(store, &skey, &fresh, fp);
+            Arc::new(fresh)
+        }
+    };
+    *idx.hnsw_sq8.write() = Some((dim, mcode, Arc::clone(&built)));
+    built
 }
 
 /// Lookup, cold-load from ORkv snapshot, or build an in-memory HNSW graph for `mat` (`19-2`).

@@ -1,0 +1,44 @@
+{
+  "todo": "21-3",
+  "corpus": {
+    "vectors": 100000,
+    "dim": 768,
+    "clusters": 256,
+    "k": 10,
+    "queries": 40
+  },
+  "parallel_build": {
+    "baseline_19_2_s": 49.377,
+    "parallel_sq8_build_s": 5.678,
+    "speedup_x": 8.7
+  },
+  "sq8_memory_and_snapshot": {
+    "baseline_19_2_bytes": 318466311,
+    "sq8_memory_bytes": 93691024,
+    "sq8_memory_mb": 89.35,
+    "memory_reduction_pct": 70.6,
+    "snapshot_v2_bytes": 88590835,
+    "snapshot_v2_encode_ms": 472.46,
+    "snapshot_v2_decode_ms": 485.99
+  },
+  "sq8_kernel_100k_768d": {
+    "baseline_19_2_f32_p50_ms": 0.284,
+    "p50_ms": 0.114,
+    "p95_ms": 0.166,
+    "p99_ms": 0.204,
+    "recall_at_10": 0.9975
+  },
+  "live": {
+    "hybrid_rrf_100k_http": {
+      "queries": 40,
+      "p50_ms": 0.252,
+      "p95_ms": 0.385,
+      "p99_ms": 0.413
+    },
+    "msearch_c16_vs_single_http": {
+      "single_http_qps": 41307.4,
+      "msearch_c16_subqueries_per_sec": 1291637.0,
+      "speedup_x": 31.3
+    }
+  }
+}

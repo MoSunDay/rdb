@@ -13,7 +13,10 @@
 //! not maintain them).
 
 pub mod hnsw;
+pub mod hnsw_par_build;
 pub mod hnsw_persist;
+pub mod hnsw_sq8;
+pub mod hnsw_sq8_simd;
 mod kmeans;
 mod partition;
 
@@ -237,27 +240,14 @@ fn brute_force(
     }
     let q_f32: Vec<f32> = query.iter().map(|&x| x as f32).collect();
     if mat.len() >= hnsw::HNSW_AUTO_THRESHOLD && k < mat.len() {
-        let graph = super::hot_cache::get_or_build_hnsw(
+        let graph = super::hot_cache::get_or_build_hnsw_sq8(
             store, prefix, index, field, &mat, hnsw::HnswMetric::L2Sq,
         );
-        let shortlist = k.saturating_add(32).min(mat.len());
-        let cands = hnsw::hnsw_search(&graph, &q_f32, shortlist, None);
-        let cache = super::hot_cache::get_index_cache(store, prefix, index);
-        let mut top = TopK::new(k);
-        for (nid, d2_f32) in cands {
-            let docid = &mat.docids[nid as usize];
-            let l2 = match super::hot_cache::get_or_load_doc_in(&cache, docid, || {
-                Ok(ops::get_physical(store, &doc_key(prefix, index, docid))?
-                    .and_then(|raw| decode_doc(&raw)))
-            }) {
-                Ok(Some(rec)) if rec.vector.len() == dim as usize => vecmath::l2(&rec.vector, query),
-                _ => f64::from(d2_f32).max(0.0).sqrt(),
-            };
-            if l2.is_finite() {
-                top.push(docid, -l2);
-            }
-        }
-        return Ok(top.finish().into_iter().map(|h| (h.docid, -h.score)).collect());
+        let cands = hnsw_sq8::hnsw_sq8_search_rerank(&graph, &q_f32, &mat.data_f32, k, None);
+        return Ok(cands
+            .into_iter()
+            .map(|(nid, d2)| (mat.docids[nid as usize].clone(), f64::from(d2).max(0.0).sqrt()))
+            .collect());
     }
     let mut dists = vec![0.0f32; mat.len()];
     super::vecmath_simd::batch_l2_sq_f32(&mat.data_f32, mat.dim, &q_f32, &mut dists);

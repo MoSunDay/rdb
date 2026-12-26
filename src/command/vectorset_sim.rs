@@ -135,7 +135,7 @@ pub async fn vsim(ctx: &mut Ctx<'_>) {
     let want_n = limit.map_or(n, |l| (l as usize).min(n));
     let mut hits: Vec<(Vec<u8>, f64, Option<Vec<u8>>)> = Vec::with_capacity(want_n);
     if want_n > 0 && want_n < n && n >= hnsw::HNSW_AUTO_THRESHOLD {
-        let graph = hot_cache::get_or_build_hnsw(
+        let graph = hot_cache::get_or_build_hnsw_sq8(
             &ctx.shared.store,
             &ctx.prefix_key,
             &key,
@@ -143,8 +143,13 @@ pub async fn vsim(ctx: &mut Ctx<'_>) {
             &mat,
             HnswMetric::Cosine,
         );
-        let shortlist = want_n.saturating_add(32).min(n);
-        for (nid, _) in hnsw::hnsw_search(&graph, &q_f32, shortlist, None) {
+        for (nid, _) in crate::search::ann::hnsw_sq8::hnsw_sq8_search_rerank(
+            &graph,
+            &q_f32,
+            &mat.data_f32,
+            want_n,
+            None,
+        ) {
             let docid = &mat.docids[nid as usize];
             if let Ok(Some((exact_vec, attr))) =
                 vectorset_ds::read_elem(&ctx.shared.store, &ctx.prefix_key, &key, docid, dim)

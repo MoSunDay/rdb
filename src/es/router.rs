@@ -69,6 +69,12 @@ pub async fn route(shared: &Shared, req: &Request) -> Reply {
                 _ => method_not_allowed(),
             };
         }
+        ["_msearch"] => {
+            return match method {
+                "POST" | "GET" => super::msearch::msearch_endpoint(shared, None, &req.body),
+                _ => method_not_allowed(),
+            };
+        }
         ["_bulk"] => {
             return match method {
                 "POST" => bulk::run_bulk(shared, "", &req.body).await,
@@ -204,6 +210,10 @@ async fn route_index_action(
         },
         "_mget" => match method {
             "POST" | "GET" => super::ops_ext::mget_endpoint(shared, Some(index), &req.body),
+            _ => method_not_allowed(),
+        },
+        "_msearch" => match method {
+            "POST" | "GET" => super::msearch::msearch_endpoint(shared, Some(index), &req.body),
             _ => method_not_allowed(),
         },
         "_alias" | "_aliases" => match method {

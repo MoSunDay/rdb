@@ -205,3 +205,65 @@ fn hnsw_filtered_high_selectivity_fallback_never_under_returns() {
     bad_q[0] = f32::NAN;
     assert!(hnsw_search(&idx, &bad_q, 5, None).is_empty());
 }
+
+#[test]
+fn sq8_simd_dot_parity_and_parallel_build_recall_and_v2_compat() {
+    use crate::search::ann::hnsw_par_build::hnsw_sq8_from_matrix_parallel;
+    use crate::search::ann::hnsw_persist::{decode_hnsw_sq8, encode_hnsw_sq8};
+    use crate::search::ann::hnsw_sq8::{
+        dot_u8_i8, dot_u8_i8_scalar, hnsw_sq8_search_rerank, sq8_memory_bytes,
+    };
+
+    // 1. Exact AVX2/NEON vs scalar parity across arbitrary dims including edge values (0,255)x(-64,64).
+    for dim in [1usize, 7, 15, 16, 31, 32, 63, 64, 129, 768, 773] {
+        let a: Vec<u8> = (0..dim).map(|i| if i % 5 == 0 { 255 } else { ((i * 37) % 256) as u8 }).collect();
+        let b: Vec<i8> = (0..dim).map(|i| if i % 4 == 0 { -64 } else if i % 4 == 1 { 64 } else { (((i * 19) % 129) as i32 - 64) as i8 }).collect();
+        assert_eq!(dot_u8_i8(&a, &b), dot_u8_i8_scalar(&a, &b), "dot parity dim={dim}");
+    }
+
+    // 2. Parallel SQ8 HNSW build achieves Recall@10 >= 0.97 on L2Sq and Cosine + RDBHNSW2 & RDBHNSW1 compat.
+    let (corpus, queries) = gen_clustered_pair(2_000, 20, 64, 16, 0x213c_0de1);
+    let mat = crate::search::vecmath::VectorMatrix {
+        dim: 64,
+        docids: (0..corpus.len()).map(|i| format!("d{i}").into_bytes()).collect(),
+        data_f32: corpus.iter().flatten().copied().collect(),
+        inv_norms: corpus.iter().map(|v| vecmath_simd::inv_norm_f32(v)).collect(),
+        attrs: vec![None; corpus.len()],
+    };
+    let deleted = vec![false; corpus.len()];
+    let params = HnswParams { m: 16, m0: 32, ef_construction: 100, ef_search: 96 };
+    for metric in [HnswMetric::L2Sq, HnswMetric::Cosine] {
+        let sq8 = hnsw_sq8_from_matrix_parallel(&mat, metric, params);
+        assert!(sq8_memory_bytes(&sq8) < mat.data_f32.len() * 4);
+        let mut hits = 0usize;
+        for q in &queries {
+            let gt = brute_topk(&corpus, q, 10, metric, &deleted);
+            let got: Vec<u32> = hnsw_sq8_search_rerank(&sq8, q, &mat.data_f32, 10, None)
+                .into_iter()
+                .map(|(id, _)| id)
+                .collect();
+            hits += got.iter().filter(|id| gt.contains(id)).count();
+        }
+        let recall = hits as f64 / (queries.len() * 10) as f64;
+        assert!(recall >= 0.97, "parallel SQ8 recall={recall:.4} for {metric:?}");
+
+        // RDBHNSW2 roundtrip + corruption detection.
+        let fp = corpus_fingerprint(&mat.docids, mat.dim, &mat.data_f32);
+        let snap_v2 = encode_hnsw_sq8(&sq8, fp);
+        assert_eq!(&snap_v2[..8], b"RDBHNSW2");
+        let dec_v2 = decode_hnsw_sq8(&snap_v2, Some(fp)).expect("decode RDBHNSW2");
+        assert_eq!(
+            hnsw_sq8_search_rerank(&sq8, &queries[0], &mat.data_f32, 10, None),
+            hnsw_sq8_search_rerank(&dec_v2, &queries[0], &mat.data_f32, 10, None)
+        );
+        let mut bad = snap_v2.clone();
+        bad[40] ^= 0xff;
+        assert!(decode_hnsw_sq8(&bad, Some(fp)).is_err());
+
+        // Legacy RDBHNSW1 snapshot seamlessly loads into HnswSq8Index.
+        let f32_idx = hnsw_from_matrix(&mat, metric, params);
+        let snap_v1 = encode_hnsw(&f32_idx, fp);
+        let from_v1 = decode_hnsw_sq8(&snap_v1, Some(fp)).expect("decode legacy RDBHNSW1 into SQ8");
+        assert_eq!(from_v1.levels.len(), mat.len());
+    }
+}

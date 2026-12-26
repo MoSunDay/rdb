@@ -148,11 +148,18 @@ pub struct SourceFilter {
     pub excludes: Vec<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RrfSpec {
+    pub window_size: usize,
+    pub rank_constant: usize,
+}
+
 #[derive(Debug, Clone)]
 pub struct SearchPlan {
     /// MatchAll when the body carries no "query".
     pub query: Plan,
     pub knn: Option<KnnPlan>,
+    pub rrf: Option<RrfSpec>,
     /// Empty = default `_score` desc.
     pub sort: Vec<SortKey>,
     pub from: usize,
@@ -215,11 +222,21 @@ pub fn parse_search(body: &[u8]) -> Result<SearchPlan, DslError> {
             ),
         ));
     }
+    let rrf = match obj.get("rank").and_then(|v| v.as_object()).and_then(|m| m.get("rrf")) {
+        None | Some(Value::Null) => None,
+        Some(Value::Object(rm)) => {
+            let win = rm.get("window_size").and_then(Value::as_u64).unwrap_or(60).clamp(1, WINDOW_LIMIT) as usize;
+            let rc = rm.get("rank_constant").and_then(Value::as_u64).unwrap_or(60).clamp(1, 10_000) as usize;
+            Some(RrfSpec { window_size: win.max((from + size) as usize), rank_constant: rc })
+        }
+        Some(_) => return Err(err(400, "parsing_exception", "[rank.rrf] must be an object")),
+    };
     let aggs = super::aggs::parse_aggs(&obj)?;
     let highlight = super::highlight::parse_highlight(obj.get("highlight"))?;
     Ok(SearchPlan {
         query,
         knn,
+        rrf,
         sort,
         from: from as usize,
         size: size as usize,

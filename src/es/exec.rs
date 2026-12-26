@@ -234,6 +234,64 @@ pub fn execute(
         }
     }
     let trivial_query = matches!(plan.query, Plan::MatchAll);
+    // Fast Hybrid RRF (BM25 Block-Max WAND + SQ8-HNSW) and pure-kNN zero-Row path (`21-3`).
+    if let Some(knn) = &plan.knn {
+        if plan.aggs.is_empty() && !by_field && default_score_desc {
+            let mut fused: Option<Vec<(Vec<u8>, f64)>> = None;
+            if trivial_query {
+                fused = Some(run_knn(&mut ctx, knn, knn.filter.as_deref())?);
+            } else if let Some(rrf) = plan.rrf {
+                let win = rrf.window_size.max(window_end_early).max(knn.k);
+                let bm25_docs: Vec<Vec<u8>> = if let Some((tbl, hits, _, _)) = eval_wand_topk(&ctx, &plan.query, win)? {
+                    hits.into_iter().map(|(slot, _)| tbl.docids[slot as usize].clone()).collect()
+                } else {
+                    let mut v = eval_to_vec(&mut ctx, &plan.query)?;
+                    v.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                    v.truncate(win);
+                    v.into_iter().map(|(d, _)| d).collect()
+                };
+                let mut knn_win = knn.clone();
+                knn_win.k = knn.k.max(win);
+                let knn_docs = run_knn(&mut ctx, &knn_win, knn.filter.as_deref())?;
+                let rc = rrf.rank_constant as f64;
+                let mut scores: HashMap<Vec<u8>, f64> = HashMap::with_capacity(bm25_docs.len() + knn_docs.len());
+                for (rank, d) in bm25_docs.into_iter().enumerate() {
+                    *scores.entry(d).or_insert(0.0) += 1.0 / (rc + (rank + 1) as f64);
+                }
+                for (rank, (d, _)) in knn_docs.into_iter().enumerate() {
+                    *scores.entry(d).or_insert(0.0) += 1.0 / (rc + (rank + 1) as f64);
+                }
+                fused = Some(scores.into_iter().collect());
+            }
+            if let Some(mut list) = fused {
+                let total = list.len();
+                let cmp = |a: &(Vec<u8>, f64), b: &(Vec<u8>, f64)| {
+                    b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0))
+                };
+                if window_end_early == 0 {
+                    list.clear();
+                } else if window_end_early < list.len() {
+                    list.select_nth_unstable_by(window_end_early - 1, cmp);
+                    list.truncate(window_end_early);
+                    list.sort_by(cmp);
+                } else {
+                    list.sort_by(cmp);
+                }
+                let max_score = list.first().map(|(_, s)| *s);
+                let hl_terms = plan.highlight.as_ref().map(|_| super::highlight::extract_query_terms(&plan.query)).unwrap_or_default();
+                let null_val = Value::Null;
+                let mut hits = Vec::with_capacity(plan.size.min(list.len()));
+                for (docid, score) in list.into_iter().skip(plan.from).take(plan.size) {
+                    let loaded_arc = load_source_arc(&ctx, &docid);
+                    let raw_source: &Value = loaded_arc.as_deref().unwrap_or(&null_val);
+                    let highlight = plan.highlight.as_ref().and_then(|spec| super::highlight::build_hit_highlight(spec, raw_source, &hl_terms));
+                    let source = filter_source(raw_source, &plan.source);
+                    hits.push(ExecHit { docid, score: Some(score), source, highlight });
+                }
+                return Ok(ExecResult { total, total_exact: true, max_score, hits, aggregations: None });
+            }
+        }
+    }
     let scored: Vec<(Vec<u8>, f64)> = if let Some(knn) = &plan.knn {
         if trivial_query {
             run_knn(&mut ctx, knn, knn.filter.as_deref())?

@@ -75,7 +75,7 @@ pub struct HnswIndex {
 }
 
 #[derive(Debug, Clone, Copy)]
-pub(super) struct Cand {
+pub(crate) struct Cand {
     pub dist: f32,
     pub id: u32,
 }

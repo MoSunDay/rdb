@@ -127,6 +127,7 @@ pub fn patch_doc(
     if touched_vec {
         *idx.vectors.write() = None;
         *idx.hnsw.write() = None;
+        *idx.hnsw_sq8.write() = None;
     }
 }
 
@@ -278,5 +279,6 @@ pub fn patch_docs_batch(
     if invalidate_vec {
         *idx.vectors.write() = None;
         *idx.hnsw.write() = None;
+        *idx.hnsw_sq8.write() = None;
     }
 }
