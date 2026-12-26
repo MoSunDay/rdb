@@ -1,0 +1,34 @@
+{
+  "todo": "20-2",
+  "todo_id": "pt-01MASB9D9D5JD9SKVYJ928QQC1",
+  "fixes_verified": {
+    "s3_stream_per_segment_wave_fsync_on_rotation_rpo_zero": true,
+    "s3_stream_overwrite_cleans_legacy_disk_file_and_sidecar": true,
+    "s3_stream_gc_reclaims_op_nop_and_flags1_slots": true,
+    "sql_catalog_o1_lookup_by_id_arc_validated": true,
+    "dist_pushdown_decimal_null_three_valued_and_not_between_guard": true
+  },
+  "tests": {
+    "clippy_warnings": 0,
+    "lib_s3_dist_catalog": "64 passed / 0 failed",
+    "e2e_s3": "18 passed / 0 failed"
+  },
+  "static_gates": {
+    "files_over_800": 0,
+    "new_files_max_lines": {
+      "src/s3/blob_pack_stream_tests.rs": 140
+    },
+    "forbidden_deps": "NONE",
+    "touched_line_counts": {
+      "src/s3/blob_pack.rs": 408,
+      "src/s3/blob_pack_stream.rs": 481,
+      "src/s3/blob_pack_stream_tests.rs": 140,
+      "src/sql/storage/catalog.rs": 587,
+      "src/sql/dist/server.rs": 319,
+      "src/sql/dist/gather.rs": 631,
+      "src/sql/dist/pushdown.rs": 326,
+      "src/sql/dist/pushdown_tests.rs": 409,
+      "src/sql/exec/scan_vis.rs": 183
+    }
+  }
+}

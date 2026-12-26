@@ -362,3 +362,48 @@ async fn concurrent_twopc_commits_and_folds_max_conflict_ts() {
     assert_eq!(vals, (0..24).map(|i| i * 2).collect::<Vec<_>>());
     let _ = (participant::outcome_key("x"), proto::Req::Ping);
 }
+
+#[test]
+fn pushdown_filter_handles_decimal_null_three_valued_logic_and_lookup_by_id() {
+    let s = wide_schema(91, "edge_t");
+    // 1. Cross-type numeric comparison: Decimal(1050, 2) == 10.50 > Int(10) and == Double(10.5).
+    let row_dec = vec![
+        Value::Int(1),
+        Value::Str("a".into()),
+        Value::Decimal(1050, 2),
+        Value::Null,
+        Value::Null,
+    ];
+    assert!(pushdown::eval_push_filter(&PushFilter::Gt { col: 2, val: Value::Int(10) }, &row_dec));
+    assert!(pushdown::eval_push_filter(&PushFilter::Eq { col: 2, val: Value::Double(10.5) }, &row_dec));
+    assert!(pushdown::eval_push_filter(
+        &PushFilter::Between { col: 2, lo: Value::Int(10), hi: Value::Int(11) },
+        &row_dec,
+    ));
+
+    // 2. Three-valued NULL logic: NULL != 5, NULL = 5, NULL BETWEEN -> false; IS [NOT] NULL exact.
+    let row_null = vec![Value::Int(2), Value::Str("b".into()), Value::Null, Value::Null, Value::Null];
+    assert!(!pushdown::eval_push_filter(&PushFilter::Ne { col: 2, val: Value::Int(5) }, &row_null));
+    assert!(!pushdown::eval_push_filter(&PushFilter::Eq { col: 2, val: Value::Int(5) }, &row_null));
+    assert!(!pushdown::eval_push_filter(
+        &PushFilter::Between { col: 2, lo: Value::Int(0), hi: Value::Int(10) },
+        &row_null,
+    ));
+    assert!(pushdown::eval_push_filter(&PushFilter::IsNull { col: 2, negated: false }, &row_null));
+    assert!(!pushdown::eval_push_filter(&PushFilter::IsNull { col: 2, negated: true }, &row_null));
+
+    // 3. NOT BETWEEN must NOT be pushed down as Between (left to residual WHERE).
+    let stmt = parse::parse_statement("SELECT id FROM edge_t WHERE score NOT BETWEEN 10 AND 20").unwrap();
+    let parse::ast::Statement::Select(q) = stmt else { panic!("expected select"); };
+    assert!(pushdown::extract_push_filter(&s, None, q.filter.as_ref().unwrap()).is_none());
+
+    // 4. O(1) lookup_by_id_arc tracks drop/invalidate accurately.
+    let sh = shared_at("127.0.0.1:35401");
+    seed_catalog(&sh, &s);
+    let hit1 = crate::sql::storage::catalog::lookup_by_id_arc(&sh, 91).expect("id 91 hit");
+    assert_eq!(hit1.name, "edge_t");
+    let hit2 = crate::sql::storage::catalog::lookup_by_id_arc(&sh, 91).expect("cached hit");
+    assert!(Arc::ptr_eq(&hit1, &hit2));
+    sh.raft.write().unwrap().kv.insert(catalog_key("edge_t"), String::new());
+    assert!(crate::sql::storage::catalog::lookup_by_id_arc(&sh, 91).is_none());
+}

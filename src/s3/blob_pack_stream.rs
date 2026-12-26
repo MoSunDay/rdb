@@ -7,7 +7,7 @@
 //! concurrent streaming writers (`RPO=0`). Aborted/bad-MD5 uploads stamp `OP_NOP`
 //! so crash-recovery replay stays strictly contiguous.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::unix::fs::FileExt;
@@ -40,14 +40,28 @@ pub(crate) struct StreamSyncCoord {
     slot_done: Notify,
     sync_state: Mutex<SyncWaveState>,
     sync_done: Notify,
+    #[cfg(test)]
+    synced_segs_log: Mutex<Vec<u64>>,
+}
+
+#[cfg(test)]
+impl StreamSyncCoord {
+    pub(super) fn synced_seg_ids_for_test(&self) -> Vec<u64> {
+        self.synced_segs_log
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
 }
 
 #[derive(Default)]
 struct SyncWaveState {
     syncing: bool,
+    fsync_started: bool,
     synced_gen: u64,
     queued_gen: u64,
-    pending_count: usize,
+    pending_files: HashMap<u64, Arc<File>>,
+    next_files: HashMap<u64, Arc<File>>,
     last_err: Option<String>,
 }
 
@@ -148,52 +162,113 @@ async fn await_prior_slots(bp: &BlobPackStore, seg_id: u64, my_off: u64) {
     }
 }
 
-async fn run_one_sync_wave(bp: &Arc<BlobPackStore>, file: Arc<File>) -> io::Result<()> {
+async fn run_one_sync_wave(bp: &Arc<BlobPackStore>) -> io::Result<()> {
     let deadline = tokio::time::Instant::now() + Duration::from_micros(1200);
-    while !bp.stream_coord.inflight_slots.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_empty() {
-        let notified = bp.stream_coord.slot_done.notified();
-        if tokio::time::timeout_at(deadline, notified).await.is_err() { break; }
-    }
-    let res = tokio::task::spawn_blocking(move || file.sync_data())
-        .await
-        .map_err(|e| io::Error::other(format!("s3 stream sync task failed: {e}")))?;
+    while !bp
+        .stream_coord
+        .inflight_slots
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .is_empty()
     {
-        let mut st = bp.stream_coord.sync_state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let notified = bp.stream_coord.slot_done.notified();
+        if tokio::time::timeout_at(deadline, notified).await.is_err() {
+            break;
+        }
+    }
+    let (wave_gen, files): (u64, Vec<(u64, Arc<File>)>) = {
+        let mut st = bp
+            .stream_coord
+            .sync_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        st.fsync_started = true;
+        let drained = st.pending_files.drain().collect();
+        (st.queued_gen, drained)
+    };
+    #[cfg(test)]
+    let synced_ids: Vec<u64> = files.iter().map(|(sid, _)| *sid).collect();
+    let res = tokio::task::spawn_blocking(move || -> io::Result<()> {
+        for (_sid, f) in files {
+            f.sync_data()?;
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| io::Error::other(format!("s3 stream sync task failed: {e}")))?;
+    #[cfg(test)]
+    if res.is_ok() {
+        bp.stream_coord
+            .synced_segs_log
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .extend(synced_ids);
+    }
+    {
+        let mut st = bp
+            .stream_coord
+            .sync_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         st.last_err = res.as_ref().err().map(ToString::to_string);
-        st.synced_gen = st.queued_gen;
-        st.pending_count = 0;
+        st.synced_gen = wave_gen;
+        st.fsync_started = false;
         st.syncing = false;
+        if !st.next_files.is_empty() {
+            let next = std::mem::take(&mut st.next_files);
+            st.pending_files.extend(next);
+        }
     }
     bp.stream_coord.sync_done.notify_waiters();
     res
 }
 
-async fn coalesce_segment_sync(bp: &Arc<BlobPackStore>, file: Arc<File>) -> io::Result<()> {
+async fn coalesce_segment_sync(
+    bp: &Arc<BlobPackStore>,
+    seg_id: u64,
+    file: Arc<File>,
+) -> io::Result<()> {
     let (my_gen, become_leader) = {
-        let mut st = bp.stream_coord.sync_state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        st.pending_count += 1;
+        let mut st = bp
+            .stream_coord
+            .sync_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if !st.syncing {
             st.syncing = true;
+            st.fsync_started = false;
             st.queued_gen += 1;
+            st.pending_files.entry(seg_id).or_insert(file);
             (st.queued_gen, true)
+        } else if !st.fsync_started {
+            // Leader is still coalescing prior to fsync: register our segment in THIS wave.
+            st.pending_files.entry(seg_id).or_insert(file);
+            (st.queued_gen, false)
         } else {
+            // Leader already started fsyncing: register our segment for the NEXT wave (`RPO=0`).
+            st.next_files.entry(seg_id).or_insert(file);
             (st.queued_gen + 1, false)
         }
     };
     if become_leader {
-        return run_one_sync_wave(bp, file).await;
+        return run_one_sync_wave(bp).await;
     }
     loop {
         let notified = bp.stream_coord.sync_done.notified();
         tokio::pin!(notified);
         notified.as_mut().enable();
         let action = {
-            let mut st = bp.stream_coord.sync_state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut st = bp
+                .stream_coord
+                .sync_state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if st.synced_gen >= my_gen {
                 Ok(st.last_err.clone())
             } else if !st.syncing {
                 st.syncing = true;
-                st.queued_gen = my_gen;
+                st.fsync_started = false;
+                st.queued_gen = st.queued_gen.max(my_gen);
                 Err(true)
             } else {
                 Err(false)
@@ -202,7 +277,7 @@ async fn coalesce_segment_sync(bp: &Arc<BlobPackStore>, file: Arc<File>) -> io::
         match action {
             Ok(None) => return Ok(()),
             Ok(Some(err)) => return Err(io::Error::other(err)),
-            Err(true) => return run_one_sync_wave(bp, file).await,
+            Err(true) => return run_one_sync_wave(bp).await,
             Err(false) => notified.await,
         }
     }
@@ -370,9 +445,11 @@ pub(crate) async fn stream_put_large(
     finish_slot(&bp, slot.seg_id, slot.seg_off);
     // Ensure all earlier reserved offsets have stamped headers before fsyncing (`RPO=0` contiguous WAL).
     await_prior_slots(&bp, slot.seg_id, slot.seg_off).await;
-    if let Err(e) = coalesce_segment_sync(&bp, Arc::clone(&slot.file)).await {
+    if let Err(e) = coalesce_segment_sync(&bp, slot.seg_id, Arc::clone(&slot.file)).await {
         return StreamPutOutcome::Internal(e);
     }
+    let clean = blob_pack::bucket_is_clean(store, &bp, bucket);
+    let had_packed = clean || bp.index.get(bucket, key).is_some();
     let meta = ObjectMeta {
         key: key.to_string(),
         size: len,
@@ -391,6 +468,14 @@ pub(crate) async fn stream_put_large(
             meta: meta.clone(),
         },
     );
+    if !had_packed {
+        blob_pack::remove_legacy_file_if_any(store, bucket, key);
+        super::meta_cache::invalidate(store, bucket, key);
+    }
     bp.items_total.fetch_add(1, Ordering::Relaxed);
     StreamPutOutcome::Ok(meta)
 }
+
+#[cfg(test)]
+#[path = "blob_pack_stream_tests.rs"]
+mod tests;

@@ -177,9 +177,7 @@ pub fn band_rows(
     lo: u16,
     hi: u16,
 ) -> SqlResult<Vec<(Vec<u8>, Vec<u8>)>> {
-    let schema = catalog::list_tables(shared)
-        .into_iter()
-        .find(|s| s.id == table_id)
+    let schema = catalog::lookup_by_id_arc(shared, table_id)
         .ok_or_else(|| SqlError::new(ErrorCode::Unknown, format!("table id {table_id} unknown")))?;
     visible_versions_between(&shared.store, &schema, read_ts, lo, hi)
 }

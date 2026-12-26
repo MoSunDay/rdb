@@ -205,9 +205,7 @@ async fn dispatch(req: &Req, shared: &Shared) -> Resp {
                 if projected_cols.is_none() && push_filter.is_none() {
                     return Ok(rows);
                 }
-                let schema = crate::sql::storage::catalog::list_tables(shared)
-                    .into_iter()
-                    .find(|s| s.id == *table_id)
+                let schema = crate::sql::storage::catalog::lookup_by_id_arc(shared, *table_id)
                     .ok_or_else(|| {
                         crate::sql::parse::error::SqlError::new(
                             crate::sql::parse::error::ErrorCode::Unknown,

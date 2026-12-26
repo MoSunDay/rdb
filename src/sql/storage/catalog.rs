@@ -267,6 +267,33 @@ pub fn lookup_state(raft: &RaftState, table: &str) -> Result<Option<TableSchema>
     lookup_state_arc(raft, table).map(|opt| opt.map(|a| (*a).clone()))
 }
 
+fn id_name_cache() -> &'static dashmap::DashMap<(usize, u32), String> {
+    static CACHE: std::sync::OnceLock<dashmap::DashMap<(usize, u32), String>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(dashmap::DashMap::new)
+}
+
+/// O(1) schema lookup by numeric `table_id` (`20-2`), validated against the live
+/// catalog entry on every hit so `DROP`/`ALTER`/`RENAME` never return stale schemas.
+pub fn lookup_by_id_arc(shared: &Shared, table_id: u32) -> Option<Arc<TableSchema>> {
+    let key = ((Arc::as_ptr(&shared.raft)) as usize, table_id);
+    if let Some(cached_name) = id_name_cache().get(&key).map(|e| e.value().clone()) {
+        if let Ok(Some(schema)) = lookup_arc(shared, &cached_name) {
+            if schema.id == table_id {
+                return Some(schema);
+            }
+        }
+        id_name_cache().remove(&key);
+    }
+    let found = list_tables(shared).into_iter().find(|s| s.id == table_id)?;
+    let name = found.name.clone();
+    let arc = lookup_arc(shared, &name).ok().flatten().unwrap_or_else(|| Arc::new(found));
+    if id_name_cache().len() < 4096 {
+        id_name_cache().insert(key, name);
+    }
+    Some(arc)
+}
+
 /// All live schemas, ordered by name. `Shared`-shaped wrapper over
 /// [`list_tables_raft`].
 pub fn list_tables(shared: &Shared) -> Vec<TableSchema> {

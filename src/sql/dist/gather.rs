@@ -509,9 +509,7 @@ pub(crate) fn scan_local_regions_pushed(
     projected_cols: Option<&[usize]>,
     push_filter: Option<&PushFilter>,
 ) -> SqlResult<Vec<(Vec<u8>, Vec<u8>)>> {
-    let schema = catalog::list_tables(shared)
-        .into_iter()
-        .find(|s| s.id == table_id)
+    let schema = catalog::lookup_by_id_arc(shared, table_id)
         .ok_or_else(|| SqlError::new(ErrorCode::Unknown, format!("table id {table_id} unknown")))?;
     let all = scan::visible_versions_between(&shared.store, &schema, read_ts, 0, 16383)?;
     #[cfg(feature = "backend-orkv")]
