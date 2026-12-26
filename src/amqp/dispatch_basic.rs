@@ -43,21 +43,8 @@ pub(super) async fn finish_publish(
         props: props.clone(),
         body: done.body.clone(),
     };
-    let rt_c = Arc::clone(rt);
-    let res = tokio::task::spawn_blocking(move || {
-        broker_deliver::publish_message(&rt_c, conn_id, channel, input)
-    })
-    .await
-    .unwrap_or_else(|e| {
-        Err(super::chan_err(
-            super::REPLY_INTERNAL_ERROR,
-            e.to_string(),
-            60,
-            40,
-        ))
-    });
-    match res {
-        Ok(out) => {
+    match broker_deliver::publish_message_fast(rt, conn_id, channel, input, tx) {
+        Ok(Some(out)) => {
             if out.returned {
                 let mut wire = encode_basic_return(
                     channel,
@@ -81,6 +68,7 @@ pub(super) async fn finish_publish(
                 let _ = tx.send(encode_basic_ack(channel, seq, false));
             }
         }
+        Ok(None) => {}
         Err(err) => {
             send_channel_error(
                 rt,

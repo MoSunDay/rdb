@@ -17,9 +17,8 @@ use crate::state::{self, Shared};
 use crate::storage_port::keyspace::log_partition_prefix;
 use crate::kafka::fast_path;
 use crate::storage_port::multimodel::{
-    log_append_staged, log_truncate_before, mq_meta_delete, mq_meta_get, mq_meta_put, mq_meta_scan,
+    log_truncate_before, mq_meta_delete, mq_meta_get, mq_meta_put, mq_meta_scan,
 };
-use crate::storage_port::types::LogAppendInput;
 use crate::storage_port::StoragePort;
 use crate::store::ops;
 
@@ -129,21 +128,17 @@ pub fn effective_bounds(
     (low, low.saturating_add(lite_len))
 }
 
-/// Mirror produced records to `StoragePort::LogPort` (DMA-staged in standalone
-/// since Lite LSM already committed `RPO=0`) and persist `PartitionLogMeta`
-/// only when `last_codec` changes (`15-4`).
-pub fn record_produce_fast(
+/// Zero-clone partition watermark/codec update (`17-3`): Lite LSM is the
+/// authoritative RPO=0 log (zero Kafka callers read `orkv-log`), so we skip
+/// cloning all records into `Vec<LogAppendInput>` and only persist `wm` on codec change.
+pub fn record_produce_meta_fast(
     store: &crate::store::Store,
     port: &StoragePort,
     topic: &str,
     partition: i32,
-    entries: &[LogAppendInput],
     new_high: u64,
     codec: u8,
 ) -> Result<(), String> {
-    if partition >= 0 && !entries.is_empty() {
-        let _ = log_append_staged(port, topic, partition as u32, entries);
-    }
     let mut wm = fast_path::get_or_load_part_meta(store, topic, partition, || {
         load_partition_meta(port, topic, partition)
     });
@@ -205,8 +200,14 @@ pub fn effective_fetch_codec(port: &StoragePort, topic: &str, partition: i32) ->
 pub fn cleanup_topic(port: &StoragePort, topic: &str, partitions: &[i32]) {
     fast_path::invalidate_topic(topic);
     let _ = mq_meta_delete(port, CFG_NS, topic.as_bytes());
+    let ktopic = crate::kafka::elr_coalescer::kblk_log_topic(topic);
     for &p in partitions {
         let _ = mq_meta_delete(port, WM_NS, &wm_key(topic, p));
+        if p >= 0 {
+            if let Ok(b) = crate::storage_port::multimodel::log_bounds(port, &ktopic, p as u32) {
+                let _ = log_truncate_before(port, &ktopic, p as u32, b.next_offset);
+            }
+        }
     }
 }
 

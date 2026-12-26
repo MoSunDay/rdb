@@ -174,6 +174,99 @@ async fn bench_amqp_exchanges(uri: &str) -> Json {
         "persistent_confirmed_200".into(),
         pct_stats(plats, pt0.elapsed().as_secs_f64(), 200, 0),
     );
+    // Concurrent/pipelined persistent (delivery_mode=2) + Confirm.Select + real consumer Basic.Ack (`17-3`)
+    {
+        let q_elr = "q.persist.elr";
+        let ex_elr = "ex.persist.elr";
+        ch.exchange_declare(
+            ex_elr.into(),
+            ExchangeKind::Direct,
+            ExchangeDeclareOptions { durable: true, ..Default::default() },
+            FieldTable::default(),
+        ).await.unwrap();
+        ch.queue_declare(
+            q_elr.into(),
+            QueueDeclareOptions { durable: true, ..Default::default() },
+            FieldTable::default(),
+        ).await.unwrap();
+        ch.queue_bind(
+            q_elr.into(),
+            ex_elr.into(),
+            "rk.elr".into(),
+            QueueBindOptions::default(),
+            FieldTable::default(),
+        ).await.unwrap();
+
+        let total_msgs: usize = 4096;
+        let n_prod: usize = 16;
+        let per_prod = total_msgs / n_prod;
+        let c_conn = Connection::connect(uri, ConnectionProperties::default()).await.unwrap();
+        let c_ch = c_conn.create_channel().await.unwrap();
+        let mut consumer = c_ch
+            .basic_consume(q_elr.into(), "c.elr".into(), BasicConsumeOptions::default(), FieldTable::default())
+            .await
+            .unwrap();
+        let cons_task = tokio::spawn(async move {
+            let mut acked = 0usize;
+            while acked < total_msgs {
+                let deliv = tokio::time::timeout(Duration::from_secs(15), consumer.next())
+                    .await.unwrap().unwrap().unwrap();
+                deliv.ack(BasicAckOptions::default()).await.unwrap();
+                acked += 1;
+            }
+            let _ = c_conn.close(200, "done".into()).await;
+            acked
+        });
+
+        let mut p_conns = Vec::with_capacity(n_prod);
+        for _ in 0..n_prod {
+            let pc = Connection::connect(uri, ConnectionProperties::default()).await.unwrap();
+            let pch = pc.create_channel().await.unwrap();
+            pch.confirm_select(ConfirmSelectOptions::default()).await.unwrap();
+            p_conns.push((pc, pch));
+        }
+
+        let t_all = Instant::now();
+        let mut handles = Vec::with_capacity(n_prod);
+        for (idx, (pc, pch)) in p_conns.into_iter().enumerate() {
+            handles.push(tokio::spawn(async move {
+                let mut lats = Vec::with_capacity(per_prod);
+                let mut inflight = Vec::with_capacity(32);
+                for j in 0..per_prod {
+                    let s0 = Instant::now();
+                    let fut = pch.basic_publish(
+                        ex_elr.into(),
+                        "rk.elr".into(),
+                        BasicPublishOptions::default(),
+                        format!("elr_{idx:02}_{j:04}_payload_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx").as_bytes(),
+                        BasicProperties::default().with_delivery_mode(2),
+                    ).await.unwrap();
+                    inflight.push((s0, fut));
+                    if inflight.len() >= 32 || j + 1 == per_prod {
+                        for (t0, cf) in inflight.drain(..) {
+                            let c = cf.await.unwrap();
+                            assert!(matches!(c, Confirmation::Ack(_)));
+                            lats.push(t0.elapsed().as_secs_f64() * 1000.0);
+                        }
+                    }
+                }
+                let _ = pc.close(200, "done".into()).await;
+                lats
+            }));
+        }
+        let mut all_lats = Vec::with_capacity(total_msgs);
+        for h in handles {
+            all_lats.extend(h.await.unwrap());
+        }
+        let pub_s = t_all.elapsed().as_secs_f64();
+        let acked = cons_task.await.unwrap();
+        let e2e_s = t_all.elapsed().as_secs_f64();
+        assert_eq!(acked, total_msgs);
+        let mut st = pct_stats(all_lats, pub_s, total_msgs as u64, 0);
+        st["e2e_pub_confirm_ack_s"] = json!((e2e_s * 1000.0).round() / 1000.0);
+        st["e2e_pub_confirm_ack_ops_per_s"] = json!(((total_msgs as f64 / e2e_s) * 10.0).round() / 10.0);
+        out.insert("persistent_confirmed_ack_elr_c16".into(), st);
+    }
     let _ = conn.close(200, "done".into()).await;
     Json::Object(out)
 }

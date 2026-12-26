@@ -10,6 +10,9 @@ use super::broker::{
 };
 use super::broker_store::{self, StoredMessage};
 use super::codec::{encode_body_frames, encode_header_frame, FieldTable, FieldValue};
+use super::fast_codec::encode_stored_message;
+use super::fast_store::{PersistJob, PersistTarget};
+use tokio::sync::mpsc::UnboundedSender;
 use super::methods_enc::encode_basic_deliver;
 use super::routing::{self, QueueMeta};
 use super::{chan_err, AmqpError, REPLY_INTERNAL_ERROR, REPLY_NOT_FOUND};
@@ -56,6 +59,149 @@ pub fn publish_message(
         returned,
         confirm_tag,
     })
+}
+
+/// Fast-path publish for TCP `serve.rs` (`17-3`): non-persistent runs inline
+/// (0 `spawn_blocking`), while `delivery_mode=2` to durable queues batches via
+/// `AmqpFastStore` ELR Leader (`Ok(None)` = confirm will be emitted post-fdatasync).
+pub fn publish_message_fast(
+    rt: &AmqpRuntime,
+    conn_id: u64,
+    channel: u16,
+    input: PublishInput,
+    tx: &UnboundedSender<Vec<u8>>,
+) -> Result<Option<PublishOutcome>, AmqpError> {
+    enforce_amqp_write_fence(&rt.port, input.routing_key.as_bytes(), 60, 40)?;
+    let ch_arc = rt
+        .channels
+        .get(&(conn_id, channel))
+        .map(|e| Arc::clone(e.value()))
+        .ok_or_else(|| chan_err(REPLY_NOT_FOUND, "channel closed", 60, 40))?;
+    let (vhost, confirm_tag) = {
+        let mut ch = ch_arc
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if ch.tx_mode {
+            ch.tx_publishes.push(input);
+            return Ok(Some(PublishOutcome {
+                returned: false,
+                confirm_tag: None,
+            }));
+        }
+        let ctag = if ch.confirm_mode {
+            ch.confirm_seq += 1;
+            Some(ch.confirm_seq)
+        } else {
+            None
+        };
+        (ch.vhost.clone(), ctag)
+    };
+    let target_metas: Vec<(String, QueueMeta)> = {
+        let r = rt
+            .routing
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let targets = routing::route_message(
+            &r,
+            &vhost,
+            &input.exchange,
+            &input.routing_key,
+            input.props.headers.as_ref(),
+        )?;
+        if targets.is_empty() {
+            return Ok(Some(PublishOutcome {
+                returned: input.mandatory,
+                confirm_tag,
+            }));
+        }
+        targets
+            .into_iter()
+            .filter_map(|qn| {
+                r.queues
+                    .get(&(vhost.clone(), qn.clone()))
+                    .cloned()
+                    .map(|m| (qn, m))
+            })
+            .collect()
+    };
+    if target_metas.is_empty() {
+        return Ok(Some(PublishOutcome {
+            returned: input.mandatory,
+            confirm_tag,
+        }));
+    }
+    let is_persistent = input.props.delivery_mode == Some(2);
+    let any_durable = is_persistent && target_metas.iter().any(|(_, m)| m.durable);
+    let now = now_ms();
+    let msg_ttl = input
+        .props
+        .expiration
+        .as_deref()
+        .and_then(|s| s.parse::<u64>().ok());
+    if !any_durable && !(confirm_tag.is_some() && rt.fast_store.has_pending()) {
+        for (qname, qmeta) in target_metas {
+            let eff_ttl = match (qmeta.message_ttl_ms, msg_ttl) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
+            let msg = StoredMessage {
+                log_offset: None,
+                exchange: input.exchange.clone(),
+                routing_key: input.routing_key.clone(),
+                props: input.props.clone(),
+                body: input.body.clone(),
+                redelivered: false,
+                enqueued_ms: now,
+                expires_ms: eff_ttl.map(|t| now.saturating_add(t)),
+            };
+            enqueue_persisted_into_queue(rt, &vhost, &qname, &qmeta, msg, 0);
+            dispatch_queue(rt, &vhost, &qname);
+        }
+        return Ok(Some(PublishOutcome {
+            returned: false,
+            confirm_tag,
+        }));
+    }
+    let mut targets = Vec::with_capacity(target_metas.len());
+    for (qname, qmeta) in target_metas {
+        let eff_ttl = match (qmeta.message_ttl_ms, msg_ttl) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        let msg = StoredMessage {
+            log_offset: None,
+            exchange: input.exchange.clone(),
+            routing_key: input.routing_key.clone(),
+            props: input.props.clone(),
+            body: input.body.clone(),
+            redelivered: false,
+            enqueued_ms: now,
+            expires_ms: eff_ttl.map(|t| now.saturating_add(t)),
+        };
+        let encoded = if is_persistent && qmeta.durable {
+            Some(
+                encode_stored_message(&msg).map_err(|e| {
+                    chan_err(REPLY_INTERNAL_ERROR, format!("persist failed: {e}"), 60, 40)
+                })?,
+            )
+        } else {
+            None
+        };
+        targets.push(PersistTarget {
+            qname,
+            qmeta,
+            msg,
+            encoded,
+        });
+    }
+    rt.fast_store.submit_persist(PersistJob {
+        vhost,
+        channel,
+        confirm_tag,
+        tx: tx.clone(),
+        targets,
+    });
+    Ok(None)
 }
 
 pub(super) fn execute_publish(
@@ -135,6 +281,19 @@ fn enqueue_into_queue(
             .map_err(|e| chan_err(REPLY_INTERNAL_ERROR, format!("persist failed: {e}"), 60, 40))?;
         msg.log_offset = Some(off);
     }
+    enqueue_persisted_into_queue(rt, vhost, qname, qmeta, msg, dlx_depth);
+    Ok(())
+}
+
+/// Insert an already-persisted (or transient) message into `QueueBucket` and apply max-length DLX.
+pub(super) fn enqueue_persisted_into_queue(
+    rt: &AmqpRuntime,
+    vhost: &str,
+    qname: &str,
+    qmeta: &QueueMeta,
+    msg: StoredMessage,
+    dlx_depth: u8,
+) {
     let bucket = queue_bucket(rt, vhost, qname);
     let evicted = {
         let mut qb = bucket
@@ -153,11 +312,10 @@ fn enqueue_into_queue(
     };
     for old in evicted {
         if let Some(off) = old.log_offset {
-            broker_store::mark_acked(&rt.port, vhost, qname, off);
+            rt.fast_store.mark_acked(&rt.port, vhost, qname, off);
         }
         dead_letter_message(rt, vhost, qmeta, old, "maxlen", dlx_depth);
     }
-    Ok(())
 }
 
 pub(super) fn dead_letter_message(
@@ -240,7 +398,7 @@ pub(super) fn sweep_expired(rt: &AmqpRuntime, vhost: &str, qname: &str) {
     };
     for m in expired {
         if let Some(off) = m.log_offset {
-            broker_store::mark_acked(&rt.port, vhost, qname, off);
+            rt.fast_store.mark_acked(&rt.port, vhost, qname, off);
         }
         dead_letter_message(rt, vhost, &qmeta, m, "expired", 0);
     }
@@ -326,7 +484,7 @@ pub fn dispatch_queue(rt: &AmqpRuntime, vhost: &str, queue: &str) {
             ch.next_delivery_tag += 1;
             if sub.no_ack {
                 if let Some(off) = msg.log_offset {
-                    broker_store::mark_acked(&rt.port, vhost, queue, off);
+                    rt.fast_store.mark_acked(&rt.port, vhost, queue, off);
                 }
             } else {
                 ch.unacked.insert(

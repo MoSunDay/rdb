@@ -101,6 +101,34 @@ pub fn log_append(
 
 /// Stage a batch onto `LogPort` without a redundant second `fdatasync` when
 /// standalone primary storage already durably committed (`15-4`).
+/// Zero-copy single-payload `LogPort` append (`17-3`, strict `fdatasync` `RPO=0`).
+pub fn log_append_bytes(
+    port: &StoragePort,
+    topic: &str,
+    partition: u32,
+    ts_ms: i64,
+    key: bytes::Bytes,
+    value: bytes::Bytes,
+) -> PortResult<u64> {
+    match port {
+        #[cfg(feature = "backend-orkv")]
+        StoragePort::Orkv(h) => {
+            super::orkv_multimodel::log_append_bytes(h, topic, partition, ts_ms, key, value)
+        }
+        #[cfg(feature = "backend-rocksdb")]
+        StoragePort::LegacyRocks(_) => {
+            let input = LogAppendInput {
+                ts_ms,
+                flags: 0,
+                key: key.to_vec(),
+                value: value.to_vec(),
+                headers: Vec::new(),
+            };
+            log_append(port, topic, partition, &[input])
+        }
+    }
+}
+
 pub fn log_append_staged(
     port: &StoragePort,
     topic: &str,

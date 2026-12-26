@@ -6,7 +6,8 @@ use std::sync::Arc;
 use bytes::Bytes;
 use orkv::{
     orkv_get_vec, orkv_htap_aggregate, orkv_hybrid_search_shared, orkv_json_delete, orkv_json_get,
-    orkv_json_put, orkv_json_query_eq, orkv_log_append, orkv_log_fetch, orkv_open_htap_table,
+    orkv_json_put, orkv_json_query_eq, orkv_log_append, orkv_log_append_async, orkv_log_fetch,
+    orkv_log_wait_durable, orkv_open_htap_table,
     orkv_open_hybrid_index, orkv_put,
 };
 use orkv_columnar::{
@@ -157,6 +158,119 @@ pub fn log_append(
 /// Stage a batch into `orkv-log`'s 2 MiB DMA ring without an extra serial
 /// `fdatasync` when the primary Lite LSM write has already synced (`15-4`).
 /// Falls back to synchronous `repl_log_append` in cluster mode.
+/// Zero-copy single-payload `LogPort` append (`17-3`): transfers `Bytes` directly
+/// into `orkv-log` with `synced_units == 1` (`0us` internal sleep, strict `fdatasync` `RPO=0`).
+pub fn log_append_bytes(
+    handle: &OrkvHandle,
+    topic: &str,
+    partition: u32,
+    ts_ms: i64,
+    key: Bytes,
+    value: Bytes,
+) -> PortResult<u64> {
+    if handle_has_cluster_dispatch(handle) {
+        let input = LogAppendInput {
+            ts_ms,
+            flags: 0,
+            key: key.to_vec(),
+            value: value.to_vec(),
+            headers: Vec::new(),
+        };
+        return repl_log_append(handle, topic, partition, &[input]);
+    }
+    let db = borrow_db(handle)?;
+    let stream = orkv_stream_name(topic, partition);
+    let payload = AppendPayload {
+        ts_ms: ts_ms.max(0) as u64,
+        flags: 0,
+        key,
+        value,
+        headers: Bytes::new(),
+    };
+    let assigned = orkv_log_append(db, &stream, 1, &[payload]).map_err(map_orkv_err)?;
+    Ok(assigned.first().map(|(off, _)| *off).unwrap_or(0))
+}
+
+/// Zero-copy batch `LogPort` append (`17-3`): appends N pre-built `(ts_ms, key, value)`
+/// `Bytes` entries in ONE `orkv_log_append` call (`fdatasync` `RPO=0`, zero extra copy).
+pub fn log_append_bytes_batch(
+    handle: &OrkvHandle,
+    topic: &str,
+    partition: u32,
+    items: &[(i64, Bytes, Bytes)],
+) -> PortResult<u64> {
+    if items.is_empty() {
+        return Ok(log_bounds(handle, topic, partition)?.next_offset);
+    }
+    if handle_has_cluster_dispatch(handle) {
+        let inputs: Vec<LogAppendInput> = items
+            .iter()
+            .map(|(ts, k, v)| LogAppendInput {
+                ts_ms: *ts,
+                flags: 0,
+                key: k.to_vec(),
+                value: v.to_vec(),
+                headers: Vec::new(),
+            })
+            .collect();
+        return repl_log_append(handle, topic, partition, &inputs);
+    }
+    let db = borrow_db(handle)?;
+    let stream = orkv_stream_name(topic, partition);
+    let payloads: Vec<AppendPayload> = items
+        .iter()
+        .map(|(ts, k, v)| AppendPayload {
+            ts_ms: (*ts).max(0) as u64,
+            flags: 0,
+            key: k.clone(),
+            value: v.clone(),
+            headers: Bytes::new(),
+        })
+        .collect();
+    let assigned = orkv_log_append(db, &stream, 1, &payloads).map_err(map_orkv_err)?;
+    Ok(assigned.first().map(|(off, _)| *off).unwrap_or(0))
+}
+
+/// Non-blocking Stage-A `orkv-log` append returning `(offset, LogDurableTicket)` for
+/// zero-mutex `LogStageRing` double-buffered ELR (`17-3`).
+pub fn log_append_bytes_async(
+    handle: &OrkvHandle,
+    topic: &str,
+    partition: u32,
+    ts_ms: i64,
+    key: Bytes,
+    value: Bytes,
+) -> PortResult<(u64, Option<orkv_log::LogDurableTicket>)> {
+    if handle_has_cluster_dispatch(handle) {
+        let off = log_append_bytes(handle, topic, partition, ts_ms, key, value)?;
+        return Ok((off, None));
+    }
+    let db = borrow_db(handle)?;
+    let stream = orkv_stream_name(topic, partition);
+    let payload = AppendPayload {
+        ts_ms: ts_ms.max(0) as u64,
+        flags: 0,
+        key,
+        value,
+        headers: Bytes::new(),
+    };
+    let (assigned, ticket) = orkv_log_append_async(db, &stream, 1, &[payload]).map_err(map_orkv_err)?;
+    let off = assigned.first().map(|(off, _)| *off).unwrap_or(0);
+    Ok((off, Some(ticket)))
+}
+
+/// Stage-B `orkv-log` durability barrier (`io_uring WriteFixed + IO_LINK + Fsync`, `RPO=0`).
+pub fn log_wait_bytes_durable(
+    handle: &OrkvHandle,
+    topic: &str,
+    partition: u32,
+    ticket: orkv_log::LogDurableTicket,
+) -> PortResult<()> {
+    let db = borrow_db(handle)?;
+    let stream = orkv_stream_name(topic, partition);
+    orkv_log_wait_durable(db, &stream, ticket).map_err(map_orkv_err)
+}
+
 pub fn log_append_staged(
     handle: &OrkvHandle,
     topic: &str,

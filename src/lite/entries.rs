@@ -41,12 +41,66 @@ pub fn scan_entries(
     let base = model::entry_base(prefix, stream);
     let from = model::entry_key(prefix, stream, after);
     let mut out = Vec::new();
+    let mut pending_kblc: Option<(u16, EntryId, Vec<u8>)> = None;
     ops::for_each_from(store, &from, true, &mut |k, v| {
         if !k.starts_with(&base) {
             return false; // left this stream's window
         }
-        if let (Some(id), Some(fields)) = (id_from_key(&base, k), model::decode_entry(v)) {
-            out.push(Entry { id, fields });
+        if let Some(id) = id_from_key(&base, k) {
+            let owned_blk = if let Some((rem, first_id, mut buf)) = pending_kblc.take() {
+                if let Some(seg) = crate::kafka::batch_codec::decode_kseg_slice(v) {
+                    buf.extend_from_slice(seg);
+                    if rem > 1 {
+                        pending_kblc = Some((rem - 1, first_id, buf));
+                        return true;
+                    }
+                    Some((first_id, buf))
+                } else {
+                    None
+                }
+            } else if let Some((chunks, _, first_seg)) = crate::kafka::batch_codec::decode_kblc_header(v) {
+                let mut buf = Vec::with_capacity(first_seg.len() * chunks as usize);
+                buf.extend_from_slice(first_seg);
+                pending_kblc = Some((chunks - 1, id, buf));
+                return true;
+            } else {
+                None
+            };
+            let blk_opt = match (&owned_blk, crate::kafka::batch_codec::decode_kblk_slice(v)) {
+                (Some((fid, buf)), _) => Some((*fid, buf.as_slice())),
+                (None, Some((_, raw))) => Some((id, raw)),
+                (None, None) => None,
+            };
+            if let Some((blk_id, blk_raw)) = blk_opt {
+                let id = blk_id;
+                if let Ok(pb) = crate::kafka::record::parse_batch(blk_raw) {
+                    for (idx, rec) in pb.records.into_iter().enumerate() {
+                        let mut fields = Vec::with_capacity(3);
+                        if let Some(rk) = rec.key {
+                            fields.push((b"k".to_vec(), rk));
+                        }
+                        match rec.value {
+                            Some(rv) => fields.push((b"v".to_vec(), rv)),
+                            None => fields.push((b"__null__".to_vec(), Vec::new())),
+                        }
+                        if !rec.headers.is_empty() {
+                            fields.push((
+                                b"h".to_vec(),
+                                crate::kafka::produce::headers_json(&rec.headers).into_bytes(),
+                            ));
+                        }
+                        out.push(Entry {
+                            id: EntryId { ms: id.ms, seq: id.seq + idx as u64 },
+                            fields,
+                        });
+                        if out.len() >= count {
+                            return false;
+                        }
+                    }
+                }
+            } else if let Some(fields) = model::decode_entry(v) {
+                out.push(Entry { id, fields });
+            }
         }
         out.len() < count
     })?;

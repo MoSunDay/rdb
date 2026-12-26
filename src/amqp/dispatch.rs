@@ -31,6 +31,21 @@ pub(super) async fn dispatch_method(
     closing_channels: &mut BTreeSet<u16>,
     pending: &mut BTreeMap<u16, PendingPublish>,
 ) -> bool {
+    let needs_barrier = matches!(
+        method,
+        ClientMethod::ConnectionClose { .. }
+            | ClientMethod::ChannelClose { .. }
+            | ClientMethod::BasicGet { .. }
+            | ClientMethod::BasicConsume { .. }
+            | ClientMethod::QueueDeclare { .. }
+            | ClientMethod::QueuePurge { .. }
+            | ClientMethod::QueueDelete { .. }
+            | ClientMethod::TxCommit
+    );
+    if needs_barrier && rt.fast_store.has_pending() {
+        let rt_c = Arc::clone(rt);
+        let _ = tokio::task::spawn_blocking(move || rt_c.fast_store.flush_all_sync()).await;
+    }
     match method {
         ClientMethod::ConnectionClose { .. } => {
             let _ = tx.send(encode_empty_ok(0, 10, 51));

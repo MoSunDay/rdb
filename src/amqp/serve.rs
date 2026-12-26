@@ -33,7 +33,7 @@ pub fn bind(addr: &str) -> Result<TcpListener, String> {
 /// Accept loop for AMQP 0-9-1 connections over `StoragePort::LogPort` + `CF_MQ_META`.
 pub async fn serve(listener: TcpListener, shared: Arc<Shared>) -> ! {
     let port = state::storage_port(&shared);
-    let rt = broker::new_runtime(port);
+    let rt = broker::new_runtime_server(port);
     broker::publish_runtime(&rt);
     loop {
         match listener.accept().await {
@@ -106,7 +106,8 @@ async fn handle_conn(mut sock: TcpStream, rt: Arc<AmqpRuntime>, expected_token: 
         None => return,
     };
     let conn_id = broker::next_conn_id(&rt);
-    let (mut rd, mut wr) = sock.into_split();
+    let (rd_raw, mut wr) = sock.into_split();
+    let mut rd = tokio::io::BufReader::with_capacity(64 * 1024, rd_raw);
     let (tx, mut rx) = mpsc::unbounded_channel::<Vec<u8>>();
     let hb_secs = params.heartbeat_secs;
     let writer = tokio::spawn(async move {

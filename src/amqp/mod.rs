@@ -11,6 +11,8 @@ mod broker_tests;
 pub mod codec;
 pub mod dispatch;
 pub mod dispatch_basic;
+pub mod fast_codec;
+pub mod fast_store;
 pub mod field_table;
 pub mod handshake;
 pub mod methods;

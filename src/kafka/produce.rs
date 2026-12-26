@@ -32,10 +32,14 @@ use std::sync::Arc;
 
 use crate::store::WriteBatch;
 
+use bytes::Bytes;
+
 use crate::ds::{expire, latch, wait};
+use crate::kafka::batch_codec::{self, FastKblkBatch, HotBatch};
+use crate::kafka::elr_coalescer;
 use crate::kafka::errors;
-use crate::kafka::frame::{put_array_len, put_i16, put_i32, put_i64, put_string, Reader};
 use crate::kafka::fast_path;
+use crate::kafka::frame::{put_array_len, put_i16, put_i32, put_i64, put_string, Reader};
 use crate::kafka::idempotent;
 use crate::kafka::log_adapter;
 use crate::kafka::mapping;
@@ -45,7 +49,6 @@ use crate::kafka::record::Record;
 use crate::lite::{model, offset, stat_bump};
 use crate::monitor;
 use crate::state::{self, Shared};
-use crate::storage_port::types::LogAppendInput;
 
 /// One requested topic-partition with its raw RecordBatch bytes.
 struct Target {
@@ -66,11 +69,29 @@ struct PartitionOut {
     base_offset: i64,
 }
 
-/// Handle Produce v0-v3. `Ok(None)` = acks=0: NO response frame.
+/// Handle Produce v0-v3 (unit-test wrapper taking `&Shared`).
 pub async fn handle_produce(
     body: &mut Reader<'_>,
     version: i16,
     shared: &Shared,
+) -> Result<Option<Vec<u8>>, String> {
+    handle_produce_inner(body, version, shared, None).await
+}
+
+/// Handle Produce v0-v3 with `Arc<Shared>` enabling cross-connection merged KBLK ELR waves.
+pub async fn handle_produce_arc(
+    body: &mut Reader<'_>,
+    version: i16,
+    shared: &Arc<Shared>,
+) -> Result<Option<Vec<u8>>, String> {
+    handle_produce_inner(body, version, shared, Some(shared)).await
+}
+
+async fn handle_produce_inner(
+    body: &mut Reader<'_>,
+    version: i16,
+    shared: &Shared,
+    shared_arc: Option<&Arc<Shared>>,
 ) -> Result<Option<Vec<u8>>, String> {
     let req = parse_produce_req(body, version)?;
     let valid_acks = matches!(req.required_acks, -1..=1);
@@ -86,7 +107,7 @@ pub async fn handle_produce(
                     base_offset: -1,
                 }
             } else {
-                match produce_one(shared, name, t, req.required_acks).await {
+                match produce_one(shared, shared_arc, name, t, req.required_acks).await {
                     Ok(base) => PartitionOut {
                         partition: t.partition,
                         error: errors::NONE,
@@ -114,6 +135,7 @@ pub async fn handle_produce(
 /// (acks 1/-1) or one detached write (acks 0).
 async fn produce_one(
     shared: &Shared,
+    shared_arc: Option<&Arc<Shared>>,
     topic: &str,
     target: &Target,
     required_acks: i16,
@@ -124,11 +146,12 @@ async fn produce_one(
         log_adapter::enforce_produce_fence(shared, topic, target.partition, required_acks)?;
     let parent = topic.as_bytes().to_vec();
     let prefix = log_adapter::parent_prefix(shared, &parent);
+    let live = shared.lite.stats.streams_live.load(Ordering::Relaxed);
     let lookup = || {
         mapping::partition_queue(&shared.store, &prefix, &parent, target.partition)
             .map_err(|_| errors::UNKNOWN_SERVER_ERROR)
     };
-    let child = match lookup()? {
+    let child = match fast_path::resolve_child_cached(&shared.store, topic, target.partition, live, lookup)? {
         Some(child) => child,
         None => {
             // Unknown topic: with `kafka_auto_create_topics` the broker
@@ -143,14 +166,71 @@ async fn produce_one(
         }
     };
     let raw = target.records.as_deref().ok_or(errors::CORRUPT_MESSAGE)?; // null records: nothing to append
+    let pre_now = expire::now_ms();
+    if let Some(fast) = batch_codec::try_prepare_fast_kblk(raw, pre_now as i64)
+        .map_err(classify_parse_err)?
+    {
+        if let Some(sh_arc) = shared_arc.filter(|s| elr_coalescer::can_merge_kblk_wave(s)) {
+            let mut stream = parent.clone();
+            stream.push(b'/');
+            stream.extend_from_slice(&child);
+            let mkey = model::meta_key(&prefix, &stream);
+            return elr_coalescer::commit_kblk_wave(
+                sh_arc,
+                elr_coalescer::KblkJob {
+                    topic: topic.to_string(),
+                    partition: target.partition,
+                    prefix,
+                    parent,
+                    stream,
+                    mkey,
+                    fire_and_forget,
+                    pre_now,
+                    fast,
+                    reply: None,
+                },
+            )
+            .await;
+        }
+        return produce_one_kblk(
+            shared,
+            topic,
+            target.partition,
+            &prefix,
+            &parent,
+            &child,
+            fire_and_forget,
+            pre_now,
+            fast,
+        )
+        .await;
+    }
     let batch = parse_batch(raw).map_err(classify_parse_err)?;
+    let codec = compression_of(batch.attributes);
+    let rec_count = batch.records.len();
+
+    // Pre-encode Lite entry values & pre-seal HotBatch template BEFORE acquiring the
+    // partition latch so concurrent producers run CPU/CRC work in parallel (`17-3`).
+    let encoded_entries: Vec<Bytes> = batch
+        .records
+        .iter()
+        .map(|rec| Bytes::from(fast_path::encode_record_entry(rec)))
+        .collect();
+    let hot_tpl = if codec == 0
+        && rec_count > 0
+        && batch.records.iter().all(|r| r.timestamp_delta == 0)
+    {
+        batch_codec::prepare_hot_batch_template(raw, pre_now as i64)
+    } else {
+        None
+    };
 
     let mut stream = parent.clone();
     stream.push(b'/');
     stream.extend_from_slice(&child);
     let mkey = model::meta_key(&prefix, &stream);
     let _guard = latch::lock(&shared.latch, &mkey).await;
-    let now = expire::now_ms();
+    let now = expire::now_ms().max(pre_now);
     let read = model::read_meta_published(&shared.store, &prefix, &stream, Some(shared.lite.as_ref()))
         .map_err(|_| errors::UNKNOWN_SERVER_ERROR)?;
     let (meta, fresh) = match read {
@@ -171,7 +251,7 @@ async fn produce_one(
         batch.producer_id,
         batch.producer_epoch,
         batch.base_sequence,
-        batch.records.len(),
+        rec_count,
     )? {
         return Ok(dup_base);
     }
@@ -183,12 +263,12 @@ async fn produce_one(
         meta.len,
     );
     let base = cur_high as i64;
-    if batch.records.is_empty() {
+    if rec_count == 0 {
         return Ok(base); // empty batch: a no-op probe, no meta touch
     }
-    let mut ids = Vec::with_capacity(batch.records.len());
+    let mut ids = Vec::with_capacity(rec_count);
     let mut last = (!fresh).then_some(meta.last_id());
-    for _ in 0..batch.records.len() {
+    for _ in 0..rec_count {
         let id = model::auto_id(last, now).ok_or(errors::UNKNOWN_SERVER_ERROR)?;
         ids.push(id);
         last = Some(id);
@@ -209,21 +289,16 @@ async fn produce_one(
 
     let mut wb = WriteBatch::default();
     wb.put(&mkey, model::encode_meta_at(&next, new_expire));
-    for (id, rec) in ids.iter().zip(&batch.records) {
-        wb.put(
-            model::entry_key(&prefix, &stream, *id),
-            fast_path::encode_record_entry(rec),
-        );
+    for (id, enc) in ids.iter().zip(encoded_entries) {
+        wb.put_bytes_owned(model::entry_key(&prefix, &stream, *id), enc);
     }
     if old_expire != new_expire {
         expire::set_ttl_entries(&mut wb, &prefix, mkey.clone(), old_expire, new_expire);
     }
-    let codec = compression_of(batch.attributes);
     let new_high = (base as u64).saturating_add(ids.len() as u64);
 
-    // Aether 2-stage ELR commit (`15-4`): Stage A (~15us WAL+MemTable) runs inside the
-    // partition latch, then we release the latch BEFORE Stage B `fdatasync` so concurrent
-    // same-partition producers coalesce into ONE shared fsync with strict RPO=0.
+    // Aether 2-stage ELR commit (`17-3`): Stage A (~15us WAL+MemTable) runs inside the
+    // partition latch, then we release the latch BEFORE Stage B single-Leader `fdatasync`.
     #[cfg(feature = "backend-orkv")]
     let staged_elr = {
         #[allow(irrefutable_let_patterns)]
@@ -277,36 +352,23 @@ async fn produce_one(
         None
     };
 
-    let log_inputs: Vec<LogAppendInput> = batch
-        .records
-        .iter()
-        .map(|r| LogAppendInput {
-            ts_ms: now as i64,
-            flags: 0,
-            key: r.key.clone().unwrap_or_default(),
-            value: r.value.clone().unwrap_or_default(),
-            headers: r
-                .headers
-                .iter()
-                .map(|(k, v)| {
-                    (
-                        String::from_utf8_lossy(k).into_owned(),
-                        v.clone().unwrap_or_default(),
-                    )
-                })
-                .collect(),
-        })
-        .collect();
-    let _ = log_adapter::record_produce_fast(
+    let _ = log_adapter::record_produce_meta_fast(
         &shared.store,
         &port,
         topic,
         target.partition,
-        &log_inputs,
         new_high,
         codec,
     );
-    fast_path::on_produce(
+    let first_ms = ids[0].ms as i64;
+    let last_ms = ids[ids.len() - 1].ms as i64;
+    let hot_batch = hot_tpl.map(|tpl| HotBatch {
+        base_ord: meta.len,
+        count: ids.len() as u64,
+        codec_id: codec,
+        encoded: batch_codec::seal_hot_batch_template(tpl, base, pre_now as i64, first_ms, last_ms),
+    });
+    fast_path::on_produce_batch(
         &shared.store,
         topic,
         target.partition,
@@ -316,7 +378,7 @@ async fn produce_one(
         new_high,
         codec,
         &ids,
-        &batch.records,
+        hot_batch,
     );
     let _ = idempotent::record_idempotent_batch(
         &port,
@@ -325,29 +387,19 @@ async fn produce_one(
         batch.producer_id,
         batch.producer_epoch,
         batch.base_sequence,
-        batch.records.len(),
+        rec_count,
         base,
     );
     drop(_guard);
 
     #[cfg(feature = "backend-orkv")]
     if let Some(staged) = staged_elr {
-        let store_b = Arc::clone(&shared.store);
-        let handle = tokio::task::spawn_blocking(move || {
-            #[allow(irrefutable_let_patterns)]
-            if let crate::store::Store::Orkv(orkv) = &*store_b {
-                crate::store::orkv_store::wait_staged_durable(orkv, staged)
-            } else {
-                Ok(())
-            }
-        });
-        if !fire_and_forget {
-            // acks=1/-1: await strict fdatasync durability before replying (RPO=0).
-            if !matches!(handle.await, Ok(Ok(()))) {
-                return Err(errors::UNKNOWN_SERVER_ERROR);
-            }
+        // Single-Leader hrtimer Stage-B coalescer (`staged_waiters == 1`, strict `RPO=0`).
+        if !elr_coalescer::await_kafka_elr(Arc::clone(&shared.store), staged, fire_and_forget).await
+            && !fire_and_forget
+        {
+            return Err(errors::UNKNOWN_SERVER_ERROR);
         }
-        // acks=0: detached task advances durable_seq asynchronously without blocking producer.
     }
     if fresh {
         shared
@@ -363,6 +415,183 @@ async fn produce_one(
     // (same hub-key discipline as the XADD path).
     wait::notify(&shared.wait_hub, &mkey);
     wait::notify(&shared.wait_hub, &model::meta_key(&prefix, &parent));
+    Ok(base)
+}
+
+/// Contiguous `KBLK` fast-path Produce (`17-3`): writes ONLY 2 KV ops (`meta` + 1 sealed
+/// `KBLK` block) inside the partition latch (~15us) and coalesces Stage-B `fdatasync` (`RPO=0`).
+#[allow(clippy::too_many_arguments)]
+async fn produce_one_kblk(
+    shared: &Shared,
+    topic: &str,
+    partition: i32,
+    prefix: &[u8],
+    parent: &[u8],
+    child: &[u8],
+    fire_and_forget: bool,
+    pre_now: u64,
+    fast: FastKblkBatch,
+) -> Result<i64, i16> {
+    let mut stream = parent.to_vec();
+    stream.push(b'/');
+    stream.extend_from_slice(child);
+    let mkey = model::meta_key(prefix, &stream);
+    let _guard = latch::lock(&shared.latch, &mkey).await;
+    let now = expire::now_ms().max(pre_now);
+    let read = model::read_meta_published(&shared.store, prefix, &stream, Some(shared.lite.as_ref()))
+        .map_err(|_| errors::UNKNOWN_SERVER_ERROR)?;
+    let (meta, fresh) = match read {
+        model::MetaRead::Live(m) => (m, false),
+        _ => (model::MetaPayload { created_ms: now, ..Default::default() }, true),
+    };
+    let port = state::storage_port(shared);
+    if let Some(dup_base) = idempotent::check_idempotent_batch(
+        &port,
+        topic,
+        partition,
+        fast.producer_id,
+        fast.producer_epoch,
+        fast.base_sequence,
+        fast.count,
+    )? {
+        return Ok(dup_base);
+    }
+    let (_, cur_high) =
+        log_adapter::effective_bounds_cached(&shared.store, &port, topic, partition, meta.len);
+    let base = cur_high as i64;
+    let first_id = model::auto_id((!fresh).then_some(meta.last_id()), now)
+        .ok_or(errors::UNKNOWN_SERVER_ERROR)?;
+    let n_chunks = batch_codec::inline_chunk_count(fast.wire_buf.len()) as u64;
+    let seq_span = ((fast.count - 1) as u64).max(n_chunks - 1);
+    let last_id = model::EntryId {
+        ms: first_id.ms,
+        seq: first_id
+            .seq
+            .checked_add(seq_span)
+            .ok_or(errors::UNKNOWN_SERVER_ERROR)?,
+    };
+    let mut next = meta.clone();
+    next.last_ms = last_id.ms;
+    next.last_seq = last_id.seq;
+    next.len += fast.count as u64;
+    let old_expire = if fresh || meta.idle_ms == 0 {
+        0
+    } else {
+        model::current_expire(&shared.store, prefix, &stream)
+    };
+    let new_expire = idle_deadline(&next, now).ok_or(errors::UNKNOWN_SERVER_ERROR)?;
+    let batch_bytes = batch_codec::seal_hot_batch_template(
+        fast.wire_buf,
+        base,
+        pre_now as i64,
+        first_id.ms as i64,
+        last_id.ms as i64,
+    );
+    let mut wb = WriteBatch::default();
+    wb.put(&mkey, model::encode_meta_at(&next, new_expire));
+    let written_chunks = batch_codec::put_kblk_inline(
+        &mut wb,
+        prefix,
+        &stream,
+        first_id,
+        fast.count as u32,
+        &batch_bytes,
+    );
+    let last_chunk_id = model::EntryId {
+        ms: first_id.ms,
+        seq: first_id.seq + written_chunks - 1,
+    };
+    if old_expire != new_expire {
+        expire::set_ttl_entries(&mut wb, prefix, mkey.clone(), old_expire, new_expire);
+    }
+    let new_high = (base as u64).saturating_add(fast.count as u64);
+
+    #[cfg(feature = "backend-orkv")]
+    let staged_elr = {
+        #[allow(irrefutable_let_patterns)]
+        if let crate::store::Store::Orkv(orkv) = &*shared.store {
+            if crate::store::orkv_store::supports_elr(orkv) {
+                match crate::store::orkv_store::stage_batch_elr(orkv, wb) {
+                    Ok(Some(st)) => Some(st),
+                    _ => {
+                        return if fire_and_forget { Ok(base) } else { Err(errors::UNKNOWN_SERVER_ERROR) };
+                    }
+                }
+            } else if crate::resp::write_group_commit::commit_resp_batch(Arc::clone(&shared.store), wb)
+                .await
+                .is_err()
+            {
+                return if fire_and_forget { Ok(base) } else { Err(errors::UNKNOWN_SERVER_ERROR) };
+            } else {
+                None
+            }
+        } else if crate::resp::write_group_commit::commit_resp_batch(Arc::clone(&shared.store), wb)
+            .await
+            .is_err()
+        {
+            return if fire_and_forget { Ok(base) } else { Err(errors::UNKNOWN_SERVER_ERROR) };
+        } else {
+            None
+        }
+    };
+    #[cfg(not(feature = "backend-orkv"))]
+    let staged_elr: Option<()> = {
+        if crate::resp::write_group_commit::commit_resp_batch(Arc::clone(&shared.store), wb)
+            .await
+            .is_err()
+        {
+            return if fire_and_forget { Ok(base) } else { Err(errors::UNKNOWN_SERVER_ERROR) };
+        }
+        None
+    };
+
+    let _ = log_adapter::record_produce_meta_fast(&shared.store, &port, topic, partition, new_high, 0);
+    let hot_batch = HotBatch {
+        base_ord: meta.len,
+        count: fast.count as u64,
+        codec_id: 0,
+        encoded: batch_bytes,
+    };
+    fast_path::on_produce_kblk(
+        &shared.store,
+        topic,
+        partition,
+        meta.len,
+        meta.last_id(),
+        next.len,
+        new_high,
+        last_chunk_id,
+        last_id,
+        hot_batch,
+    );
+    let _ = idempotent::record_idempotent_batch(
+        &port,
+        topic,
+        partition,
+        fast.producer_id,
+        fast.producer_epoch,
+        fast.base_sequence,
+        fast.count,
+        base,
+    );
+    drop(_guard);
+
+    #[cfg(feature = "backend-orkv")]
+    if let Some(staged) = staged_elr {
+        if !elr_coalescer::await_kafka_elr(Arc::clone(&shared.store), staged, fire_and_forget).await
+            && !fire_and_forget
+        {
+            return Err(errors::UNKNOWN_SERVER_ERROR);
+        }
+    }
+    if fresh {
+        shared.lite.stats.streams_live.fetch_add(1, Ordering::Relaxed);
+        offset::remove_stream(&shared.lite.offsets, &stream);
+    }
+    stat_bump(&shared.lite.stats.messages, fast.count as u64);
+    monitor::observe_lite_message(&shared.monitor, "add", fast.count as u64);
+    wait::notify(&shared.wait_hub, &mkey);
+    wait::notify(&shared.wait_hub, &model::meta_key(prefix, parent));
     Ok(base)
 }
 

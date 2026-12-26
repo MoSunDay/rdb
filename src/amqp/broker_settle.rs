@@ -14,7 +14,7 @@ use super::broker::{
 use super::broker_deliver::{
     dead_letter_message, dispatch_queue, execute_publish, requeue_items, sweep_expired,
 };
-use super::broker_store::{self, StoredMessage};
+use super::broker_store::StoredMessage;
 use super::{chan_err, AmqpError, REPLY_NOT_FOUND, REPLY_PRECONDITION_FAILED};
 
 /// One `Basic.Get` result (`None` = `Basic.GetEmpty`).
@@ -138,7 +138,7 @@ pub fn basic_get(
         ch.next_delivery_tag += 1;
         if no_ack {
             if let Some(off) = msg.log_offset {
-                broker_store::mark_acked(&rt.port, vhost, queue, off);
+                rt.fast_store.mark_acked(&rt.port, vhost, queue, off);
             }
         } else {
             ch.unacked.insert(
@@ -371,7 +371,7 @@ fn apply_settle(
         touched.insert((item.vhost.clone(), item.queue.clone()));
         if is_ack {
             if let Some(off) = item.msg.log_offset {
-                broker_store::mark_acked(&rt.port, &item.vhost, &item.queue, off);
+                rt.fast_store.mark_acked(&rt.port, &item.vhost, &item.queue, off);
             }
         } else if requeue {
             let mut m = item.msg;
@@ -383,7 +383,7 @@ fn apply_settle(
             qb.msgs.push_front(m);
         } else {
             if let Some(off) = item.msg.log_offset {
-                broker_store::mark_acked(&rt.port, &item.vhost, &item.queue, off);
+                rt.fast_store.mark_acked(&rt.port, &item.vhost, &item.queue, off);
             }
             let qmeta = rt
                 .routing

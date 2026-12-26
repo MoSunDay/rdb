@@ -32,11 +32,14 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use bytes::Bytes;
+
 use crate::ds::wait;
+use crate::kafka::batch_codec::ReplySeg;
 use crate::kafka::errors;
 use crate::kafka::fast_path;
 use crate::kafka::frame::{
-    put_array_len, put_bytes, put_i16, put_i32, put_i64, put_null_array_len, put_string, Reader,
+    put_array_len, put_i16, put_i32, put_i64, put_null_array_len, put_string, Reader,
 };
 use crate::kafka::log_adapter;
 use crate::kafka::mapping;
@@ -85,25 +88,37 @@ struct TopicTargets {
     targets: Vec<Target>,
 }
 
-/// One response partition.
+/// One response partition with zero-copy `Bytes` record batches (`17-3`).
 struct PartOut {
     partition: i32,
     error: i16,
     hwm: i64,
     log_start_offset: i64,
-    records: Vec<u8>,
+    record_bytes: usize,
+    records: Vec<Bytes>,
 }
 
-/// Handle Fetch v0-v10. Returns the response body plus the wall time
-/// spent parked in long-poll waits: `conn::process` EXCLUDES the park
-/// from the api-latency histogram (parking is the client's own
-/// max_wait, not handler work -- counting it pushed every long poll
-/// toward the +Inf bucket).
+/// Handle Fetch v0-v10 into a flat `Vec<u8>` (unit-test compatibility wrapper).
 pub async fn handle_fetch(
     body: &mut Reader<'_>,
     version: i16,
     shared: &Shared,
 ) -> Result<(Vec<u8>, u64), String> {
+    let (segs, parked) = handle_fetch_vectored(body, version, shared).await?;
+    let total: usize = segs.iter().map(ReplySeg::len).sum();
+    let mut flat = Vec::with_capacity(total);
+    for s in segs {
+        flat.extend_from_slice(s.as_slice());
+    }
+    Ok((flat, parked))
+}
+
+/// Handle Fetch v0-v10 returning scatter-gather `ReplySeg`s for `write_vectored` (`17-3`).
+pub async fn handle_fetch_vectored(
+    body: &mut Reader<'_>,
+    version: i16,
+    shared: &Shared,
+) -> Result<(Vec<ReplySeg>, u64), String> {
     let req = parse_fetch(body, version)?;
     let mut global_left: Option<i64> = Some(
         req.max_bytes
@@ -148,6 +163,7 @@ pub async fn handle_fetch(
                         error: errors::UNKNOWN_TOPIC_OR_PARTITION,
                         hwm: -1,
                         log_start_offset: -1,
+                        record_bytes: 0,
                         records: Vec::new(),
                     },
                     Some((prefix, stream)) => {
@@ -163,7 +179,7 @@ pub async fn handle_fetch(
                         )?
                     }
                 };
-                total += out.records.len();
+                total += out.record_bytes;
                 outs.push(out);
             }
             parts.push((t.name.clone(), outs));
@@ -173,7 +189,7 @@ pub async fn handle_fetch(
             for k in &keys {
                 wait::unregister(&shared.wait_hub, k, &waiter);
             }
-            return Ok((fetch_body(version, &parts), parked_ms));
+            return Ok((fetch_body_vectored(version, &parts), parked_ms));
         }
         // Renewable slice: at most MAX_SLICE and never past the deadline.
         let now = Instant::now();
@@ -307,7 +323,10 @@ fn resolve_stream(shared: &Shared, topic: &str, partition: i32) -> Option<(Vec<u
     mapping::validate_topic(topic.as_bytes()).ok()?;
     let parent = topic.as_bytes().to_vec();
     let prefix = log_adapter::parent_prefix(shared, &parent);
-    let child = mapping::partition_queue(&shared.store, &prefix, &parent, partition).ok()??;
+    let live = shared.lite.stats.streams_live.load(std::sync::atomic::Ordering::Relaxed);
+    let child = fast_path::resolve_child_cached(&shared.store, topic, partition, live, || {
+        mapping::partition_queue(&shared.store, &prefix, &parent, partition).map_err(|_| errors::UNKNOWN_SERVER_ERROR)
+    }).ok()??;
     let mut stream = parent;
     stream.push(b'/');
     stream.extend_from_slice(&child);
@@ -329,76 +348,88 @@ fn read_partition(
         _ => return Err("stream vanished".to_string()),
     };
     let port = state::storage_port(shared);
+    let eff_len = fast_path::ensure_kblk_state(&shared.store, &port, topic, partition, || meta.len)?.max(meta.len);
     let (lwm, hwm) =
-        log_adapter::effective_bounds_cached(&shared.store, &port, topic, partition, meta.len);
+        log_adapter::effective_bounds_cached(&shared.store, &port, topic, partition, eff_len);
     if fetch_offset < lwm as i64 || fetch_offset > hwm as i64 {
         return Ok(PartOut {
             partition,
             error: errors::OFFSET_OUT_OF_RANGE,
             hwm: hwm as i64,
             log_start_offset: lwm as i64,
+            record_bytes: 0,
             records: Vec::new(),
         });
     }
     let rel_ordinal = (fetch_offset as u64).saturating_sub(lwm);
     let codec = log_adapter::effective_fetch_codec_cached(&shared.store, &port, topic, partition);
-    let records = fast_path::collect_records_fast(
+    let records = fast_path::collect_records_vectored(
         &shared.store,
+        &port,
         topic,
         partition,
         prefix,
         stream,
-        meta.len,
+        eff_len,
         meta.last_id(),
         rel_ordinal,
         fetch_offset,
         codec,
         budget.max(MIN_PARTITION_BUDGET) as usize,
     )?;
+    let record_bytes = records.iter().map(Bytes::len).sum();
     Ok(PartOut {
         partition,
         error: errors::NONE,
         hwm: hwm as i64,
         log_start_offset: lwm as i64,
+        record_bytes,
         records,
     })
 }
 
-/// Response body v0-v10 (official FetchResponse field order:
-/// throttle v1+, error_code v7+ BEFORE session_id v7+, and
-/// preferred_read_replica v11+ -- never written for classic v10).
-fn fetch_body(version: i16, topics: &[(String, Vec<PartOut>)]) -> Vec<u8> {
-    let rec_total: usize = topics.iter().flat_map(|(_, ps)| ps.iter()).map(|p| p.records.len() + 64).sum();
-    let mut out = Vec::with_capacity(64 + rec_total);
+/// Response body v0-v10 as zero-copy scatter-gather segments (`17-3`).
+fn fetch_body_vectored(version: i16, topics: &[(String, Vec<PartOut>)]) -> Vec<ReplySeg> {
+    let mut segs = Vec::with_capacity(8);
+    let mut hdr = Vec::with_capacity(128);
     if version >= 1 {
-        put_i32(&mut out, 0); // throttle_time_ms
+        put_i32(&mut hdr, 0); // throttle_time_ms
     }
     if version >= 7 {
-        put_i16(&mut out, 0); // top-level error_code
-        put_i32(&mut out, 0); // session_id (no incremental sessions)
+        put_i16(&mut hdr, 0); // top-level error_code
+        put_i32(&mut hdr, 0); // session_id (no incremental sessions)
     }
-    put_array_len(&mut out, topics.len());
+    put_array_len(&mut hdr, topics.len());
     for (name, parts) in topics {
-        put_string(&mut out, name);
-        put_array_len(&mut out, parts.len());
+        put_string(&mut hdr, name);
+        put_array_len(&mut hdr, parts.len());
         for p in parts {
-            put_i32(&mut out, p.partition);
-            put_i16(&mut out, p.error);
-            put_i64(&mut out, p.hwm);
+            put_i32(&mut hdr, p.partition);
+            put_i16(&mut hdr, p.error);
+            put_i64(&mut hdr, p.hwm);
             if version >= 4 {
-                put_i64(&mut out, p.hwm); // last_stable_offset
+                put_i64(&mut hdr, p.hwm); // last_stable_offset
             }
             if version >= 5 {
-                put_i64(&mut out, p.log_start_offset);
+                put_i64(&mut hdr, p.log_start_offset);
             }
             if version >= 4 {
-                put_null_array_len(&mut out); // aborted_transactions: null
+                put_null_array_len(&mut hdr); // aborted_transactions: null
             }
             if version >= 11 {
-                put_i32(&mut out, -1); // preferred_read_replica
+                put_i32(&mut hdr, -1); // preferred_read_replica
             }
-            put_bytes(&mut out, &p.records);
+            put_i32(&mut hdr, p.record_bytes as i32);
+            if !p.records.is_empty() {
+                segs.push(ReplySeg::Owned(std::mem::take(&mut hdr)));
+                for chunk in &p.records {
+                    segs.push(ReplySeg::Shared(chunk.clone()));
+                }
+            }
         }
     }
-    out
+    if !hdr.is_empty() {
+        segs.push(ReplySeg::Owned(hdr));
+    }
+    segs
 }

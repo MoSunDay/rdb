@@ -175,6 +175,8 @@ pub fn purge_queue(rt: &AmqpRuntime, vhost: &str, queue: &str) -> Result<u32, Am
     } else {
         0
     };
+    rt.fast_store.flush_all_sync();
+    rt.fast_store.invalidate_queue(vhost, queue);
     broker_store::purge_queue_log(&rt.port, vhost, queue);
     Ok(count)
 }
@@ -227,6 +229,8 @@ pub fn delete_queue(
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         routing::remove_queue_meta(&mut r, &rt.port, vhost, queue);
     }
+    rt.fast_store.flush_all_sync();
+    rt.fast_store.invalidate_queue(vhost, queue);
     rt.queues.remove(&key);
     broker_store::delete_queue_log(&rt.port, vhost, queue);
     Ok(msgs as u32)

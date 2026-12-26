@@ -18,6 +18,7 @@ use tokio::sync::mpsc::UnboundedSender;
 use super::broker_deliver::requeue_items;
 use super::broker_store::{self, StoredMessage};
 use super::codec::BasicProperties;
+use super::fast_store::AmqpFastStore;
 use super::routing::{self, RoutingState};
 use crate::storage_port::StoragePort;
 
@@ -97,6 +98,13 @@ pub struct AmqpRuntime {
     pub tag_seq: AtomicU64,
     pub port: StoragePort,
     pub conn_seq: AtomicU64,
+    pub fast_store: Arc<AmqpFastStore>,
+}
+
+impl Drop for AmqpRuntime {
+    fn drop(&mut self) {
+        self.fast_store.shutdown();
+    }
 }
 
 static RUNTIME_SLOT: RwLock<Option<Weak<AmqpRuntime>>> = RwLock::new(None);
@@ -152,6 +160,8 @@ pub fn reload_published_runtime() {
         }
         recovered.push(((vhost.clone(), qname.clone()), msgs));
     }
+    rt.fast_store.flush_all_sync();
+    rt.fast_store.clear_cursors();
     *rt.routing
         .write()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = routing;
@@ -209,6 +219,15 @@ pub fn now_ms() -> u64 {
 
 /// Construct a broker runtime and recover durable exchanges, queues, bindings & messages.
 pub fn new_runtime(port: StoragePort) -> Arc<AmqpRuntime> {
+    build_runtime(port, false)
+}
+
+/// Construct a TCP-server broker runtime with async group-commit ELR & batched cursor flush.
+pub fn new_runtime_server(port: StoragePort) -> Arc<AmqpRuntime> {
+    build_runtime(port, true)
+}
+
+fn build_runtime(port: StoragePort, defer_cursor_flush: bool) -> Arc<AmqpRuntime> {
     let routing = routing::load_persisted(&port);
     let queues = DashMap::new();
     for ((vhost, qname), qmeta) in &routing.queues {
@@ -227,14 +246,18 @@ pub fn new_runtime(port: StoragePort) -> Arc<AmqpRuntime> {
             })),
         );
     }
-    Arc::new(AmqpRuntime {
+    let fast_store = AmqpFastStore::new(defer_cursor_flush);
+    let rt = Arc::new(AmqpRuntime {
         routing: RwLock::new(routing),
         queues,
         channels: DashMap::new(),
         tag_seq: AtomicU64::new(0),
         port,
         conn_seq: AtomicU64::new(1),
-    })
+        fast_store: Arc::clone(&fast_store),
+    });
+    fast_store.start_worker(Arc::downgrade(&rt));
+    rt
 }
 
 pub fn clear_all_state(port: &StoragePort) {
@@ -245,6 +268,8 @@ pub fn clear_all_state(port: &StoragePort) {
         .as_ref()
         .and_then(Weak::upgrade)
     {
+        rt.fast_store.flush_all_sync();
+        rt.fast_store.clear_cursors();
         {
             let mut r = rt
                 .routing
@@ -299,6 +324,7 @@ pub fn open_channel(rt: &AmqpRuntime, conn_id: u64, channel: u16, vhost: &str, f
 }
 
 pub fn close_channel(rt: &AmqpRuntime, conn_id: u64, channel: u16) {
+    rt.fast_store.flush_all_sync();
     let q_arcs: Vec<Arc<Mutex<QueueBucket>>> =
         rt.queues.iter().map(|e| Arc::clone(e.value())).collect();
     for q_arc in q_arcs {
@@ -321,6 +347,7 @@ pub fn close_channel(rt: &AmqpRuntime, conn_id: u64, channel: u16) {
 
 /// Clean up all channels, consumers, unacked messages, and exclusive queues on TCP drop.
 pub fn cleanup_connection(rt: &AmqpRuntime, conn_id: u64) {
+    rt.fast_store.flush_all_sync();
     let q_arcs: Vec<Arc<Mutex<QueueBucket>>> =
         rt.queues.iter().map(|e| Arc::clone(e.value())).collect();
     for q_arc in q_arcs {

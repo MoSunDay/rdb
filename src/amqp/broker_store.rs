@@ -61,7 +61,7 @@ pub fn persist_message(
     queue: &str,
     msg: &StoredMessage,
 ) -> Result<u64, String> {
-    let payload = serde_json::to_vec(msg).map_err(|e| e.to_string())?;
+    let payload = super::fast_codec::encode_stored_message(msg)?;
     let input = LogAppendInput {
         ts_ms: msg.enqueued_ms as i64,
         flags: 0,
@@ -134,7 +134,7 @@ pub fn recover_queue_messages(port: &StoragePort, vhost: &str, queue: &str) -> V
             if cur.acked_offsets.binary_search(&rec.offset).is_ok() {
                 continue;
             }
-            if let Ok(mut msg) = serde_json::from_slice::<StoredMessage>(&rec.value) {
+            if let Ok(mut msg) = super::fast_codec::decode_stored_message(&rec.value) {
                 msg.log_offset = Some(rec.offset);
                 out.push(msg);
             }

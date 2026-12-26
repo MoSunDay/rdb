@@ -9,13 +9,14 @@
 //! ApiVersions itself always answers, so every client bootstrap works.
 
 use std::sync::atomic::{AtomicI64, Ordering};
-use bytes::{BufMut, BytesMut};
+use bytes::BytesMut;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncReadExt;
 use tokio::net::TcpStream;
 
+use crate::kafka::batch_codec::{self, KafkaReply, ReplySeg};
 use crate::kafka::coordinator::{self, CoordRuntime};
 use crate::kafka::errors;
 use crate::kafka::fetch;
@@ -98,16 +99,16 @@ pub async fn handle_conn(sock: TcpStream, shared: Arc<Shared>, coord: Arc<CoordR
         .peer_addr()
         .map(|a| a.ip().to_string())
         .unwrap_or_else(|_| "unknown".to_string());
-    let (mut rd, mut wr) = sock.into_split();
+    let (rd_raw, mut wr) = sock.into_split();
+    let mut rd = tokio::io::BufReader::with_capacity(64 * 1024, rd_raw);
     let mut payload = BytesMut::with_capacity(16 * 1024);
-    let mut out = BytesMut::with_capacity(16 * 1024);
     // SASL PLAIN gate (per connection): a non-empty `kafka_token`
     // holds every non-handshake api behind one successful
     // SaslAuthenticate; an empty token starts authenticated (zero
     // behavior change, all existing e2e run without a token).
     let mut auth = sasl::new_conn_auth(shared.conf.kafka_token.clone());
     let preauth_deadline = tokio::time::Instant::now() + PREAUTH_TIMEOUT;
-    let mut chunk = vec![0u8; 64 * 1024];
+
     loop {
         let mut len_buf = [0u8; 4];
         let hdr_res = if auth.authed {
@@ -135,7 +136,6 @@ pub async fn handle_conn(sock: TcpStream, shared: Arc<Shared>, coord: Arc<CoordR
             eprintln!("[kafka] dropping connection: frame length {len}");
             return;
         }
-        // Incremental chunked read: never eagerly allocate 16 MiB before bytes arrive.
         let target = len as usize;
         payload.clear();
         let body_deadline = if auth.authed {
@@ -143,16 +143,31 @@ pub async fn handle_conn(sock: TcpStream, shared: Arc<Shared>, coord: Arc<CoordR
         } else {
             preauth_deadline
         };
-        while payload.len() < target {
-            let want = (target - payload.len()).min(chunk.len());
-            match tokio::time::timeout_at(body_deadline, rd.read(&mut chunk[..want])).await {
-                Ok(Ok(0)) => return,
-                Ok(Ok(n)) => payload.extend_from_slice(&chunk[..n]),
+        if target <= 128 * 1024 {
+            payload.resize(target, 0);
+            match tokio::time::timeout_at(body_deadline, rd.read_exact(&mut payload)).await {
+                Ok(Ok(_)) => {}
                 Ok(Err(e)) => {
-                    eprintln!("[kafka] read frame body failed: {e}");
+                    if e.kind() != std::io::ErrorKind::UnexpectedEof {
+                        eprintln!("[kafka] read frame body failed: {e}");
+                    }
                     return;
                 }
                 Err(_) => return,
+            }
+        } else {
+            let mut chunk = [0u8; 64 * 1024];
+            while payload.len() < target {
+                let want = (target - payload.len()).min(chunk.len());
+                match tokio::time::timeout_at(body_deadline, rd.read(&mut chunk[..want])).await {
+                    Ok(Ok(0)) => return,
+                    Ok(Ok(n)) => payload.extend_from_slice(&chunk[..n]),
+                    Ok(Err(e)) => {
+                        eprintln!("[kafka] read frame body failed: {e}");
+                        return;
+                    }
+                    Err(_) => return,
+                }
             }
         }
         let reply = match process(&payload, &shared, &ad, &coord, &peer_host, &mut auth).await {
@@ -168,22 +183,15 @@ pub async fn handle_conn(sock: TcpStream, shared: Arc<Shared>, coord: Arc<CoordR
         let Some(reply) = reply else {
             continue;
         };
-        let Ok(reply_len) = i32::try_from(reply.len()) else {
+        if i32::try_from(reply.len()).is_err() {
             eprintln!("[kafka] reply exceeds i32::MAX bytes; closing connection");
             return;
-        };
-        out.clear();
-        out.reserve(reply.len() + 4);
-        out.put_i32(reply_len);
-        out.extend_from_slice(&reply);
-        let wr_res = tokio::time::timeout(WRITE_TIMEOUT, async {
-            wr.write_all(&out).await?;
-            wr.flush().await
-        })
-        .await;
-        if out.capacity() > SHRINK_THRESHOLD {
-            out = BytesMut::with_capacity(16 * 1024);
         }
+        let wr_res = tokio::time::timeout(
+            WRITE_TIMEOUT,
+            batch_codec::write_kafka_reply(&mut wr, &reply),
+        )
+        .await;
         match wr_res
         {
             Ok(Ok(())) => {}
@@ -213,12 +221,12 @@ pub async fn handle_conn(sock: TcpStream, shared: Arc<Shared>, coord: Arc<CoordR
 /// succeeds and flips `auth.authed`.
 async fn process(
     payload: &[u8],
-    shared: &Shared,
+    shared: &Arc<Shared>,
     ad: &(String, i32),
     coord: &Arc<CoordRuntime>,
     peer_host: &str,
     auth: &mut sasl::ConnAuth,
-) -> Result<Option<Vec<u8>>, String> {
+) -> Result<Option<KafkaReply>, String> {
     let started = Instant::now();
     // The header's own shape depends on the requested api version, so
     // peek key/version before choosing the flexible tail.
@@ -290,7 +298,7 @@ async fn process(
                 return Err(format!("{} v{} unsupported", api_label, api_version));
             }
             // None = acks=0: the broker sends NO response frame.
-            produce::handle_produce(&mut body, api_version, shared).await?
+            produce::handle_produce_arc(&mut body, api_version, shared).await?
         }
         API_KEY_LIST_OFFSETS => {
             if !api_supported(api_key, api_version) {
@@ -306,9 +314,25 @@ async fn process(
             if !api_supported(api_key, api_version) {
                 return Err(format!("{} v{} unsupported", api_label, api_version));
             }
-            let (body, parked) = fetch::handle_fetch(&mut body, api_version, shared).await?;
+            let (mut body_segs, parked) =
+                fetch::handle_fetch_vectored(&mut body, api_version, shared).await?;
             parked_ms = parked;
-            Some(body)
+            let mut resp_hdr = Vec::with_capacity(8);
+            put_resp_header(
+                &mut resp_hdr,
+                header.correlation_id,
+                flexible && api_supported(api_key, api_version),
+            );
+            let mut segs = Vec::with_capacity(body_segs.len() + 1);
+            segs.push(ReplySeg::Owned(resp_hdr));
+            segs.append(&mut body_segs);
+            let total_len: usize = segs.iter().map(ReplySeg::len).sum();
+            monitor::observe_kafka_latency(
+                &shared.monitor,
+                api_label,
+                (started.elapsed().as_secs_f64() * 1000.0) - parked_ms as f64,
+            );
+            return Ok(Some(KafkaReply::Vectored { total_len, segs }));
         }
         API_KEY_OFFSET_COMMIT => {
             if !api_supported(api_key, api_version) {
@@ -488,5 +512,5 @@ async fn process(
         api_label,
         (started.elapsed().as_secs_f64() * 1000.0) - parked_ms as f64,
     );
-    Ok(Some(out))
+    Ok(Some(KafkaReply::Owned(out)))
 }

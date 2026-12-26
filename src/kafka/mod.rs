@@ -24,6 +24,7 @@ pub mod admin_topics;
 #[cfg(test)]
 #[path = "admin_topics_tests.rs"]
 mod admin_topics_tests;
+pub mod batch_codec;
 pub mod catalog;
 #[cfg(feature = "kafka-codecs")]
 pub mod codec;
@@ -32,6 +33,7 @@ pub mod codec;
 mod codec_tests;
 pub mod conn;
 pub mod coordinator;
+pub mod elr_coalescer;
 pub mod errors;
 pub mod fast_path;
 pub mod fetch;
@@ -42,6 +44,7 @@ mod fetch_tests;
 pub mod frame;
 pub mod handshake;
 pub mod idempotent;
+pub mod kblk_log;
 pub mod ledger;
 pub mod log_adapter;
 pub mod mapping;
