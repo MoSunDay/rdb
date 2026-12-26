@@ -13,6 +13,8 @@
 
 pub mod gc;
 pub mod local_store;
+pub mod log_bridge;
+mod log_codec;
 pub mod meta_plane;
 pub mod meta_schema;
 pub mod placement;
@@ -20,10 +22,13 @@ mod segment_codec;
 pub mod repl_client;
 pub mod repl_proto;
 pub mod repl_server;
+pub mod snapshot_store;
 pub mod types;
 
 #[cfg(test)]
 mod meta_tests;
+#[cfg(test)]
+mod stream_bridge_tests;
 #[cfg(test)]
 mod tests;
 

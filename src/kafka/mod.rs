@@ -35,6 +35,7 @@ pub mod conn;
 pub mod coordinator;
 pub mod elr_coalescer;
 pub mod errors;
+pub mod extent_log;
 pub mod fast_path;
 pub mod fetch;
 pub mod fetch_records;

@@ -12,12 +12,12 @@ use crate::storage_port::types::{batch_delete, batch_put, new_batch, PortWriteBa
 use crate::storage_port::{self, StoragePort};
 
 use super::meta_schema::{
-    amqp_qseg_key, amqp_queue_prefix, bucket_key, bucket_prefix, extent_ledger_key,
+    amqp_cursor_key, amqp_qseg_key, amqp_queue_prefix, bucket_key, bucket_prefix, extent_ledger_key,
     extent_ledger_prefix, gc_queue_key, gc_queue_prefix, kafka_cg_key, kafka_part_prefix,
     kafka_pe_key, kafka_seg_key, meta_prefix_upper_bound, mp_part_key, mp_session_key,
-    mp_session_prefix, object_bucket_prefix, object_key, AmqpQueueSegMeta, BucketMeta,
+    mp_session_prefix, object_bucket_prefix, object_key, AmqpQueueCursorMeta, AmqpQueueSegMeta, BucketMeta,
     ConsumerGroupOffsetMeta, ExtentMeta, GcQueueEntry, LogSegmentMeta, MetaListPage,
-    MultipartPartMeta, MultipartSessionMeta, ObjectManifest, ProducerStateMeta, INLINE_MAX_BYTES,
+    MultipartPartMeta, MultipartSessionMeta, ObjectManifest, ProducerStateMeta, SnapshotManifest, snapshot_key, snapshot_prefix, INLINE_MAX_BYTES,
     META_CF,
 };
 use super::types::{ExtentError, ExtentId, ExtentResult, ExtentState};
@@ -365,6 +365,68 @@ pub fn put_amqp_queue_seg(mp: &ExtentMetaPlane, vhost: &str, queue: &str, seg_id
 pub fn list_amqp_queue_segs(mp: &ExtentMetaPlane, vhost: &str, queue: &str) -> ExtentResult<Vec<AmqpQueueSegMeta>> {
     let rows = storage_port::kv_scan_prefix(&mp.port, META_CF, &amqp_queue_prefix(vhost, queue), 0).map_err(map_port)?;
     rows.into_iter().map(|(_, v)| dec(&v)).collect()
+}
+pub fn delete_amqp_queue_seg_and_enqueue_gc(
+    mp: &ExtentMetaPlane,
+    vhost: &str,
+    queue: &str,
+    seg_id: u64,
+    seg: &AmqpQueueSegMeta,
+    epoch: u64,
+) -> ExtentResult<()> {
+    let mut wb = new_batch();
+    batch_delete(&mut wb, META_CF, amqp_qseg_key(vhost, queue, seg_id));
+    let gc = GcQueueEntry {
+        extent_id: seg.extent_id,
+        epoch,
+        replicas: seg.replicas.clone(),
+        enqueued_ms: now_ms(),
+        reason: format!("amqp_acked:{vhost}:{queue}"),
+    };
+    batch_put(&mut wb, META_CF, gc_queue_key(seg.extent_id), enc(&gc)?);
+    storage_port::kv_write_batch(&mp.port, wb).map_err(map_port)
+}
+pub fn put_amqp_cursor(mp: &ExtentMetaPlane, vhost: &str, queue: &str, c: &AmqpQueueCursorMeta) -> ExtentResult<()> {
+    storage_port::kv_put(&mp.port, META_CF, &amqp_cursor_key(vhost, queue), &enc(c)?).map_err(map_port)
+}
+pub fn get_amqp_cursor(mp: &ExtentMetaPlane, vhost: &str, queue: &str) -> ExtentResult<Option<AmqpQueueCursorMeta>> {
+    match storage_port::kv_get(&mp.port, META_CF, &amqp_cursor_key(vhost, queue)).map_err(map_port)? {
+        Some(v) => Ok(Some(dec(&v)?)),
+        None => Ok(None),
+    }
+}
+pub fn put_snapshot_manifest(mp: &ExtentMetaPlane, snap: &SnapshotManifest) -> ExtentResult<()> {
+    storage_port::kv_put(&mp.port, META_CF, &snapshot_key(&snap.namespace, &snap.name), &enc(snap)?).map_err(map_port)
+}
+pub fn get_snapshot_manifest(mp: &ExtentMetaPlane, namespace: &str, name: &str) -> ExtentResult<Option<SnapshotManifest>> {
+    match storage_port::kv_get(&mp.port, META_CF, &snapshot_key(namespace, name)).map_err(map_port)? {
+        Some(v) => Ok(Some(dec(&v)?)),
+        None => Ok(None),
+    }
+}
+pub fn list_snapshot_manifests(mp: &ExtentMetaPlane, namespace: &str) -> ExtentResult<Vec<SnapshotManifest>> {
+    let rows = storage_port::kv_scan_prefix(&mp.port, META_CF, &snapshot_prefix(namespace), 0).map_err(map_port)?;
+    rows.into_iter().map(|(_, v)| dec(&v)).collect()
+}
+pub fn delete_snapshot_and_enqueue_gc(mp: &ExtentMetaPlane, namespace: &str, name: &str, epoch: u64) -> ExtentResult<bool> {
+    let Some(old) = get_snapshot_manifest(mp, namespace, name)? else { return Ok(false); };
+    let mut wb = new_batch();
+    batch_delete(&mut wb, META_CF, snapshot_key(namespace, name));
+    let mut seen = std::collections::HashSet::new();
+    for c in &old.chunks {
+        if seen.insert(c.extent_id) {
+            let gc = GcQueueEntry {
+                extent_id: c.extent_id,
+                epoch,
+                replicas: c.replicas.clone(),
+                enqueued_ms: now_ms(),
+                reason: format!("snapshot_del:{namespace}:{name}"),
+            };
+            batch_put(&mut wb, META_CF, gc_queue_key(c.extent_id), enc(&gc)?);
+        }
+    }
+    storage_port::kv_write_batch(&mp.port, wb).map_err(map_port)?;
+    Ok(true)
 }
 
 pub fn put_extent_meta(mp: &ExtentMetaPlane, em: &ExtentMeta) -> ExtentResult<()> {

@@ -450,3 +450,16 @@ fn fetch_body_vectored(version: i16, topics: &[(String, Vec<PartOut>)]) -> Vec<R
     }
     segs
 }
+
+/// Cluster-mode hook (`22-4`): serve zero-decode streaming Fetch directly from Extent Store
+/// replicas when the partition is registered in `KafkaExtentRegistry`.
+pub async fn try_fetch_extent_partition(
+    registry: &crate::kafka::extent_log::KafkaExtentRegistry,
+    topic: &str,
+    partition: u32,
+    fetch_offset: i64,
+    max_bytes: usize,
+) -> Option<crate::kafka::extent_log::KafkaExtentFetchResult> {
+    let part = registry.get(topic, partition)?;
+    Some(crate::kafka::extent_log::kafka_extent_fetch(&part, fetch_offset, max_bytes).await)
+}

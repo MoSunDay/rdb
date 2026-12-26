@@ -116,6 +116,28 @@ pub struct AmqpQueueSegMeta {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AmqpQueueCursorMeta {
+    pub head_offset: u64,
+    #[serde(default)]
+    pub acked_ranges: Vec<(u64, u64)>,
+    pub updated_ms: u64,
+}
+
+/// Immutable large snapshot manifest stored in ORkv Meta Plane (`22-4`: HNSW / columnar).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnapshotManifest {
+    pub namespace: String,
+    pub name: String,
+    pub kind: String,
+    pub version: u64,
+    pub fingerprint: u64,
+    pub total_bytes: u64,
+    pub crc32c: u32,
+    pub created_ms: u64,
+    pub chunks: Vec<ChunkRef>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExtentMeta {
     pub extent_id: ExtentId,
     pub state: ExtentState,
@@ -242,6 +264,31 @@ pub fn amqp_queue_prefix(vhost: &str, queue: &str) -> Vec<u8> {
 pub fn amqp_qseg_key(vhost: &str, queue: &str, seg_id: u64) -> Vec<u8> {
     let mut k = amqp_queue_prefix(vhost, queue);
     k.extend_from_slice(&seg_id.to_be_bytes());
+    k
+}
+
+pub fn amqp_cursor_key(vhost: &str, queue: &str) -> Vec<u8> {
+    let mut k = Vec::with_capacity(META_PREFIX.len() + 3 + vhost.len() + 1 + queue.len());
+    k.extend_from_slice(META_PREFIX);
+    k.extend_from_slice(b"qc/");
+    k.extend_from_slice(vhost.as_bytes());
+    k.push(0);
+    k.extend_from_slice(queue.as_bytes());
+    k
+}
+
+pub fn snapshot_prefix(namespace: &str) -> Vec<u8> {
+    let mut k = Vec::with_capacity(META_PREFIX.len() + 3 + namespace.len() + 1);
+    k.extend_from_slice(META_PREFIX);
+    k.extend_from_slice(b"sn/");
+    k.extend_from_slice(namespace.as_bytes());
+    k.push(0);
+    k
+}
+
+pub fn snapshot_key(namespace: &str, name: &str) -> Vec<u8> {
+    let mut k = snapshot_prefix(namespace);
+    k.extend_from_slice(name.as_bytes());
     k
 }
 

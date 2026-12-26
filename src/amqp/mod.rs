@@ -11,6 +11,7 @@ mod broker_tests;
 pub mod codec;
 pub mod dispatch;
 pub mod dispatch_basic;
+pub mod extent_queue;
 pub mod fast_codec;
 pub mod fast_store;
 pub mod fast_store_cursor;

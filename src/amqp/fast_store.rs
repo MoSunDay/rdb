@@ -399,3 +399,17 @@ impl AmqpFastStore {
         }
     }
 }
+
+/// Convert a standalone `QueueCursor` into an ORkv Meta Plane `AmqpQueueCursorMeta` (`22-4`).
+pub fn to_extent_cursor_meta(
+    cur: &super::broker_store::QueueCursor,
+    updated_ms: u64,
+) -> crate::extent::meta_schema::AmqpQueueCursorMeta {
+    let set = AckRangeSet::from_cursor(cur);
+    let compacted = set.to_cursor(cur.head_offset);
+    crate::extent::meta_schema::AmqpQueueCursorMeta {
+        head_offset: cur.head_offset,
+        acked_ranges: compacted.acked_ranges,
+        updated_ms,
+    }
+}

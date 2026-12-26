@@ -349,3 +349,15 @@ pub async fn await_kafka_elr(
     });
     if fire_and_forget { true } else { handle.await.unwrap_or(false) }
 }
+
+/// Cluster-mode hook (`22-4`): route a partition Produce straight to 3-replica Extent Store (`RPO=0`)
+/// when registered in `KafkaExtentRegistry`, keeping standalone `LogPort` ELR path untouched.
+pub async fn try_produce_extent_partition(
+    registry: &crate::kafka::extent_log::KafkaExtentRegistry,
+    topic: &str,
+    partition: u32,
+    raw_batch: &[u8],
+) -> Option<Result<crate::kafka::extent_log::KafkaExtentProduceResult, (i16, String)>> {
+    let part = registry.get(topic, partition)?;
+    Some(crate::kafka::extent_log::kafka_extent_produce(&part, raw_batch).await)
+}
