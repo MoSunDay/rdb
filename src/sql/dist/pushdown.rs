@@ -237,6 +237,76 @@ fn eval_cmp(row: &[Value], col: usize, val: &Value, pred: impl FnOnce(Ordering) 
 /// before returning `Resp::BandRows`. Unprojected columns are null-masked in
 /// the standard `HEADER_LIVE` row encoding (1 bit / 0 payload bytes per column),
 /// preserving full wire compatibility with `decode_band_row`.
+/// Precomputed column-mask plan for streaming single-row pushdown (`21-1`).
+pub struct PushdownPlan<'a> {
+    proj_mask: Option<Vec<bool>>,
+    decode_mask: Vec<bool>,
+    push_filter: Option<&'a PushFilter>,
+    scratch: Vec<u8>,
+}
+
+impl<'a> PushdownPlan<'a> {
+    pub fn new(
+        schema: &TableSchema,
+        projected_cols: Option<&[usize]>,
+        push_filter: Option<&'a PushFilter>,
+    ) -> Option<Self> {
+        let n = schema.columns.len();
+        let proj_mask = projected_cols.and_then(|cols| {
+            let mut m = vec![false; n];
+            for &idx in cols {
+                if idx < n {
+                    m[idx] = true;
+                }
+            }
+            if m.iter().all(|&b| b) { None } else { Some(m) }
+        });
+        if proj_mask.is_none() && push_filter.is_none() {
+            return None;
+        }
+        let mut decode_mask = proj_mask.clone().unwrap_or_else(|| vec![false; n]);
+        if let Some(f) = push_filter {
+            mark_filter_cols(f, &mut decode_mask);
+        }
+        Some(Self {
+            proj_mask,
+            decode_mask,
+            push_filter,
+            scratch: Vec::with_capacity(64),
+        })
+    }
+
+    /// Filter & project one borrowed live row version directly inside a store scan.
+    /// Returns `Ok(None)` when pruned (zero payload copy), `Ok(Some(bytes))` on match.
+    pub fn eval_borrowed(&mut self, schema: &TableSchema, raw: &[u8]) -> SqlResult<Option<Vec<u8>>> {
+        let (hdr, mut vals) = decode_version_projected(schema, raw, &self.decode_mask)
+            .map_err(|e| SqlError::new(ErrorCode::Unknown, e))?;
+        if hdr != HEADER_LIVE {
+            return Err(SqlError::new(
+                ErrorCode::Unknown,
+                format!("pushdown received non-live version (header {hdr:#x})"),
+            ));
+        }
+        if let Some(f) = self.push_filter {
+            if !eval_push_filter(f, &vals) {
+                return Ok(None);
+            }
+        }
+        if let Some(ref pm) = self.proj_mask {
+            for (i, v) in vals.iter_mut().enumerate() {
+                if !pm[i] {
+                    *v = Value::Null;
+                }
+            }
+            encode_row_into(schema, &vals, &mut self.scratch)
+                .map_err(|e| SqlError::new(ErrorCode::Unknown, e))?;
+            Ok(Some(self.scratch.clone()))
+        } else {
+            Ok(Some(raw.to_vec()))
+        }
+    }
+}
+
 pub fn apply_pushdown(
     schema: &TableSchema,
     rows: Vec<(Vec<u8>, Vec<u8>)>,

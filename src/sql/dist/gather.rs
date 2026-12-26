@@ -166,12 +166,9 @@ pub async fn materialize_query(
     txn: Option<&Txn>,
     ctes: &crate::sql::exec::relation::CteScope,
 ) -> SqlResult<Source> {
-    if headline(shared, &q.from).is_none() {
-        return crate::sql::exec::topn::materialize_query(shared, q, read_ts, txn, ctes).await;
-    }
     if let TableRef::Table { name, alias, .. } = &q.from {
         if ctes.lookup(name).is_none() {
-            if let Some(bs) = gatherable(shared, &q.from) {
+            if let Some(r) = routing(shared).filter(|r| r.addrs.len() > 1) {
                 let schema = crate::sql::exec::txn_ddl::lookup_effective(shared, txn, name)?
                     .ok_or_else(|| SqlError::no_such_table(name))?;
                 if !schema.engine.is_columnar() {
@@ -200,15 +197,28 @@ pub async fn materialize_query(
                     } else {
                         None
                     };
-                    let rows = gather_rows_pushed(
-                        shared,
-                        &bs,
-                        &schema,
-                        read_ts,
-                        proj.as_deref(),
-                        pfilter.as_ref(),
-                    )
-                    .await?;
+                    let rows = if r.is_native() {
+                        gather_native_regions(
+                            shared,
+                            &r,
+                            &schema,
+                            read_ts,
+                            proj.as_deref(),
+                            pfilter.as_ref(),
+                        )
+                        .await?
+                    } else {
+                        let bs = bands(&r);
+                        gather_rows_bands(
+                            shared,
+                            &bs,
+                            &schema,
+                            read_ts,
+                            proj.as_deref(),
+                            pfilter.as_ref(),
+                        )
+                        .await?
+                    };
                     let rows = match txn {
                         Some(t) => crate::sql::tx::merge_rows(&schema, rows, t)?,
                         None => rows,
@@ -217,8 +227,13 @@ pub async fn materialize_query(
                     scope.sides.push(table_side(&schema, alias));
                     return Ok(Source { scope, rows });
                 }
+            } else {
+                return crate::sql::exec::topn::materialize_query(shared, q, read_ts, txn, ctes)
+                    .await;
             }
         }
+    } else if headline(shared, &q.from).is_none() {
+        return crate::sql::exec::topn::materialize_query(shared, q, read_ts, txn, ctes).await;
     }
     materialize(shared, &q.from, read_ts, txn, q.filter.as_ref(), ctes).await
 }
@@ -327,15 +342,23 @@ pub(crate) async fn gather_rows_pushed(
                 .await;
         }
     }
+    gather_rows_bands(shared, bs, schema, read_ts, projected_cols, push_filter).await
+}
+
+async fn gather_rows_bands(
+    shared: &Shared,
+    bs: &[Band],
+    schema: &TableSchema,
+    read_ts: u64,
+    projected_cols: Option<&[usize]>,
+    push_filter: Option<&PushFilter>,
+) -> SqlResult<Vec<Vec<Value>>> {
     let mut merged: BTreeMap<Vec<u8>, Vec<Value>> = BTreeMap::new();
+    let mut local_bands: Vec<&Band> = Vec::new();
     let mut remote = Vec::new();
     for b in bs {
         if b.owner == shared.conf.bind {
-            let rows = scan::visible_versions_between(&shared.store, schema, read_ts, b.lo, b.hi)?;
-            let rows = pushdown::apply_pushdown(schema, rows, projected_cols, push_filter)?;
-            for (pk, raw) in rows {
-                merged.insert(pk, decode_band_row(schema, &raw)?);
-            }
+            local_bands.push(b);
         } else {
             remote.push(scan_remote(
                 shared,
@@ -347,7 +370,30 @@ pub(crate) async fn gather_rows_pushed(
             ));
         }
     }
-    for (owner, band) in pushdown::run_bounded_fanout(remote, DIST_FANOUT_MAX_CONCURRENCY).await {
+    let remote_fut = pushdown::run_bounded_fanout(remote, DIST_FANOUT_MAX_CONCURRENCY);
+    let local_fut = async {
+        let mut local_out: Vec<(Vec<u8>, Vec<Value>)> = Vec::new();
+        for b in local_bands {
+            let rows = scan::visible_versions_between_pushed(
+                &shared.store,
+                schema,
+                read_ts,
+                b.lo,
+                b.hi,
+                projected_cols,
+                push_filter,
+            )?;
+            for (pk, raw) in rows {
+                local_out.push((pk, decode_band_row(schema, &raw)?));
+            }
+        }
+        Ok::<_, SqlError>(local_out)
+    };
+    let (remote_res, local_res) = tokio::join!(remote_fut, local_fut);
+    for (pk, row) in local_res? {
+        merged.insert(pk, row);
+    }
+    for (owner, band) in remote_res {
         match band {
             Ok(rows) => {
                 for (pk, raw) in rows {

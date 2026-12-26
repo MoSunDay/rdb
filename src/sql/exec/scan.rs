@@ -228,6 +228,7 @@ pub fn check_expr(e: &Expr, scope: &FromScope) -> SqlResult<()> {
 
 #[path = "scan_vis.rs"]
 mod vis;
+pub use self::vis::{band_rows_pushed, visible_versions_between_pushed};
 pub use self::vis::{band_rows, visible_rows, visible_rows_between, visible_versions_between};
 pub(super) use self::vis::{keyspace_estimate, INTERVAL_WALK_MIN_KEYS};
 #[cfg(test)]

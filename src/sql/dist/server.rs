@@ -27,6 +27,7 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 /// while leaving ample headroom above multi-node degraded fallback gaps.
 const MAX_WATERMARK_JUMP: u64 = 1 << 30;
 
+
 /// Bind `addr` for the 2PC transport (fatal-error style of the other
 /// listeners: returns the failure text, never a socket on error).
 pub fn bind(addr: &str) -> Result<TcpListener, String> {
@@ -80,8 +81,8 @@ async fn handle(stream: TcpStream, shared: Arc<Shared>) -> io::Result<()> {
     let mut authed = shared.conf.raft_token.is_empty();
     loop {
         let timeout_dur = if authed { READ_TIMEOUT } else { AUTH_TIMEOUT };
-        let req: Req = match tokio::time::timeout(timeout_dur, proto::recv(&mut r)).await {
-            Ok(Ok(req)) => req,
+        let (req, is_bin) = match tokio::time::timeout(timeout_dur, proto::recv_req_auto(&mut r)).await {
+            Ok(Ok(pair)) => pair,
             _ => return Ok(()), // EOF, timeout, or garbage: close quietly
         };
         if !authed {
@@ -90,18 +91,24 @@ async fn handle(stream: TcpStream, shared: Arc<Shared>) -> io::Result<()> {
                     if utils::ct_eq(token.as_bytes(), shared.conf.raft_token.as_bytes()) =>
                 {
                     authed = true;
-                    tokio::time::timeout(WRITE_TIMEOUT, proto::send(&mut w, &Resp::Ack))
-                        .await
-                        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "write timeout"))??;
+                    tokio::time::timeout(
+                        WRITE_TIMEOUT,
+                        proto::send_resp_auto(&mut w, &Resp::Ack, is_bin),
+                    )
+                    .await
+                    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "write timeout"))??;
                     continue;
                 }
                 _ => return Ok(()), // unauthenticated request: close immediately
             }
         }
         let resp = dispatch(&req, &shared).await;
-        tokio::time::timeout(WRITE_TIMEOUT, proto::send(&mut w, &resp))
-            .await
-            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "write timeout"))??;
+        tokio::time::timeout(
+            WRITE_TIMEOUT,
+            proto::send_resp_auto(&mut w, &resp, is_bin),
+        )
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "write timeout"))??;
     }
 }
 
@@ -118,28 +125,40 @@ async fn dispatch(req: &Req, shared: &Shared) -> Resp {
             read_ts,
             entries,
         } => {
+            let _elr_scope = participant::enter_elr_scope(&shared.store);
             let stripes = crate::sql::tx::commit_latch::stripes_for_2pc_entries(entries);
-            let _guard = crate::sql::tx::commit_latch::acquire_stripes(
-                shared.sql_ts.commit_latches(),
-                &stripes,
-            )
-            .await;
-            match participant::vote(
-                &shared.store,
-                &shared.raft,
-                &crate::sql::columnar::writer::columnar_dir(&shared.conf),
-                txn_id,
-                coordinator,
-                *commit_ts,
-                *read_ts,
-                entries,
-                &[], // wire participants never receive segments in M2
-            ) {
-                Ok(participant::Vote::Yes) => Resp::Vote {
-                    yes: true,
-                    reason: String::new(),
-                },
-                Ok(participant::Vote::No(reason)) => Resp::Vote { yes: false, reason },
+            let staged_res = {
+                let _guard = crate::sql::tx::commit_latch::acquire_stripes(
+                    shared.sql_ts.commit_latches(),
+                    &stripes,
+                )
+                .await;
+                participant::vote_elr_stage(
+                    &shared.store,
+                    &shared.raft,
+                    &crate::sql::columnar::writer::columnar_dir(&shared.conf),
+                    txn_id,
+                    coordinator,
+                    *commit_ts,
+                    *read_ts,
+                    entries,
+                    &[], // wire participants never receive segments in M2
+                )
+            };
+            match staged_res {
+                Ok((participant::Vote::Yes, staged)) => {
+                    match participant::await_staged(Arc::clone(&shared.store), staged).await {
+                        Ok(()) => Resp::Vote {
+                            yes: true,
+                            reason: String::new(),
+                        },
+                        Err(e) => Resp::Vote {
+                            yes: false,
+                            reason: format!("error: {e}"),
+                        },
+                    }
+                }
+                Ok((participant::Vote::No(reason), _)) => Resp::Vote { yes: false, reason },
                 Err(e) => Resp::Vote {
                     yes: false,
                     reason: format!("error: {e}"),
@@ -152,25 +171,42 @@ async fn dispatch(req: &Req, shared: &Shared) -> Resp {
             watermark,
             index_ops,
         } => {
-            let _guard =
-                crate::sql::tx::commit_latch::acquire_exclusive(shared.sql_ts.commit_latches())
-                    .await;
-            match participant::decide(
-                &shared.store,
-                &crate::sql::columnar::writer::columnar_dir(&shared.conf),
-                &crate::sql::columnar::registry_of(shared),
-                txn_id,
-                &shared.conf.bind,
-                *commit,
+            let _elr_scope = participant::enter_elr_scope(&shared.store);
+            let marker = participant::read_marker(&shared.store, txn_id);
+            let stripes = crate::sql::tx::commit_latch::stripes_for_2pc_decide(
+                marker.as_ref(),
                 index_ops,
-            ) {
-                Ok(commit_ts) => {
-                    // The flipped rows carry ts values this node never
-                    // allocated: raise its read point or local snapshots
-                    // would stay below the commit forever. The
-                    // coordinator's watermark covers the rows that
-                    // landed on OTHER participants of the same txn (a
-                    // later scatter-gather read here must see them).
+                txn_id,
+            );
+            let staged_res = {
+                let _guard = crate::sql::tx::commit_latch::acquire_stripes(
+                    shared.sql_ts.commit_latches(),
+                    &stripes,
+                )
+                .await;
+                participant::decide_elr_stage(
+                    &shared.store,
+                    txn_id,
+                    &shared.conf.bind,
+                    *commit,
+                    index_ops,
+                )
+            };
+            match staged_res {
+                Ok((post, staged)) => {
+                    if let Err(e) =
+                        participant::await_staged(Arc::clone(&shared.store), staged).await
+                    {
+                        return Resp::Vote {
+                            yes: false,
+                            reason: format!("error: {e}"),
+                        };
+                    }
+                    let commit_ts = participant::apply_decide_post(
+                        &crate::sql::columnar::writer::columnar_dir(&shared.conf),
+                        &crate::sql::columnar::registry_of(shared),
+                        post,
+                    );
                     if *commit {
                         let cur = shared.sql_ts.now();
                         let safe_wm = (*watermark).min(cur.saturating_add(MAX_WATERMARK_JUMP));
@@ -198,27 +234,15 @@ async fn dispatch(req: &Req, shared: &Shared) -> Resp {
             // Read-only band scan: no mutex, it cannot race the 2PC
             // write path any worse than a local scan could (MVCC
             // versions are immutable once written).
-            let res = crate::sql::exec::scan::band_rows(
-                shared, *table_id, *read_ts, *slot_lo, *slot_hi,
-            )
-            .and_then(|rows| {
-                if projected_cols.is_none() && push_filter.is_none() {
-                    return Ok(rows);
-                }
-                let schema = crate::sql::storage::catalog::lookup_by_id_arc(shared, *table_id)
-                    .ok_or_else(|| {
-                        crate::sql::parse::error::SqlError::new(
-                            crate::sql::parse::error::ErrorCode::Unknown,
-                            format!("table id {table_id} unknown"),
-                        )
-                    })?;
-                super::pushdown::apply_pushdown(
-                    &schema,
-                    rows,
-                    projected_cols.as_deref(),
-                    push_filter.as_ref(),
-                )
-            });
+            let res = crate::sql::exec::scan::band_rows_pushed(
+                shared,
+                *table_id,
+                *read_ts,
+                *slot_lo,
+                *slot_hi,
+                projected_cols.as_deref(),
+                push_filter.as_ref(),
+            );
             match res {
                 Ok(rows) => Resp::BandRows {
                     rows,

@@ -62,7 +62,9 @@
 //! shadows older committed versions; the commit flip makes all its
 //! rows visible at once.
 
+pub mod bin_codec;
 pub mod client;
+pub mod conn_pool;
 pub mod gather;
 pub mod participant;
 pub mod plan;
@@ -204,15 +206,56 @@ pub struct Band {
 /// contiguous same-owner runs, so owner_map overrides never split the
 /// scatter-gather incorrectly. Every pk maps to exactly one band.
 pub fn bands(r: &Routing) -> Vec<Band> {
-    let mut out: Vec<Band> = Vec::new();
+    let n = r.addrs.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    if r.owner_map.is_empty() && r.per_node_slots > 0 {
+        let mut out: Vec<Band> = Vec::with_capacity(n);
+        for (i, addr) in r.addrs.iter().enumerate() {
+            let lo = if i == 0 {
+                0
+            } else {
+                (i * r.per_node_slots + 1) as u16
+            };
+            let hi = if i + 1 == n {
+                16383
+            } else {
+                (((i + 1) * r.per_node_slots).min(16383)) as u16
+            };
+            if lo <= hi {
+                match out.last_mut() {
+                    Some(b) if b.owner == *addr && b.hi + 1 == lo => b.hi = hi,
+                    _ => out.push(Band {
+                        lo,
+                        hi,
+                        owner: addr.clone(),
+                    }),
+                }
+            }
+        }
+        return out;
+    }
+    let mut out: Vec<Band> = Vec::with_capacity(n.max(1));
     for slot in 0..=16383u16 {
-        let owner = owner(r, slot);
+        let owner_ref: &str = if let Some(ov) = r.owner_map.get(&slot) {
+            ov.as_str()
+        } else if let Some(q) = (slot as usize).checked_div(r.per_node_slots) {
+            let idx = q.min(n - 1);
+            if slot > 0 && slot as usize == idx * r.per_node_slots {
+                r.addrs[idx - 1].as_str()
+            } else {
+                r.addrs[idx].as_str()
+            }
+        } else {
+            r.host.as_str()
+        };
         match out.last_mut() {
-            Some(b) if b.owner == owner && b.hi + 1 == slot => b.hi = slot,
+            Some(b) if b.owner == owner_ref && b.hi + 1 == slot => b.hi = slot,
             _ => out.push(Band {
                 lo: slot,
                 hi: slot,
-                owner,
+                owner: owner_ref.to_string(),
             }),
         }
     }

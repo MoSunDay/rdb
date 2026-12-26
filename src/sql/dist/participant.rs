@@ -13,6 +13,7 @@
 //! applied) and just re-records the outcome.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use crate::store::WriteBatch;
 use serde::{Deserialize, Serialize};
@@ -125,7 +126,81 @@ pub fn conflict_ts(reason: &str) -> Option<u64> {
 /// Veto reasons are prefixed strings the coordinator maps to client
 /// errors: `conflict:` -> 1213, `dup:` -> 1062. A columnar segment is
 /// vetoed (`schema mismatch ...`) when the local catalog disagrees.
-#[allow(clippy::too_many_arguments)] // explicit handles beat a param struct here
+/// Handle returned by Stage A of ORkv Aether ELR group-commit (`21-1`).
+/// When `inner` is `Some`, Stage B (`await_staged`) MUST complete `fdatasync`
+/// before any `Vote::Yes`, `Decide` broadcast, or `Resp::Ack` leaves the node.
+pub struct StagedBatch {
+    #[cfg(feature = "backend-orkv")]
+    inner: Option<orkv_lsm::write::StagedWrite>,
+}
+
+impl StagedBatch {
+    pub fn none() -> Self {
+        Self {
+            #[cfg(feature = "backend-orkv")]
+            inner: None,
+        }
+    }
+}
+
+/// Per-store active 2PC scope guard so ELR coalesces ONLY concurrent ops on the
+/// same store (`0us` wait at `c=1`).
+pub struct ElrScope {
+    #[cfg(feature = "backend-orkv")]
+    _inner: crate::sql::tx::group_commit_elr::StoreElrScope,
+}
+
+pub fn enter_elr_scope(store: &Arc<Store>) -> ElrScope {
+    ElrScope {
+        #[cfg(feature = "backend-orkv")]
+        _inner: crate::sql::tx::group_commit_elr::enter_store_elr_scope(store),
+    }
+}
+
+fn stage_or_write(store: &Store, batch: WriteBatch) -> Result<StagedBatch, String> {
+    if batch.is_empty() {
+        return Ok(StagedBatch::none());
+    }
+    #[cfg(feature = "backend-orkv")]
+    #[allow(irrefutable_let_patterns)]
+    if let Store::Orkv(orkv) = store {
+        if crate::store::orkv_store::open_sync_mode(orkv) == crate::store::SyncMode::Full
+            && !crate::store::orkv_store::has_write_dispatcher(orkv)
+        {
+            if let Some(staged) = crate::store::orkv_store::stage_batch_elr(orkv, batch)? {
+                return Ok(StagedBatch { inner: Some(staged) });
+            }
+            return Ok(StagedBatch::none());
+        }
+    }
+    ops::batch_write(store, batch)?;
+    Ok(StagedBatch::none())
+}
+
+/// Stage B durability barrier (`fdatasync`, `RPO=0`) coalesced across concurrent 2PC tasks.
+pub async fn await_staged(store: Arc<Store>, staged: StagedBatch) -> Result<(), String> {
+    #[cfg(feature = "backend-orkv")]
+    if let Some(s) = staged.inner {
+        crate::sql::tx::group_commit_elr::wait_elr_durable(store, s).await?;
+        return Ok(());
+    }
+    #[cfg(not(feature = "backend-orkv"))]
+    let _ = (store, staged);
+    Ok(())
+}
+
+/// Persist an arbitrary 2PC batch (`sql2pc_out/<txn_id>`, etc.) with strict `RPO=0`
+/// ELR group-commit when backed by `SyncMode::Full` ORkv.
+pub async fn persist_batch_elr(store: Arc<Store>, batch: WriteBatch) -> Result<(), String> {
+    if batch.is_empty() {
+        return Ok(());
+    }
+    let _scope = enter_elr_scope(&store);
+    let staged = stage_or_write(&store, batch)?;
+    await_staged(store, staged).await
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn vote(
     store: &Store,
     raft: &std::sync::RwLock<crate::state::RaftState>,
@@ -137,6 +212,65 @@ pub fn vote(
     entries: &[Entry],
     segments: &[crate::sql::columnar::commit::PendingSegment],
 ) -> Result<Vote, String> {
+    match vote_build_batch(
+        store,
+        raft,
+        dir,
+        txn_id,
+        coordinator,
+        commit_ts,
+        read_ts,
+        entries,
+        segments,
+    )? {
+        (Vote::Yes, Some(batch)) => ops::batch_write(store, batch).map(|_| Vote::Yes),
+        (v, _) => Ok(v),
+    }
+}
+
+/// Stage-A ELR variant of [`vote`]: validates and stages into memtable/WAL buffer
+/// under the caller's striped latch, returning [`StagedBatch`] for outside-latch
+/// coalesced `fdatasync` before returning `Vote::Yes` over the wire (`RPO=0`).
+#[allow(clippy::too_many_arguments)]
+pub fn vote_elr_stage(
+    store: &Store,
+    raft: &std::sync::RwLock<crate::state::RaftState>,
+    dir: &std::path::Path,
+    txn_id: &str,
+    coordinator: &str,
+    commit_ts: u64,
+    read_ts: u64,
+    entries: &[Entry],
+    segments: &[crate::sql::columnar::commit::PendingSegment],
+) -> Result<(Vote, StagedBatch), String> {
+    match vote_build_batch(
+        store,
+        raft,
+        dir,
+        txn_id,
+        coordinator,
+        commit_ts,
+        read_ts,
+        entries,
+        segments,
+    )? {
+        (Vote::Yes, Some(batch)) => Ok((Vote::Yes, stage_or_write(store, batch)?)),
+        (v, _) => Ok((v, StagedBatch::none())),
+    }
+}
+
+#[allow(clippy::too_many_arguments)] // explicit handles beat a param struct here
+fn vote_build_batch(
+    store: &Store,
+    raft: &std::sync::RwLock<crate::state::RaftState>,
+    dir: &std::path::Path,
+    txn_id: &str,
+    coordinator: &str,
+    commit_ts: u64,
+    read_ts: u64,
+    entries: &[Entry],
+    segments: &[crate::sql::columnar::commit::PendingSegment],
+) -> Result<(Vote, Option<WriteBatch>), String> {
     // Unique-entry validation mirrors the local `check_unique`: keys
     // this batch VACATES (UniqueDel) are exempt from the store check
     // (their on-disk owner is leaving in the same batch, e.g. a value
@@ -167,19 +301,19 @@ pub fn vote(
                     // nobody else can own that ts).
                     let own_retry = n == commit_ts || n == ts;
                     if n > read_ts && !own_retry {
-                        return Ok(Vote::No(format!(
+                        return Ok((Vote::No(format!(
                             "conflict: write-write conflict on row committed at ts {n} \
                              after read ts {read_ts}"
-                        )));
+                        )), None));
                     }
                 }
             }
             EntryKind::UniquePut => {
                 if let Some(first) = claimed.get(e.key.as_slice()) {
                     if *first != e.value.as_slice() {
-                        return Ok(Vote::No(
+                        return Ok((Vote::No(
                             "dup: unique value already owned by another row".to_string(),
-                        ));
+                        ), None));
                     }
                 } else {
                     claimed.insert(e.key.as_slice(), e.value.as_slice());
@@ -189,9 +323,9 @@ pub fn vote(
                 }
                 if let Some(owner) = ops::get_physical(store, &e.key)?.filter(|v| !v.is_empty()) {
                     if owner != e.value {
-                        return Ok(Vote::No(
+                        return Ok((Vote::No(
                             "dup: unique value already owned by another row".to_string(),
-                        ));
+                        ), None));
                     }
                 }
             }
@@ -212,9 +346,9 @@ pub fn vote(
             ))
         };
         if !reg.is_empty() && !reg.values().any(|b| b.http == coordinator) {
-            return Ok(Vote::No(format!(
+            return Ok((Vote::No(format!(
                 "error: unknown coordinator '{coordinator}'"
-            )));
+            )), None));
         }
     }
     // Validate physical key prefix & kind for every staged entry (both
@@ -226,7 +360,7 @@ pub fn vote(
                     row::parse_version_key(&e.key).is_some()
                 } else {
                     let Some(plen) = crate::ds::expire::slot_prefix_len(&e.key) else {
-                        return Ok(Vote::No("error: invalid physical key prefix".into()));
+                        return Ok((Vote::No("error: invalid physical key prefix".into()), None));
                     };
                     e.key.get(plen).copied() == Some(crate::sql::storage::codec::KIND_SQL_ROW)
                 }
@@ -236,7 +370,7 @@ pub fn vote(
                     kind == crate::sql::storage::codec::KIND_SQL_UNIQUE_INDEX
                 } else {
                     let Some(plen) = crate::ds::expire::slot_prefix_len(&e.key) else {
-                        return Ok(Vote::No("error: invalid physical key prefix".into()));
+                        return Ok((Vote::No("error: invalid physical key prefix".into()), None));
                     };
                     e.key.get(plen).copied()
                         == Some(crate::sql::storage::codec::KIND_SQL_UNIQUE_INDEX)
@@ -244,7 +378,7 @@ pub fn vote(
             }
         };
         if !ok {
-            return Ok(Vote::No("error: invalid entry kind for key".into()));
+            return Ok((Vote::No("error: invalid entry kind for key".into()), None));
         }
     }
     // Columnar segments: the local catalog must agree (same table id
@@ -258,10 +392,10 @@ pub fn vote(
             })
             .unwrap_or(false);
         if !matches {
-            return Ok(Vote::No(format!(
+            return Ok((Vote::No(format!(
                 "schema mismatch for columnar table '{}'",
                 seg.schema.name
-            )));
+            )), None));
         }
     }
     let mut batch = WriteBatch::default();
@@ -346,7 +480,7 @@ pub fn vote(
     if hi > 0 {
         crate::sql::tx::floor::stamp(&mut batch, hi);
     }
-    ops::batch_write(store, batch).map(|_| Vote::Yes)
+    Ok((Vote::Yes, Some(batch)))
 }
 
 /// Highest ts any staged record in a Prepare batch carries: the max of
@@ -374,6 +508,31 @@ fn staged_max_ts(
 /// had no marker or staged no rows): a participant raises its read
 /// point to it, or snapshots taken below it would never see the
 /// flipped rows.
+/// Post-durability columnar registry/file cleanup for [`decide_elr_stage`].
+pub struct DecidePostApply {
+    pub commit_ts: u64,
+    pub live_metas: Vec<crate::sql::columnar::meta::SegmentMeta>,
+    pub abort_segments: Vec<(u32, u64, String)>,
+}
+
+/// Apply columnar registry & file mutations ONLY AFTER the durable batch succeeds.
+pub fn apply_decide_post(
+    dir: &std::path::Path,
+    registry: &crate::sql::columnar::Registry,
+    post: DecidePostApply,
+) -> u64 {
+    for meta in &post.live_metas {
+        registry.insert(meta);
+    }
+    for (table_id, segment_id, file) in post.abort_segments {
+        registry.remove(table_id, &[segment_id]);
+        if crate::utils::safe_single_filename(&file) && file.ends_with(".col") {
+            let _ = std::fs::remove_file(dir.join(&file));
+        }
+    }
+    post.commit_ts
+}
+
 pub fn decide(
     store: &Store,
     dir: &std::path::Path,
@@ -383,6 +542,52 @@ pub fn decide(
     commit: bool,
     index_ops: &[WireOp],
 ) -> Result<u64, String> {
+    let (post, batch) = decide_build_batch(store, txn_id, bind, commit, index_ops, None)?;
+    ops::batch_write(store, batch)?;
+    Ok(apply_decide_post(dir, registry, post))
+}
+
+/// Stage-A ELR variant of [`decide`]: builds and stages the flip/index/outcome batch
+/// under striped latches; caller drops latches, awaits [`await_staged`] (`RPO=0`),
+/// and ONLY THEN calls [`apply_decide_post`] and advances `sql_ts`.
+pub fn decide_elr_stage(
+    store: &Store,
+    txn_id: &str,
+    bind: &str,
+    commit: bool,
+    index_ops: &[WireOp],
+) -> Result<(DecidePostApply, StagedBatch), String> {
+    let (post, batch) = decide_build_batch(store, txn_id, bind, commit, index_ops, None)?;
+    let staged = stage_or_write(store, batch)?;
+    Ok((post, staged))
+}
+
+/// Atomic coordinator-side combined `sql2pc_out` + local participant `Decide` (`21-1`):
+/// merges the full multi-participant `OutcomeRecord` with the coordinator's own
+/// prepared-row flips and marker removal into ONE `WriteBatch` + ONE `fdatasync`,
+/// strictly preserving `sql2pc_out` durability BEFORE any remote `Decide` leaves the node.
+pub fn decide_coordinator_elr_stage(
+    store: &Store,
+    txn_id: &str,
+    bind: &str,
+    commit: bool,
+    own_ops: &[WireOp],
+    all_index_ops: BTreeMap<String, Vec<WireOp>>,
+) -> Result<(DecidePostApply, StagedBatch), String> {
+    let (post, batch) =
+        decide_build_batch(store, txn_id, bind, commit, own_ops, Some(all_index_ops))?;
+    let staged = stage_or_write(store, batch)?;
+    Ok((post, staged))
+}
+
+fn decide_build_batch(
+    store: &Store,
+    txn_id: &str,
+    bind: &str,
+    commit: bool,
+    index_ops: &[WireOp],
+    coord_all_ops: Option<BTreeMap<String, Vec<WireOp>>>,
+) -> Result<(DecidePostApply, WriteBatch), String> {
     let marker = read_marker(store, txn_id);
     let mut batch = WriteBatch::default();
     // Highest version ts this decision makes visible (0 when this node
@@ -461,10 +666,13 @@ pub fn decide(
     // Preserve any existing coordinator-written per-participant `index_ops` map
     // so applying the coordinator's own slice never wipes sibling participants'
     // index ops needed for `/sql2pc/status` crash recovery!
-    let mut merged_index_ops = read_outcome(store, txn_id)
-        .filter(|prev| prev.commit == commit)
-        .map(|prev| prev.index_ops)
-        .unwrap_or_default();
+    let mut merged_index_ops = match coord_all_ops {
+        Some(all_ops) => all_ops,
+        None => read_outcome(store, txn_id)
+            .filter(|prev| prev.commit == commit)
+            .map(|prev| prev.index_ops)
+            .unwrap_or_default(),
+    };
     if commit {
         merged_index_ops.insert(bind.to_string(), index_ops.to_vec());
     } else {
@@ -488,19 +696,14 @@ pub fn decide(
     if commit && hi > 0 {
         crate::sql::tx::floor::stamp(&mut batch, hi);
     }
-    ops::batch_write(store, batch)?;
-    // Apply columnar registry & file mutations ONLY AFTER the durable RocksDB
-    // batch succeeds, so a write failure never leaves memory/files diverged.
-    for meta in &live_metas {
-        registry.insert(meta);
-    }
-    for (table_id, segment_id, file) in abort_segments {
-        registry.remove(table_id, &[segment_id]);
-        if crate::utils::safe_single_filename(&file) && file.ends_with(".col") {
-            let _ = std::fs::remove_file(dir.join(&file));
-        }
-    }
-    Ok(hi)
+    Ok((
+        DecidePostApply {
+            commit_ts: hi,
+            live_metas,
+            abort_segments,
+        },
+        batch,
+    ))
 }
 
 /// TxnStatus answer from THIS node's records: a local outcome wins,

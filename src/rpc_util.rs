@@ -25,6 +25,12 @@ const MAX_BODY_BYTES: usize = 1024 * 1024;
 pub async fn write_frame<W: AsyncWrite + Unpin>(w: &mut W, payload: &[u8]) -> io::Result<()> {
     let len = u32::try_from(payload.len())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "frame exceeds u32"))?;
+    if payload.len() <= 64 * 1024 {
+        let mut buf = Vec::with_capacity(4 + payload.len());
+        buf.extend_from_slice(&len.to_be_bytes());
+        buf.extend_from_slice(payload);
+        return w.write_all(&buf).await;
+    }
     w.write_all(&len.to_be_bytes()).await?;
     w.write_all(payload).await?;
     w.flush().await

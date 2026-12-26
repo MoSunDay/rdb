@@ -68,6 +68,7 @@ struct HubState {
 struct SqlElrHub {
     store: Weak<Store>,
     in_elr_wave: AtomicUsize,
+    active_hint: AtomicUsize,
     mu: Mutex<HubState>,
     cv: Condvar,
 }
@@ -81,11 +82,13 @@ impl SqlElrHub {
             .as_ref()
             .and_then(Weak::upgrade)
             .map_or(0, |o| o.active_snapshot_count());
-        if snaps <= 1 {
+        let hinted = self.active_hint.load(Ordering::Relaxed);
+        let conc = snaps.max(hinted);
+        if conc <= 1 {
             return 1;
         }
         let in_wave = self.in_elr_wave.load(Ordering::Relaxed);
-        snaps.saturating_sub(in_wave).clamp(1, MAX_WAVE)
+        conc.saturating_sub(in_wave).clamp(1, MAX_WAVE)
     }
 }
 
@@ -164,6 +167,7 @@ fn hub_for(store: &Arc<Store>) -> Arc<SqlElrHub> {
     let hub = Arc::new(SqlElrHub {
         store: Arc::downgrade(store),
         in_elr_wave: AtomicUsize::new(0),
+        active_hint: AtomicUsize::new(0),
         mu: Mutex::new(HubState {
             worker_alive: false,
             pending: Vec::with_capacity(64),
@@ -295,6 +299,28 @@ pub async fn wait_elr_durable(
     let rx = enqueue_inner(&store, staged, None);
     drop(store);
     rx.await.map_err(|_| "sql elr waiter cancelled".to_string())?
+}
+
+/// Per-store RAII scope tracking concurrent 2PC operations on THIS store (`21-1`).
+/// Guarantees `active_hint == 1` (`0us` wait) for `c=1` even when multiple nodes
+/// share one process, and coalesces all concurrent peers on THIS store when `c > 1`.
+#[cfg(feature = "backend-orkv")]
+pub struct StoreElrScope {
+    hub: Arc<SqlElrHub>,
+}
+
+#[cfg(feature = "backend-orkv")]
+impl Drop for StoreElrScope {
+    fn drop(&mut self) {
+        self.hub.active_hint.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+#[cfg(feature = "backend-orkv")]
+pub fn enter_store_elr_scope(store: &Arc<Store>) -> StoreElrScope {
+    let hub = hub_for(store);
+    hub.active_hint.fetch_add(1, Ordering::Relaxed);
+    StoreElrScope { hub }
 }
 
 #[cfg(feature = "backend-orkv")]

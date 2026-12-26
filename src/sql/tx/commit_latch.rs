@@ -199,6 +199,46 @@ pub fn stripes_for_2pc_entries(entries: &[Entry]) -> Vec<usize> {
     normalize_stripes(out)
 }
 
+/// Stripes covering a 2PC participant `Decide` batch (marker keys, deferred
+/// unique deletions/restorations, secondary index ops, plus the `outcome_key`
+/// stripe so duplicate `Decide` replays for the same `txn_id` serialize cleanly).
+pub fn stripes_for_2pc_decide(
+    marker: Option<&crate::sql::dist::participant::Marker>,
+    index_ops: &[crate::sql::dist::proto::WireOp],
+    txn_id: &str,
+) -> Vec<usize> {
+    let est = marker.map_or(0, |m| {
+        m.keys.len() + m.delete_on_commit.len() + m.restore_on_abort.len()
+    }) + index_ops.len()
+        + 1;
+    let mut out = Vec::with_capacity(est);
+    let push_key = |k: &[u8], dst: &mut Vec<usize>| {
+        if let Some((_, tid, pk, _)) = crate::sql::storage::row::parse_version_key(k) {
+            dst.push(stripe_of(0x01, tid, &pk));
+        } else {
+            dst.push(stripe_of_raw_key(k));
+        }
+    };
+    if let Some(m) = marker {
+        for k in &m.keys {
+            push_key(k, &mut out);
+        }
+        for k in &m.delete_on_commit {
+            push_key(k, &mut out);
+        }
+        for (k, _) in &m.restore_on_abort {
+            push_key(k, &mut out);
+        }
+    }
+    for (k, _) in index_ops {
+        out.push(stripe_of_raw_key(k));
+    }
+    out.push(stripe_of_raw_key(
+        &crate::sql::dist::participant::outcome_key(txn_id),
+    ));
+    normalize_stripes(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -181,3 +181,92 @@ pub fn band_rows(
         .ok_or_else(|| SqlError::new(ErrorCode::Unknown, format!("table id {table_id} unknown")))?;
     visible_versions_between(&shared.store, &schema, read_ts, lo, hi)
 }
+
+/// Fused MVCC band scan + predicate/projection pushdown (`21-1`): evaluates
+/// `push_filter` and projects columns directly on borrowed store slices before
+/// any payload `Vec<u8>` copy or `BTreeMap` allocation.
+pub fn visible_versions_between_pushed(
+    store: &Store,
+    schema: &TableSchema,
+    read_ts: u64,
+    lo: u16,
+    hi: u16,
+    projected_cols: Option<&[usize]>,
+    push_filter: Option<&crate::sql::dist::pushdown::PushFilter>,
+) -> SqlResult<Vec<(Vec<u8>, Vec<u8>)>> {
+    let Some(mut plan) =
+        crate::sql::dist::pushdown::PushdownPlan::new(schema, projected_cols, push_filter)
+    else {
+        return visible_versions_between(store, schema, read_ts, lo, hi);
+    };
+    if schema.ordered_native || keyspace_estimate(store) >= INTERVAL_WALK_MIN_KEYS {
+        let rows = visible_versions_between(store, schema, read_ts, lo, hi)?;
+        return crate::sql::dist::pushdown::apply_pushdown(
+            schema,
+            rows,
+            projected_cols,
+            push_filter,
+        );
+    }
+    let mut out: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    let mut last_pk: Vec<u8> = Vec::new();
+    let mut has_last = false;
+    let mut scan_err: Option<SqlError> = None;
+    ops::for_each_from(store, b"0/", false, &mut |key, val| {
+        if let Some((slot, table_id, pk, ts)) = row::parse_version_key(key) {
+            if lo <= slot
+                && slot <= hi
+                && table_id == schema.id
+                && ts <= read_ts
+                && !row::is_prepared(val)
+            {
+                if has_last && pk == last_pk {
+                    return true;
+                }
+                last_pk.clear();
+                last_pk.extend_from_slice(&pk);
+                has_last = true;
+                if val.first().copied().is_some_and(row::is_live_header) {
+                    match plan.eval_borrowed(schema, val) {
+                        Ok(Some(projected)) => out.push((pk, projected)),
+                        Ok(None) => {}
+                        Err(e) => {
+                            scan_err = Some(e);
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+        true
+    })
+    .map_err(SqlError::from)?;
+    if let Some(e) = scan_err {
+        return Err(e);
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(out)
+}
+
+/// Participant side of a remote `ScanBand` with fused projection & predicate pushdown.
+pub fn band_rows_pushed(
+    shared: &Shared,
+    table_id: u32,
+    read_ts: u64,
+    lo: u16,
+    hi: u16,
+    projected_cols: Option<&[usize]>,
+    push_filter: Option<&crate::sql::dist::pushdown::PushFilter>,
+) -> SqlResult<Vec<(Vec<u8>, Vec<u8>)>> {
+    let schema = catalog::lookup_by_id_arc(shared, table_id)
+        .ok_or_else(|| SqlError::new(ErrorCode::Unknown, format!("table id {table_id} unknown")))?;
+    visible_versions_between_pushed(
+        &shared.store,
+        &schema,
+        read_ts,
+        lo,
+        hi,
+        projected_cols,
+        push_filter,
+    )
+}

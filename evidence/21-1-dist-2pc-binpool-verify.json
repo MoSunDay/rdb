@@ -1,0 +1,40 @@
+{
+  "todo": "21-1",
+  "legacy_json_compat_ok": true,
+  "crash_recovery_rpo0_ok": true,
+  "dist_scan_pushdown_bin_pooled": {
+    "nodes": 4,
+    "total_rows": 800,
+    "matched_rows": 20,
+    "full_json_wire_bytes": 2546184,
+    "pushed_bin_wire_bytes": 538,
+    "wire_reduction_pct": 99.98,
+    "pushed_gather_p50_ms": 0.19
+  },
+  "dist_2pc_3node_rpo0": {
+    "baseline_19_5_tps": 143.8,
+    "c1": {
+      "tps": 263.4,
+      "p50_ms": 3.964,
+      "p99_ms": 4.781
+    },
+    "c16": {
+      "tps": 1283.5,
+      "p50_ms": 11.525,
+      "p99_ms": 21.914
+    },
+    "c32": {
+      "tps": 2310.2,
+      "p50_ms": 13.438,
+      "p99_ms": 19.542
+    },
+    "c64": {
+      "tps": 4314.9,
+      "p50_ms": 14.026,
+      "p99_ms": 32.886
+    },
+    "peak_tps_speedup_x": 30.01,
+    "pool_hits": 18034,
+    "pool_misses": 126
+  }
+}

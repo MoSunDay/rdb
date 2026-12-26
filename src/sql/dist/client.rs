@@ -1,12 +1,11 @@
-//! One-shot 2PC client: connect, send one request, read one reply.
-//! Every exchange gets its own connection -- requests are tiny and
-//! rare (per distributed COMMIT), so pooling would only add state.
+//! SQL 2PC & scatter-gather RPC client (`21-1` pooled binary `RDB2PC1` fast path).
 
 use std::time::Duration;
 
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
 
+use super::conn_pool;
 use super::proto::{self, Req, Resp};
 
 /// Connect+request+reply budget (loopback LANs need far less; a hung
@@ -18,9 +17,18 @@ pub async fn request(sql_rpc_addr: &str, req: &Req) -> Result<Resp, String> {
     request_authed(sql_rpc_addr, "", req).await
 }
 
-/// Authenticated single-shot SQL RPC request: when `token` is non-empty,
-/// sends `Req::Auth` first and requires `Resp::Ack` before dispatching `req`.
+/// Authenticated SQL RPC request routed through the persistent pre-authenticated
+/// binary `RDB2PC1` connection pool.
 pub async fn request_authed(sql_rpc_addr: &str, token: &str, req: &Req) -> Result<Resp, String> {
+    conn_pool::request_pooled(sql_rpc_addr, token, req).await
+}
+
+/// Legacy single-shot JSON SQL RPC request (retained for wire compatibility tests).
+pub async fn request_authed_json(
+    sql_rpc_addr: &str,
+    token: &str,
+    req: &Req,
+) -> Result<Resp, String> {
     let work = async {
         let stream = TcpStream::connect(sql_rpc_addr)
             .await

@@ -183,6 +183,47 @@ pub async fn recv<R: AsyncRead + Unpin, T: for<'de> Deserialize<'de>>(
     serde_json::from_slice(&payload).map_err(proto_err)
 }
 
+/// Encode and write one compact binary `RDB2PC1` request frame (`21-1`).
+pub async fn send_bin_req<W: AsyncWrite + Unpin>(w: &mut W, req: &Req) -> std::io::Result<()> {
+    let payload = super::bin_codec::encode_req(req);
+    write_frame(w, &payload).await
+}
+
+/// Encode and write one response matching the client's framing (`is_bin` -> `RDB2PC1`, else JSON).
+pub async fn send_resp_auto<W: AsyncWrite + Unpin>(
+    w: &mut W,
+    resp: &Resp,
+    is_bin: bool,
+) -> std::io::Result<()> {
+    if is_bin {
+        let payload = super::bin_codec::encode_resp(resp);
+        write_frame(w, &payload).await
+    } else {
+        send(w, resp).await
+    }
+}
+
+/// Read one request frame, auto-detecting `RDB2PC1` binary vs legacy JSON.
+/// Returns `(req, is_bin)`.
+pub async fn recv_req_auto<R: AsyncRead + Unpin>(r: &mut R) -> std::io::Result<(Req, bool)> {
+    let payload = read_frame(r).await?;
+    if super::bin_codec::is_bin_frame(&payload) {
+        Ok((super::bin_codec::decode_req(&payload)?, true))
+    } else {
+        Ok((serde_json::from_slice(&payload).map_err(proto_err)?, false))
+    }
+}
+
+/// Read one response frame, auto-detecting `RDB2PC1` binary vs legacy JSON.
+pub async fn recv_resp_auto<R: AsyncRead + Unpin>(r: &mut R) -> std::io::Result<Resp> {
+    let payload = read_frame(r).await?;
+    if super::bin_codec::is_bin_frame(&payload) {
+        super::bin_codec::decode_resp(&payload)
+    } else {
+        serde_json::from_slice(&payload).map_err(proto_err)
+    }
+}
+
 /// One live connection's halves (client convenience wrapper).
 pub struct Channel {
     pub reader: OwnedReadHalf,

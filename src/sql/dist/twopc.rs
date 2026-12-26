@@ -27,11 +27,11 @@ use super::proto::{Req, Resp};
 use super::server::sql_rpc_of;
 use crate::sql::parse::error::{ErrorCode, SqlError, SqlResult};
 use crate::state::Shared;
-use crate::store::ops;
 
 /// How long the coordinator keeps retrying an unacked Decide in the
 /// background (the participant's recovery covers anything longer).
 const ACK_RETRY_SECS: u64 = 60;
+
 
 /// Run one distributed commit to completion.
 pub async fn run(shared: &Shared, plan: &CommitPlan) -> SqlResult<()> {
@@ -108,31 +108,34 @@ async fn prepare_one(
     pp: &super::plan::ParticipantPlan,
 ) -> Result<(), SqlError> {
     if addr == shared.conf.bind {
+        let _elr_scope = participant::enter_elr_scope(&shared.store);
         let stripes = crate::sql::tx::commit_latch::stripes_for_2pc_entries(&pp.entries);
-        let _write_guard =
-            crate::sql::tx::commit_latch::acquire_stripes(shared.sql_ts.commit_latches(), &stripes)
-                .await;
-        let store = Arc::clone(&shared.store);
-        let raft = Arc::clone(&shared.raft);
         let dir = crate::sql::columnar::writer::columnar_dir(&shared.conf);
-        let (txn_id, coord, ts, read_ts) = (
-            plan.txn_id.clone(),
-            plan.coordinator_http.clone(),
-            plan.commit_ts,
-            plan.read_ts,
-        );
-        let entries = pp.entries.clone();
-        let segments = pp.segments.clone();
-        let vote = tokio::task::spawn_blocking(move || {
-            participant::vote(
-                &store, &raft, &dir, &txn_id, &coord, ts, read_ts, &entries, &segments,
+        let (vote, staged) = {
+            let _write_guard = crate::sql::tx::commit_latch::acquire_stripes(
+                shared.sql_ts.commit_latches(),
+                &stripes,
             )
-        })
-        .await
-        .map_err(|e| spill("join", e.to_string()))?
-        .map_err(|e| spill("prepare self", e))?;
+            .await;
+            participant::vote_elr_stage(
+                &shared.store,
+                &shared.raft,
+                &dir,
+                &plan.txn_id,
+                &plan.coordinator_http,
+                plan.commit_ts,
+                plan.read_ts,
+                &pp.entries,
+                &pp.segments,
+            )
+            .map_err(|e| spill("prepare self", e))?
+        };
         return match vote {
-            participant::Vote::Yes => Ok(()),
+            participant::Vote::Yes => {
+                participant::await_staged(Arc::clone(&shared.store), staged)
+                    .await
+                    .map_err(|e| spill("prepare self fsync", e))
+            }
             participant::Vote::No(reason) => Err(map_veto(reason)),
         };
     }
@@ -174,6 +177,74 @@ async fn decide_all(
         .iter()
         .map(|(addr, pp)| (addr.clone(), pp.index_ops.clone()))
         .collect();
+    let self_voted = voted.iter().any(|a| a == &shared.conf.bind);
+    if self_voted {
+        let _elr_scope = participant::enter_elr_scope(&shared.store);
+        // Atomic combined batch: persists full coordinator `sql2pc_out/<txn_id>` AND
+        // flips/clears the coordinator's own prepared slice in ONE `fdatasync` BEFORE
+        // any remote `Decide` leaves this node (`21-1`, strictly preserving `RPO=0`).
+        let own_ops = plan
+            .participants
+            .get(&shared.conf.bind)
+            .map(|pp| pp.index_ops.clone())
+            .unwrap_or_default();
+        let marker = participant::read_marker(&shared.store, &plan.txn_id);
+        let stripes = crate::sql::tx::commit_latch::stripes_for_2pc_decide(
+            marker.as_ref(),
+            &own_ops,
+            &plan.txn_id,
+        );
+        let staged_res = {
+            let _write_guard = crate::sql::tx::commit_latch::acquire_stripes(
+                shared.sql_ts.commit_latches(),
+                &stripes,
+            )
+            .await;
+            participant::decide_coordinator_elr_stage(
+                &shared.store,
+                &plan.txn_id,
+                &shared.conf.bind,
+                commit,
+                &own_ops,
+                index_ops,
+            )
+        };
+        let dur_res = match staged_res {
+            Ok((post, staged)) => {
+                match participant::await_staged(Arc::clone(&shared.store), staged).await
+                {
+                    Ok(()) => {
+                        let dir = crate::sql::columnar::writer::columnar_dir(&shared.conf);
+                        let registry = crate::sql::columnar::registry_of(shared);
+                        participant::apply_decide_post(&dir, &registry, post);
+                        Ok(())
+                    }
+                    Err(e) => Err(e),
+                }
+            }
+            Err(e) => Err(e),
+        };
+        let remotes: Vec<String> = voted
+            .iter()
+            .filter(|a| *a != &shared.conf.bind)
+            .cloned()
+            .collect();
+        if let Err(e) = dur_res {
+            if commit {
+                eprintln!(
+                    "sql2pc: combined outcome/local decide failed for {}: {e}; aborting",
+                    plan.txn_id
+                );
+                let _ = broadcast_decides(shared, plan, false, &remotes).await;
+                return Err(SqlError::new(
+                    ErrorCode::WriteConflict,
+                    format!("sql2pc: outcome persist failed: {e}"),
+                ));
+            }
+            eprintln!("sql2pc: abort outcome write failed for {}: {e}", plan.txn_id);
+        }
+        return broadcast_decides(shared, plan, commit, &remotes).await;
+    }
     let record = participant::coordinator_outcome(commit, plan.commit_ts, index_ops);
     let payload = serde_json::to_vec(&record).map_err(|e| {
         SqlError::new(
@@ -185,11 +256,8 @@ async fn decide_all(
     batch.put(participant::outcome_key(&plan.txn_id), payload);
     // fsync BEFORE any Decide leaves this node: once a participant can
     // see a commit decision, every future status query must too.
-    if let Err(e) = ops::batch_write_async(Arc::clone(&shared.store), batch).await {
+    if let Err(e) = participant::persist_batch_elr(Arc::clone(&shared.store), batch).await {
         if commit {
-            // Nothing has left this node yet, so abort is always safe;
-            // broadcasting it also spares the participants the 60s
-            // lease wait. The client may retry the whole txn.
             eprintln!(
                 "sql2pc: outcome write failed for {}: {e}; aborting, no Decide sent",
                 plan.txn_id
@@ -200,12 +268,7 @@ async fn decide_all(
                 format!("sql2pc: outcome persist failed: {e}"),
             ));
         }
-        // An abort is also the lease-expiry default, so a failed abort
-        // outcome record only slows convergence; never a safety gate.
-        eprintln!(
-            "sql2pc: abort outcome write failed for {}: {e}",
-            plan.txn_id
-        );
+        eprintln!("sql2pc: abort outcome write failed for {}: {e}", plan.txn_id);
     }
     broadcast_decides(shared, plan, commit, voted).await
 }
@@ -230,44 +293,50 @@ async fn broadcast_decides(
                 .map(|pp| pp.index_ops.clone())
                 .unwrap_or_default();
             if addr == &shared.conf.bind {
-                let _write_guard = crate::sql::tx::commit_latch::acquire_exclusive(
-                    shared.sql_ts.commit_latches(),
-                )
-                .await;
-                let store = Arc::clone(&shared.store);
-                let dir = crate::sql::columnar::writer::columnar_dir(&shared.conf);
-                let registry = crate::sql::columnar::registry_of(shared);
-                let txn_id = plan.txn_id.clone();
-                let bind = shared.conf.bind.clone();
-                let res = tokio::task::spawn_blocking(move || {
-                    participant::decide(
-                        &store,
-                        &dir,
-                        &registry,
-                        &txn_id,
-                        &bind,
+                let marker = participant::read_marker(&shared.store, &plan.txn_id);
+                let stripes = crate::sql::tx::commit_latch::stripes_for_2pc_decide(
+                    marker.as_ref(),
+                    &ops_for_addr,
+                    &plan.txn_id,
+                );
+                let staged_res = {
+                    let _write_guard = crate::sql::tx::commit_latch::acquire_stripes(
+                        shared.sql_ts.commit_latches(),
+                        &stripes,
+                    )
+                    .await;
+                    participant::decide_elr_stage(
+                        &shared.store,
+                        &plan.txn_id,
+                        &shared.conf.bind,
                         commit,
                         &ops_for_addr,
                     )
-                })
-                .await;
-                return match res {
-                    Ok(Ok(_)) => None,
-                    Ok(Err(e)) => {
+                };
+                return match staged_res {
+                    Ok((post, staged)) => {
+                        if let Err(e) =
+                            participant::await_staged(Arc::clone(&shared.store), staged).await
+                        {
+                            eprintln!("sql2pc: local decide fsync failed for {}: {e}", plan.txn_id);
+                            return commit.then(|| {
+                                SqlError::new(
+                                    ErrorCode::Unknown,
+                                    format!("sql2pc local decide fsync failed: {e}"),
+                                )
+                            });
+                        }
+                        let dir = crate::sql::columnar::writer::columnar_dir(&shared.conf);
+                        let registry = crate::sql::columnar::registry_of(shared);
+                        participant::apply_decide_post(&dir, &registry, post);
+                        None
+                    }
+                    Err(e) => {
                         eprintln!("sql2pc: local decide failed for {}: {e}", plan.txn_id);
                         commit.then(|| {
                             SqlError::new(
                                 ErrorCode::Unknown,
                                 format!("sql2pc local decide failed: {e}"),
-                            )
-                        })
-                    }
-                    Err(e) => {
-                        eprintln!("sql2pc: local decide join failed for {}: {e}", plan.txn_id);
-                        commit.then(|| {
-                            SqlError::new(
-                                ErrorCode::Unknown,
-                                format!("sql2pc local decide join failed: {e}"),
                             )
                         })
                     }
