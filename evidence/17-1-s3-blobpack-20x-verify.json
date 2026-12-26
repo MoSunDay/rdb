@@ -1,0 +1,140 @@
+{
+  "todo": "17-1",
+  "durability": "SyncMode::Full + BlobPack WAL fdatasync per group-commit wave (strict RPO=0)",
+  "baseline_15_3_put_16kb_md5_c32_ops_per_s": 2021.1,
+  "baseline_13_5_put_16kb_md5_ops_per_s": 453.0,
+  "async_keepalive_mp": {
+    "put_16kb_md5_c32": {
+      "ops": 6400,
+      "errors": 0,
+      "elapsed_s": 0.4466,
+      "ops_per_s": 14331.7,
+      "p50_ms": 2.162,
+      "p95_ms": 2.534,
+      "p99_ms": 2.679,
+      "max_ms": 3.403
+    },
+    "put_16kb_md5_c64": {
+      "ops": 9600,
+      "errors": 0,
+      "elapsed_s": 0.4076,
+      "ops_per_s": 23553.7,
+      "p50_ms": 2.614,
+      "p95_ms": 3.139,
+      "p99_ms": 3.766,
+      "max_ms": 6.856
+    },
+    "get_16kb_c32": {
+      "ops": 6400,
+      "errors": 0,
+      "elapsed_s": 0.074,
+      "ops_per_s": 86524.3,
+      "p50_ms": 0.187,
+      "p95_ms": 0.453,
+      "p99_ms": 0.497,
+      "max_ms": 0.711
+    },
+    "head_16kb_c32": {
+      "ops": 6400,
+      "errors": 0,
+      "elapsed_s": 0.0544,
+      "ops_per_s": 117653.0,
+      "p50_ms": 0.097,
+      "p95_ms": 0.331,
+      "p99_ms": 0.364,
+      "max_ms": 0.546
+    }
+  },
+  "put_c32_speedup_vs_15_3": 7.09,
+  "put_c32_speedup_vs_13_5_453": 31.64,
+  "put_c64_speedup_vs_15_3": 11.65,
+  "put_c64_speedup_vs_13_5_453": 51.99,
+  "deep_s3_suite": {
+    "small_16kb_put_md5": {
+      "ops": 64,
+      "errors": 0,
+      "elapsed_s": 0.0773,
+      "ops_per_s": 827.8,
+      "p50_ms": 7.96,
+      "p95_ms": 13.764,
+      "p99_ms": 15.911,
+      "max_ms": 15.911,
+      "mb_per_s": 12.9
+    },
+    "small_16kb_get": {
+      "ops": 64,
+      "errors": 0,
+      "elapsed_s": 0.0706,
+      "ops_per_s": 906.9,
+      "p50_ms": 7.168,
+      "p95_ms": 12.165,
+      "p99_ms": 18.474,
+      "max_ms": 18.474,
+      "mb_per_s": 14.2
+    },
+    "large_4mb_put_md5": {
+      "ops": 8,
+      "errors": 0,
+      "elapsed_s": 0.0449,
+      "ops_per_s": 178.3,
+      "p50_ms": 20.418,
+      "p95_ms": 21.79,
+      "p99_ms": 21.79,
+      "max_ms": 21.79,
+      "mb_per_s": 713.4
+    },
+    "large_4mb_get": {
+      "ops": 8,
+      "errors": 0,
+      "elapsed_s": 0.0865,
+      "ops_per_s": 92.5,
+      "p50_ms": 37.772,
+      "p95_ms": 71.21,
+      "p99_ms": 71.21,
+      "max_ms": 71.21,
+      "mb_per_s": 370.1
+    },
+    "range_get_64kb_206": {
+      "ops": 30,
+      "errors": 0,
+      "elapsed_s": 0.1419,
+      "ops_per_s": 211.4,
+      "p50_ms": 1.348,
+      "p95_ms": 1.489,
+      "p99_ms": 1.662,
+      "max_ms": 1.662
+    },
+    "list_objects_v2": {
+      "ops": 30,
+      "errors": 0,
+      "elapsed_s": 0.039,
+      "ops_per_s": 769.3,
+      "p50_ms": 1.17,
+      "p95_ms": 1.334,
+      "p99_ms": 4.775,
+      "max_ms": 4.775,
+      "keys_listed": 64
+    },
+    "head_4mb_object": {
+      "ops": 30,
+      "errors": 0,
+      "elapsed_s": 0.0333,
+      "ops_per_s": 901.8,
+      "p50_ms": 1.216,
+      "p95_ms": 1.343,
+      "p99_ms": 1.384,
+      "max_ms": 1.384
+    },
+    "multipart_upload_probe": {
+      "supported": true,
+      "ok": true,
+      "elapsed_ms": 34.12,
+      "bytes": 2097152
+    }
+  },
+  "sigkill_rpo0": {
+    "acked": 256,
+    "recovered": 256,
+    "zero_loss": true
+  }
+}

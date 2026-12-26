@@ -9,6 +9,8 @@
 //! parsing and response serialization (large bodies stream from disk
 //! in 64 KiB chunks; PUT bodies stream into the staged tmp file).
 
+use std::fmt::Write as _;
+use std::io::IoSlice;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -19,7 +21,7 @@ use tokio::net::{TcpListener, TcpStream};
 use crate::state::Shared;
 
 use super::object::{self, ObjectStore};
-use super::{http_date, now_ms, request_id, xml};
+use super::{http_date_cached, now_ms, request_id, xml};
 
 const MAX_HEAD_BYTES: usize = 64 * 1024;
 /// Request-body ceiling: 1 GiB (the S3 single-PUT class).
@@ -358,32 +360,61 @@ async fn reply_and_close(sock: &mut TcpStream, rep: Response) {
 
 /// Serialize + send. Combines headers and small `Body::Bytes` into a single
 /// `write_all` syscall and supports HTTP/1.1 Keep-Alive (`15-3`).
+async fn write_two_slices(sock: &mut TcpStream, a: &[u8], b: &[u8]) -> std::io::Result<()> {
+    let mut off_a = 0usize;
+    let mut off_b = 0usize;
+    while off_a < a.len() || off_b < b.len() {
+        let n = if off_a < a.len() && off_b < b.len() {
+            let bufs = [IoSlice::new(&a[off_a..]), IoSlice::new(&b[off_b..])];
+            sock.write_vectored(&bufs).await?
+        } else if off_a < a.len() {
+            sock.write(&a[off_a..]).await?
+        } else {
+            sock.write(&b[off_b..]).await?
+        };
+        if n == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "failed to write response",
+            ));
+        }
+        let take_a = n.min(a.len() - off_a);
+        off_a += take_a;
+        off_b += n - take_a;
+    }
+    Ok(())
+}
+
 async fn write_response(
     sock: &mut TcpStream,
     rep: &Response,
     is_head: bool,
     keep_alive: bool,
 ) -> std::io::Result<()> {
-    let mut head = format!(
+    let mut head = String::with_capacity(320);
+    let _ = write!(
+        head,
         "HTTP/1.1 {} {}\r\nDate: {}\r\nServer: rdb-s3\r\nx-amz-request-id: {}\r\n",
         rep.status,
         reason(rep.status),
-        http_date(now_ms() / 1000),
+        http_date_cached(now_ms() / 1000),
         request_id()
     );
     if rep.status != 204 && rep.status != 304 {
-        head.push_str(&format!(
+        let _ = write!(
+            head,
             "Content-Type: {}\r\nContent-Length: {}\r\n",
             sanitize_header_value(&rep.content_type),
             rep.len()
-        ));
+        );
     }
     for (n, v) in &rep.headers {
-        head.push_str(&format!(
+        let _ = write!(
+            head,
             "{}: {}\r\n",
             sanitize_header_value(n),
             sanitize_header_value(v)
-        ));
+        );
     }
     if keep_alive {
         head.push_str("Connection: keep-alive\r\nKeep-Alive: timeout=30\r\n\r\n");
@@ -402,10 +433,7 @@ async fn write_response(
                 .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "write timed out"))??;
         }
         Body::Bytes(b) => {
-            let mut combined = Vec::with_capacity(head.len() + b.len());
-            combined.extend_from_slice(head.as_bytes());
-            combined.extend_from_slice(b);
-            tokio::time::timeout(WRITE_TIMEOUT, sock.write_all(&combined))
+            tokio::time::timeout(WRITE_TIMEOUT, write_two_slices(sock, head.as_bytes(), b))
                 .await
                 .map_err(|_| {
                     std::io::Error::new(std::io::ErrorKind::TimedOut, "write timed out")

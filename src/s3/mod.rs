@@ -23,6 +23,10 @@
 //! - `http`: the HTTP/1.1 transport + routing;
 //! - `checkpoint`: the periodic RocksDB checkpoint publisher.
 
+pub(crate) mod blob_pack;
+pub(crate) mod blob_pack_index;
+#[cfg(test)]
+mod blob_pack_tests;
 pub mod checkpoint;
 pub mod http;
 pub mod http_chunked;
@@ -35,7 +39,8 @@ pub(crate) mod ops_ext;
 pub mod router;
 pub mod xml;
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::{OnceLock, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// (year, month, day) from days since 1970-01-01 -- Howard Hinnant's
@@ -102,14 +107,35 @@ pub(crate) fn now_ms() -> i64 {
 
 /// `s3-<16 hex>` request id: md5 of (now, counter) -- unique within a
 /// process and across restarts without pulling a uuid crate in.
+/// 1-second cached RFC-7231 HTTP Date for response headers (zero calendar math on hot path).
+pub(crate) fn http_date_cached(secs: i64) -> String {
+    static LAST_SEC: AtomicI64 = AtomicI64::new(i64::MIN);
+    static CACHED: OnceLock<RwLock<(i64, String)>> = OnceLock::new();
+    let lock = CACHED.get_or_init(|| RwLock::new((i64::MIN, String::new())));
+    if LAST_SEC.load(Ordering::Acquire) == secs {
+        if let Ok(g) = lock.read() {
+            if g.0 == secs {
+                return g.1.clone();
+            }
+        }
+    }
+    let formatted = http_date(secs);
+    if let Ok(mut g) = lock.write() {
+        g.0 = secs;
+        g.1 = formatted.clone();
+        LAST_SEC.store(secs, Ordering::Release);
+    }
+    formatted
+}
+
 pub(crate) fn request_id() -> String {
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    use md5::{Digest, Md5};
-    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let mut hasher = Md5::new();
-    hasher.update(now_ms().to_le_bytes());
-    hasher.update(n.to_le_bytes());
-    format!("s3-{}", &hex::encode(hasher.finalize())[..16])
+    static COUNTER: AtomicU64 = AtomicU64::new(1);
+    let mut z = COUNTER
+        .fetch_add(1, Ordering::Relaxed)
+        .wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    format!("s3-{:016x}", z ^ (z >> 31))
 }
 
 /// Outcome of parsing one `Range` request header.

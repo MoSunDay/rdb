@@ -7,14 +7,17 @@ use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::UNIX_EPOCH;
 
 use md5::{Digest, Md5};
 
-/// Root handle: just the store root path.
+/// Root handle: store root path + cached canonical path & BlobPack handle.
 #[derive(Clone)]
 pub struct ObjectStore {
     pub(crate) root: PathBuf,
+    pub(crate) canonical: Arc<PathBuf>,
+    pub(crate) pack: Arc<OnceLock<Arc<super::blob_pack::BlobPackStore>>>,
 }
 
 /// Object metadata as served by `head`/`list`.
@@ -49,9 +52,16 @@ static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 /// Open (or create) the store rooted at `root`.
 pub fn open(root: &Path) -> io::Result<ObjectStore> {
     fs::create_dir_all(root)?;
-    Ok(ObjectStore {
+    let canonical = Arc::new(fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf()));
+    let store = ObjectStore {
         root: root.to_path_buf(),
-    })
+        canonical,
+        pack: Arc::new(OnceLock::new()),
+    };
+    if store.canonical.join(".blobpack").is_dir() {
+        let _ = super::blob_pack::get_or_open(&store);
+    }
+    Ok(store)
 }
 
 /// S3 bucket name rules: 1..=63 chars from [a-z0-9.-], not starting
@@ -118,11 +128,15 @@ pub fn bucket_exists(store: &ObjectStore, bucket: &str) -> bool {
 pub fn delete_bucket(store: &ObjectStore, bucket: &str) -> io::Result<()> {
     super::meta_cache::invalidate_bucket(store, bucket);
     let root = bucket_path(store, bucket).ok_or_else(|| invalid("invalid bucket name"))?;
+    if !super::blob_pack::bucket_is_empty(store, bucket) {
+        return Err(invalid("bucket not empty"));
+    }
     let mut keys = Vec::new();
     walk(&root, "", &mut keys)?;
     if !keys.is_empty() {
         return Err(invalid("bucket not empty"));
     }
+    super::blob_pack::delete_bucket_sync(store, bucket);
     fs::remove_dir_all(&root)?;
     let mp_dir = store.root.join(".multipart").join(bucket);
     if mp_dir.exists() {
@@ -269,6 +283,8 @@ pub fn put_bytes_fast(
         last_modified_ms: mtime_ms,
         content_type: content_type.to_string(),
     };
+    super::blob_pack::mark_legacy_bucket(store, bucket);
+    super::blob_pack::delete_if_present(store, bucket, key);
     super::meta_cache::put(store, bucket, key, meta.clone(), sc_mtime_ns);
     Ok(meta)
 }
@@ -307,6 +323,9 @@ pub fn put_file(
 /// Stat an object + its sidecar. A missing sidecar degrades to a
 /// `"<size>-<mtime_secs>"` etag and `application/octet-stream`.
 pub fn head(store: &ObjectStore, bucket: &str, key: &str) -> Option<ObjectMeta> {
+    if let Some(hit) = super::blob_pack::head(store, bucket, key) {
+        return Some(hit);
+    }
     if let Some(hit) = super::meta_cache::get(store, bucket, key) {
         return Some(hit);
     }
@@ -366,15 +385,16 @@ pub fn head(store: &ObjectStore, bucket: &str, key: &str) -> Option<ObjectMeta> 
 /// including) the bucket root, so an emptied bucket stays deletable.
 pub fn delete(store: &ObjectStore, bucket: &str, key: &str) -> bool {
     super::meta_cache::invalidate(store, bucket, key);
+    let packed = super::blob_pack::delete_sync(store, bucket, key);
     let Some(path) = object_path(store, bucket, key) else {
-        return false;
+        return packed;
     };
     let existed = fs::remove_file(&path).is_ok();
     let _ = fs::remove_file(sidecar_path(&path)); // best-effort
     if existed {
         prune_empty_dirs(&store.root.join(bucket), &path);
     }
-    existed
+    packed || existed
 }
 
 /// Remove `file`'s now-empty ancestor directories up to `root`
@@ -428,7 +448,9 @@ pub fn list(
     let root = bucket_path(store, bucket).ok_or_else(|| invalid("invalid bucket name"))?;
     let mut keys = Vec::new();
     walk(&root, "", &mut keys)?;
+    super::blob_pack::extend_bucket_keys(store, bucket, &mut keys);
     keys.sort(); // byte order (Rust String Ord is bytewise)
+    keys.dedup();
     let mut page = ListPage {
         objects: Vec::new(),
         common_prefixes: Vec::new(),

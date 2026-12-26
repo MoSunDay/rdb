@@ -165,12 +165,22 @@ pub(super) async fn copy_object(
                 src_meta.content_type.clone()
             };
             if src_meta.size <= 256 * 1024 {
-                let data = std::fs::read(&src_path)
-                    .map_err(|e| (500, "InternalError", e.to_string()))?;
+                let data = match super::blob_pack::read_all(&store, &src_bucket, &src_key)
+                    .map_err(|e| (500, "InternalError", e.to_string()))?
+                {
+                    Some(b) => b,
+                    None => std::fs::read(&src_path)
+                        .map_err(|e| (500, "InternalError", e.to_string()))?,
+                };
                 let digest: [u8; 16] = Md5::digest(&data).into();
                 let etag = format!("\"{}\"", hex::encode(digest));
-                object::put_bytes_fast(&store, &dst_bucket, &dst_key, &data, &etag, &ct)
-                    .map_err(|e| (500, "InternalError", e.to_string()))
+                if super::blob_pack::is_pack_eligible(data.len()) {
+                    super::blob_pack::put_sync(&store, &dst_bucket, &dst_key, &data, &etag, &ct)
+                        .map_err(|e| (500, "InternalError", e.to_string()))
+                } else {
+                    object::put_bytes_fast(&store, &dst_bucket, &dst_key, &data, &etag, &ct)
+                        .map_err(|e| (500, "InternalError", e.to_string()))
+                }
             } else {
                 let (tmp, final_path) = object::stage_paths(&store, &dst_bucket, &dst_key)
                     .map_err(|e| (500, "InternalError", e.to_string()))?;

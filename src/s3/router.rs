@@ -150,12 +150,11 @@ async fn list_objects(ctx: &Ctx, req: &Req, resource: &str) -> Response {
         .to_string();
     let encoded = req.q("encoding-type").is_some_and(|v| v == "url");
     let v1 = req.q("list-type") != Some("2");
-    let root = ctx.store.root.clone();
+    let store = ctx.store.clone();
     let bucket = req.bucket.clone();
     let pfx = prefix.clone();
     let delim = delimiter.clone();
     let page = match tokio::task::spawn_blocking(move || {
-        let store = object::ObjectStore { root };
         object::list(&store, &bucket, &pfx, &delim, usize::MAX)
     })
     .await
@@ -307,11 +306,13 @@ async fn put_object(
     if !valid_header_value(&content_type) {
         return error_reply(400, "InvalidArgument", "content-type must not contain control characters", resource);
     }
-    let existing_meta = object::head(&ctx.store, &req.bucket, key);
-    if let Some(cond) =
-        super::ops_ext::check_write_preconditions(req, existing_meta.as_ref(), resource)
-    {
-        return cond;
+    if req.header("if-match").is_some() || req.header("if-none-match").is_some() {
+        let existing_meta = object::head(&ctx.store, &req.bucket, key);
+        if let Some(cond) =
+            super::ops_ext::check_write_preconditions(req, existing_meta.as_ref(), resource)
+        {
+            return cond;
+        }
     }
     let expected_md5 = match req.header("content-md5") {
         Some(raw) => match decode_base64_md5(raw) {
@@ -345,6 +346,26 @@ async fn put_object(
                 }
             }
             let etag = format!("\"{}\"", hex::encode(digest));
+            if super::blob_pack::is_pack_eligible(data.len()) {
+                return match super::blob_pack::put_async(
+                    &ctx.store,
+                    &req.bucket,
+                    key,
+                    &data,
+                    &etag,
+                    &content_type,
+                )
+                .await
+                {
+                    Ok(_) => Response {
+                        status: 200,
+                        content_type: "application/xml".into(),
+                        headers: vec![("ETag".into(), etag)],
+                        body: Body::Empty,
+                    },
+                    Err(e) => internal(&e, resource),
+                };
+            }
             let store = ctx.store.clone();
             let bucket = req.bucket.clone();
             let key_s = key.to_string();
@@ -394,6 +415,7 @@ async fn put_object(
             let key_c = key.to_string();
             match tokio::task::spawn_blocking(move || {
                 object::commit(&dst_c, &tmp_c, &etag_c, &ct_c)?;
+                super::blob_pack::delete_if_present(&store_c, &bucket_c, &key_c);
                 super::meta_cache::refresh_from_dst(&store_c, &bucket_c, &key_c, &dst_c);
                 Ok::<(), std::io::Error>(())
             })
@@ -489,13 +511,55 @@ pub(super) async fn read_body_to_vec(
 /// satisfiable single `bytes=` range, or 416 when the start lies past
 /// the end. Multi-range / non-bytes specs are ignored (serve 200).
 fn get_object(ctx: &Ctx, req: &Req, key: &str, resource: &str) -> Response {
+    if let Some((bp, entry)) = super::blob_pack::lookup_entry(&ctx.store, &req.bucket, key) {
+        if let Some(cond) = check_etag_preconditions(req, &entry.meta, resource) {
+            return cond;
+        }
+        let mut headers = base_object_headers(&entry.meta);
+        if let Some(spec) = req.header("range") {
+            match parse_range(spec, entry.meta.size) {
+                Range::Full => {}
+                Range::Part(first, last) => {
+                    let len = last - first + 1;
+                    headers.push((
+                        "Content-Range".to_string(),
+                        format!("bytes {first}-{last}/{}", entry.meta.size),
+                    ));
+                    if let Ok(Some(bytes)) = super::blob_pack::read_entry(&bp, &entry, first, len) {
+                        return Response {
+                            status: 206,
+                            content_type: entry.meta.content_type,
+                            headers,
+                            body: Body::Bytes(bytes),
+                        };
+                    }
+                }
+                Range::Unsatisfiable => {
+                    let mut rep = error_reply(
+                        416,
+                        "InvalidRange",
+                        "the requested range is not satisfiable",
+                        resource,
+                    );
+                    rep.headers
+                        .push(("Content-Range".to_string(), format!("bytes */{}", entry.meta.size)));
+                    return rep;
+                }
+            }
+        }
+        if let Ok(Some(bytes)) =
+            super::blob_pack::read_entry(&bp, &entry, 0, entry.data_len as u64)
+        {
+            return Response {
+                status: 200,
+                content_type: entry.meta.content_type,
+                headers,
+                body: Body::Bytes(bytes),
+            };
+        }
+    }
     let Some(meta) = object::head(&ctx.store, &req.bucket, key) else {
-        return error_reply(
-            404,
-            "NoSuchKey",
-            "the specified key does not exist",
-            resource,
-        );
+        return error_reply(404, "NoSuchKey", "the specified key does not exist", resource);
     };
     if let Some(cond) = check_etag_preconditions(req, &meta, resource) {
         return cond;
@@ -506,18 +570,12 @@ fn get_object(ctx: &Ctx, req: &Req, key: &str, resource: &str) -> Response {
         match parse_range(spec, meta.size) {
             Range::Full => {}
             Range::Part(first, last) => {
+                let len = last - first + 1;
                 headers.push((
                     "Content-Range".to_string(),
                     format!("bytes {first}-{last}/{}", meta.size),
                 ));
-                return file_reply(
-                    206,
-                    meta.content_type,
-                    headers,
-                    path,
-                    first,
-                    last - first + 1,
-                );
+                return file_reply(206, meta.content_type, headers, path, first, len);
             }
             Range::Unsatisfiable => {
                 let mut rep = error_reply(
@@ -526,10 +584,8 @@ fn get_object(ctx: &Ctx, req: &Req, key: &str, resource: &str) -> Response {
                     "the requested range is not satisfiable",
                     resource,
                 );
-                rep.headers.push((
-                    "Content-Range".to_string(),
-                    format!("bytes */{}", meta.size),
-                ));
+                rep.headers
+                    .push(("Content-Range".to_string(), format!("bytes */{}", meta.size)));
                 return rep;
             }
         }
