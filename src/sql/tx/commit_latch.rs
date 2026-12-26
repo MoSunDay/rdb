@@ -74,6 +74,20 @@ pub fn normalize_stripes(mut stripes: Vec<usize>) -> Vec<usize> {
 
 /// Acquire the sorted, deduplicated stripes concurrently with other disjoint
 /// writers (takes shared barrier + stripes in ascending index order).
+/// Non-blocking single-stripe acquisition for wire-level fast DML (`21-2`).
+pub fn try_acquire_single_stripe<'a>(
+    table: &'a CommitLatchTable,
+    stripe: usize,
+) -> Option<CommitLatchGuard<'a>> {
+    let read = table.barrier.try_read().ok()?;
+    let guard = table.stripes[stripe].try_lock().ok()?;
+    Some(CommitLatchGuard {
+        _stripes: vec![guard],
+        _read: Some(read),
+        _write: None,
+    })
+}
+
 pub async fn acquire_stripes<'a>(
     table: &'a CommitLatchTable,
     stripes: &[usize],

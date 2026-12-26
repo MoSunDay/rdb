@@ -1,0 +1,57 @@
+{
+  "todo": "21-2",
+  "host_fs_fdatasync_p50_ms": 1.003,
+  "code_grapher_repos_list": {
+    "rows_total": 200000,
+    "baseline_19_1_p50_ms": 6.901,
+    "cold_build_ms": 42.28,
+    "warm_p50_ms": 0.102,
+    "warm_p99_ms": 0.161,
+    "speedup_x": 67.4
+  },
+  "pgwire_point_c16": {
+    "clients": 16,
+    "ops": 1374948,
+    "qps": 343611.2,
+    "c1_p50_ms": 0.0138,
+    "c16_p50_ms": 0.0432,
+    "c16_p99_ms": 0.1033,
+    "sec_idx_rows_verified": 8,
+    "extended_pk_verified": true
+  },
+  "mysql_point_c16": {
+    "ops_per_sec": 277295.9,
+    "p50_ms": 0.053,
+    "p99_ms": 0.128,
+    "errors": 0,
+    "raw": "workload=mysql-point addr=127.0.0.1:26291 clients=16 rows=10000 span=100 duration=4s\nops=1109342 errors=0 wall=4.001\nops/s=277295.9\nrecords_bytes=51773997 records_bytes/s=12941650.8\nrtt_ms avg=0.058 p50=0.053 p99=0.128 max=1.119"
+  },
+  "mysql_mixed_c16_rpo0": {
+    "ops_per_sec": 52097.8,
+    "p50_ms": 0.036,
+    "p99_ms": 2.47,
+    "errors": 0,
+    "raw": "workload=mysql-mixed addr=127.0.0.1:26291 clients=16 rows=10000 span=100 duration=5s\nops=260547 errors=0 wall=5.001\nops/s=52097.8\nrecords_bytes=8706960 records_bytes/s=1741003.8\nrtt_ms avg=0.305 p50=0.036 p99=2.470 max=7.220"
+  },
+  "mysql_mixed_c32_rpo0": {
+    "ops_per_sec": 91195.6,
+    "p50_ms": 0.048,
+    "p99_ms": 2.548,
+    "errors": 0,
+    "raw": "workload=mysql-mixed addr=127.0.0.1:26291 clients=32 rows=10000 span=100 duration=5s\nops=456056 errors=0 wall=5.001\nops/s=91195.6\nrecords_bytes=15246645 records_bytes/s=3048807.3\nrtt_ms avg=0.349 p50=0.048 p99=2.548 max=8.327"
+  },
+  "mysql_write_c16_rpo0": {
+    "ops_per_sec": 14351.3,
+    "p50_ms": 1.034,
+    "p99_ms": 1.463,
+    "errors": 0,
+    "raw": "workload=mysql-write addr=127.0.0.1:26291 clients=16 rows=10000 span=100 duration=5s\nops=71769 errors=0 wall=5.001\nops/s=14351.3\nrtt_ms avg=1.102 p50=1.034 p99=1.463 max=10.808"
+  },
+  "mysql_write_c32_rpo0": {
+    "ops_per_sec": 25453.3,
+    "p50_ms": 1.209,
+    "p99_ms": 2.374,
+    "errors": 0,
+    "raw": "workload=mysql-write addr=127.0.0.1:26291 clients=32 rows=10000 span=100 duration=5s\nops=127279 errors=0 wall=5.000\nops/s=25453.3\nrtt_ms avg=1.241 p50=1.209 p99=2.374 max=9.330"
+  }
+}

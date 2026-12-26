@@ -20,7 +20,9 @@ use crate::sql::front::conv::sql_type_to_mysql;
 use crate::sql::storage::catalog;
 use crate::sql::storage::latest::{decode_shadow, LATEST_ROW_TAG};
 use crate::sql::storage::row::{HEADER_LIVE, HEADER_LIVE_VERSIONED, HEADER_TOMBSTONE};
-use crate::sql::storage::schema::{SqlType, TableSchema};
+use crate::sql::index::{composite, keys};
+use crate::sql::storage::schema::{SqlType, TableSchema, Value};
+use crate::store::ops;
 use crate::state::Shared;
 
 const CLIENT_DEPRECATE_EOF: u32 = 0x0100_0000;
@@ -268,6 +270,27 @@ pub(super) fn try_encode_fast_query(
     let Some(col_tok) = it.next() else { return false };
     if !is_plain_ident(col_tok) { return false; }
     let Some(op_tok) = it.next() else { return false };
+    let Ok(Some(schema)) = catalog::lookup_arc(shared, tbl_tok) else {
+        return false;
+    };
+    if !schema.ordered_native
+        || schema.engine.is_columnar()
+        || schema.pk.len() != 1
+        || schema.columns.iter().any(|c| {
+            c.name == "_rdb_rowid"
+                || !matches!(
+                    c.sql_type,
+                    SqlType::Bool | SqlType::Int | SqlType::Double | SqlType::VarChar | SqlType::Blob
+                )
+        })
+        || shared.sql_ts.is_shadow_invalidated(&shared.store, schema.id)
+        || crate::sql::dist::gather::gatherable_by_name(shared).is_some()
+    {
+        return false;
+    }
+    if !schema.pk[0].eq_ignore_ascii_case(col_tok) {
+        return try_encode_fast_sec_idx(shared, &schema, col_tok, op_tok, it, client_caps, state);
+    }
     let (lo, hi) = if op_tok == "=" {
         let Some(v) = it.next() else { return false };
         if it.next().is_some() { return false; }
@@ -285,13 +308,7 @@ pub(super) fn try_encode_fast_query(
     } else {
         return false;
     };
-    let Ok(Some(schema)) = catalog::lookup_arc(shared, tbl_tok) else {
-        return false;
-    };
-    if !schema.ordered_native
-        || schema.engine.is_columnar()
-        || schema.pk.len() != 1
-        || !schema.pk[0].eq_ignore_ascii_case(col_tok)
+    if false
         || schema.columns.iter().any(|c| {
             c.name == "_rdb_rowid"
                 || !matches!(
@@ -377,6 +394,92 @@ pub(super) fn try_encode_fast_query(
                 state.out_buf.clear();
                 return false;
             }
+        }
+    }
+    put_eof_packet(&mut state.out_buf, &mut seq, deprecate_eof, true);
+    true
+}
+
+fn try_encode_fast_sec_idx<'a>(
+    shared: &Shared,
+    schema: &Arc<TableSchema>,
+    col_tok: &str,
+    op_tok: &str,
+    mut it: impl Iterator<Item = &'a str>,
+    client_caps: u32,
+    state: &mut FastWireState,
+) -> bool {
+    if op_tok != "=" { return false; }
+    let (Some(val_tok), None) = (it.next(), it.next()) else { return false };
+    let Some(cidx) = schema.column_index(col_tok) else { return false };
+    let val = match schema.columns[cidx].sql_type {
+        SqlType::Int => {
+            let Some(n) = parse_i64_tok(val_tok) else { return false };
+            Value::Int(n)
+        }
+        SqlType::VarChar => {
+            if val_tok.len() < 2 || !val_tok.starts_with('\'') || !val_tok.ends_with('\'') {
+                return false;
+            }
+            let inner = &val_tok[1..val_tok.len() - 1];
+            if inner.contains('\'') || inner.contains('\\') { return false; }
+            Value::Str(inner.to_string())
+        }
+        _ => return false,
+    };
+    let Some(idx_def) = schema.indexes.iter().find(|d| {
+        d.vector.is_none()
+            && d.predicate.is_none()
+            && !d.unique
+            && d.effective_columns().len() == 1
+            && d.effective_columns()[0].expr_sql.is_none()
+            && d.effective_columns()[0].name.eq_ignore_ascii_case(col_tok)
+    }) else {
+        return false;
+    };
+    let ns_id = composite::index_ns_id(schema, idx_def);
+    if shared.sql_ts.is_index_dirty(&shared.store, schema.id, ns_id) {
+        return false;
+    }
+    let Ok(ck) = keys::col_key_of(&val) else { return false };
+    let idx_prefix = keys::secondary_key_for(schema, ns_id, &ck, b"");
+    let Ok(entries) = ops::prefix_iter_collect(&shared.store, &idx_prefix, 256) else {
+        return false;
+    };
+    if entries.len() >= 256 { return false; }
+
+    let deprecate_eof = (client_caps & CLIENT_DEPRECATE_EOF) != 0;
+    let col_hit = state
+        .cached_cols
+        .as_ref()
+        .is_some_and(|(s, dep, _, _)| Arc::ptr_eq(s, schema) && *dep == deprecate_eof);
+    if !col_hit {
+        let (hdr_bytes, next_seq) = build_col_defs_wire(schema, deprecate_eof);
+        state.cached_cols = Some((Arc::clone(schema), deprecate_eof, next_seq, hdr_bytes));
+    }
+    shared.sql_ts.sync_cursor_frontier();
+    let read_ts = shared.sql_ts.now();
+    state.out_buf.clear();
+    let mut seq = {
+        let (_, _, next_seq, hdr_bytes) = state.cached_cols.as_ref().expect("populated");
+        state.out_buf.extend_from_slice(hdr_bytes);
+        *next_seq
+    };
+    for (ik, _) in entries {
+        let Some(pk_slice) = ik.get(idx_prefix.len()..) else { state.out_buf.clear(); return false; };
+        let mut lk = Vec::with_capacity(5 + pk_slice.len());
+        lk.push(LATEST_ROW_TAG);
+        lk.extend_from_slice(&schema.id.to_be_bytes());
+        lk.extend_from_slice(pk_slice);
+        let Ok(Some(buf)) = crate::store::get_physical_bytes(&shared.store, &lk) else { continue };
+        let Some((ts, raw)) = decode_shadow(&buf) else { state.out_buf.clear(); return false; };
+        if ts > read_ts || crate::sql::storage::row::is_prepared(raw) {
+            state.out_buf.clear();
+            return false;
+        }
+        if append_raw_row_packet(schema, raw, &mut seq, &mut state.out_buf).is_err() {
+            state.out_buf.clear();
+            return false;
         }
     }
     put_eof_packet(&mut state.out_buf, &mut seq, deprecate_eof, true);

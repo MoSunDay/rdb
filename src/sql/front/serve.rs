@@ -11,6 +11,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use std::io;
+use std::future::Future;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
@@ -115,6 +116,7 @@ async fn handle_conn(sock: TcpStream, shared: Arc<Shared>, user: String, passwor
             client_caps: 0,
             wire_state: super::fast_wire::FastWireState::new(),
             write_off: 0,
+            pending_elr: None,
         },
     );
     let opts = intermediary_options();
@@ -238,6 +240,8 @@ impl AsyncWrite for SharedWriteHalf {
     }
 }
 
+type PendingFastElr = (tokio::sync::oneshot::Receiver<Result<usize, String>>, u64);
+
 struct FastReadCtx {
     shared: Arc<Shared>,
     sess: Arc<tokio::sync::Mutex<crate::sql::exec::SqlSession>>,
@@ -247,6 +251,7 @@ struct FastReadCtx {
     client_caps: u32,
     wire_state: super::fast_wire::FastWireState,
     write_off: usize,
+    pending_elr: Option<PendingFastElr>,
 }
 
 struct SinglePacketReader<R> {
@@ -294,6 +299,30 @@ impl<R: AsyncRead + Unpin> AsyncRead for SinglePacketReader<R> {
         }
 
         loop {
+            // Await any in-flight RPO=0 ELR fdatasync before emitting MySQL OK packet (`21-2`).
+            if let Some(fc) = this.fast.as_mut() {
+                if let Some((mut rx, affected)) = fc.pending_elr.take() {
+                    match Pin::new(&mut rx).poll(cx) {
+                        Poll::Pending => {
+                            fc.pending_elr = Some((rx, affected));
+                            return Poll::Pending;
+                        }
+                        Poll::Ready(Ok(Ok(_))) => {
+                            super::fast_wire_dml::push_mysql_ok_packet(
+                                &mut fc.wire_state.out_buf,
+                                affected,
+                            );
+                            fc.write_off = 0;
+                        }
+                        Poll::Ready(Ok(Err(e))) => {
+                            return Poll::Ready(Err(io::Error::other(e)));
+                        }
+                        Poll::Ready(Err(_)) => {
+                            return Poll::Ready(Err(io::Error::other("fast elr cancelled")));
+                        }
+                    }
+                }
+            }
             // Drain any pending fast-wire reply before reading the next packet.
             if let Some(fc) = this.fast.as_mut() {
                 while fc.write_off < fc.wire_state.out_buf.len() {
@@ -351,6 +380,7 @@ impl<R: AsyncRead + Unpin> AsyncRead for SinglePacketReader<R> {
                         && avail >= total_frame
                         && this.buf[this.pos + 4] == 0x03
                     {
+                        let sql_slice = &this.buf[this.pos + 5..this.pos + total_frame];
                         let handled = if let Ok(mut s) = fc.sess.try_lock() {
                             let clean = s.txn.is_none()
                                 && s.trigger_depth == 0
@@ -358,7 +388,7 @@ impl<R: AsyncRead + Unpin> AsyncRead for SinglePacketReader<R> {
                             if clean
                                 && super::fast_wire::try_encode_fast_query(
                                     &fc.shared,
-                                    &this.buf[this.pos + 5..this.pos + total_frame],
+                                    sql_slice,
                                     fc.client_caps,
                                     &mut fc.wire_state,
                                 )
@@ -366,6 +396,32 @@ impl<R: AsyncRead + Unpin> AsyncRead for SinglePacketReader<R> {
                                 // MySQL ROW_COUNT() resets to -1 after every SELECT (`20-3`).
                                 s.last_row_count = -1;
                                 true
+                            } else if clean {
+                                match super::fast_wire_dml::try_stage_fast_update(
+                                    &fc.shared,
+                                    &s,
+                                    sql_slice,
+                                ) {
+                                    Some(super::fast_wire_dml::FastDmlOutcome::PendingElr {
+                                        rx,
+                                        affected,
+                                    }) => {
+                                        s.last_row_count = affected as i64;
+                                        fc.pending_elr = Some((rx, affected));
+                                        true
+                                    }
+                                    Some(super::fast_wire_dml::FastDmlOutcome::ImmediateOk(
+                                        affected,
+                                    )) => {
+                                        s.last_row_count = affected as i64;
+                                        super::fast_wire_dml::push_mysql_ok_packet(
+                                            &mut fc.wire_state.out_buf,
+                                            affected,
+                                        );
+                                        true
+                                    }
+                                    None => false,
+                                }
                             } else {
                                 false
                             }

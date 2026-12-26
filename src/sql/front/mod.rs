@@ -35,6 +35,7 @@ pub mod auth;
 pub mod conv;
 pub mod conv_bin;
 mod fast_wire;
+pub(crate) mod fast_wire_dml;
 pub(crate) mod fast_wire_cache;
 pub mod serve;
 pub mod shim;

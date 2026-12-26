@@ -65,6 +65,7 @@ pub async fn handle_parse<W: AsyncWrite + Unpin>(
     state.stmts.insert(
         name.to_string(),
         PreparedStmt {
+            fast_pk_plan: super::fast_wire::parse_fast_pk_template(normalized),
             rewritten,
             parsed_template,
             param_oids: oids,
@@ -115,6 +116,18 @@ pub async fn handle_bind<W: AsyncWrite + Unpin>(
     }
     let (result_fmts, _) = read_i16_vec(payload, pos)?;
     let bound_values = bind_pg_values(&stmt.rewritten, &decoded).map_err(|m| ("08P01", m))?;
+    let fast_pk_val = if stmt.fast_pk_plan.is_some()
+        && bound_values.len() == 1
+        && result_fmts.iter().all(|&f| f == 0)
+    {
+        match bound_values.first() {
+            Some(crate::sql::storage::schema::Value::Int(n)) => Some(*n),
+            Some(crate::sql::storage::schema::Value::Str(s)) => s.parse::<i64>().ok(),
+            _ => None,
+        }
+    } else {
+        None
+    };
     state.portals.insert(
         portal.to_string(),
         BoundPortal {
@@ -122,6 +135,7 @@ pub async fn handle_bind<W: AsyncWrite + Unpin>(
             bound_values,
             result_fmts,
             cached_rows: None,
+            fast_pk_val,
         },
     );
     write_bind_complete(w).await.map_err(io_err)
@@ -203,6 +217,34 @@ pub async fn handle_execute<W: AsyncWrite + Unpin>(
 ) -> Result<(), (&'static str, String)> {
     let (name, p1) = read_cstr(payload, 0).ok_or(("08P01", "malformed Execute portal".into()))?;
     let max_rows = read_i32(payload, p1)?;
+    if max_rows <= 0
+        && !state.in_failed_txn
+        && state.sql_sess.txn.is_none()
+        && state.sql_sess.trigger_depth == 0
+        && (state.sql_sess.db.is_empty() || state.sql_sess.db.eq_ignore_ascii_case("rdb"))
+    {
+        if let Some((tbl, col, pk_val)) = state.portals.get(name).and_then(|p| {
+            if p.cached_rows.is_none() {
+                p.fast_pk_val.and_then(|v| {
+                    p.stmt.fast_pk_plan.as_ref().map(|(t, c)| (t.clone(), c.clone(), v))
+                })
+            } else {
+                None
+            }
+        }) {
+            if super::fast_wire::try_encode_pg_extended_pk(
+                shared,
+                &tbl,
+                &col,
+                pk_val,
+                &mut state.pg_fast_wire,
+                &mut state.out_buf,
+            ) {
+                state.sql_sess.last_row_count = -1;
+                return flush_out_buf(w, &mut state.out_buf).await.map_err(io_err);
+            }
+        }
+    }
     let portal = state
         .portals
         .get(name)

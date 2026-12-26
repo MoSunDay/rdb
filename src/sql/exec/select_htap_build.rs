@@ -57,7 +57,9 @@ pub fn invalidate_table(store: &Store, table_id: u32) {
     } else {
         epochs().entry(key).or_insert_with(|| Arc::new(AtomicU64::new(1))).fetch_add(1, Ordering::AcqRel);
     }
-    cache().remove(&key);
+    if !cache().is_empty() {
+        cache().remove(&key);
+    }
 }
 
 /// Bump epoch, remove `epochs()` + `cache()` entries, and evict `fast_wire_cache`
@@ -205,14 +207,21 @@ fn build_snapshot(
                 HtapCol::Text { ids, dict } => match val {
                     Value::Str(s) => {
                         let id = if let Some(&id) = dicts[ci].get(s.as_str()) {
-                            id
-                        } else {
+                            Some(id)
+                        } else if dict.len() < 16_384 {
                             let id = dict.len() as u32;
                             dict.push(s.clone());
                             dicts[ci].insert(s.clone(), id);
-                            id
+                            Some(id)
+                        } else {
+                            None
                         };
-                        ids.push(id);
+                        if let Some(id) = id {
+                            ids.push(id);
+                        } else {
+                            dicts[ci] = HashMap::new();
+                            *col = HtapCol::Unsupported;
+                        }
                     }
                     _ => ids.push(u32::MAX),
                 },

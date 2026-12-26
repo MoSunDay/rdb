@@ -203,9 +203,29 @@ pub(crate) fn try_fast_htap_select(
 
     // Fetch or lazily materialize strong-consistent columnar snapshot (`>= 4,096` rows).
     let snap = build::get_or_build_snapshot(&shared.store, &schema, read_ts)?;
+    if group_cols.iter().any(|&c| matches!(snap.cols[c], HtapCol::Unsupported))
+        || preds.iter().any(|p| matches!(snap.cols[p.col_idx], HtapCol::Unsupported))
+        || aggs.iter().any(|a| a.col_idx.is_some_and(|c| matches!(snap.cols[c], HtapCol::Unsupported)))
+    {
+        return None;
+    }
 
-    let mask = simd::eval_predicates_mask(&snap, &preds);
-    let grouped = agg::run_grouped_agg(&snap, &mask, &group_cols, &aggs);
+    let grouped = if preds.is_empty()
+        && group_cols.len() == 1
+        && aggs.len() == 1
+        && aggs[0].func == AggFunc::Count
+        && aggs[0].col_idx.is_none()
+    {
+        if let Some(fast) = agg::try_unfiltered_dense_int_count(&snap, group_cols[0]) {
+            fast
+        } else {
+            let mask = simd::eval_predicates_mask(&snap, &preds);
+            agg::run_grouped_agg(&snap, &mask, &group_cols, &aggs)
+        }
+    } else {
+        let mask = simd::eval_predicates_mask(&snap, &preds);
+        agg::run_grouped_agg(&snap, &mask, &group_cols, &aggs)
+    };
 
     let mut rows: Vec<Vec<Value>> = Vec::with_capacity(grouped.len());
     for (gvals, accs) in grouped {

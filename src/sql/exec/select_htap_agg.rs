@@ -141,6 +141,57 @@ pub(super) fn finalize_agg(acc: &AggAcc, spec: &HtapAggSpec, table: &HtapTable) 
     Ok(val)
 }
 
+/// Zero-bitmask dense direct-indexed histogram for unfiltered
+/// `SELECT <int_col>, COUNT(*) FROM tbl GROUP BY <int_col>` (`21-2`).
+pub(super) fn try_unfiltered_dense_int_count(
+    table: &HtapTable,
+    group_col: usize,
+) -> Option<Vec<(Vec<Value>, Vec<AggAcc>)>> {
+    let HtapCol::Int {
+        vals,
+        valid,
+        min_v,
+        max_v,
+    } = &table.cols[group_col]
+    else {
+        return None;
+    };
+    let span = max_v.checked_sub(*min_v)?;
+    if !(0..65_536).contains(&span) {
+        return None;
+    }
+    let cap = (span as usize) + 1;
+    let base_min = *min_v;
+    let mut counts = vec![0i64; cap];
+    let mut null_cnt = 0i64;
+    let all_valid = !valid.contains(&0);
+    if all_valid {
+        for &v in vals {
+            counts[(v - base_min) as usize] += 1;
+        }
+    } else {
+        for (&v, &ok) in vals.iter().zip(valid.iter()) {
+            if ok != 0 {
+                counts[(v - base_min) as usize] += 1;
+            } else {
+                null_cnt += 1;
+            }
+        }
+    }
+    let mut out = Vec::with_capacity(cap.min(256));
+    if null_cnt > 0 {
+        let acc = AggAcc { count_all: null_cnt, ..Default::default() };
+        out.push((vec![Value::Null], vec![acc]));
+    }
+    for (slot, &cnt) in counts.iter().enumerate() {
+        if cnt > 0 {
+            let acc = AggAcc { count_all: cnt, count_nn: cnt, ..Default::default() };
+            out.push((vec![Value::Int(base_min + slot as i64)], vec![acc]));
+        }
+    }
+    Some(out)
+}
+
 /// Execute ungrouped or 1-to-2-column grouped aggregation over the filtered bitmask.
 pub(super) fn run_grouped_agg(
     table: &HtapTable,

@@ -74,6 +74,7 @@ fn range_hits() -> &'static DashMap<WireCacheKey, AtomicU32> {
 
 /// Evict cached pre-encoded wire rows for a dropped/truncated table (`20-3`).
 pub(crate) fn evict_table(store: &Store, table_id: u32) {
+    crate::sql::pg::fast_wire_cache::evict_table(store, table_id);
     let key = cache_key(store, table_id);
     table_cache().remove(&key);
     range_hits().remove(&key);
@@ -81,6 +82,7 @@ pub(crate) fn evict_table(store: &Store, table_id: u32) {
 
 /// Evict all cached pre-encoded wire rows belonging to `store` (`20-3`).
 pub(crate) fn evict_store(store: &Store) {
+    crate::sql::pg::fast_wire_cache::evict_store(store);
     let ptr = (store as *const Store) as usize;
     let ph = fnv64(store::db_path(store).to_string_lossy().as_bytes());
     table_cache().retain(|k, _| !(k.store_ptr == ptr && k.path_hash == ph));
@@ -115,6 +117,9 @@ pub(super) fn try_append_cached_range(
     let snap = match snap {
         Some(s) => Some(s),
         None => {
+            if lo == hi && table_cache().is_empty() {
+                return false;
+            }
             let key = cache_key(store, schema.id);
             let ep = select_htap::current_table_epoch(store, schema.id);
             if let Some(hit) = table_cache().get(&key) {

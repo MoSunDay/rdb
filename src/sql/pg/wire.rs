@@ -102,6 +102,33 @@ pub async fn read_client_msg<R: AsyncRead + Unpin>(
     Ok(Some(ClientMsg { tag, payload }))
 }
 
+/// Zero-allocation variant of [`read_client_msg`] reusing caller's `payload` buffer (`21-2`).
+pub async fn read_client_msg_into<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    payload: &mut Vec<u8>,
+) -> io::Result<Option<u8>> {
+    let mut head = [0u8; 5];
+    let n = reader.read(&mut head[..1]).await?;
+    if n == 0 {
+        return Ok(None);
+    }
+    reader.read_exact(&mut head[1..]).await?;
+    let tag = head[0];
+    let len = u32::from_be_bytes([head[1], head[2], head[3], head[4]]) as usize;
+    if !(4..=MAX_FRAME_BYTES).contains(&len) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid PG frame length {len} for tag 0x{tag:02x}"),
+        ));
+    }
+    let body = len - 4;
+    payload.resize(body, 0);
+    if body > 0 {
+        reader.read_exact(payload).await?;
+    }
+    Ok(Some(tag))
+}
+
 /// Parse null-terminated `key\0value\0...\0` startup parameters.
 pub fn parse_startup_params(buf: &[u8]) -> HashMap<String, String> {
     let mut out = HashMap::new();

@@ -32,6 +32,7 @@ pub struct PreparedStmt {
     pub rewritten: RewrittenPgSql,
     pub parsed_template: Arc<Statement>,
     pub param_oids: Vec<i32>,
+    pub fast_pk_plan: Option<(String, String)>,
 }
 
 /// Cached rowset for a Describe-executed or cursor-suspended portal.
@@ -50,6 +51,7 @@ pub struct BoundPortal {
     pub bound_values: Vec<Value>,
     pub result_fmts: Vec<i16>,
     pub cached_rows: Option<PortalRows>,
+    pub fast_pk_val: Option<i64>,
 }
 
 /// Per-connection PGv3 execution state.
@@ -65,6 +67,7 @@ pub struct PgConnState {
     /// Single-slot pre-encoded PG `RowDescription` wire cache (`15-5`).
     pub last_row_desc: Option<(Vec<ColMeta>, Vec<u8>)>,
     pub fast_wire_desc: FastWireDesc,
+    pub pg_fast_wire: super::fast_wire::PgFastWireState,
 }
 
 /// RAII guard guaranteeing uncommitted MVCC snapshots and row latches are
@@ -99,6 +102,7 @@ pub fn new_conn_state(user: &str, peer_host: &str, conn_id: i64) -> PgConnState 
         out_buf: BytesMut::with_capacity(8192),
         last_row_desc: None,
         fast_wire_desc: None,
+        pg_fast_wire: super::fast_wire::PgFastWireState::new(),
     }
 }
 
@@ -120,29 +124,40 @@ pub async fn dispatch_msg<W: AsyncWrite + Unpin>(
     msg: ClientMsg,
     w: &mut W,
 ) -> io::Result<bool> {
-    if msg.tag == b'X' {
+    dispatch_msg_slice(shared, state, msg.tag, &msg.payload, w).await
+}
+
+/// Zero-copy borrowed-slice dispatcher for PGv3 frontend messages (`21-2`).
+pub async fn dispatch_msg_slice<W: AsyncWrite + Unpin>(
+    shared: &Shared,
+    state: &mut PgConnState,
+    tag: u8,
+    payload: &[u8],
+    w: &mut W,
+) -> io::Result<bool> {
+    if tag == b'X' {
         return Ok(false);
     }
-    if msg.tag == b'S' {
+    if tag == b'S' {
         state.skip_until_sync = false;
         write_ready_for_query(w, tx_status(state)).await?;
         w.flush().await?;
         return Ok(true);
     }
-    if msg.tag == b'Q' {
+    if tag == b'Q' {
         state.skip_until_sync = false;
-        handle_simple_query(shared, state, &msg.payload, w).await?;
+        handle_simple_query(shared, state, payload, w).await?;
         return Ok(true);
     }
     if state.skip_until_sync {
         return Ok(true);
     }
-    let res = match msg.tag {
-        b'P' => handle_parse(shared, state, &msg.payload, w).await,
-        b'B' => handle_bind(state, &msg.payload, w).await,
-        b'D' => handle_describe(shared, state, &msg.payload, w).await,
-        b'E' => handle_execute(shared, state, &msg.payload, w).await,
-        b'C' => handle_close(state, &msg.payload, w).await,
+    let res = match tag {
+        b'P' => handle_parse(shared, state, payload, w).await,
+        b'B' => handle_bind(state, payload, w).await,
+        b'D' => handle_describe(shared, state, payload, w).await,
+        b'E' => handle_execute(shared, state, payload, w).await,
+        b'C' => handle_close(state, payload, w).await,
         b'H' => {
             w.flush().await?;
             Ok(())
@@ -165,6 +180,22 @@ async fn handle_simple_query<W: AsyncWrite + Unpin>(
     payload: &[u8],
     w: &mut W,
 ) -> io::Result<()> {
+    if !state.in_failed_txn
+        && state.sql_sess.txn.is_none()
+        && state.sql_sess.trigger_depth == 0
+        && (state.sql_sess.db.is_empty() || state.sql_sess.db.eq_ignore_ascii_case("rdb"))
+        && super::fast_wire::try_encode_pg_simple_query(
+            shared,
+            payload,
+            tx_status(state),
+            &mut state.pg_fast_wire,
+            &mut state.out_buf,
+        )
+    {
+        state.sql_sess.last_row_count = -1;
+        flush_out_buf(w, &mut state.out_buf).await?;
+        return w.flush().await;
+    }
     let raw = read_cstr(payload, 0)
         .map(|(s, _)| s)
         .unwrap_or_else(|| std::str::from_utf8(payload).unwrap_or(""));
@@ -367,6 +398,7 @@ async fn execute_with_tx_state(
             | Statement::DropIndex { .. }
     ) {
         state.last_row_desc = None;
+        state.pg_fast_wire.clear_desc();
         state.fast_wire_desc = None;
     }
     Ok((parsed, out))

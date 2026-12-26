@@ -6,16 +6,16 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::io::{AsyncWriteExt, BufReader, BufWriter};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, BufWriter};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Semaphore;
 
 use crate::conf::Config;
 use crate::state::Shared;
 
-use super::exec::{dispatch_msg, new_conn_state, PgSessionGuard};
+use super::exec::{dispatch_msg_slice, new_conn_state, PgSessionGuard};
 use super::wire::{
-    random_salt, read_client_msg, read_cstr, read_startup, verify_password, write_auth_md5,
+    random_salt, read_client_msg, read_client_msg_into, read_cstr, read_startup, verify_password, write_auth_md5,
     write_auth_ok, write_backend_key, write_error, write_param_status, write_ready_for_query,
     write_ssl_reject, StartupFrame,
 };
@@ -71,6 +71,7 @@ pub async fn serve(listener: TcpListener, shared: Arc<Shared>) {
 }
 
 async fn handle_conn(sock: TcpStream, shared: Arc<Shared>, peer_host: String) {
+    sock.set_nodelay(true).ok();
     let (read_half, write_half) = sock.into_split();
     let mut reader = BufReader::with_capacity(8 * 1024, read_half);
     let mut writer = BufWriter::with_capacity(WRITE_BUF_CAP, write_half);
@@ -102,10 +103,64 @@ async fn handle_conn(sock: TcpStream, shared: Arc<Shared>, peer_host: String) {
         state: new_conn_state(&user, &peer_host, conn_id),
     };
 
+    let mut read_buf: Vec<u8> = Vec::with_capacity(512);
     loop {
-        match read_client_msg(&mut reader).await {
-            Ok(Some(msg)) => {
-                match dispatch_msg(&shared, &mut guard.state, msg, &mut writer).await {
+        // Zero-copy fast path: when a complete Simple Query ('Q') sits in BufReader,
+        // dispatch straight from the borrowed buffer and write ONE syscall directly to socket.
+        let fast_done = {
+            let buf = match reader.fill_buf().await {
+                Ok([]) => break,
+                Ok(b) => b,
+                Err(e) => {
+                    let _ = write_error(&mut writer, "FATAL", "08P01", &e.to_string()).await;
+                    let _ = writer.flush().await;
+                    break;
+                }
+            };
+            if buf.len() >= 5 && buf[0] == b'Q' {
+                let mlen = u32::from_be_bytes([buf[1], buf[2], buf[3], buf[4]]) as usize;
+                let total = 1 + mlen;
+                if (5..=512).contains(&mlen)
+                    && buf.len() >= total
+                    && !guard.state.in_failed_txn
+                    && guard.state.sql_sess.txn.is_none()
+                    && guard.state.sql_sess.trigger_depth == 0
+                    && (guard.state.sql_sess.db.is_empty()
+                        || guard.state.sql_sess.db.eq_ignore_ascii_case("rdb"))
+                    && super::fast_wire::try_encode_pg_simple_query(
+                        &shared,
+                        &buf[5..total],
+                        b'I',
+                        &mut guard.state.pg_fast_wire,
+                        &mut guard.state.out_buf,
+                    )
+                {
+                    guard.state.sql_sess.last_row_count = -1;
+                    Some(total)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        if let Some(consumed) = fast_done {
+            reader.consume(consumed);
+            if writer.buffer().is_empty() {
+                if writer.get_mut().write_all(&guard.state.out_buf).await.is_err() {
+                    break;
+                }
+            } else if writer.write_all(&guard.state.out_buf).await.is_err()
+                || writer.flush().await.is_err()
+            {
+                break;
+            }
+            guard.state.out_buf.clear();
+            continue;
+        }
+        match read_client_msg_into(&mut reader, &mut read_buf).await {
+            Ok(Some(tag)) => {
+                match dispatch_msg_slice(&shared, &mut guard.state, tag, &read_buf, &mut writer).await {
                     Ok(true) => {}
                     Ok(false) => break,
                     Err(_) => break,
