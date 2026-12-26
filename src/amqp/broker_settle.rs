@@ -288,6 +288,7 @@ pub fn tx_commit(rt: &AmqpRuntime, conn_id: u64, channel: u16) -> Result<(), Amq
             }
         }
     }
+    rt.fast_store.flush_all_sync();
     Ok(())
 }
 
@@ -382,9 +383,7 @@ fn apply_settle(
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             qb.msgs.push_front(m);
         } else {
-            if let Some(off) = item.msg.log_offset {
-                rt.fast_store.mark_acked(&rt.port, &item.vhost, &item.queue, off);
-            }
+            let off = item.msg.log_offset;
             let qmeta = rt
                 .routing
                 .read()
@@ -392,8 +391,14 @@ fn apply_settle(
                 .queues
                 .get(&(item.vhost.clone(), item.queue.clone()))
                 .cloned();
-            if let Some(qmeta) = qmeta {
-                dead_letter_message(rt, &item.vhost, &qmeta, item.msg, "rejected", 0);
+            let dlx_ok = match qmeta {
+                Some(qmeta) => dead_letter_message(rt, &item.vhost, &qmeta, item.msg, "rejected", 0),
+                None => true,
+            };
+            if dlx_ok {
+                if let Some(off) = off {
+                    rt.fast_store.mark_acked_sync(&rt.port, &item.vhost, &item.queue, off);
+                }
             }
         }
     }

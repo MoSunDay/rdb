@@ -12,7 +12,8 @@ use tokio::sync::mpsc::UnboundedSender;
 
 use super::broker::AmqpRuntime;
 use super::broker_deliver::{dispatch_queue, enqueue_persisted_into_queue};
-use super::broker_store::{self, QueueCursor, StoredMessage};
+use super::broker_store::{self, StoredMessage};
+use super::fast_store_cursor::AckRangeSet;
 use super::methods_enc::{encode_basic_ack, encode_channel_close};
 use super::routing::QueueMeta;
 use super::REPLY_INTERNAL_ERROR;
@@ -45,7 +46,7 @@ pub struct PersistJob {
 
 struct CachedCursor {
     head_offset: u64,
-    acked: BTreeSet<u64>,
+    acked: AckRangeSet,
     dirty: bool,
     advanced: bool,
     dirty_acks: u32,
@@ -145,14 +146,31 @@ impl AmqpFastStore {
         }
     }
 
-    /// Record an acknowledged log offset in the in-memory `BTreeSet<u64>` cursor cache.
+    /// Record an acknowledged log offset in the range-compacted cursor cache (`18-2`).
     pub fn mark_acked(&self, port: &StoragePort, vhost: &str, queue: &str, offset: u64) {
+        self.mark_acked_inner(port, vhost, queue, offset, !self.defer_cursor_flush);
+    }
+
+    /// Record an acknowledged log offset and flush cursor immediately to disk (`RPO=0` barrier
+    /// for DLX/Reject/TTL settlement so rejected/dead-lettered messages never duplicate on crash).
+    pub fn mark_acked_sync(&self, port: &StoragePort, vhost: &str, queue: &str, offset: u64) {
+        self.mark_acked_inner(port, vhost, queue, offset, true);
+    }
+
+    fn mark_acked_inner(
+        &self,
+        port: &StoragePort,
+        vhost: &str,
+        queue: &str,
+        offset: u64,
+        force_sync: bool,
+    ) {
         let key = (vhost.to_string(), queue.to_string());
         let entry = self.cursors.entry(key.clone()).or_insert_with(|| {
             let loaded = broker_store::load_cursor(port, vhost, queue);
             Mutex::new(CachedCursor {
                 head_offset: loaded.head_offset,
-                acked: loaded.acked_offsets.into_iter().collect(),
+                acked: AckRangeSet::from_cursor(&loaded),
                 dirty: false,
                 advanced: false,
                 dirty_acks: 0,
@@ -164,20 +182,14 @@ impl AmqpFastStore {
                 return;
             }
             c.acked.insert(offset);
-            let mut advanced = false;
-            while c.acked.first().copied() == Some(c.head_offset) {
-                c.acked.pop_first();
-                c.head_offset = c.head_offset.saturating_add(1);
-                advanced = true;
-            }
+            let mut head = c.head_offset;
+            let advanced = c.acked.advance_head(&mut head);
+            c.head_offset = head;
             c.dirty = true;
             c.advanced |= advanced;
             c.dirty_acks = c.dirty_acks.saturating_add(1);
-            if !self.defer_cursor_flush {
-                let snap = QueueCursor {
-                    head_offset: c.head_offset,
-                    acked_offsets: c.acked.iter().copied().collect(),
-                };
+            if force_sync {
+                let snap = c.acked.to_cursor(c.head_offset);
                 let adv = c.advanced.then_some(c.head_offset);
                 c.dirty = false;
                 c.advanced = false;
@@ -371,10 +383,7 @@ impl AmqpFastStore {
                 if !c.dirty {
                     return None;
                 }
-                let cur = QueueCursor {
-                    head_offset: c.head_offset,
-                    acked_offsets: c.acked.iter().copied().collect(),
-                };
+                let cur = c.acked.to_cursor(c.head_offset);
                 let adv = c.advanced.then_some(c.head_offset);
                 c.dirty = false;
                 c.advanced = false;

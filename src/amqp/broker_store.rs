@@ -29,7 +29,10 @@ pub struct StoredMessage {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QueueCursor {
     pub head_offset: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub acked_offsets: Vec<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub acked_ranges: Vec<(u64, u64)>,
 }
 
 pub fn log_topic(vhost: &str, queue: &str) -> String {
@@ -74,23 +77,18 @@ pub fn persist_message(
 
 /// Mark a persisted message offset acknowledged and truncate any contiguous acked prefix.
 pub fn mark_acked(port: &StoragePort, vhost: &str, queue: &str, offset: u64) {
-    let mut cur = load_cursor(port, vhost, queue);
-    if offset < cur.head_offset {
+    let loaded = load_cursor(port, vhost, queue);
+    let mut head = loaded.head_offset;
+    if offset < head {
         return;
     }
-    if !cur.acked_offsets.contains(&offset) {
-        cur.acked_offsets.push(offset);
-        cur.acked_offsets.sort_unstable();
-    }
-    let mut advanced = false;
-    while cur.acked_offsets.first().copied() == Some(cur.head_offset) {
-        cur.acked_offsets.remove(0);
-        cur.head_offset = cur.head_offset.saturating_add(1);
-        advanced = true;
-    }
-    save_cursor(port, vhost, queue, &cur);
+    let mut set = super::fast_store_cursor::AckRangeSet::from_cursor(&loaded);
+    set.insert(offset);
+    let advanced = set.advance_head(&mut head);
+    let next_cur = set.to_cursor(head);
+    save_cursor(port, vhost, queue, &next_cur);
     if advanced {
-        let _ = log_truncate_before(port, &log_topic(vhost, queue), 0, cur.head_offset);
+        let _ = log_truncate_before(port, &log_topic(vhost, queue), 0, head);
     }
 }
 
@@ -101,6 +99,7 @@ pub fn purge_queue_log(port: &StoragePort, vhost: &str, queue: &str) {
         let cur = QueueCursor {
             head_offset: b.next_offset,
             acked_offsets: Vec::new(),
+            acked_ranges: Vec::new(),
         };
         save_cursor(port, vhost, queue, &cur);
         let _ = log_truncate_before(port, &topic, 0, b.next_offset);
@@ -117,6 +116,7 @@ pub fn delete_queue_log(port: &StoragePort, vhost: &str, queue: &str) {
 pub fn recover_queue_messages(port: &StoragePort, vhost: &str, queue: &str) -> Vec<StoredMessage> {
     let topic = log_topic(vhost, queue);
     let cur = load_cursor(port, vhost, queue);
+    let acked = super::fast_store_cursor::AckRangeSet::from_cursor(&cur);
     let Ok(bounds) = log_bounds(port, &topic, 0) else {
         return Vec::new();
     };
@@ -131,7 +131,7 @@ pub fn recover_queue_messages(port: &StoragePort, vhost: &str, queue: &str) -> V
         }
         for rec in batch {
             start = rec.offset.saturating_add(1);
-            if cur.acked_offsets.binary_search(&rec.offset).is_ok() {
+            if acked.contains(rec.offset) {
                 continue;
             }
             if let Ok(mut msg) = super::fast_codec::decode_stored_message(&rec.value) {

@@ -24,7 +24,9 @@
 #[cfg(test)]
 use crate::hash;
 use crate::kafka::errors;
+use crate::kafka::fast_path;
 use crate::kafka::frame::{put_array_len, put_i16, put_i32, put_i64, put_string, Reader};
+use crate::kafka::kblk_log;
 use crate::kafka::log_adapter;
 use crate::kafka::mapping;
 use crate::state::{self, Shared};
@@ -118,25 +120,43 @@ fn resolve(shared: &Shared, topic: &str, q: &OffsetQuery) -> Result<OffsetOut, S
             timestamp: -1,
         }),
         -1 | -3 => {
-            let len = mapping::latest_ordinal(&shared.store, &prefix, &stream)?
+            let lite_len = mapping::latest_ordinal(&shared.store, &prefix, &stream)?
                 .ok_or_else(|| "stream vanished".to_string())?;
+            let eff_len =
+                fast_path::ensure_kblk_state(&shared.store, &port, topic, q.partition, || lite_len)?
+                    .max(lite_len);
             Ok(OffsetOut {
                 error: errors::NONE,
-                offset: lwm.saturating_add(len) as i64,
+                offset: lwm.saturating_add(eff_len) as i64,
                 timestamp: -1,
             })
         }
         ts => {
-            // By-timestamp: first entry with arrival ms >= ts (negative
-            // probes clamp to the log start).
-            match mapping::offset_by_timestamp(&shared.store, &prefix, &stream, ts.max(0) as u64)? {
-                Some((ordinal, id)) => Ok(OffsetOut {
+            // By-timestamp: check Lite prefix first, then `KBLK LogPort` (`18-2`).
+            let target_ts = ts.max(0);
+            if let Some((ordinal, id)) =
+                mapping::offset_by_timestamp(&shared.store, &prefix, &stream, target_ts as u64)?
+            {
+                return Ok(OffsetOut {
                     error: errors::NONE,
                     offset: lwm.saturating_add(ordinal) as i64,
                     timestamp: id.ms as i64,
-                }),
-                None => Ok(miss(errors::NONE)), // past the end: offset -1, ts -1
+                });
             }
+            if let Some((abs_off, rec_ts)) = kblk_log::find_kblk_offset_by_timestamp(
+                &port,
+                topic,
+                q.partition,
+                lwm,
+                target_ts,
+            ) {
+                return Ok(OffsetOut {
+                    error: errors::NONE,
+                    offset: abs_off as i64,
+                    timestamp: rec_ts,
+                });
+            }
+            Ok(miss(errors::NONE))
         }
     }
 }

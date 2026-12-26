@@ -290,7 +290,11 @@ async fn delete_records_one(
     };
     let port = state::storage_port(shared);
     let mut wm = load_partition_meta(&port, topic, partition);
-    let hwm = wm.low_watermark.saturating_add(meta.len);
+    let eff_len = fast_path::ensure_kblk_state(&shared.store, &port, topic, partition, || meta.len)
+        .unwrap_or(meta.len)
+        .max(meta.len);
+    let has_kblk = eff_len > meta.len;
+    let hwm = wm.low_watermark.saturating_add(eff_len);
     let target = if req_offset == -1 {
         hwm
     } else if req_offset < -1 || (req_offset as u64) > hwm {
@@ -301,15 +305,15 @@ async fn delete_records_one(
     if target <= wm.low_watermark {
         return (wm.low_watermark as i64, errors::NONE);
     }
-    let to_drop = (target - wm.low_watermark) as usize;
+    let to_drop_lite = ((target - wm.low_watermark) as usize).min(meta.len as usize);
     let (mut dropped, mut after, mut wb) = (0usize, model::MIN_ID, WriteBatch::default());
-    while dropped < to_drop {
+    while dropped < to_drop_lite {
         let Ok(chunk) = scan_entries(
             &shared.store,
             &prefix,
             &stream,
             after,
-            (to_drop - dropped).min(256),
+            (to_drop_lite - dropped).min(256),
         ) else {
             return (-1, errors::UNKNOWN_SERVER_ERROR);
         };
@@ -322,19 +326,30 @@ async fn delete_records_one(
             dropped += 1;
         }
     }
-    meta.len = meta.len.saturating_sub(dropped as u64);
-    let exp = model::current_expire(&shared.store, &prefix, &stream);
-    wb.put(&mkey, model::encode_meta_at(&meta, exp));
-    if ops::batch_write_async(Arc::clone(&shared.store), wb)
-        .await
-        .is_err()
-    {
-        return (-1, errors::UNKNOWN_SERVER_ERROR);
+    if dropped > 0 {
+        meta.len = meta.len.saturating_sub(dropped as u64);
+        let exp = model::current_expire(&shared.store, &prefix, &stream);
+        wb.put(&mkey, model::encode_meta_at(&meta, exp));
+        if ops::batch_write_async(Arc::clone(&shared.store), wb)
+            .await
+            .is_err()
+        {
+            return (-1, errors::UNKNOWN_SERVER_ERROR);
+        }
+        offset::remove_stream(&shared.lite.offsets, &stream);
     }
-    offset::remove_stream(&shared.lite.offsets, &stream);
-    let actual_lwm = wm.low_watermark.saturating_add(dropped as u64);
+    let actual_lwm = if has_kblk {
+        crate::kafka::kblk_log::truncate_kblk_before_offset(&port, topic, partition, target);
+        target
+    } else {
+        wm.low_watermark.saturating_add(dropped as u64)
+    };
     wm.low_watermark = actual_lwm;
-    wm.next_offset = actual_lwm.saturating_add(meta.len);
+    wm.next_offset = if has_kblk {
+        hwm.max(actual_lwm)
+    } else {
+        actual_lwm.saturating_add(meta.len)
+    };
     if save_partition_meta(&port, topic, partition, wm).is_err() {
         return (-1, errors::UNKNOWN_SERVER_ERROR);
     }

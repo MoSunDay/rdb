@@ -13,6 +13,7 @@ pub mod dispatch;
 pub mod dispatch_basic;
 pub mod fast_codec;
 pub mod fast_store;
+pub mod fast_store_cursor;
 pub mod field_table;
 pub mod handshake;
 pub mod methods;

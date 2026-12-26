@@ -165,6 +165,7 @@ pub fn purge_queue(rt: &AmqpRuntime, vhost: &str, queue: &str) -> Result<u32, Am
             30,
         ));
     }
+    rt.fast_store.flush_all_sync();
     let count = if let Some(bucket) = get_queue_bucket(rt, vhost, queue) {
         let mut qb = bucket
             .lock()
@@ -175,7 +176,6 @@ pub fn purge_queue(rt: &AmqpRuntime, vhost: &str, queue: &str) -> Result<u32, Am
     } else {
         0
     };
-    rt.fast_store.flush_all_sync();
     rt.fast_store.invalidate_queue(vhost, queue);
     broker_store::purge_queue_log(&rt.port, vhost, queue);
     Ok(count)

@@ -277,3 +277,102 @@ fn dlx_maxlen_ttl_qos_tx_and_disconnect_redelivery() {
         .unwrap();
     assert_eq!(g.msg.body, b"committed");
 }
+
+#[test]
+fn persistent_dlx_ttl_out_of_order_ack_tx_and_crash_restart_zero_loss_no_dup() {
+    use crate::amqp::{broker_ops, broker_store};
+    let dir = tempfile::tempdir().unwrap();
+    let store = std::sync::Arc::new(crate::store::open(dir.path().to_str().unwrap()).unwrap());
+    let port = crate::storage_port::from_store(store);
+
+    let rt1 = broker::new_runtime_server(port.clone());
+    broker::open_channel(&rt1, 1, 1, "/", 131_072);
+    broker_ops::declare_exchange(&rt1, "/", "dlx.ex", "direct", false, true, false, false).unwrap();
+    broker_ops::declare_queue(&rt1, "/", "q.dlx", false, true, false, false, 1, &FieldTable::new()).unwrap();
+    broker_ops::bind_queue(&rt1, "/", "q.dlx", "dlx.ex", "dead", &FieldTable::new()).unwrap();
+    let mut args = FieldTable::new();
+    args.insert("x-dead-letter-exchange".into(), str_val("dlx.ex"));
+    args.insert("x-dead-letter-routing-key".into(), str_val("dead"));
+    broker_ops::declare_queue(&rt1, "/", "q.src", false, true, false, false, 1, &args).unwrap();
+
+    let persist_props = |exp: Option<&str>| BasicProperties {
+        delivery_mode: Some(2),
+        expiration: exp.map(str::to_string),
+        ..Default::default()
+    };
+    for (body, exp) in [
+        (&b"m0-unacked"[..], None),
+        (&b"m1-ooo-ack"[..], None),
+        (&b"m2-ooo-ack"[..], None),
+        (&b"m3-nack-dlx"[..], None),
+        (&b"m4-ttl-dlx"[..], Some("30")),
+    ] {
+        broker_deliver::publish_message(
+            &rt1,
+            1,
+            1,
+            PublishInput {
+                exchange: String::new(),
+                routing_key: "q.src".into(),
+                mandatory: false,
+                props: persist_props(exp),
+                body: body.to_vec(),
+            },
+        )
+        .unwrap();
+    }
+    let g0 = broker_settle::basic_get(&rt1, 1, 1, "/", "q.src", false).unwrap().unwrap();
+    let g1 = broker_settle::basic_get(&rt1, 1, 1, "/", "q.src", false).unwrap().unwrap();
+    let g2 = broker_settle::basic_get(&rt1, 1, 1, "/", "q.src", false).unwrap().unwrap();
+    let g3 = broker_settle::basic_get(&rt1, 1, 1, "/", "q.src", false).unwrap().unwrap();
+    assert_eq!(g0.msg.body, b"m0-unacked");
+
+    broker_settle::basic_ack(&rt1, 1, 1, g2.delivery_tag, false).unwrap();
+    broker_settle::basic_ack(&rt1, 1, 1, g1.delivery_tag, false).unwrap();
+    broker_settle::basic_nack_or_reject(&rt1, 1, 1, g3.delivery_tag, false, false, 90).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(45));
+    assert!(broker_settle::basic_get(&rt1, 1, 1, "/", "q.src", false).unwrap().is_none());
+
+    broker::open_channel(&rt1, 1, 2, "/", 131_072);
+    broker::tx_select(&rt1, 1, 2).unwrap();
+    broker_deliver::publish_message(
+        &rt1,
+        1,
+        2,
+        PublishInput {
+            exchange: String::new(),
+            routing_key: "q.src".into(),
+            mandatory: false,
+            props: persist_props(None),
+            body: b"m5-tx-committed".to_vec(),
+        },
+    )
+    .unwrap();
+    broker_settle::tx_commit(&rt1, 1, 2).unwrap();
+
+    let cur = broker_store::load_cursor(&port, "/", "q.src");
+    assert_eq!(cur.head_offset, 0);
+    assert!(cur.acked_offsets.is_empty());
+    assert_eq!(cur.acked_ranges, vec![(1, 4)]);
+
+    drop(rt1);
+    let rt2 = broker::new_runtime(port);
+    broker::open_channel(&rt2, 2, 1, "/", 131_072);
+
+    let mut src_bodies = Vec::new();
+    while let Some(g) = broker_settle::basic_get(&rt2, 2, 1, "/", "q.src", true).unwrap() {
+        src_bodies.push(g.msg.body);
+    }
+    assert_eq!(src_bodies, vec![b"m0-unacked".to_vec(), b"m5-tx-committed".to_vec()]);
+
+    let mut dlx_bodies = Vec::new();
+    while let Some(g) = broker_settle::basic_get(&rt2, 2, 1, "/", "q.dlx", true).unwrap() {
+        dlx_bodies.push((
+            g.msg.body,
+            g.msg.props.headers.as_ref().and_then(|h| h.get("x-first-death-reason").cloned()),
+        ));
+    }
+    assert_eq!(dlx_bodies.len(), 2);
+    assert!(dlx_bodies.contains(&(b"m3-nack-dlx".to_vec(), Some(str_val("rejected")))));
+    assert!(dlx_bodies.contains(&(b"m4-ttl-dlx".to_vec(), Some(str_val("expired")))));
+}

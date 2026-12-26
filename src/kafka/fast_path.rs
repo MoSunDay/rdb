@@ -327,7 +327,8 @@ pub fn ensure_kblk_state<F: FnOnce() -> u64>(
         }
     }
     let lsm_len = lsm_len_loader();
-    let b = kblk_log::probe_kblk_log_bounds(port, topic, partition);
+    let lwm = crate::kafka::log_adapter::load_partition_meta(port, topic, partition).low_watermark;
+    let b = kblk_log::probe_kblk_log_bounds(port, topic, partition, lwm);
     let mut g = cell.write();
     if !g.kblk_probed {
         g.kblk_probed = true;
@@ -522,8 +523,10 @@ pub fn collect_records_vectored(
         }
     };
     if let Some((start_log_off, end_log_off)) = kblk_cold {
+        let abs_off = base_offset.max(0) as u64;
+        let lwm = abs_off.saturating_sub(from_ordinal);
         let (chunks, next_cursor) = kblk_log::fetch_kblk_log_chunks(
-            port, topic, partition, from_ordinal, budget, start_log_off, end_log_off,
+            port, topic, partition, abs_off, lwm, budget, start_log_off, end_log_off,
         );
         if let Some(nc) = next_cursor {
             cell.write().kblk_log_cursor = Some(nc);

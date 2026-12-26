@@ -311,13 +311,18 @@ pub(super) fn enqueue_persisted_into_queue(
         ev
     };
     for old in evicted {
-        if let Some(off) = old.log_offset {
-            rt.fast_store.mark_acked(&rt.port, vhost, qname, off);
+        let off = old.log_offset;
+        if dead_letter_message(rt, vhost, qmeta, old, "maxlen", dlx_depth) {
+            if let Some(off) = off {
+                rt.fast_store.mark_acked_sync(&rt.port, vhost, qname, off);
+            }
         }
-        dead_letter_message(rt, vhost, qmeta, old, "maxlen", dlx_depth);
     }
 }
 
+/// Route `msg` to its configured dead-letter exchange (`RPO=0`).
+/// Returns `true` when DLX is not configured (message dropped intentionally) or
+/// when DLX persistence succeeded; returns `false` only on durable write failure.
 pub(super) fn dead_letter_message(
     rt: &AmqpRuntime,
     vhost: &str,
@@ -325,12 +330,12 @@ pub(super) fn dead_letter_message(
     mut msg: StoredMessage,
     reason: &str,
     dlx_depth: u8,
-) {
+) -> bool {
     if dlx_depth >= 4 {
-        return;
+        return true;
     }
     let Some(dlx) = qmeta.dlx.as_deref() else {
-        return;
+        return true;
     };
     let rk = qmeta
         .dlrk
@@ -350,7 +355,7 @@ pub(super) fn dead_letter_message(
         "x-first-death-exchange".into(),
         FieldValue::LongString(msg.exchange.as_bytes().to_vec()),
     );
-    let _ = execute_publish(
+    execute_publish(
         rt,
         vhost,
         PublishInput {
@@ -361,7 +366,8 @@ pub(super) fn dead_letter_message(
             body: msg.body,
         },
         dlx_depth + 1,
-    );
+    )
+    .is_ok()
 }
 
 pub(super) fn sweep_expired(rt: &AmqpRuntime, vhost: &str, qname: &str) {
@@ -397,10 +403,12 @@ pub(super) fn sweep_expired(rt: &AmqpRuntime, vhost: &str, qname: &str) {
         exp
     };
     for m in expired {
-        if let Some(off) = m.log_offset {
-            rt.fast_store.mark_acked(&rt.port, vhost, qname, off);
+        let off = m.log_offset;
+        if dead_letter_message(rt, vhost, &qmeta, m, "expired", 0) {
+            if let Some(off) = off {
+                rt.fast_store.mark_acked_sync(&rt.port, vhost, qname, off);
+            }
         }
-        dead_letter_message(rt, vhost, &qmeta, m, "expired", 0);
     }
 }
 
