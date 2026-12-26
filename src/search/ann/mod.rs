@@ -12,6 +12,8 @@
 //! counts are build-time snapshots (informational; incremental adds do
 //! not maintain them).
 
+pub mod hnsw;
+pub mod hnsw_persist;
 mod kmeans;
 mod partition;
 
@@ -162,7 +164,7 @@ pub fn knn(
     nprobe: usize,
 ) -> Result<Vec<(Vec<u8>, f64)>, String> {
     let Some(table) = read_table(store, prefix, index, field)? else {
-        return brute_force(store, prefix, index, dim, query, k);
+        return brute_force(store, prefix, index, field, dim, query, k);
     };
     let cal = calibration_of(&table);
     let centroids_f64: Vec<Vec<f64>> = table
@@ -171,7 +173,7 @@ pub fn knn(
         .map(|c| c.iter().map(|&x| f64::from(x)).collect())
         .collect();
     if centroids_f64.is_empty() {
-        return brute_force(store, prefix, index, dim, query, k);
+        return brute_force(store, prefix, index, field, dim, query, k);
     }
     let nprobe = nprobe.clamp(1, centroids_f64.len());
     let mut order: Vec<(f64, usize)> = centroids_f64
@@ -216,6 +218,7 @@ fn brute_force(
     store: &Store,
     prefix: &[u8],
     index: &[u8],
+    field: &[u8],
     dim: u64,
     query: &[f64],
     k: usize,
@@ -233,6 +236,29 @@ fn brute_force(
         return Ok(Vec::new());
     }
     let q_f32: Vec<f32> = query.iter().map(|&x| x as f32).collect();
+    if mat.len() >= hnsw::HNSW_AUTO_THRESHOLD && k < mat.len() {
+        let graph = super::hot_cache::get_or_build_hnsw(
+            store, prefix, index, field, &mat, hnsw::HnswMetric::L2Sq,
+        );
+        let shortlist = k.saturating_add(32).min(mat.len());
+        let cands = hnsw::hnsw_search(&graph, &q_f32, shortlist, None);
+        let cache = super::hot_cache::get_index_cache(store, prefix, index);
+        let mut top = TopK::new(k);
+        for (nid, d2_f32) in cands {
+            let docid = &mat.docids[nid as usize];
+            let l2 = match super::hot_cache::get_or_load_doc_in(&cache, docid, || {
+                Ok(ops::get_physical(store, &doc_key(prefix, index, docid))?
+                    .and_then(|raw| decode_doc(&raw)))
+            }) {
+                Ok(Some(rec)) if rec.vector.len() == dim as usize => vecmath::l2(&rec.vector, query),
+                _ => f64::from(d2_f32).max(0.0).sqrt(),
+            };
+            if l2.is_finite() {
+                top.push(docid, -l2);
+            }
+        }
+        return Ok(top.finish().into_iter().map(|h| (h.docid, -h.score)).collect());
+    }
     let mut dists = vec![0.0f32; mat.len()];
     super::vecmath_simd::batch_l2_sq_f32(&mat.data_f32, mat.dim, &q_f32, &mut dists);
     let mut top = TopK::new(k);

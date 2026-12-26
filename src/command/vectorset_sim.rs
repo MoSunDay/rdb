@@ -10,7 +10,7 @@ use crate::command::zset_util::eq_ignore_case;
 use crate::command::Ctx;
 use crate::ds::{expire, vectorset_ds};
 use crate::resp::codec::{append_array, append_bulk, append_error, append_null};
-use crate::search::{bm25::TopK, hot_cache, vecmath, vecmath_simd};
+use crate::search::{ann::hnsw::{self, HnswMetric}, bm25::TopK, hot_cache, vecmath, vecmath_simd};
 
 /// Cosine similarity lives in `search::vecmath` (shared with the FT.* KNN
 /// path): zero vector -> 0 (-> VSIM score 0.5), result clamped to [-1, 1].
@@ -132,44 +132,63 @@ pub async fn vsim(ctx: &mut Ctx<'_>) {
     };
     let n = mat.len();
     let q_f32: Vec<f32> = query.iter().map(|&x| x as f32).collect();
-    let q_inv = vecmath_simd::inv_norm_f32(&q_f32);
-    let mut sims = vec![0.0f32; n];
-    vecmath_simd::batch_cosine_f32(&mat.data_f32, &mat.inv_norms, mat.dim, &q_f32, q_inv, &mut sims);
-
     let want_n = limit.map_or(n, |l| (l as usize).min(n));
     let mut hits: Vec<(Vec<u8>, f64, Option<Vec<u8>>)> = Vec::with_capacity(want_n);
-    if want_n > 0 && want_n < n && n > 64 {
-        let shortlist = want_n.saturating_add(16).min(n);
-        let mut top = TopK::new(shortlist);
-        for (idx, &cos) in sims.iter().enumerate() {
-            let score = (f64::from(cos) + 1.0) / 2.0;
-            top.push(&mat.docids[idx], score);
-        }
-        // Rerank shortlisted finalists with exact f64 cosine for bit-exact scores.
-        for h in top.finish() {
+    if want_n > 0 && want_n < n && n >= hnsw::HNSW_AUTO_THRESHOLD {
+        let graph = hot_cache::get_or_build_hnsw(
+            &ctx.shared.store,
+            &ctx.prefix_key,
+            &key,
+            b"vset",
+            &mat,
+            HnswMetric::Cosine,
+        );
+        let shortlist = want_n.saturating_add(32).min(n);
+        for (nid, _) in hnsw::hnsw_search(&graph, &q_f32, shortlist, None) {
+            let docid = &mat.docids[nid as usize];
             if let Ok(Some((exact_vec, attr))) =
-                vectorset_ds::read_elem(&ctx.shared.store, &ctx.prefix_key, &key, &h.docid, dim)
+                vectorset_ds::read_elem(&ctx.shared.store, &ctx.prefix_key, &key, docid, dim)
             {
-                hits.push((h.docid, (cosine(&query, &exact_vec) + 1.0) / 2.0, attr));
+                hits.push((docid.clone(), (cosine(&query, &exact_vec) + 1.0) / 2.0, attr));
             }
         }
     } else if want_n > 0 {
-        for idx in 0..n {
-            let score = if want_scores && n <= 256 {
-                match vectorset_ds::read_elem(
-                    &ctx.shared.store,
-                    &ctx.prefix_key,
-                    &key,
-                    &mat.docids[idx],
-                    dim,
-                ) {
-                    Ok(Some((exact_vec, _))) => (cosine(&query, &exact_vec) + 1.0) / 2.0,
-                    _ => (f64::from(sims[idx]) + 1.0) / 2.0,
+        let q_inv = vecmath_simd::inv_norm_f32(&q_f32);
+        let mut sims = vec![0.0f32; n];
+        vecmath_simd::batch_cosine_f32(&mat.data_f32, &mat.inv_norms, mat.dim, &q_f32, q_inv, &mut sims);
+        if want_n < n && n > 64 {
+            let shortlist = want_n.saturating_add(16).min(n);
+            let mut top = TopK::new(shortlist);
+            for (idx, &cos) in sims.iter().enumerate() {
+                let score = (f64::from(cos) + 1.0) / 2.0;
+                top.push(&mat.docids[idx], score);
+            }
+            // Rerank shortlisted finalists with exact f64 cosine for bit-exact scores.
+            for h in top.finish() {
+                if let Ok(Some((exact_vec, attr))) =
+                    vectorset_ds::read_elem(&ctx.shared.store, &ctx.prefix_key, &key, &h.docid, dim)
+                {
+                    hits.push((h.docid, (cosine(&query, &exact_vec) + 1.0) / 2.0, attr));
                 }
-            } else {
-                (f64::from(sims[idx]) + 1.0) / 2.0
-            };
-            hits.push((mat.docids[idx].clone(), score, mat.attrs[idx].clone()));
+            }
+        } else {
+            for idx in 0..n {
+                let score = if want_scores && n <= 256 {
+                    match vectorset_ds::read_elem(
+                        &ctx.shared.store,
+                        &ctx.prefix_key,
+                        &key,
+                        &mat.docids[idx],
+                        dim,
+                    ) {
+                        Ok(Some((exact_vec, _))) => (cosine(&query, &exact_vec) + 1.0) / 2.0,
+                        _ => (f64::from(sims[idx]) + 1.0) / 2.0,
+                    }
+                } else {
+                    (f64::from(sims[idx]) + 1.0) / 2.0
+                };
+                hits.push((mat.docids[idx].clone(), score, mat.attrs[idx].clone()));
+            }
         }
     }
     hits.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));

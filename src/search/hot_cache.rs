@@ -17,6 +17,8 @@ use crate::search::bm25::{build_slot_posting, SlotPosting};
 use crate::search::index_codec::posting::{remove_posting, upsert_posting};
 use crate::search::index_codec::{meta_key, DocRecord, PostEntry, TermStat};
 use crate::search::slot_table::DocSlotTable;
+use crate::search::ann::hnsw::{self, HnswIndex, HnswMetric, HnswParams};
+use crate::search::ann::hnsw_persist;
 use crate::search::vecmath::{VectorMatrix, VectorSetRow};
 use crate::store::{self, ops, Store};
 
@@ -47,6 +49,7 @@ pub struct IndexHotCache {
     termstats: DashMap<TermKey, TermStat>,
     sources: DashMap<Vec<u8>, Option<Arc<Value>>>,
     vectors: RwLock<Option<(u64, Arc<VectorMatrix>)>>,
+    hnsw: RwLock<Option<(u64, u8, Arc<HnswIndex>)>>,
     all_docids: RwLock<Option<DocIdList>>,
     slot_table: RwLock<Option<Arc<DocSlotTable>>>,
     slot_epoch: AtomicU64,
@@ -62,6 +65,7 @@ fn new_index_cache(expire_ms: u64) -> IndexHotCache {
         termstats: DashMap::new(),
         sources: DashMap::new(),
         vectors: RwLock::new(None),
+        hnsw: RwLock::new(None),
         all_docids: RwLock::new(None),
         slot_table: RwLock::new(None),
         slot_epoch: AtomicU64::new(1),
@@ -457,6 +461,7 @@ where
     }
     let built = Arc::new(VectorMatrix::from_doc_vectors(dim as usize, loader()?));
     *idx.vectors.write() = Some((dim, Arc::clone(&built)));
+    *idx.hnsw.write() = None;
     Ok(built)
 }
 
@@ -479,7 +484,41 @@ where
     }
     let built = Arc::new(VectorMatrix::from_vectorset_rows(dim as usize, loader()?));
     *idx.vectors.write() = Some((dim, Arc::clone(&built)));
+    *idx.hnsw.write() = None;
     Ok(built)
+}
+
+/// Lookup, cold-load from ORkv snapshot, or build an in-memory HNSW graph for `mat` (`19-2`).
+pub fn get_or_build_hnsw(
+    store: &Store,
+    prefix: &[u8],
+    index: &[u8],
+    field: &[u8],
+    mat: &VectorMatrix,
+    metric: HnswMetric,
+) -> Arc<HnswIndex> {
+    let idx = get_index_cache(store, prefix, index);
+    let dim = mat.dim as u64;
+    let mcode = metric as u8;
+    if let Some((cdim, cm, cached)) = idx.hnsw.read().as_ref() {
+        if *cdim == dim && *cm == mcode && hnsw::hnsw_len(cached) == mat.len() {
+            return Arc::clone(cached);
+        }
+    }
+    let fp = hnsw_persist::corpus_fingerprint(&mat.docids, mat.dim);
+    let skey = hnsw_persist::hnsw_snapshot_key(prefix, index, field);
+    let built = match hnsw_persist::load_hnsw_from_store(store, &skey, fp) {
+        Ok(Some(loaded)) if loaded.metric == metric && hnsw::hnsw_len(&loaded) == mat.len() => {
+            Arc::new(loaded)
+        }
+        _ => {
+            let fresh = hnsw::hnsw_from_matrix(mat, metric, HnswParams::default());
+            let _ = hnsw_persist::save_hnsw_to_store(store, &skey, &fresh, fp);
+            Arc::new(fresh)
+        }
+    };
+    *idx.hnsw.write() = Some((dim, mcode, Arc::clone(&built)));
+    built
 }
 
 #[path = "hot_cache_patch.rs"]

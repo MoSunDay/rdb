@@ -126,6 +126,7 @@ pub fn patch_doc(
         || new_doc.is_some_and(|n| !n.vector.is_empty());
     if touched_vec {
         *idx.vectors.write() = None;
+        *idx.hnsw.write() = None;
     }
 }
 
@@ -276,5 +277,6 @@ pub fn patch_docs_batch(
 
     if invalidate_vec {
         *idx.vectors.write() = None;
+        *idx.hnsw.write() = None;
     }
 }

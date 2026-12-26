@@ -106,6 +106,11 @@ impl EmbeddedDb {
         self.read_only
     }
 
+    /// Borrow a clone of the underlying shared server state.
+    pub fn shared(&self) -> Arc<Shared> {
+        Arc::clone(&self.shared)
+    }
+
     /// Bind an in-process Hrana HTTP v2/v3 Unix Domain Socket (`0600`) backed by
     /// this embedded database so sibling OS processes can share concurrent MVCC
     /// read/write access to the exact same local database directory.

@@ -1,0 +1,48 @@
+{
+  "todo": "19-2",
+  "backend": "avx2+fma",
+  "corpus": {
+    "vectors": 100000,
+    "dim": 768,
+    "clusters": 256,
+    "k": 10,
+    "queries": 40
+  },
+  "hnsw_params": {
+    "m": 16,
+    "m0": 32,
+    "ef_construction": 100,
+    "ef_search": 112
+  },
+  "hnsw_build_s": 49.377,
+  "snapshot": {
+    "bytes": 318466311,
+    "encode_ms": 1832.36,
+    "decode_ms": 1816.39
+  },
+  "kernel_100k_768d": {
+    "scalar_f64_p50_ms": 54.815,
+    "simd_bf_f32_p50_ms": 9.647,
+    "hnsw_simd_p50_ms": 0.284,
+    "hnsw_simd_p95_ms": 0.526,
+    "hnsw_simd_p99_ms": 0.677,
+    "speedup_vs_simd_bf_x": 33.97,
+    "speedup_vs_scalar_f64_x": 193.01,
+    "recall_at_10": 0.975
+  },
+  "live": {
+    "live_es_cold_snapshot_load_ms": 2360.37,
+    "live_http_es_knn_100k_768d": {
+      "queries": 40,
+      "p50_ms": 0.953,
+      "p95_ms": 1.123,
+      "p99_ms": 1.296
+    },
+    "live_resp_vsim_100k_768d": {
+      "queries": 39,
+      "p50_ms": 1.003,
+      "p95_ms": 1.25,
+      "p99_ms": 1.326
+    }
+  }
+}
