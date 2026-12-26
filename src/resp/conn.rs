@@ -119,10 +119,10 @@ async fn handle_conn_inner(sock: TcpStream, shared: Arc<state::Shared>) {
     let client_id = crate::command::client_cmd::register_client(peer_addr.clone());
     let _client_guard = ClientGuard(client_id);
     let (mut rd, mut wr) = sock.into_split();
-    let mut buf: Vec<u8> = Vec::with_capacity(16 * 1024);
-    let mut out: Vec<u8> = Vec::with_capacity(16 * 1024);
+    let mut buf: Vec<u8> = Vec::with_capacity(64 * 1024);
+    let mut out: Vec<u8> = Vec::with_capacity(64 * 1024);
     let mut chunk = vec![0u8; 65_536];
-    let mut parsed_cmds: Vec<Vec<Vec<u8>>> = Vec::with_capacity(64);
+    let mut parsed_cmds: Vec<Vec<Vec<u8>>> = Vec::with_capacity(128);
     let mut authed = false;
     // Per-connection transaction + RESP protocol state; dropped with the socket.
     let mut conn_state = ConnState {
@@ -201,20 +201,23 @@ async fn handle_conn_inner(sock: TcpStream, shared: Arc<state::Shared>) {
             return;
         }
 
-        // Parse all complete commands currently buffered in O(N) single pass (`15-2`: zero O(N^2) drain).
-        parsed_cmds.clear();
+        // Parse all complete commands in O(N) reusing inner Vec<Vec<u8>> buffers (`17-2`).
+        let mut parsed_len = 0usize;
         let mut parse_off = 0usize;
         loop {
-            match codec::parse_command(&buf[parse_off..]) {
-                codec::ParseOutcome::Incomplete => break,
-                codec::ParseOutcome::ProtocolError { msg, .. } => {
+            if parsed_len == parsed_cmds.len() {
+                parsed_cmds.push(Vec::with_capacity(4));
+            }
+            match codec::parse_command_into(&buf[parse_off..], &mut parsed_cmds[parsed_len]) {
+                codec::ReuseParseOutcome::Incomplete => break,
+                codec::ReuseParseOutcome::ProtocolError(msg) => {
                     codec::append_error(&mut out, &format!("ERR {msg}"));
                     let _ = wr.write_all(&out).await;
                     return;
                 }
-                codec::ParseOutcome::Complete { args, consumed } => {
+                codec::ReuseParseOutcome::Complete(consumed) => {
                     parse_off += consumed;
-                    parsed_cmds.push(args);
+                    parsed_len += 1;
                 }
             }
         }
@@ -226,12 +229,12 @@ async fn handle_conn_inner(sock: TcpStream, shared: Arc<state::Shared>) {
 
         let mut close = false;
         let mut idx = 0usize;
-        while idx < parsed_cmds.len() {
-            // Fast paths (`15-2`): batched reads (GET/EXISTS/MGET) & coalesced writes (SET/DEL/INCR/HSET).
+        while idx < parsed_len {
+            // Fast paths (`15-2`/`17-2`): batched reads (GET/EXISTS/MGET) & coalesced writes (SET/DEL/INCR/HSET).
             if authed && !conn_state.in_multi() && !super::pubsub::is_active(&pubsub_sess) {
                 let read_n = super::pipeline_read::try_exec_read_run(
                     &shared,
-                    &parsed_cmds[idx..],
+                    &parsed_cmds[idx..parsed_len],
                     conn_state.proto_ver,
                     &mut out,
                 );
@@ -247,12 +250,12 @@ async fn handle_conn_inner(sock: TcpStream, shared: Arc<state::Shared>) {
                 }
                 let write_n = super::pipeline_batch::try_exec_write_run(
                     &shared,
-                    &parsed_cmds[idx..],
+                    &parsed_cmds[idx..parsed_len],
                     &mut conn_state,
                     &mut out,
                 )
                 .await;
-                if write_n >= 2 {
+                if write_n >= 1 {
                     idx += write_n;
                     if out.len() >= OUT_FLUSH_THRESHOLD {
                         if write_all_timed(&mut wr, &out).await.is_err() {

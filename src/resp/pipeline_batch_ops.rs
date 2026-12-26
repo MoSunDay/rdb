@@ -89,47 +89,73 @@ pub(super) async fn exec_incr_run(
         guards.push(latch::lock(&shared.latch, lk).await);
     }
 
-    let meta_kinds = codec::meta_kinds();
-    let stride = 1 + meta_kinds.len();
-    let probe_keys = build_meta_probe_keys(prefix, &unique_lkeys, 0);
-    let Ok(existing) = store::multi_get_physical_bytes(&shared.store, &probe_keys) else {
-        drop(guards);
-        for _ in &parsed {
-            append_error(out, "ERR: incr failed");
-        }
-        return;
-    };
-
+    let any_typed = unique_lkeys
+        .values()
+        .any(|key| crate::resp::typed_key_filter::might_be_typed(&shared.store, prefix, key));
     let mut states: HashMap<&[u8], IncrKeyState> = HashMap::with_capacity(unique_lkeys.len());
-    for ((_, key), slot_slice) in unique_lkeys.iter().zip(existing.chunks_exact(stride)) {
-        let mut resolved = None;
-        for (&kind, opt_val) in meta_kinds.iter().zip(&slot_slice[1..]) {
-            if let Some(val) = opt_val {
-                let (expire_ms, payload) = codec::decode_envelope(val);
-                if expire::is_expired(expire_ms, now) {
-                    resolved = Some(IncrKeyState::Int { val: 0, expire_ms: 0, dirty: false, purge_expired: Some((kind, expire_ms)) });
-                } else if kind == codec::KIND_STRING_TTL {
-                    resolved = Some(match hash_cmd::parse_i64(payload) {
-                        Some(n) => IncrKeyState::Int { val: n, expire_ms, dirty: false, purge_expired: None },
-                        None => IncrKeyState::NotInt,
-                    });
-                } else {
-                    resolved = Some(IncrKeyState::WrongType);
-                }
-                break;
+    if !any_typed {
+        let probe_keys: Vec<Vec<u8>> = unique_lkeys
+            .values()
+            .map(|key| codec::string_key(prefix, key))
+            .collect();
+        let Ok(existing) = store::multi_get_physical_bytes(&shared.store, &probe_keys) else {
+            drop(guards);
+            for _ in &parsed {
+                append_error(out, "ERR: incr failed");
             }
-        }
-        let st = match resolved {
-            Some(s) => s,
-            None => match &slot_slice[0] {
-                Some(raw) => match hash_cmd::parse_i64(raw) {
+            return;
+        };
+        for ((_, key), opt_raw) in unique_lkeys.iter().zip(existing) {
+            let st = match opt_raw {
+                Some(raw) => match hash_cmd::parse_i64(&raw) {
                     Some(n) => IncrKeyState::Int { val: n, expire_ms: 0, dirty: false, purge_expired: None },
                     None => IncrKeyState::NotInt,
                 },
                 None => IncrKeyState::Int { val: 0, expire_ms: 0, dirty: false, purge_expired: None },
-            },
+            };
+            states.insert(*key, st);
+        }
+    } else {
+        let meta_kinds = codec::meta_kinds();
+        let stride = 1 + meta_kinds.len();
+        let probe_keys = build_meta_probe_keys(prefix, &unique_lkeys, 0);
+        let Ok(existing) = store::multi_get_physical_bytes(&shared.store, &probe_keys) else {
+            drop(guards);
+            for _ in &parsed {
+                append_error(out, "ERR: incr failed");
+            }
+            return;
         };
-        states.insert(*key, st);
+        for ((_, key), slot_slice) in unique_lkeys.iter().zip(existing.chunks_exact(stride)) {
+            let mut resolved = None;
+            for (&kind, opt_val) in meta_kinds.iter().zip(&slot_slice[1..]) {
+                if let Some(val) = opt_val {
+                    let (expire_ms, payload) = codec::decode_envelope(val);
+                    if expire::is_expired(expire_ms, now) {
+                        resolved = Some(IncrKeyState::Int { val: 0, expire_ms: 0, dirty: false, purge_expired: Some((kind, expire_ms)) });
+                    } else if kind == codec::KIND_STRING_TTL {
+                        resolved = Some(match hash_cmd::parse_i64(payload) {
+                            Some(n) => IncrKeyState::Int { val: n, expire_ms, dirty: false, purge_expired: None },
+                            None => IncrKeyState::NotInt,
+                        });
+                    } else {
+                        resolved = Some(IncrKeyState::WrongType);
+                    }
+                    break;
+                }
+            }
+            let st = match resolved {
+                Some(s) => s,
+                None => match &slot_slice[0] {
+                    Some(raw) => match hash_cmd::parse_i64(raw) {
+                        Some(n) => IncrKeyState::Int { val: n, expire_ms: 0, dirty: false, purge_expired: None },
+                        None => IncrKeyState::NotInt,
+                    },
+                    None => IncrKeyState::Int { val: 0, expire_ms: 0, dirty: false, purge_expired: None },
+                },
+            };
+            states.insert(*key, st);
+        }
     }
 
     let mut replies: Vec<Result<i64, &'static str>> = Vec::with_capacity(parsed.len());
@@ -203,16 +229,15 @@ pub(super) async fn exec_incr_run(
                     Ok(v) => append_int(out, v),
                     Err(e) => append_error(out, e),
                 }
-                crate::monitor::observe_latency(&shared.monitor, mode, "incr", false, per_cmd_ms);
             }
         }
         Err(_) => {
             for _ in 0..parsed.len() {
                 append_error(out, "ERR: incr failed");
-                crate::monitor::observe_latency(&shared.monitor, mode, "incr", false, per_cmd_ms);
             }
         }
     }
+    crate::monitor::observe_latency_batch(&shared.monitor, mode, "incr", false, per_cmd_ms, parsed.len());
 }
 
 // ---------------------------------------------------------------------------

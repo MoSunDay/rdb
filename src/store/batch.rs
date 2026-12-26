@@ -121,6 +121,18 @@ impl WriteBatch {
     pub fn size_in_bytes(&self) -> usize {
         self.bytes
     }
+
+    #[inline]
+    pub(crate) fn for_each_put_key(&self, mut f: impl FnMut(&[u8])) {
+        for op in &self.inner.ops {
+            if let orkv_lsm::WriteOp::Put { key, .. }
+            | orkv_lsm::WriteOp::BlobRef { key, .. }
+            | orkv_lsm::WriteOp::PreparedPut { key, .. } = op
+            {
+                f(key.as_slice());
+            }
+        }
+    }
 }
 
 #[cfg(all(feature = "backend-orkv", not(feature = "backend-rocksdb")))]
@@ -204,6 +216,15 @@ impl WriteBatch {
                 BatchOp::DeleteRange(lo, hi) => lo.len() + hi.len() + 8,
             })
             .sum()
+    }
+
+    #[inline]
+    pub(crate) fn for_each_put_key(&self, mut f: impl FnMut(&[u8])) {
+        for op in &self.ops {
+            if let BatchOp::Put(k, _) = op {
+                f(k.as_slice());
+            }
+        }
     }
 }
 

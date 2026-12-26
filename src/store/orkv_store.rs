@@ -78,6 +78,7 @@ pub struct OrkvStore {
     open_sync: SyncMode,
     coalescer: Arc<GroupCommitCoalescer>,
     resp_gc: Arc<RespGroupCommitter>,
+    typed_filter: Arc<crate::resp::typed_key_filter::TypedKeyFilter>,
     has_dispatch: AtomicBool,
     write_dispatch: RwLock<Option<WriteDispatchFn>>,
 }
@@ -105,9 +106,17 @@ pub fn open_with_sync(path: &str, sync: SyncMode) -> Result<OrkvStore, String> {
         open_sync: sync,
         coalescer: Arc::new(GroupCommitCoalescer::default()),
         resp_gc: Arc::new(RespGroupCommitter::default()),
+        typed_filter: Arc::new(crate::resp::typed_key_filter::new_filter()),
         has_dispatch: AtomicBool::new(false),
         write_dispatch: RwLock::new(None),
     })
+}
+
+#[inline]
+pub(crate) fn typed_key_filter(
+    store: &OrkvStore,
+) -> &crate::resp::typed_key_filter::TypedKeyFilter {
+    &store.typed_filter
 }
 
 #[inline]
@@ -134,6 +143,7 @@ pub fn open_read_only(path: &str) -> Result<OrkvStore, String> {
         open_sync: SyncMode::Full,
         coalescer: Arc::new(GroupCommitCoalescer::default()),
         resp_gc: Arc::new(RespGroupCommitter::default()),
+        typed_filter: Arc::new(crate::resp::typed_key_filter::new_filter()),
         has_dispatch: AtomicBool::new(false),
         write_dispatch: RwLock::new(None),
     })
@@ -423,6 +433,7 @@ pub fn batch_write(store: &OrkvStore, batch: WriteBatch) -> Result<(), String> {
     if batch.is_empty() {
         return Ok(());
     }
+    crate::resp::typed_key_filter::observe_batch(&store.typed_filter, &batch);
     let route = batch.first_routing_key().map(|k| k.to_vec());
     let lsm_wb = into_lsm_batch(batch);
     if store.has_dispatch.load(Ordering::Acquire) {
@@ -459,6 +470,7 @@ pub fn stage_batch_elr(
     if store.has_dispatch.load(Ordering::Acquire) || store.open_sync != SyncMode::Full {
         return Ok(None);
     }
+    crate::resp::typed_key_filter::observe_batch(&store.typed_filter, &batch);
     let lsm_wb = into_lsm_batch(batch);
     match &store.inner {
         OrkvInner::ReadWrite(s) => {

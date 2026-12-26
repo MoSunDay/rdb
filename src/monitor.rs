@@ -262,6 +262,26 @@ pub fn observe_latency(c: &Collector, type_label: &str, cmd: &str, is_moved: boo
         .observe(ms);
 }
 
+/// Resolve the Prometheus histogram handle once for a coalesced batch (`17-2`).
+pub fn observe_latency_batch(
+    c: &Collector,
+    type_label: &str,
+    cmd: &str,
+    is_moved: bool,
+    ms: f64,
+    count: usize,
+) {
+    if count == 0 {
+        return;
+    }
+    let h = c
+        .latency
+        .with_label_values(&[type_label, cmd, if is_moved { "true" } else { "false" }]);
+    for _ in 0..count {
+        h.observe(ms);
+    }
+}
+
 /// Go zeroes all five state labels then sets the parsed one to 1.
 pub fn refresh_state_gauge(c: &Collector, label: &str) {
     for s in STATES {

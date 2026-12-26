@@ -1,17 +1,20 @@
-//! Cross-connection RESP write Group-Commit coordinator (`15-2`).
+//! Cross-connection RESP write Group-Commit coordinator with ORkv Aether ELR
+//! and sub-millisecond `Condvar` hrtimer coalescing (`15-2` / `17-2`).
 //!
-//! Coalesces concurrent `WriteBatch` commits from multiple RESP connections
-//! (covering `SET`, `HSET`, `LPUSH`, `RPUSH`, `SADD`, `ZADD`, `XADD`, `DEL`,
-//! `INCR`, `EXPIRE`, `JSON.SET`, `MULTI/EXEC`, and pipeline write runs) on
-//! local `SyncMode::Full` ORkv stores into a single atomic `LsmWriteBatch` +
-//! single `fdatasync` wave while keeping `0µs` wait overhead for `c=1` and
-//! strict `RPO=0` (`SIGKILL` zero data loss).
+//! Runs a persistent per-burst Leader loop on a single blocking worker thread
+//! (zero per-wave `spawn_blocking` hops, zero tokio 1ms timer-wheel rounding):
+//! - `c=1`: `0µs` wait, immediate `stage_batch_elr -> wait_staged_durable`.
+//! - `c >= 2`: microsecond-precision `Condvar::wait_timeout(220µs)` woken in
+//!   ~5µs once `pending.len() >= target_wave`, collapsing all concurrent writers
+//!   into ONE atomic `LsmWriteBatch` + ONE strict `fdatasync` (`RPO=0`).
+//! - Keeps ORkv `staged_waiters == 1` so ORkv's internal Stage-B coalescer adds
+//!   `0µs` extra wait.
 
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
+use std::time::{Duration, Instant};
 
-use tokio::sync::{oneshot, Notify};
+use tokio::sync::oneshot;
 
 use crate::store::batch::WriteBatch;
 use crate::store::ops;
@@ -19,9 +22,17 @@ use crate::store::rocksdb::Store;
 #[cfg(feature = "backend-orkv")]
 use crate::store::rocksdb::SyncMode;
 
-const MAX_WAVE_BATCHES: usize = 128;
-const MAX_WAVE_BYTES: usize = 4 * 1024 * 1024;
-const ADAPTIVE_COALESCE_WINDOW: Duration = Duration::from_micros(300);
+const MAX_WAVE_BATCHES: usize = 256;
+const MAX_WAVE_BYTES: usize = 8 * 1024 * 1024;
+const COALESCE_BUDGET: Duration = Duration::from_micros(220);
+const BURST_LINGER: Duration = Duration::from_micros(250);
+const IDLE_DECAY_US: u64 = 15_000;
+
+#[inline]
+fn mono_us() -> u64 {
+    static START: OnceLock<Instant> = OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_micros() as u64
+}
 
 struct PendingRespWrite {
     batch: WriteBatch,
@@ -39,11 +50,12 @@ struct QueueState {
 #[derive(Default)]
 pub struct RespGroupCommitter {
     state: Mutex<QueueState>,
-    threshold_wake: Notify,
+    cv: Condvar,
     waves_total: AtomicU64,
     batches_total: AtomicU64,
     inflight_writers: AtomicUsize,
     last_wave_len: AtomicUsize,
+    last_wave_at_us: AtomicU64,
 }
 
 /// Construct a fresh [`RespGroupCommitter`].
@@ -69,15 +81,21 @@ pub fn store_stats(store: &Store) -> (u64, u64) {
     }
 }
 
+#[inline]
+fn target_wave_len(c: &RespGroupCommitter) -> usize {
+    let active = c.inflight_writers.load(Ordering::Acquire);
+    let now = mono_us();
+    let last_at = c.last_wave_at_us.load(Ordering::Acquire);
+    let prev = if active <= 1 && now.saturating_sub(last_at) > IDLE_DECAY_US {
+        c.last_wave_len.store(1, Ordering::Release);
+        1
+    } else {
+        c.last_wave_len.load(Ordering::Acquire)
+    };
+    active.max(prev).min(MAX_WAVE_BATCHES)
+}
+
 /// Commit a RESP `WriteBatch` through cross-connection Leader-Follower Group Commit.
-///
-/// - Local `SyncMode::Full` ORkv (standalone): Wave 1 flushes immediately (`0µs`
-///   wait for `c=1`); concurrent writes arriving during Wave 1's `fdatasync`
-///   coalesce into Wave 2 and share ONE atomic `LsmWriteBatch` + `fdatasync`.
-///   Waiters only receive `Ok(())` AFTER `fdatasync` succeeds (`RPO=0`).
-/// - Local `SyncMode::Normal`/`Off` ORkv: direct inline `ops::batch_write` with
-///   zero `spawn_blocking` hop.
-/// - Clustered / non-ORkv stores: falls back cleanly to `ops::batch_write_async`.
 pub async fn commit_resp_batch(store: Arc<Store>, batch: WriteBatch) -> Result<(), String> {
     if batch.is_empty() {
         return Ok(());
@@ -103,36 +121,36 @@ pub async fn commit_resp_batch(store: Arc<Store>, batch: WriteBatch) -> Result<(
     let (tx, rx) = oneshot::channel();
     let batch_bytes = batch.size_in_bytes();
     let active_now = committer.inflight_writers.fetch_add(1, Ordering::AcqRel) + 1;
-    let prev_wave = committer.last_wave_len.load(Ordering::Acquire);
-    let target_wave = active_now.max(prev_wave).min(MAX_WAVE_BATCHES);
-    let (become_leader, hit_threshold, initial_wait) = {
+    let target = active_now
+        .max(committer.last_wave_len.load(Ordering::Acquire))
+        .min(MAX_WAVE_BATCHES);
+    let become_leader = {
         let mut st = committer
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         st.pending_bytes += batch_bytes;
         st.pending.push(PendingRespWrite { batch, tx });
-        let threshold = st.pending.len() >= MAX_WAVE_BATCHES
-            || st.pending_bytes >= MAX_WAVE_BYTES
-            || (target_wave > 1 && st.pending.len() >= target_wave);
+        let cur_len = st.pending.len();
+        let cur_bytes = st.pending_bytes;
         if !st.flushing {
             st.flushing = true;
-            // c=1 suffers 0us delay; concurrent writers wait up to 300us (or wake
-            // instantly once `target_wave` peers arrive) so Wave 1 never splits!
-            (true, threshold, target_wave > 1 && !threshold)
+            true
         } else {
-            (false, threshold, false)
+            if cur_len == 1
+                || cur_len >= target
+                || cur_len >= MAX_WAVE_BATCHES
+                || cur_bytes >= MAX_WAVE_BYTES
+            {
+                committer.cv.notify_one();
+            }
+            false
         }
     };
-    if hit_threshold {
-        committer.threshold_wake.notify_one();
-    }
     if become_leader {
-        let store_bg = Arc::clone(&store);
+        let store_weak = Arc::downgrade(&store);
         let comm_bg = Arc::clone(&committer);
-        tokio::spawn(async move {
-            run_flush_waves(store_bg, comm_bg, initial_wait).await;
-        });
+        tokio::task::spawn_blocking(move || run_flush_loop_blocking(store_weak, comm_bg));
     }
     let out = rx
         .await
@@ -141,42 +159,133 @@ pub async fn commit_resp_batch(store: Arc<Store>, batch: WriteBatch) -> Result<(
     out
 }
 
-async fn run_flush_waves(
-    store: Arc<Store>,
-    committer: Arc<RespGroupCommitter>,
-    initial_wait: bool,
-) {
-    if initial_wait {
-        let _ = tokio::time::timeout(
-            ADAPTIVE_COALESCE_WINDOW,
-            committer.threshold_wake.notified(),
-        )
-        .await;
+fn reply_all(waiters: Vec<oneshot::Sender<Result<(), String>>>, res: Result<(), String>) {
+    match res {
+        Ok(()) => {
+            for tx in waiters {
+                let _ = tx.send(Ok(()));
+            }
+        }
+        Err(e) => {
+            for tx in waiters {
+                let _ = tx.send(Err(e.clone()));
+            }
+        }
     }
+}
+
+struct FlushGuard {
+    committer: Arc<RespGroupCommitter>,
+    active: bool,
+}
+
+impl Drop for FlushGuard {
+    fn drop(&mut self) {
+        if self.active {
+            let mut st = self
+                .committer
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            st.flushing = false;
+            st.pending_bytes = 0;
+            for item in std::mem::take(&mut st.pending) {
+                let _ = item.tx.send(Err("resp group commit leader stopped".to_string()));
+            }
+        }
+    }
+}
+
+fn flush_one_wave(store: &Store, merged: WriteBatch) -> Result<(), String> {
+    #[cfg(feature = "backend-orkv")]
+    #[allow(irrefutable_let_patterns)]
+    if let Store::Orkv(orkv) = store {
+        if crate::store::orkv_store::supports_elr(orkv) {
+            return match crate::store::orkv_store::stage_batch_elr(orkv, merged)? {
+                Some(staged) => crate::store::orkv_store::wait_staged_durable(orkv, staged),
+                None => Ok(()),
+            };
+        }
+    }
+    ops::batch_write(store, merged)
+}
+
+fn run_flush_loop_blocking(store_weak: Weak<Store>, committer: Arc<RespGroupCommitter>) {
+    let mut fg = FlushGuard {
+        committer: Arc::clone(&committer),
+        active: true,
+    };
+
     loop {
         let wave = {
             let mut st = committer
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+            // If queue is empty right after a multi-client wave, linger briefly on hrtimer
+            // Condvar (woken in ~5us when the first peer of the next round arrives) so we
+            // avoid spawning a brand-new blocking task per wave.
             if st.pending.is_empty() {
-                st.flushing = false;
-                if committer.inflight_writers.load(Ordering::Acquire) == 0 {
-                    committer.last_wave_len.store(1, Ordering::Release);
+                if committer.last_wave_len.load(Ordering::Acquire) > 1
+                    && store_weak.strong_count() > 0
+                {
+                    let (g, _) = committer
+                        .cv
+                        .wait_timeout(st, BURST_LINGER)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    st = g;
                 }
-                return;
+                if st.pending.is_empty() {
+                    st.flushing = false;
+                    fg.active = false;
+                    return;
+                }
             }
+
+            // Sub-millisecond hrtimer coalescing for concurrent bursts (`c=1` skips with 0us wait).
+            let target = target_wave_len(&committer);
+            if target > 1
+                && st.pending.len() < target
+                && st.pending.len() < MAX_WAVE_BATCHES
+                && st.pending_bytes < MAX_WAVE_BYTES
+            {
+                let deadline = Instant::now() + COALESCE_BUDGET;
+                loop {
+                    let cur_target = target_wave_len(&committer);
+                    if st.pending.len() >= cur_target
+                        || st.pending.len() >= MAX_WAVE_BATCHES
+                        || st.pending_bytes >= MAX_WAVE_BYTES
+                    {
+                        break;
+                    }
+                    let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                        break;
+                    };
+                    let (g, to) = committer
+                        .cv
+                        .wait_timeout(st, rem)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    st = g;
+                    if to.timed_out() {
+                        break;
+                    }
+                }
+            }
+
             st.pending_bytes = 0;
             std::mem::take(&mut st.pending)
         };
+
         let wave_len = wave.len();
+        let total_ops: usize = wave.iter().map(|i| i.batch.len()).sum();
         let mut waiters = Vec::with_capacity(wave_len);
         let merged = if wave_len == 1 {
             let item = wave.into_iter().next().expect("wave_len == 1");
             waiters.push(item.tx);
             item.batch
         } else {
-            let mut m = WriteBatch::with_capacity(wave_len * 2);
+            let mut m = WriteBatch::with_capacity(total_ops);
             for item in wave {
                 m.extend_batch(item.batch);
                 waiters.push(item.tx);
@@ -184,24 +293,32 @@ async fn run_flush_waves(
             m
         };
 
-        let res = ops::batch_write_async(Arc::clone(&store), merged).await;
-        committer.last_wave_len.store(wave_len, Ordering::Release);
+        let Some(store) = store_weak.upgrade() else {
+            reply_all(waiters, Err("store closed".to_string()));
+            continue;
+        };
+
+        let res = flush_one_wave(&store, merged);
+        // Drop Arc<Store> BEFORE waking waiters so immediate drop+reopen never sees LOCK held.
+        drop(store);
+
+        let cur_inflight = committer.inflight_writers.load(Ordering::Acquire);
+        let prev = committer.last_wave_len.load(Ordering::Acquire);
+        let peak = wave_len.max(cur_inflight).min(MAX_WAVE_BATCHES);
+        let next_est = if peak >= prev {
+            peak
+        } else if wave_len <= 1 && cur_inflight == 0 {
+            1
+        } else {
+            prev.saturating_sub(1).max(peak).max(1)
+        };
+        committer.last_wave_len.store(next_est, Ordering::Release);
+        committer.last_wave_at_us.store(mono_us(), Ordering::Release);
         committer.waves_total.fetch_add(1, Ordering::Relaxed);
         committer
             .batches_total
             .fetch_add(wave_len as u64, Ordering::Relaxed);
-        match res {
-            Ok(()) => {
-                for tx in waiters {
-                    let _ = tx.send(Ok(()));
-                }
-            }
-            Err(e) => {
-                for tx in waiters {
-                    let _ = tx.send(Err(e.clone()));
-                }
-            }
-        }
+        reply_all(waiters, res);
     }
 }
 
@@ -240,7 +357,6 @@ mod tests {
         );
         drop(st);
 
-        // Reopen fresh store and verify 100% of 128 keys survived durably.
         let st2 = store::open_with_sync(path, crate::store::SyncMode::Full).unwrap();
         for w in 0..32usize {
             for i in 0..4usize {

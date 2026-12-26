@@ -164,6 +164,24 @@ pub async fn set(ctx: &mut Ctx<'_>) {
         arity(ctx.out, "set");
         return;
     }
+    // Fast path (`17-2`): plain `SET key val` on a key guaranteed never typed/TTL skips 9 LSM probes.
+    if ctx.args.len() == 2
+        && !crate::resp::typed_key_filter::might_be_typed(
+            &ctx.shared.store,
+            &ctx.prefix_key,
+            &ctx.args[0],
+        )
+    {
+        let phys = codec::string_key(&ctx.prefix_key, &ctx.args[0]);
+        let _guard = latch::lock(&ctx.shared.latch, &phys).await;
+        let mut batch = WriteBatch::with_capacity(1);
+        batch.put(&phys, &ctx.args[1]);
+        match ctx.commit(batch).await {
+            Ok(()) => append_string(ctx.out, "OK"),
+            Err(_) => append_error(ctx.out, "ERR: set key failed"),
+        }
+        return;
+    }
     let opts = match string_opts::parse(&ctx.args[2..]) {
         Ok(opts) => opts,
         Err(err) => {

@@ -58,6 +58,93 @@ pub fn parse_command(buf: &[u8]) -> ParseOutcome {
     }
 }
 
+/// Result of parsing one command into a reusable `Vec<Vec<u8>>` buffer (`17-2`).
+pub enum ReuseParseOutcome {
+    Incomplete,
+    Complete(usize),
+    ProtocolError(String),
+}
+
+/// Zero-allocation steady-state RESP parser reusing `dst`'s existing inner `Vec<u8>`
+/// allocations for `*N` multibulk commands; falls back to `parse_command` for inline.
+pub fn parse_command_into(buf: &[u8], dst: &mut Vec<Vec<u8>>) -> ReuseParseOutcome {
+    if buf.is_empty() {
+        return ReuseParseOutcome::Incomplete;
+    }
+    if buf[0] != b'*' {
+        return match parse_command(buf) {
+            ParseOutcome::Incomplete => ReuseParseOutcome::Incomplete,
+            ParseOutcome::Complete { args, consumed } => {
+                *dst = args;
+                ReuseParseOutcome::Complete(consumed)
+            }
+            ParseOutcome::ProtocolError { msg, .. } => ReuseParseOutcome::ProtocolError(msg),
+        };
+    }
+    let mut i = 1usize;
+    while i < buf.len() {
+        if buf[i] == b'\n' {
+            if buf[i - 1] != b'\r' {
+                return ReuseParseOutcome::ProtocolError("invalid multibulk length".into());
+            }
+            let count = match parse_int(&buf[1..i - 1]) {
+                Some(n) if (0..=MAX_MULTIBULK_COUNT).contains(&n) => n as usize,
+                _ => return ReuseParseOutcome::ProtocolError("invalid multibulk length".into()),
+            };
+            let mut pos = i + 1;
+            let mut arg_idx = 0usize;
+            while arg_idx < count {
+                if pos >= buf.len() {
+                    return ReuseParseOutcome::Incomplete;
+                }
+                if buf[pos] != b'$' {
+                    return ReuseParseOutcome::ProtocolError(format!(
+                        "expected '$', got '{}'",
+                        buf[pos] as char
+                    ));
+                }
+                let start = pos + 1;
+                let mut j = start;
+                while j < buf.len() && buf[j] != b'\n' {
+                    j += 1;
+                }
+                if j >= buf.len() {
+                    return ReuseParseOutcome::Incomplete;
+                }
+                if j == start || buf[j - 1] != b'\r' {
+                    return ReuseParseOutcome::ProtocolError("invalid bulk length".into());
+                }
+                let blen = match parse_int(&buf[start..j - 1]) {
+                    Some(n) if (0..=MAX_BULK_LEN).contains(&n) => n as usize,
+                    _ => return ReuseParseOutcome::ProtocolError("invalid bulk length".into()),
+                };
+                let body_start = j + 1;
+                let body_end = body_start + blen;
+                if body_end + 2 > buf.len() {
+                    return ReuseParseOutcome::Incomplete;
+                }
+                if buf[body_end] != b'\r' || buf[body_end + 1] != b'\n' {
+                    return ReuseParseOutcome::ProtocolError("invalid bulk terminator".into());
+                }
+                if arg_idx < dst.len() {
+                    dst[arg_idx].clear();
+                    dst[arg_idx].extend_from_slice(&buf[body_start..body_end]);
+                } else {
+                    let mut v = Vec::with_capacity(blen);
+                    v.extend_from_slice(&buf[body_start..body_end]);
+                    dst.push(v);
+                }
+                pos = body_end + 2;
+                arg_idx += 1;
+            }
+            dst.truncate(count);
+            return ReuseParseOutcome::Complete(pos);
+        }
+        i += 1;
+    }
+    ReuseParseOutcome::Incomplete
+}
+
 /// redcon `parseInt`: empty input -> 0/ok; ASCII digits with an optional
 /// leading '-'; overflow returns None so crafted huge lengths cannot wrap
 /// around into a small bulk/array length.
