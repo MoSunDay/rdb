@@ -1,0 +1,38 @@
+//! Multi-Node Append-Only Chunk / Extent Store Data Plane (`22-1`).
+//!
+//! Provides a zero-LSM-compaction, append-only immutable segment storage engine
+//! designed for large file/stream/snapshot payloads (S3 objects, Kafka/AMQP log
+//! segments, HNSW/columnar snapshots) paired with ORkv as the strongly consistent
+//! Meta Plane:
+//! - `types`: `ExtentId`, `ExtentState`, `ChunkSlice`, `ReplicaTarget`, `ExtentConfig`;
+//! - `local_store`: CRC32C segment engine, coalesced `fdatasync` (`RPO=0`), lock-free
+//!   `FileExt::read_at` Range Read, crash-recovery tail truncation, `seal()` & `unlink()`;
+//! - `repl_proto` / `repl_server` / `repl_client`: `RDBEXT1` binary wire protocol with
+//!   persistent multi-lane TCP pool, optional LZ4 compression, 3-replica parallel
+//!   exact-offset `AppendAt`, `EpochFence`, and automatic failover Range Read.
+
+pub mod local_store;
+mod segment_codec;
+pub mod repl_client;
+pub mod repl_proto;
+pub mod repl_server;
+pub mod types;
+
+#[cfg(test)]
+mod tests;
+
+pub use local_store::{
+    local_append, local_append_at, local_extent_file_path, local_fence_epoch, local_list_extents,
+    local_read_range, local_seal, local_stat, local_unlink, open_local_extent_store,
+    LocalExtentStore,
+};
+pub use repl_client::{
+    extent_rpc, new_extent_client_pool, new_replicated_extent_cluster, replicated_append,
+    replicated_fence_epoch, replicated_read_range, replicated_read_stream, replicated_seal,
+    replicated_unlink, ExtentClientPool, ReplicatedExtentCluster,
+};
+pub use repl_server::{start_extent_server, stop_extent_server, ExtentServerHandle};
+pub use types::{
+    extent_crc32c, ChunkSlice, ExtentConfig, ExtentError, ExtentId, ExtentResult, ExtentStat,
+    ExtentState, ReplicaTarget, SyncMode, DEFAULT_SEGMENT_MAX_BYTES, DEFAULT_STREAM_CHUNK_BYTES,
+};

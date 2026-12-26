@@ -27,6 +27,8 @@ pub mod embedded;
 #[cfg(feature = "full")]
 pub mod es;
 #[cfg(feature = "full")]
+pub mod extent;
+#[cfg(feature = "full")]
 pub mod hash;
 #[cfg(feature = "full")]
 pub mod kafka;

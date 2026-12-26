@@ -1,0 +1,393 @@
+//! Persistent pooled `RDBEXT1` client & 3-replica pipeline driver (`22-1`).
+//!
+//! Features:
+//! - Multi-lane persistent TCP connection pool per peer (auto-reconnect + LZ4 wire frames);
+//! - Leader -> 2 Followers parallel/pipelined 3-replica append (`AppendAt` exact-offset
+//!   replication, strict `EpochFence`, quorum/full `fdatasync` ACK for `RPO=0`);
+//! - Local-first zero-copy `pread` Range Read with automatic failover to healthy replicas
+//!   on node failure or CRC32C bit-rot detection, plus 256 KiB chunked streaming reads.
+
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use dashmap::DashMap;
+use futures::future::join_all;
+use tokio::io::AsyncWriteExt;
+use tokio::net::TcpStream;
+use tokio::sync::Mutex as AsyncMutex;
+
+use super::local_store::{
+    local_append, local_fence_epoch, local_read_range, local_seal, local_unlink, LocalExtentStore,
+};
+use super::repl_proto::{
+    decode_response, encode_request, response_err_to_extent_error, ExtentRequest, ExtentResponse,
+};
+use super::repl_server::read_wire_frame;
+use super::types::{
+    ChunkSlice, ExtentConfig, ExtentError, ExtentId, ExtentResult, ExtentStat, ReplicaTarget,
+};
+
+struct PeerPool {
+    lanes: Vec<AsyncMutex<Option<TcpStream>>>,
+    rr: AtomicUsize,
+}
+
+/// Persistent multi-lane TCP client pool speaking `RDBEXT1`.
+pub struct ExtentClientPool {
+    peers: DashMap<String, Arc<PeerPool>>,
+    req_seq: AtomicU64,
+    cfg: ExtentConfig,
+}
+
+/// Multi-node replicated Extent client combining a local store + remote peer pool.
+pub struct ReplicatedExtentCluster {
+    pub local_node_id: u64,
+    pub local_store: Arc<LocalExtentStore>,
+    pub pool: Arc<ExtentClientPool>,
+    pub cfg: ExtentConfig,
+}
+
+/// Create a new persistent [`ExtentClientPool`].
+pub fn new_extent_client_pool(cfg: ExtentConfig) -> Arc<ExtentClientPool> {
+    Arc::new(ExtentClientPool {
+        peers: DashMap::new(),
+        req_seq: AtomicU64::new(1),
+        cfg,
+    })
+}
+
+/// Create a [`ReplicatedExtentCluster`] combining local segment storage with pooled RPCs.
+pub fn new_replicated_extent_cluster(
+    local_node_id: u64,
+    local_store: Arc<LocalExtentStore>,
+    cfg: ExtentConfig,
+) -> Arc<ReplicatedExtentCluster> {
+    let pool = new_extent_client_pool(cfg.clone());
+    Arc::new(ReplicatedExtentCluster {
+        local_node_id,
+        local_store,
+        pool,
+        cfg,
+    })
+}
+
+fn peer_pool(pool: &ExtentClientPool, addr: &str) -> Arc<PeerPool> {
+    if let Some(hit) = pool.peers.get(addr) {
+        return Arc::clone(hit.value());
+    }
+    let lane_cnt = pool.cfg.pool_lanes.max(1);
+    let lanes = (0..lane_cnt).map(|_| AsyncMutex::new(None)).collect();
+    let fresh = Arc::new(PeerPool { lanes, rr: AtomicUsize::new(0) });
+    let entry = pool.peers.entry(addr.to_string()).or_insert_with(|| Arc::clone(&fresh));
+    Arc::clone(entry.value())
+}
+
+/// Execute one `RDBEXT1` RPC against `addr` over a persistent pooled lane (1 reconnect retry).
+pub async fn extent_rpc(
+    pool: &ExtentClientPool,
+    addr: &str,
+    req: &ExtentRequest,
+) -> ExtentResult<ExtentResponse> {
+    let pp = peer_pool(pool, addr);
+    let lane_idx = pp.rr.fetch_add(1, Ordering::Relaxed) % pp.lanes.len();
+    let req_id = pool.req_seq.fetch_add(1, Ordering::Relaxed);
+    let wire = encode_request(req_id, req, pool.cfg.lz4_enabled)?;
+    let timeout = Duration::from_millis(pool.cfg.io_timeout_ms.max(200));
+
+    let mut guard = pp.lanes[lane_idx].lock().await;
+    for attempt in 0..2 {
+        if guard.is_none() {
+            let conn = tokio::time::timeout(timeout, TcpStream::connect(addr))
+                .await
+                .map_err(|_| ExtentError::Io(format!("connect timeout {addr}")))?
+                .map_err(|e| ExtentError::Io(format!("connect {addr}: {e}")))?;
+            let _ = conn.set_nodelay(true);
+            *guard = Some(conn);
+        }
+        let Some(sock) = guard.as_mut() else {
+            return Err(ExtentError::Io("missing pooled socket".into()));
+        };
+        let io_res = tokio::time::timeout(timeout, async {
+            sock.write_all(&wire).await.map_err(|e| ExtentError::Io(e.to_string()))?;
+            read_wire_frame(sock).await
+        })
+        .await;
+        match io_res {
+            Ok(Ok((op, resp_id, body))) if resp_id == req_id => return decode_response(op, &body),
+            Ok(Ok(_)) => {
+                *guard = None;
+                return Err(ExtentError::Protocol("mismatched req_id".into()));
+            }
+            Ok(Err(e)) => {
+                *guard = None;
+                if attempt == 1 {
+                    return Err(e);
+                }
+            }
+            Err(_) => {
+                *guard = None;
+                if attempt == 1 {
+                    return Err(ExtentError::Io(format!("rpc timeout {addr}")));
+                }
+            }
+        }
+    }
+    Err(ExtentError::Io(format!("rpc exhausted retries for {addr}")))
+}
+
+fn unwrap_rpc_slice(resp: ExtentResponse, req_epoch: u64, extent_id: ExtentId) -> ExtentResult<ChunkSlice> {
+    match resp {
+        ExtentResponse::Slice(s) => Ok(s),
+        ExtentResponse::Err { code, epoch_hint, msg } => {
+            Err(response_err_to_extent_error(code, epoch_hint, msg, req_epoch, extent_id))
+        }
+        _ => Err(ExtentError::Protocol("unexpected rpc response for append".into())),
+    }
+}
+
+/// 3-replica parallel/pipelined append (`RPO=0` + `EpochFence`):
+/// writes locally first to assign exact `(offset, crc32c)`, fans out `AppendAt` in parallel
+/// to remote replicas, and returns `Ok(ChunkSlice)` only once `acked >= required_acks`.
+pub async fn replicated_append(
+    cluster: &ReplicatedExtentCluster,
+    extent_id: ExtentId,
+    epoch: u64,
+    payload: &[u8],
+    replicas: &[ReplicaTarget],
+    required_acks: usize,
+) -> ExtentResult<ChunkSlice> {
+    if replicas.is_empty() || required_acks == 0 || required_acks > replicas.len() {
+        return Err(ExtentError::InvalidArg("invalid replica set or required_acks".into()));
+    }
+    let has_local = replicas.iter().any(|r| r.node_id == cluster.local_node_id);
+    if !has_local {
+        return Err(ExtentError::InvalidArg("leader must belong to replica set".into()));
+    }
+    // 1. Local leader append (`fdatasync` `RPO=0` + assigns canonical `offset` & `crc32c`).
+    let st_c = Arc::clone(&cluster.local_store);
+    let pl_c = payload.to_vec();
+    let slice = tokio::task::spawn_blocking(move || local_append(&st_c, extent_id, epoch, &pl_c))
+        .await
+        .map_err(|e| ExtentError::Io(e.to_string()))??;
+
+    let mut acked = 1usize;
+    if acked >= required_acks && replicas.len() == 1 {
+        return Ok(slice);
+    }
+
+    // 2. Parallel `AppendAt` fan-out to remote followers over pooled TCP lanes.
+    let req = ExtentRequest::AppendAt {
+        extent_id,
+        epoch,
+        offset: slice.offset,
+        crc32c: slice.crc32c,
+        payload: payload.to_vec(),
+    };
+    let futs: Vec<_> = replicas
+        .iter()
+        .filter(|r| r.node_id != cluster.local_node_id)
+        .map(|r| {
+            let pool = Arc::clone(&cluster.pool);
+            let addr = r.addr.clone();
+            let req_c = req.clone();
+            async move {
+                let res = extent_rpc(&pool, &addr, &req_c).await?;
+                unwrap_rpc_slice(res, epoch, extent_id)
+            }
+        })
+        .collect();
+    let outcomes = join_all(futs).await;
+    let mut last_err = String::new();
+    for oc in outcomes {
+        match oc {
+            Ok(_) => acked += 1,
+            Err(e @ ExtentError::StaleEpoch { .. }) => return Err(e),
+            Err(e) => last_err = e.to_string(),
+        }
+    }
+    if acked >= required_acks {
+        Ok(slice)
+    } else {
+        Err(ExtentError::QuorumFailed {
+            acked,
+            needed: required_acks,
+            detail: last_err,
+        })
+    }
+}
+
+/// Seal `extent_id` across local & remote replicas (makes segment immutable cluster-wide).
+pub async fn replicated_seal(
+    cluster: &ReplicatedExtentCluster,
+    extent_id: ExtentId,
+    epoch: u64,
+    replicas: &[ReplicaTarget],
+) -> ExtentResult<ExtentStat> {
+    let st_c = Arc::clone(&cluster.local_store);
+    let stat = tokio::task::spawn_blocking(move || local_seal(&st_c, extent_id, epoch))
+        .await
+        .map_err(|e| ExtentError::Io(e.to_string()))??;
+    let req = ExtentRequest::Seal { extent_id, epoch };
+    let futs: Vec<_> = replicas
+        .iter()
+        .filter(|r| r.node_id != cluster.local_node_id)
+        .map(|r| {
+            let pool = Arc::clone(&cluster.pool);
+            let addr = r.addr.clone();
+            let req_c = req.clone();
+            async move {
+                match extent_rpc(&pool, &addr, &req_c).await? {
+                    ExtentResponse::Stat(_) => Ok(()),
+                    ExtentResponse::Err { code, epoch_hint, msg } => {
+                        Err(response_err_to_extent_error(code, epoch_hint, msg, epoch, extent_id))
+                    }
+                    _ => Err(ExtentError::Protocol("unexpected seal response".into())),
+                }
+            }
+        })
+        .collect();
+    for res in join_all(futs).await {
+        if let Err(e @ ExtentError::StaleEpoch { .. }) = res {
+            return Err(e);
+        }
+    }
+    Ok(stat)
+}
+
+/// Advance `EpochFence` across all reachable replicas (fences split-brain old leaders).
+pub async fn replicated_fence_epoch(
+    cluster: &ReplicatedExtentCluster,
+    extent_id: ExtentId,
+    new_epoch: u64,
+    replicas: &[ReplicaTarget],
+) -> ExtentResult<usize> {
+    let mut fenced = 0usize;
+    if replicas.iter().any(|r| r.node_id == cluster.local_node_id) {
+        let st_c = Arc::clone(&cluster.local_store);
+        if tokio::task::spawn_blocking(move || local_fence_epoch(&st_c, extent_id, new_epoch))
+            .await
+            .is_ok_and(|r| r.is_ok())
+        {
+            fenced += 1;
+        }
+    }
+    let req = ExtentRequest::FenceEpoch { extent_id, epoch: new_epoch };
+    let futs: Vec<_> = replicas
+        .iter()
+        .filter(|r| r.node_id != cluster.local_node_id)
+        .map(|r| {
+            let pool = Arc::clone(&cluster.pool);
+            let addr = r.addr.clone();
+            let req_c = req.clone();
+            async move { extent_rpc(&pool, &addr, &req_c).await }
+        })
+        .collect();
+    for res in join_all(futs).await {
+        if matches!(res, Ok(ExtentResponse::Unit)) {
+            fenced += 1;
+        }
+    }
+    Ok(fenced)
+}
+
+/// Local-first Range Read with automatic failover across healthy replicas (and CRC32C verification).
+pub async fn replicated_read_range(
+    cluster: &ReplicatedExtentCluster,
+    extent_id: ExtentId,
+    offset: u64,
+    len: usize,
+    expected_crc: Option<u32>,
+    replicas: &[ReplicaTarget],
+) -> ExtentResult<Vec<u8>> {
+    let mut last_err = ExtentError::NotFound(extent_id);
+    if replicas.iter().any(|r| r.node_id == cluster.local_node_id) {
+        let st_c = Arc::clone(&cluster.local_store);
+        match tokio::task::spawn_blocking(move || {
+            local_read_range(&st_c, extent_id, offset, len, expected_crc)
+        })
+        .await
+        {
+            Ok(Ok(bytes)) => return Ok(bytes),
+            Ok(Err(e)) => last_err = e,
+            Err(e) => last_err = ExtentError::Io(e.to_string()),
+        }
+    }
+    let req = ExtentRequest::ReadRange {
+        extent_id,
+        offset,
+        len: len as u32,
+        expected_crc,
+    };
+    for r in replicas.iter().filter(|r| r.node_id != cluster.local_node_id) {
+        match extent_rpc(&cluster.pool, &r.addr, &req).await {
+            Ok(ExtentResponse::Bytes(data)) => return Ok(data),
+            Ok(ExtentResponse::Err { code, epoch_hint, msg }) => {
+                last_err = response_err_to_extent_error(code, epoch_hint, msg, 0, extent_id);
+            }
+            Ok(_) => last_err = ExtentError::Protocol("unexpected read_range response".into()),
+            Err(e) => last_err = e,
+        }
+    }
+    Err(last_err)
+}
+
+/// Stream `[offset..offset+total_len)` in `cfg.stream_chunk_bytes` (256 KiB) chunks with per-chunk failover.
+pub async fn replicated_read_stream<F>(
+    cluster: &ReplicatedExtentCluster,
+    extent_id: ExtentId,
+    offset: u64,
+    total_len: u64,
+    replicas: &[ReplicaTarget],
+    mut on_chunk: F,
+) -> ExtentResult<u64>
+where
+    F: FnMut(&[u8]) -> ExtentResult<()>,
+{
+    let step = cluster.cfg.stream_chunk_bytes.max(4096) as u64;
+    let mut pos = 0u64;
+    while pos < total_len {
+        let take = (total_len - pos).min(step) as usize;
+        let chunk =
+            replicated_read_range(cluster, extent_id, offset + pos, take, None, replicas).await?;
+        on_chunk(&chunk)?;
+        pos += chunk.len() as u64;
+    }
+    Ok(pos)
+}
+
+/// Unlink `extent_id` across local & remote replicas (`O(1)` segment reclamation).
+pub async fn replicated_unlink(
+    cluster: &ReplicatedExtentCluster,
+    extent_id: ExtentId,
+    epoch: u64,
+    replicas: &[ReplicaTarget],
+) -> ExtentResult<usize> {
+    let mut removed = 0usize;
+    if replicas.iter().any(|r| r.node_id == cluster.local_node_id) {
+        let st_c = Arc::clone(&cluster.local_store);
+        if tokio::task::spawn_blocking(move || local_unlink(&st_c, extent_id, epoch))
+            .await
+            .is_ok_and(|r| r.is_ok())
+        {
+            removed += 1;
+        }
+    }
+    let req = ExtentRequest::Unlink { extent_id, epoch };
+    let futs: Vec<_> = replicas
+        .iter()
+        .filter(|r| r.node_id != cluster.local_node_id)
+        .map(|r| {
+            let pool = Arc::clone(&cluster.pool);
+            let addr = r.addr.clone();
+            let req_c = req.clone();
+            async move { extent_rpc(&pool, &addr, &req_c).await }
+        })
+        .collect();
+    for res in join_all(futs).await {
+        if matches!(res, Ok(ExtentResponse::Unit)) {
+            removed += 1;
+        }
+    }
+    Ok(removed)
+}

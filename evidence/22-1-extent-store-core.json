@@ -1,0 +1,26 @@
+{
+  "todo": "22-1",
+  "tests_passed": [
+    "three_node_parallel_append_seal_and_streaming_range_read",
+    "crc32c_corruption_detects_bitrot_and_fails_over_to_healthy_replica",
+    "epoch_fence_blocks_stale_leader_split_brain_writes",
+    "single_replica_down_quorum_append_and_failover_read_and_unlink",
+    "crash_recovery_truncates_torn_tail_and_preserves_committed_rpo_zero",
+    "extent_3node_latency_and_evidence_report"
+  ],
+  "three_replica_64k_append_rpo0": {
+    "samples": 32,
+    "sync_mode": "Full",
+    "lz4_enabled": true,
+    "p50_ms": 5.068,
+    "p99_ms": 12.086
+  },
+  "verified_range_read_64k_ms": 0.092,
+  "invariants": {
+    "rpo0_fdatasync_default": true,
+    "epoch_fence_stale_leader_rejected": true,
+    "crc32c_bitrot_failover_ok": true,
+    "single_replica_outage_quorum_and_failover_ok": true,
+    "torn_tail_crash_recovery_ok": true
+  }
+}
