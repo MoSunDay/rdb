@@ -351,18 +351,28 @@ impl<R: AsyncRead + Unpin> AsyncRead for SinglePacketReader<R> {
                         && avail >= total_frame
                         && this.buf[this.pos + 4] == 0x03
                     {
-                        let clean_sess = fc.sess.try_lock().is_ok_and(|s| {
-                            s.txn.is_none()
-                                && (s.db.is_empty() || s.db.eq_ignore_ascii_case("rdb"))
-                        });
-                        if clean_sess
-                            && super::fast_wire::try_encode_fast_query(
-                                &fc.shared,
-                                &this.buf[this.pos + 5..this.pos + total_frame],
-                                fc.client_caps,
-                                &mut fc.wire_state,
-                            )
-                        {
+                        let handled = if let Ok(mut s) = fc.sess.try_lock() {
+                            let clean = s.txn.is_none()
+                                && s.trigger_depth == 0
+                                && (s.db.is_empty() || s.db.eq_ignore_ascii_case("rdb"));
+                            if clean
+                                && super::fast_wire::try_encode_fast_query(
+                                    &fc.shared,
+                                    &this.buf[this.pos + 5..this.pos + total_frame],
+                                    fc.client_caps,
+                                    &mut fc.wire_state,
+                                )
+                            {
+                                // MySQL ROW_COUNT() resets to -1 after every SELECT (`20-3`).
+                                s.last_row_count = -1;
+                                true
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        };
+                        if handled {
                             this.pos += total_frame;
                             fc.write_off = 0;
                             continue;

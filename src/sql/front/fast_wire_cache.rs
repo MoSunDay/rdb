@@ -52,6 +52,7 @@ fn cache_key(store: &Store, table_id: u32) -> WireCacheKey {
 /// Dense pre-encoded MySQL row payload snapshot for `[min_pk ..= min_pk + offsets.len() - 1]`.
 pub(super) struct DenseWireRows {
     pub(super) table_id: u32,
+    schema_ptr: usize,
     write_epoch: u64,
     epoch_cell: Arc<AtomicU64>,
     min_pk: i64,
@@ -71,6 +72,21 @@ fn range_hits() -> &'static DashMap<WireCacheKey, AtomicU32> {
     HITS.get_or_init(DashMap::new)
 }
 
+/// Evict cached pre-encoded wire rows for a dropped/truncated table (`20-3`).
+pub(crate) fn evict_table(store: &Store, table_id: u32) {
+    let key = cache_key(store, table_id);
+    table_cache().remove(&key);
+    range_hits().remove(&key);
+}
+
+/// Evict all cached pre-encoded wire rows belonging to `store` (`20-3`).
+pub(crate) fn evict_store(store: &Store) {
+    let ptr = (store as *const Store) as usize;
+    let ph = fnv64(store::db_path(store).to_string_lossy().as_bytes());
+    table_cache().retain(|k, _| !(k.store_ptr == ptr && k.path_hash == ph));
+    range_hits().retain(|k, _| !(k.store_ptr == ptr && k.path_hash == ph));
+}
+
 /// Try serving `[lo..=hi]` directly from a `write_epoch`-valid pre-encoded MySQL row cache.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn try_append_cached_range(
@@ -83,8 +99,12 @@ pub(super) fn try_append_cached_range(
     out: &mut BytesMut,
     conn_slot: &mut Option<Arc<DenseWireRows>>,
 ) -> bool {
+    let schema_ptr = (schema as *const TableSchema) as usize;
     let snap = if let Some(local) = conn_slot.as_ref() {
-        if local.table_id == schema.id && local.epoch_cell.load(Ordering::Acquire) == local.write_epoch {
+        if local.table_id == schema.id
+            && local.schema_ptr == schema_ptr
+            && local.epoch_cell.load(Ordering::Acquire) == local.write_epoch
+        {
             Some(Arc::clone(local))
         } else {
             None
@@ -98,7 +118,7 @@ pub(super) fn try_append_cached_range(
             let key = cache_key(store, schema.id);
             let ep = select_htap::current_table_epoch(store, schema.id);
             if let Some(hit) = table_cache().get(&key) {
-                if hit.write_epoch == ep {
+                if hit.write_epoch == ep && hit.schema_ptr == schema_ptr {
                     let s = Arc::clone(hit.value());
                     *conn_slot = Some(Arc::clone(&s));
                     Some(s)
@@ -252,6 +272,7 @@ fn build_dense_wire_rows(
     }
     Some(DenseWireRows {
         table_id: schema.id,
+        schema_ptr: (schema as *const TableSchema) as usize,
         write_epoch,
         epoch_cell: select_htap::table_epoch_handle(store, schema.id),
         min_pk,

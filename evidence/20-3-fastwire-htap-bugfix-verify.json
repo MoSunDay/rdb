@@ -1,0 +1,33 @@
+{
+  "todo": "20-3",
+  "todo_id": "pt-01MASB9DEZC2FET8W21YP08D4R",
+  "fixes_verified": {
+    "mysql_fast_wire_trigger_depth_and_row_count_reset": true,
+    "fast_wire_cache_schema_ptr_validation_and_ddl_eviction": true,
+    "ddl_alter_add_column_htap_invalidation_panic_fixed": true,
+    "htap_and_agg_fast_sum_int_overflow_loud_wrong_value": true,
+    "htap_empty_ungrouped_row_and_drop_recreate_eviction": true
+  },
+  "tests": {
+    "clippy_warnings": 0,
+    "lib_sql_front_htap_agg": "57 passed / 0 failed",
+    "e2e_sql": "152 passed / 0 failed"
+  },
+  "static_gates": {
+    "files_over_800": 0,
+    "forbidden_deps": "NONE",
+    "touched_line_counts": {
+      "src/sql/front/serve.rs": 445,
+      "src/sql/front/fast_wire.rs": 384,
+      "src/sql/front/fast_wire_cache.rs": 282,
+      "src/sql/front/mod.rs": 44,
+      "src/sql/exec/select_htap.rs": 361,
+      "src/sql/exec/select_htap_agg.rs": 301,
+      "src/sql/exec/select_htap_build.rs": 232,
+      "src/sql/exec/select_htap_tests.rs": 203,
+      "src/sql/exec/select_agg_fast.rs": 312,
+      "src/sql/exec/ddl.rs": 738,
+      "src/sql/exec/ddl_alter.rs": 681
+    }
+  }
+}

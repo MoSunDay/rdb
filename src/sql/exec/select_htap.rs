@@ -28,7 +28,7 @@ mod simd;
 pub const HTAP_MIN_ROWS: usize = 4_096;
 pub(super) const MAX_CACHED_TABLES: usize = 64;
 
-pub use self::build::{current_table_epoch, invalidate_store, invalidate_table, table_epoch_handle};
+pub use self::build::{current_table_epoch, evict_dropped_table, invalidate_store, invalidate_table, table_epoch_handle};
 
 pub(super) enum HtapCol {
     Int {
@@ -213,7 +213,10 @@ pub(crate) fn try_fast_htap_select(
         for p in &proj {
             match *p {
                 ProjItem::Group(gi) => out_row.push(gvals[gi].clone()),
-                ProjItem::Agg(ai) => out_row.push(agg::finalize_agg(&accs[ai], &aggs[ai], &snap)),
+                ProjItem::Agg(ai) => match agg::finalize_agg(&accs[ai], &aggs[ai], &snap) {
+                    Ok(v) => out_row.push(v),
+                    Err(e) => return Some(Err(e)),
+                },
             }
         }
         rows.push(out_row);

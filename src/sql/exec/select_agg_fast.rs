@@ -145,7 +145,15 @@ pub(crate) fn try_fast_scalar_agg(
         match func {
             AggFunc::Avg => (Value::Double(sum_f / cnt as f64), SqlType::Double),
             AggFunc::Sum => match col_ty {
-                SqlType::Int => (Value::Int(sum_i as i64), SqlType::Int),
+                SqlType::Int => match i64::try_from(sum_i) {
+                    Ok(v) => (Value::Int(v), SqlType::Int),
+                    Err(_) => {
+                        return Some(Err(crate::sql::parse::error::SqlError::new(
+                            crate::sql::parse::error::ErrorCode::WrongValue,
+                            "BIGINT value is out of range in 'SUM'",
+                        )));
+                    }
+                },
                 _ => (Value::Double(sum_f), SqlType::Double),
             },
             AggFunc::Min | AggFunc::Max => (best.unwrap_or(Value::Null), col_ty),

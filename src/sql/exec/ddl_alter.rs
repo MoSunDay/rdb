@@ -676,5 +676,6 @@ pub(crate) async fn add_column(
         })
     })
     .await?;
+    crate::sql::exec::select_htap::invalidate_store(&shared.store);
     Ok(ExecOutcome::Ok)
 }

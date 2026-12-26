@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 
 use crate::sql::parse::ast::AggFunc;
+use crate::sql::parse::error::{ErrorCode, SqlError, SqlResult};
 use crate::sql::storage::schema::Value;
 
 use super::{HtapAggSpec, HtapCol, HtapTable};
@@ -76,8 +77,8 @@ fn accum_row(acc: &mut AggAcc, col: Option<&HtapCol>, row_idx: usize) {
     }
 }
 
-pub(super) fn finalize_agg(acc: &AggAcc, spec: &HtapAggSpec, table: &HtapTable) -> Value {
-    match spec.func {
+pub(super) fn finalize_agg(acc: &AggAcc, spec: &HtapAggSpec, table: &HtapTable) -> SqlResult<Value> {
+    let val = match spec.func {
         AggFunc::Count => {
             if spec.col_idx.is_none() {
                 Value::Int(acc.count_all)
@@ -87,16 +88,24 @@ pub(super) fn finalize_agg(acc: &AggAcc, spec: &HtapAggSpec, table: &HtapTable) 
         }
         AggFunc::Sum => {
             if acc.count_nn == 0 {
-                return Value::Null;
+                return Ok(Value::Null);
             }
             match spec.col_idx.map(|c| &table.cols[c]) {
-                Some(HtapCol::Int { .. }) => Value::Int(acc.sum_i128 as i64),
+                Some(HtapCol::Int { .. }) => {
+                    let v = i64::try_from(acc.sum_i128).map_err(|_| {
+                        SqlError::new(
+                            ErrorCode::WrongValue,
+                            "BIGINT value is out of range in 'SUM'",
+                        )
+                    })?;
+                    Value::Int(v)
+                }
                 _ => Value::Double(acc.sum_f64),
             }
         }
         AggFunc::Avg => {
             if acc.count_nn == 0 {
-                return Value::Null;
+                return Ok(Value::Null);
             }
             match spec.col_idx.map(|c| &table.cols[c]) {
                 Some(HtapCol::Int { .. }) => crate::sql::exec::expr_decimal::div_decimal(
@@ -111,7 +120,7 @@ pub(super) fn finalize_agg(acc: &AggAcc, spec: &HtapAggSpec, table: &HtapTable) 
         }
         AggFunc::Min => {
             if acc.count_nn == 0 {
-                return Value::Null;
+                return Ok(Value::Null);
             }
             match spec.col_idx.map(|c| &table.cols[c]) {
                 Some(HtapCol::Int { .. }) => Value::Int(acc.min_i64),
@@ -120,7 +129,7 @@ pub(super) fn finalize_agg(acc: &AggAcc, spec: &HtapAggSpec, table: &HtapTable) 
         }
         AggFunc::Max => {
             if acc.count_nn == 0 {
-                return Value::Null;
+                return Ok(Value::Null);
             }
             match spec.col_idx.map(|c| &table.cols[c]) {
                 Some(HtapCol::Int { .. }) => Value::Int(acc.max_i64),
@@ -128,7 +137,8 @@ pub(super) fn finalize_agg(acc: &AggAcc, spec: &HtapAggSpec, table: &HtapTable) 
             }
         }
         AggFunc::GroupConcat => Value::Null,
-    }
+    };
+    Ok(val)
 }
 
 /// Execute ungrouped or 1-to-2-column grouped aggregation over the filtered bitmask.

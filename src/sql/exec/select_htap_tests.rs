@@ -148,4 +148,56 @@ async fn htap_exact_parity_write_after_read_and_mvcc_isolation() {
         panic!("expected ungrouped rows");
     };
     assert_eq!(ug[0][0], Value::Int(total_ge_200));
+
+    // 4. 0-matching-rows ungrouped aggregate must return 1 row `[0, NULL, NULL, NULL, NULL]` (`20-3`).
+    let ExecOutcome::Rows { rows: empty_ug, .. } = run_sql(
+        &shared,
+        &mut s2,
+        "SELECT COUNT(*), SUM(v), AVG(v), MIN(v), MAX(v) FROM htap_t WHERE v > 999999",
+    )
+    .await
+    else {
+        panic!("expected empty ungrouped row");
+    };
+    assert_eq!(empty_ug.len(), 1);
+    assert_eq!(
+        empty_ug[0],
+        vec![Value::Int(0), Value::Null, Value::Null, Value::Null, Value::Null]
+    );
+
+    // 5. ALTER TABLE ADD COLUMN with non-null default must invalidate & serve new default accurately.
+    run_sql(&shared, &mut s1, "ALTER TABLE htap_t ADD COLUMN bonus INT DEFAULT 7").await;
+    let ExecOutcome::Rows { rows: bonus_r, .. } = run_sql(
+        &shared,
+        &mut s2,
+        "SELECT COUNT(*), SUM(bonus) FROM htap_t WHERE v >= 0",
+    )
+    .await
+    else {
+        panic!("expected bonus sum");
+    };
+    let live_n = match bonus_r[0][0] { Value::Int(c) => c, _ => 0 };
+    assert_eq!(bonus_r[0][1], Value::Int(live_n * 7));
+
+    // 6. SUM(Int) overflow must return loud BIGINT out-of-range error (parity with row store).
+    run_sql(&shared, &mut s1, "UPDATE htap_t SET v = 9223372036854775800 WHERE id IN (1, 2)").await;
+    let ov_stmt = crate::sql::parse::parse_statement("SELECT SUM(v) FROM htap_t WHERE v > 0").unwrap();
+    let ov_err = crate::sql::exec::execute(&shared, &mut s2, ov_stmt).await.unwrap_err();
+    assert_eq!(ov_err.code, crate::sql::parse::error::ErrorCode::WrongValue);
+    assert!(ov_err.msg.contains("BIGINT value is out of range"), "got: {}", ov_err.msg);
+
+    // 7. DROP TABLE + recreate same table name must evict HTAP & wire caches cleanly.
+    run_sql(&shared, &mut s1, "DROP TABLE htap_t").await;
+    run_sql(&shared, &mut s1, "CREATE TABLE htap_t (id INT PRIMARY KEY, v INT)").await;
+    run_sql(&shared, &mut s1, "INSERT INTO htap_t VALUES (1, 11), (2, 22)").await;
+    let ExecOutcome::Rows { rows: recreated, .. } = run_sql(
+        &shared,
+        &mut s2,
+        "SELECT COUNT(*), SUM(v) FROM htap_t",
+    )
+    .await
+    else {
+        panic!("expected recreated rows");
+    };
+    assert_eq!(recreated[0], vec![Value::Int(2), Value::Int(33)]);
 }

@@ -60,6 +60,17 @@ pub fn invalidate_table(store: &Store, table_id: u32) {
     cache().remove(&key);
 }
 
+/// Bump epoch, remove `epochs()` + `cache()` entries, and evict `fast_wire_cache`
+/// for a dropped/truncated table so repeated CREATE/DROP cycles never leak (`20-3`).
+pub fn evict_dropped_table(store: &Store, table_id: u32) {
+    let key = table_key(store, table_id);
+    if let Some((_, ep)) = epochs().remove(&key) {
+        ep.fetch_add(1, Ordering::AcqRel);
+    }
+    cache().remove(&key);
+    crate::sql::front::fast_wire_cache::evict_table(store, table_id);
+}
+
 /// Evict all cached HTAP snapshots belonging to `store` (used on global DDL/DROP).
 pub fn invalidate_store(store: &Store) {
     let ptr = (store as *const Store) as usize;
@@ -70,6 +81,7 @@ pub fn invalidate_store(store: &Store) {
             entry.value().fetch_add(1, Ordering::AcqRel);
         }
     }
+    crate::sql::front::fast_wire_cache::evict_store(store);
 }
 
 pub fn table_epoch_handle(store: &Store, table_id: u32) -> Arc<AtomicU64> {
@@ -95,7 +107,7 @@ pub(super) fn get_or_build_snapshot(store: &Store, schema: &TableSchema, read_ts
     let key = table_key(store, schema.id);
     let ep0 = current_epoch(key);
     if let Some(hit) = cache().get(&key) {
-        if hit.write_epoch == ep0 {
+        if hit.write_epoch == ep0 && hit.cols.len() == schema.columns.len() {
             return Some(Arc::clone(hit.value()));
         }
     }
