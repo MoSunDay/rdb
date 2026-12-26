@@ -11,13 +11,19 @@
 //!   persistent multi-lane TCP pool, optional LZ4 compression, 3-replica parallel
 //!   exact-offset `AppendAt`, `EpochFence`, and automatic failover Range Read.
 
+pub mod gc;
 pub mod local_store;
+pub mod meta_plane;
+pub mod meta_schema;
+pub mod placement;
 mod segment_codec;
 pub mod repl_client;
 pub mod repl_proto;
 pub mod repl_server;
 pub mod types;
 
+#[cfg(test)]
+mod meta_tests;
 #[cfg(test)]
 mod tests;
 

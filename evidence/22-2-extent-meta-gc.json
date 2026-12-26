@@ -1,0 +1,26 @@
+{
+  "todo": "22-2",
+  "tests_passed": [
+    "ordered_prefix_pagination_delimiter_jump_and_kv_isolation",
+    "inline_small_object_16k_cap_and_concurrent_cas_overwrite",
+    "rack_aware_placement_skips_unhealthy_and_balances_capacity",
+    "orphan_gc_o1_unlink_and_50pct_dead_s3_extent_compaction_with_cas"
+  ],
+  "orphan_gc_o1_unlink": {
+    "extents_reclaimed": 1,
+    "replicas_unlinked": 3
+  },
+  "s3_dead_extent_compaction_70pct": {
+    "candidate_extents": 1,
+    "objects_relocated": 6,
+    "bytes_relocated": 49152,
+    "extents_reclaimed": 1,
+    "old_segment_unlinked_on_disk": true
+  },
+  "invariants": {
+    "cf_sys_isolated_from_user_kv": true,
+    "inline_16k_zero_data_rtt": true,
+    "cas_concurrent_overwrite_safe": true,
+    "rack_aware_unhealthy_node_skipped": true
+  }
+}
