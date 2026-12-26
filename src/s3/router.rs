@@ -29,14 +29,20 @@ pub(crate) async fn route(
     framing: BodyFraming,
 ) -> Response {
     match req.key.as_deref() {
-        None | Some("") => bucket_route(ctx, &req).await,
+        None | Some("") => bucket_route(ctx, &req, sock, leftover, framing).await,
         Some(key) => object_route(ctx, &req, key, sock, leftover, framing).await,
     }
 }
 
 // ---- bucket level --------------------------------------------------------
 
-async fn bucket_route(ctx: &Ctx, req: &Req) -> Response {
+async fn bucket_route(
+    ctx: &Ctx,
+    req: &Req,
+    sock: &mut TcpStream,
+    leftover: &mut Vec<u8>,
+    framing: BodyFraming,
+) -> Response {
     let resource = format!("/{}", req.bucket);
     if req.bucket.is_empty() {
         // "/" without a bucket: only ListAllMyBuckets exists.
@@ -82,6 +88,9 @@ async fn bucket_route(ctx: &Ctx, req: &Req) -> Response {
                     &resource,
                 )
             }
+        }
+        "POST" if req.q("delete").is_some() => {
+            super::ops_ext::delete_objects(ctx, req, sock, leftover, framing, &resource).await
         }
         "DELETE" => delete_bucket(ctx, req, &resource).await,
         _ => method_not_allowed(&resource),
@@ -260,6 +269,10 @@ async fn object_route(
         return super::multipart::route_object(ctx, req, key, sock, leftover, framing, &resource).await;
     }
     match req.method.as_str() {
+        "PUT" if req.header("x-amz-copy-source").is_some() => {
+            let copy_src = req.header("x-amz-copy-source").unwrap_or("");
+            super::ops_ext::copy_object(ctx, req, key, copy_src, &resource).await
+        }
         "PUT" => put_object(ctx, req, key, sock, leftover, framing, &resource).await,
         "GET" => get_object(ctx, req, key, &resource),
         "HEAD" => head_object(ctx, req, key, &resource),
@@ -293,6 +306,12 @@ async fn put_object(
         .to_string();
     if !valid_header_value(&content_type) {
         return error_reply(400, "InvalidArgument", "content-type must not contain control characters", resource);
+    }
+    let existing_meta = object::head(&ctx.store, &req.bucket, key);
+    if let Some(cond) =
+        super::ops_ext::check_write_preconditions(req, existing_meta.as_ref(), resource)
+    {
+        return cond;
     }
     let expected_md5 = match req.header("content-md5") {
         Some(raw) => match decode_base64_md5(raw) {
@@ -438,7 +457,7 @@ pub(super) async fn read_body_to_file(
     Ok((format!("\"{}\"", hex::encode(digest)), digest))
 }
 
-async fn read_body_to_vec(
+pub(super) async fn read_body_to_vec(
     sock: &mut TcpStream,
     leftover: &mut Vec<u8>,
     len: usize,
@@ -533,6 +552,9 @@ fn get_object(ctx: &Ctx, req: &Req, key: &str, resource: &str) -> Response {
 fn head_object(ctx: &Ctx, req: &Req, key: &str, resource: &str) -> Response {
     match object::head(&ctx.store, &req.bucket, key) {
         Some(meta) => {
+            if let Some(cond) = check_etag_preconditions(req, &meta, resource) {
+                return cond;
+            }
             let path: PathBuf =
                 object::object_path(&ctx.store, &req.bucket, key).expect("validated key");
             file_reply(
@@ -626,7 +648,7 @@ fn check_etag_preconditions(req: &Req, meta: &ObjectMeta, resource: &str) -> Opt
     None
 }
 
-fn etag_matches(header: &str, etag: &str) -> bool {
+pub(super) fn etag_matches(header: &str, etag: &str) -> bool {
     let bare = etag.trim().trim_matches('"');
     header.split(',').any(|cand| {
         let c = cand.trim().trim_start_matches("W/").trim();

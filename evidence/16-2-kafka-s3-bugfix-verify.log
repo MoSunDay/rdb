@@ -1,0 +1,262 @@
+=== 1. cargo clippy --workspace --all-targets -- -D warnings ===
+    Checking rdb v0.3.0 (/root/rdb)
+    Checking rdb-sql-client v0.3.0 (/root/rdb/crates/rdb-sql-client)
+    Checking rdb-bench v0.3.0 (/root/rdb/bench)
+    Checking rdb-migrate v0.3.0 (/root/rdb/crates/rdb-migrate)
+    Checking rdb-sqlite-proxy v0.3.0 (/root/rdb/crates/rdb-sqlite-proxy)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 9.27s
+warning: the following packages contain code that will be rejected by a future version of Rust: proc-macro-error2 v2.0.1
+note: to see what the problems were, use the option `--future-incompat-report`, or run `cargo report future-incompatibilities --id 1`
+=== 2. cargo test -p rdb --lib kafka:: ===
+   Compiling rdb v0.3.0 (/root/rdb)
+   Compiling rdb-sql-client v0.3.0 (/root/rdb/crates/rdb-sql-client)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 18.08s
+warning: the following packages contain code that will be rejected by a future version of Rust: proc-macro-error2 v2.0.1
+note: to see what the problems were, use the option `--future-incompat-report`, or run `cargo report future-incompatibilities --id 1`
+     Running unittests src/lib.rs (target/debug/build/rdb/3863f2831e870e94/out/rdb-3863f2831e870e94)
+
+running 108 tests
+test kafka::admin::tests::delete_groups_bodies_by_version ... ok
+test kafka::admin::tests::list_groups_bodies_by_version ... ok
+test kafka::admin::tests::merge_dedups_runtime_first_and_sorts ... ok
+test kafka::admin_configs_tests::describe_configs_stub_entries ... ok
+test kafka::admin_configs_tests::describe_configs_errors_and_v0_v3_shapes ... ok
+test kafka::admin_configs_tests::describe_configs_key_filter ... ok
+test kafka::admin_configs_tests::offset_for_leader_epoch_constant_answer ... ok
+test kafka::admin_topics_tests::create_topics_validation_matrix ... ok
+test kafka::admin_topics_tests::create_partitions_grows_only ... ok
+test kafka::catalog::tests::partition_index_forms ... ok
+test kafka::catalog::tests::stream_meta_user_key_shapes ... ok
+test kafka::codec_tests::compressed_parse_batch_pipeline ... ok
+test kafka::codec_tests::gzip_both_shapes_roundtrip ... ok
+test kafka::admin_topics_tests::create_topics_versions_and_layout ... ok
+test kafka::codec_tests::lz4_frame_and_checksum_quirk ... ok
+test kafka::codec_tests::snappy_raw_and_xerial_roundtrip ... ok
+test kafka::codec_tests::librdkafka_wire_fixtures_decode ... ok
+test kafka::codec_tests::zstd_and_unknown_kinds_rejected ... ok
+test kafka::coordinator::api_tests::find_coordinator_roundtrips ... ok
+test kafka::coordinator::api_tests::describe_groups_roundtrips ... ok
+test kafka::coordinator::api_tests::leave_group_roundtrips ... ok
+test kafka::coordinator::api_tests::heartbeat_roundtrips ... ok
+test kafka::admin_topics_tests::delete_topics_folds_the_whole_family ... ok
+test kafka::admin_topics_tests::produce_auto_create_switch ... ok
+test kafka::coordinator::group_api_tests::join_instance_id_fencing ... ok
+test kafka::coordinator::group_api_tests::join_barrier_wakes_parked_follower ... ok
+test kafka::coordinator::join::tests::first_join_seeds_generation_from_ledger ... ok
+test kafka::coordinator::join::tests::parked_waiter_is_fenced_promptly_by_clear_groups ... ok
+test kafka::coordinator::group_api_tests::sync_handoff_wakes_parked_follower ... ok
+test kafka::coordinator::session::tests::notify_entries_are_stable_handles ... ok
+test kafka::coordinator::session::tests::sweep_expires_stale_sessions ... ok
+test kafka::coordinator::persist::tests::save_restore_and_delete_roundtrip ... ok
+test kafka::coordinator::state_tests::barrier_completes_empty_when_all_lapsed ... ok
+test kafka::coordinator::state_tests::empty_member_id_and_fence_paths ... ok
+test kafka::coordinator::state_tests::empty_to_stable_via_barrier ... ok
+test kafka::coordinator::state_tests::full_cycle_with_kicks_and_empty ... ok
+test kafka::coordinator::state_tests::heartbeat_refresh_and_errors ... ok
+test kafka::coordinator::state_tests::join_barrier_waits_for_straggler ... ok
+test kafka::coordinator::state_tests::leave_during_prepare_completes_barrier ... ok
+test kafka::coordinator::state_tests::rebalance_deadline_completes_with_rejoined ... ok
+test kafka::coordinator::state_tests::session_expiry_kicks_and_empties ... ok
+test kafka::coordinator::state_tests::sync_fencing_matrix ... ok
+test kafka::coordinator::tests::clear_groups_empties_the_table_but_keeps_notify_handles ... ok
+test kafka::coordinator::tests::evict_all_groups_noops_without_a_published_runtime ... ok
+test kafka::coordinator::tests::fence_layers ... ok
+test kafka::coordinator::tests::member_ids_are_unique_and_safe ... ok
+test kafka::errors::tests::names_cover_emitted_codes ... ok
+test kafka::fast_path::tests::best_anchor_and_borrowed_decode_fast_path ... ok
+test kafka::fetch_tests::fetch_budget_truncates_but_keeps_one_record ... ok
+test kafka::fetch_tests::fetch_eof_out_of_range_and_unknown ... ok
+test kafka::fetch_tests::fetch_v0_reads_records_with_base_offset ... ok
+test kafka::fetch_tests::fetch_v10_version_ladder ... ok
+test kafka::fetch_tests::headers_json_inverse_roundtrip ... ok
+test kafka::fetch_tests::inverse_field_map ... ok
+test kafka::fetch_tests::inverse_field_map_exotic_falls_back_to_envelope ... ok
+test kafka::fetch_tests::inverse_field_map_restores_real_headers ... ok
+test kafka::coordinator::group_api_tests::join_group_roundtrips_all_versions ... ok
+test kafka::coordinator::group_api_tests::sync_group_roundtrips_all_versions ... ok
+test kafka::frame::tests::arrays_classic_and_compact ... ok
+test kafka::frame::tests::header_v0_and_v2 ... ok
+test kafka::frame::tests::malformed_uvarint_is_none ... ok
+test kafka::frame::tests::strings_classic_and_compact ... ok
+test kafka::frame::tests::tagged_fields_roundtrip ... ok
+test kafka::frame::tests::uvarints_roundtrip ... ok
+test kafka::frame::tests::varints_roundtrip ... ok
+test kafka::handshake::tests::advertise_overrides_win ... ok
+test kafka::handshake::tests::advertise_rewrites_wildcards ... ok
+test kafka::handshake::tests::api_versions_sasl_rows_only_when_enabled ... ok
+test kafka::handshake::tests::api_versions_v0_and_v3_shapes ... ok
+test kafka::handshake::tests::metadata_request_parses_v0_and_v8 ... ok
+test kafka::handshake::tests::metadata_v8_body_layout ... ok
+test kafka::handshake::tests::multi_broker_metadata_and_coordinator_routing ... ok
+test kafka::ledger::tests::has_rows_probe_true_only_with_rows ... ok
+test kafka::ledger::tests::key_roundtrip_and_foreign_shapes ... ok
+test kafka::ledger::tests::load_and_scan_group ... ok
+test kafka::ledger::tests::value_roundtrip ... ok
+test kafka::mapping::tests::by_timestamp_boundaries ... ok
+test kafka::mapping::tests::names_and_validation ... ok
+test kafka::mapping::tests::ordinal_id_roundtrip_and_latest ... ok
+test kafka::mapping::tests::partition_queue_prefers_p_over_q ... ok
+test kafka::fetch_tests::long_poll_expires_at_deadline_when_nothing_arrives ... ok
+test kafka::offsets_commit_tests::commit_rejects_negative_and_missing_partition ... ok
+test kafka::fetch_tests::long_poll_wakes_on_notify ... ok
+test kafka::offsets_commit_tests::commit_fence_layers ... ok
+test kafka::offsets_query::tests::invalid_topic_name_is_error_17 ... ok
+test kafka::offsets_commit_tests::commit_then_fetch_roundtrip_v2_v0_v7 ... ok
+test kafka::offsets_query::tests::v0_offsets_array_and_errors ... ok
+test kafka::offsets_commit_tests::generation_rule_and_v0_preserves_fencing ... ok
+test kafka::offsets_query::tests::v1_latest_earliest_by_ts_and_misses ... ok
+test kafka::offsets_query::tests::v2_adds_isolation_level_and_throttle ... ok
+test kafka::produce_tests::field_pair_map ... ok
+test kafka::produce_tests::parse_error_classification ... ok
+test kafka::offsets_query::tests::v4_v5_carry_leader_epoch_minus_one ... ok
+test kafka::produce_tests::compressed_produce_appends_through_the_lite_path ... ok
+test kafka::record::tests::build_batch_roundtrip_full_shape ... ok
+test kafka::record::tests::crc32c_reference_vectors ... ok
+test kafka::record::tests::header_names_round_trip_as_raw_bytes ... ok
+test kafka::record::tests::parses_and_verifies_a_v2_batch ... ok
+test kafka::record::tests::rejects_corrupt_crc_and_bad_magic ... ok
+test kafka::sasl::tests::authenticate_body_versions ... ok
+test kafka::sasl::tests::constant_time_equality ... ok
+test kafka::sasl::tests::handshake_body_versions ... ok
+test kafka::sasl::tests::plain_token_split ... ok
+test kafka::sasl::tests::version_gate ... ok
+test kafka::tests::registry_ranges ... ok
+test kafka::produce_tests::produce_appends_and_answers_base_offset ... ok
+test kafka::produce_tests::produce_acks0_corrupt_crc_and_delete_records_elr_consistency ... ok
+test kafka::coordinator::session::tests::sweep_task_is_cancellable ... ok
+
+test result: ok. 108 passed; 0 failed; 0 ignored; 0 measured; 1381 filtered out; finished in 0.72s
+
+=== 3. cargo test -p rdb --lib s3:: ===
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.18s
+warning: the following packages contain code that will be rejected by a future version of Rust: proc-macro-error2 v2.0.1
+note: to see what the problems were, use the option `--future-incompat-report`, or run `cargo report future-incompatibilities --id 1`
+     Running unittests src/lib.rs (target/debug/build/rdb/3863f2831e870e94/out/rdb-3863f2831e870e94)
+
+running 22 tests
+test s3::http::tests::header_values_with_control_bytes_are_rejected ... ok
+test s3::http::tests::bearer_matches_regardless_of_case ... ok
+test s3::http::tests::head_parsing_carries_content_length ... ok
+test s3::http_chunked::tests::parses_hex_sizes_with_extensions ... ok
+test s3::multipart_xml::tests::parses_complete_xml_with_escaped_etags ... ok
+test s3::multipart_xml::tests::parses_namespaced_and_attributed_sdk_xml ... ok
+test s3::object::tests::bucket_and_key_validation ... ok
+test s3::meta_cache::tests::meta_cache_hits_and_detects_external_sidecar_removal ... ok
+test s3::object::tests::emptied_bucket_deletes_despite_dir_leftovers ... ok
+test s3::ops_ext::tests::parse_copy_source_and_delete_xml_roundtrip ... ok
+test s3::object::tests::put_is_atomic_and_leaves_sidecar ... ok
+test s3::router::tests::merged_entries_interleave_prefixes_and_objects ... ok
+test s3::tests::civil_from_days_known_dates ... ok
+test s3::tests::date_rendering_anchors ... ok
+test s3::tests::range_header_single_span ... ok
+test s3::xml::tests::buckets_document_shape ... ok
+test s3::xml::tests::escapes_entities_and_control_bytes ... ok
+test s3::xml::tests::error_document_shape ... ok
+test s3::xml::tests::v1_pages_with_next_marker ... ok
+test s3::xml::tests::list_result_folding_structure ... ok
+test s3::object::tests::list_folds_delimiters_and_truncates ... ok
+test s3::checkpoint::tests::publish_roundtrip_and_retention ... ok
+
+test result: ok. 22 passed; 0 failed; 0 ignored; 0 measured; 1467 filtered out; finished in 0.10s
+
+=== 4. cargo test --test s3 ===
+   Compiling rdb v0.3.0 (/root/rdb)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.33s
+warning: the following packages contain code that will be rejected by a future version of Rust: proc-macro-error2 v2.0.1
+note: to see what the problems were, use the option `--future-incompat-report`, or run `cargo report future-incompatibilities --id 1`
+     Running tests/s3/main.rs (target/debug/build/rdb/e6323c9f5033f185/out/s3-e6323c9f5033f185)
+
+running 18 tests
+test bearer_token_gates_the_front ... ok
+test content_md5_and_conditional_headers ... ok
+test delete_semantics ... ok
+test emptied_bucket_deletes_after_nested_keys ... ok
+test invalid_bucket_name_maps_to_400 ... ok
+test list_and_put_hardening ... ok
+test list_buckets_root ... ok
+test list_objects_v2_folding_and_paging ... ok
+test mixed_case_token_authenticates ... ok
+test put_get_head_roundtrip ... ok
+test ranged_get ... ok
+test s3_http11_keep_alive_reuses_single_connection ... ok
+test s3_multipart_e2e::s3_chunked_put_multipart_sdk_xml_and_delete_bucket_cleanup ... ok
+test s3_multipart_e2e::s3_copy_object_delete_objects_preconditions_and_bad_digest_cleanup_e2e ... ok
+test s3_security_sidecar_hidden_symlink_and_expect_auth ... ok
+test s3_multipart_e2e::s3_multipart_full_lifecycle_and_security ... ok
+test checkpoint_publisher_lands_real_files ... ok
+test checkpoint_retention_prunes_and_content_matches ... ok
+
+test result: ok. 18 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 14.02s
+
+=== 5. cargo test --test scenario scenario_object_store_hardening_e2e ===
+   Compiling rdb v0.3.0 (/root/rdb)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 2.24s
+warning: the following packages contain code that will be rejected by a future version of Rust: proc-macro-error2 v2.0.1
+note: to see what the problems were, use the option `--future-incompat-report`, or run `cargo report future-incompatibilities --id 1`
+     Running tests/scenario/main.rs (target/debug/build/rdb/ff1e06da75731ded/out/scenario-ff1e06da75731ded)
+
+running 1 test
+test scenario_object_store_hardening_e2e::object_store_hardening_contract ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 158 filtered out; finished in 0.25s
+
+=== 6. cargo test --test kafka ===
+   Compiling rdb v0.3.0 (/root/rdb)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.04s
+warning: the following packages contain code that will be rejected by a future version of Rust: proc-macro-error2 v2.0.1
+note: to see what the problems were, use the option `--future-incompat-report`, or run `cargo report future-incompatibilities --id 1`
+     Running tests/kafka/main.rs (target/debug/build/rdb/4780b044b088fe5d/out/kafka-4780b044b088fe5d)
+
+running 35 tests
+test kafka_admin_e2e::list_groups_unions_runtime_and_ledger_only ... ok
+test kafka_admin_e2e::sasl_token_matrix ... ok
+test kafka_admin_e2e::delete_groups_unknown_answers_69_and_allows_rebuild ... ok
+test kafka_fetch_e2e::fetch_budget_truncation ... ok
+test kafka_fetch_e2e::fetch_long_poll_wakes_and_expires ... ok
+test kafka_admin_e2e::delete_groups_clears_rows_runtime_and_trim_guard ... ok
+test kafka_fetch_e2e::fetch_versions_ladder_errors_and_hwm ... ok
+test kafka_group_e2e::leave_and_describe_unknown_member_and_group ... ok
+test kafka_group_e2e::two_consumers_full_rebalance_conversation ... ok
+test kafka_group_e2e::flushdb_evicts_runtime_groups_and_rejoin_rebuilds ... ok
+test kafka_group_failover_e2e::restart_wipes_membership_but_keeps_offsets ... ok
+test kafka_headers_fidelity_e2e::envelope_fallback_field_names_round_trip_byte_exact ... ok
+test kafka_headers_fidelity_e2e::native_header_names_round_trip_byte_exact ... ok
+test kafka_headers_fidelity_e2e::user_rdb_envelope_header_wins ... ok
+test kafka_headers_roundtrip_e2e::no_headers_unchanged ... ok
+test kafka_headers_roundtrip_e2e::exotic_shapes_fall_back_to_envelope ... ok
+test kafka_headers_roundtrip_e2e::real_headers_roundtrip ... ok
+test kafka_group_failover_e2e::session_timeout_sweeps_silent_member_to_rebalance ... ok
+test kafka_headers_roundtrip_e2e::tombstone_with_headers ... ok
+test kafka_codec_e2e::compressed_produce_roundtrips_through_the_real_binary ... ok
+test kafka_protocol_conformance_e2e::default_codecs_and_negotiated_fetch_compression ... ok
+test kafka_protocol_conformance_e2e::idempotent_producer_and_durable_groups_ordered_native ... ok
+test kafka_offsets_e2e::offset_commit_fetch_and_restart_persistence ... ok
+test kafka_protocol_conformance_e2e::monotonic_physical_offsets_and_delete_records_conformance ... ok
+test kafka_rename_ledger_e2e::rename_pairs_hash_to_one_slot ... ok
+test kafka_produce_e2e::produce_error_paths ... ok
+test kafka_topics_e2e::auto_create_switch_both_states ... ok
+test kafka_produce_e2e::produce_appends_and_listoffsets_answer ... ok
+test kafka_topics_e2e::topic_lifecycle_over_the_wire ... ok
+test kafka_wire_e2e::advertised_overrides_beat_wildcard_bind ... ok
+test kafka_wire_e2e::api_versions_and_metadata_over_the_wire ... ok
+test kafka_wire_e2e::connection_cap_closes_excess_sockets ... ok
+test kafka_rename_ledger_e2e::rename_replaces_dst_preexisting_ledger_rows ... ok
+test kafka_rename_ledger_e2e::rename_moves_ledger_guard_and_offset ... ok
+test kafka_topics_e2e::delete_topics_folds_family_collateral ... ok
+
+test result: ok. 35 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 10.93s
+
+=== 7. LINE COUNTS (16-2) ===
+   376 src/kafka/log_adapter.rs
+   533 src/kafka/produce.rs
+   467 src/kafka/produce_tests.rs
+   372 src/s3/ops_ext.rs
+   202 src/s3/mod.rs
+   689 src/s3/http.rs
+   719 src/s3/router.rs
+   400 tests/s3/s3_multipart_e2e.rs
+  3758 total
+FILES_OVER_800=0
+NEW_FILE_UNDER_400_OK
+ZERO_FORBIDDEN_DEPS
+ALL_16_2_GATES_PASSED

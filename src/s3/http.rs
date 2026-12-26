@@ -275,9 +275,12 @@ async fn handle_conn(mut sock: TcpStream, ctx: Arc<Ctx>) {
                 .await;
             }
             None => {
+                let is_copy = head.method == "PUT"
+                    && head.headers.iter().any(|(n, _)| n == "x-amz-copy-source");
                 let len = if head.method == "PUT" {
                     match head.content_length {
                         Some(n) => n,
+                        None if is_copy => 0,
                         None => {
                             return reply_and_close(
                                 &mut sock,

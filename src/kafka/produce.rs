@@ -333,21 +333,21 @@ async fn produce_one(
     #[cfg(feature = "backend-orkv")]
     if let Some(staged) = staged_elr {
         let store_b = Arc::clone(&shared.store);
-        let durable = tokio::task::spawn_blocking(move || {
+        let handle = tokio::task::spawn_blocking(move || {
             #[allow(irrefutable_let_patterns)]
             if let crate::store::Store::Orkv(orkv) = &*store_b {
                 crate::store::orkv_store::wait_staged_durable(orkv, staged)
             } else {
                 Ok(())
             }
-        })
-        .await;
-        if !matches!(durable, Ok(Ok(()))) {
-            if !fire_and_forget {
+        });
+        if !fire_and_forget {
+            // acks=1/-1: await strict fdatasync durability before replying (RPO=0).
+            if !matches!(handle.await, Ok(Ok(()))) {
                 return Err(errors::UNKNOWN_SERVER_ERROR);
             }
-            return Ok(base);
         }
+        // acks=0: detached task advances durable_seq asynchronously without blocking producer.
     }
     if fresh {
         shared

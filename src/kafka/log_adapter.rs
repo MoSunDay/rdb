@@ -278,7 +278,9 @@ async fn delete_records_one(
     stream.extend_from_slice(&child);
     let mkey = model::meta_key(&prefix, &stream);
     let _guard = latch::lock(&shared.latch, &mkey).await;
-    let Ok(read) = model::read_meta(&shared.store, &prefix, &stream, Some(shared.lite.as_ref()))
+    // Read published_seq meta so concurrent Aether ELR producers are visible (`16-2`).
+    let Ok(read) =
+        model::read_meta_published(&shared.store, &prefix, &stream, Some(shared.lite.as_ref()))
     else {
         return (-1, errors::UNKNOWN_SERVER_ERROR);
     };
@@ -329,16 +331,17 @@ async fn delete_records_one(
         return (-1, errors::UNKNOWN_SERVER_ERROR);
     }
     offset::remove_stream(&shared.lite.offsets, &stream);
-    wm.low_watermark = target;
-    wm.next_offset = target.saturating_add(meta.len);
+    let actual_lwm = wm.low_watermark.saturating_add(dropped as u64);
+    wm.low_watermark = actual_lwm;
+    wm.next_offset = actual_lwm.saturating_add(meta.len);
     if save_partition_meta(&port, topic, partition, wm).is_err() {
         return (-1, errors::UNKNOWN_SERVER_ERROR);
     }
     fast_path::on_delete_records(&shared.store, topic, partition, wm);
     if partition >= 0 {
-        let _ = log_truncate_before(&port, topic, partition as u32, target);
+        let _ = log_truncate_before(&port, topic, partition as u32, actual_lwm);
     }
-    (target as i64, errors::NONE)
+    (actual_lwm as i64, errors::NONE)
 }
 
 /// Map Kafka `required_acks` + `ClusterMode` to a concrete durability policy.

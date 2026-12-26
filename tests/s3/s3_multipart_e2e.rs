@@ -289,3 +289,112 @@ async fn s3_chunked_put_multipart_sdk_xml_and_delete_bucket_cleanup() {
     assert_eq!(st, 204);
     assert!(!mp_dir.exists(), "delete_bucket must clean .multipart/<bucket>");
 }
+
+#[tokio::test]
+async fn s3_copy_object_delete_objects_preconditions_and_bad_digest_cleanup_e2e() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let dir = dir_for("s3_ops_ext_16_2");
+    let mut node = spawn_s3_node(&dir);
+    let http = node.http.clone();
+    wait_accepting(&mut node, &http, "s3 http").await;
+
+    let (st, _, _) = s3(&http, "PUT", "/srcbkt", &[], b"").await;
+    assert_eq!(st, 200);
+    let (st, _, _) = s3(&http, "PUT", "/dstbkt", &[], b"").await;
+    assert_eq!(st, 200);
+
+    // 1. PUT object + conditional write If-None-Match: * must fail with 412.
+    let (st, h1, _) = s3(
+        &http,
+        "PUT",
+        "/srcbkt/orig.txt",
+        &[("Content-Type", "text/plain")],
+        b"hello-copy-source",
+    )
+    .await;
+    assert_eq!(st, 200);
+    let etag = header_val(&h1, "etag").expect("etag");
+
+    let (st, _, _) = s3(
+        &http,
+        "PUT",
+        "/srcbkt/orig.txt",
+        &[("If-None-Match", "*")],
+        b"overwrite-blocked",
+    )
+    .await;
+    assert_eq!(st, 412, "PUT If-None-Match: * on existing object must return 412");
+
+    // 2. HEAD preconditions: If-None-Match match -> 304, If-Match mismatch -> 412.
+    let (st, _, _) = s3(
+        &http,
+        "HEAD",
+        "/srcbkt/orig.txt",
+        &[("If-None-Match", etag.as_str())],
+        b"",
+    )
+    .await;
+    assert_eq!(st, 304, "HEAD If-None-Match matching ETag must return 304");
+    let (st, _, _) = s3(
+        &http,
+        "HEAD",
+        "/srcbkt/orig.txt",
+        &[("If-Match", "\"deadbeef\"")],
+        b"",
+    )
+    .await;
+    assert_eq!(st, 412, "HEAD If-Match mismatch must return 412");
+
+    // 3. CopyObject WITHOUT Content-Length header (raw HTTP/1.1 PUT with x-amz-copy-source).
+    {
+        let mut s = tokio::net::TcpStream::connect(&http).await.unwrap();
+        let req = format!(
+            "PUT /dstbkt/copied.txt HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {}\r\nx-amz-copy-source: /srcbkt/orig.txt\r\nx-amz-metadata-directive: REPLACE\r\nContent-Type: text/csv\r\nConnection: close\r\n\r\n",
+            crate::fixture::TOKEN
+        );
+        s.write_all(req.as_bytes()).await.unwrap();
+        let mut raw = Vec::new();
+        s.read_to_end(&mut raw).await.unwrap();
+        let txt = String::from_utf8_lossy(&raw);
+        assert!(txt.starts_with("HTTP/1.1 200"), "CopyObject response: {txt}");
+        assert!(txt.contains("<CopyObjectResult"), "expected CopyObjectResult XML: {txt}");
+    }
+    let (st, h_cp, body_cp) = s3(&http, "GET", "/dstbkt/copied.txt", &[], b"").await;
+    assert_eq!(st, 200);
+    assert_eq!(body_cp, b"hello-copy-source");
+    assert_eq!(header_val(&h_cp, "content-type").as_deref(), Some("text/csv"));
+
+    // 4. DeleteObjects batch XML delete + meta_cache invalidation check.
+    let (st, _, _) = s3(&http, "PUT", "/srcbkt/second.txt", &[], b"two").await;
+    assert_eq!(st, 200);
+    let del_xml = br#"<?xml version="1.0" encoding="UTF-8"?><Delete><Object><Key>orig.txt</Key></Object><Object><Key>second.txt</Key></Object></Delete>"#;
+    let (st, _, del_body) = s3(&http, "POST", "/srcbkt?delete", &[], del_xml).await;
+    assert_eq!(st, 200, "DeleteObjects: {}", String::from_utf8_lossy(&del_body));
+    let del_txt = String::from_utf8_lossy(&del_body);
+    assert!(del_txt.contains("<Deleted><Key>orig.txt</Key></Deleted>"));
+    assert!(del_txt.contains("<Deleted><Key>second.txt</Key></Deleted>"));
+    let (st, _, _) = s3(&http, "HEAD", "/srcbkt/orig.txt", &[], b"").await;
+    assert_eq!(st, 404, "deleted object must be evicted from meta_cache");
+    let (st, _, _) = s3(&http, "GET", "/srcbkt/second.txt", &[], b"").await;
+    assert_eq!(st, 404);
+
+    // 5. Streaming PUT (> 256KB) with mismatched Content-MD5 -> 400 BadDigest and ZERO .tmp left.
+    let big = vec![b'X'; 300 * 1024];
+    let (st, _, err_body) = s3(
+        &http,
+        "PUT",
+        "/dstbkt/big_bad.bin",
+        &[("Content-MD5", "AAAAAAAAAAAAAAAAAAAAAA==")],
+        &big,
+    )
+    .await;
+    assert_eq!(st, 400, "BadDigest: {}", String::from_utf8_lossy(&err_body));
+    let bkt_dir = std::path::Path::new(&dir).join("s3data").join("dstbkt");
+    let leftover_tmps: Vec<_> = std::fs::read_dir(&bkt_dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().contains(".tmp"))
+        .collect();
+    assert!(leftover_tmps.is_empty(), "BadDigest leaked tmp files: {leftover_tmps:?}");
+}

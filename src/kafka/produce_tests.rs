@@ -314,3 +314,154 @@ async fn compressed_produce_appends_through_the_lite_path() {
         4
     );
 }
+
+#[tokio::test]
+async fn produce_acks0_corrupt_crc_and_delete_records_elr_consistency() {
+    use crate::kafka::frame::put_i64;
+    use crate::kafka::record::{build_batch, BatchRecord};
+    use crate::state::testutil;
+
+    let mut conf = testutil::test_config();
+    conf.bind = "127.0.0.1:41219".to_string();
+    let sh = testutil::shared_with(conf);
+    let prefix = hash::slot_with_prefix(b"elr_tp").1;
+
+    // Seed parent & partition 0 with 1 entry (len = 1).
+    let mut wb = WriteBatch::default();
+    let mkey = model::meta_key(&prefix, b"elr_tp/q0");
+    let mp = model::MetaPayload {
+        created_ms: 1,
+        len: 1,
+        last_ms: 7,
+        last_seq: 0,
+        ..Default::default()
+    };
+    wb.put(&mkey, model::encode_meta_at(&mp, 0));
+    wb.put(
+        model::entry_key(&prefix, b"elr_tp/q0", model::EntryId { ms: 7, seq: 0 }),
+        model::encode_entry(&[(b"f", b"v")]),
+    );
+    ops::batch_write(&sh.store, wb).unwrap();
+
+
+    let mk_req = |acks: i16, batch: &[u8]| -> Vec<u8> {
+        let mut req = Vec::new();
+        put_i16(&mut req, acks);
+        put_i32(&mut req, 100);
+        put_array_len(&mut req, 1);
+        put_string(&mut req, "elr_tp");
+        put_array_len(&mut req, 1);
+        put_i32(&mut req, 0);
+        put_i32(&mut req, batch.len() as i32);
+        req.extend_from_slice(batch);
+        req
+    };
+
+    // 1. Corrupted CRC32C batch must be rejected with CORRUPT_MESSAGE (2).
+    let mut bad_batch = build_batch(
+        0,
+        1_000,
+        &[BatchRecord {
+            timestamp_delta: 0,
+            key: Some(b"k0"),
+            value: Some(b"v0"),
+            headers: vec![],
+        }],
+    );
+    let last = bad_batch.len() - 1;
+    bad_batch[last] ^= 0xFF;
+    let req_bad = mk_req(1, &bad_batch);
+    let body_bad = handle_produce(&mut Reader::new(&req_bad), 2, &sh)
+        .await
+        .unwrap()
+        .expect("acks=1 answers");
+    let mut rb = Reader::new(&body_bad);
+    assert_eq!(rb.array_len(), Some(Some(1)));
+    assert_eq!(rb.string(), Some("elr_tp".into()));
+    assert_eq!(rb.array_len(), Some(Some(1)));
+    assert_eq!(rb.i32(), Some(0));
+    assert_eq!(rb.i16(), Some(errors::CORRUPT_MESSAGE));
+
+    // 2. acks=0 fire-and-forget returns None and stages records without error.
+    let b0 = build_batch(
+        0,
+        2_000,
+        &[
+            BatchRecord {
+                timestamp_delta: 0,
+                key: Some(b"k1"),
+                value: Some(b"v1"),
+                headers: vec![],
+            },
+            BatchRecord {
+                timestamp_delta: 1,
+                key: Some(b"k2"),
+                value: Some(b"v2"),
+                headers: vec![],
+            },
+        ],
+    );
+    let req0 = mk_req(0, &b0);
+    assert!(handle_produce(&mut Reader::new(&req0), 2, &sh)
+        .await
+        .unwrap()
+        .is_none());
+
+    // 3. Follow with acks=1 + DeleteRecords(21) up to offset 2; verify LWM + len == HWM (5).
+    let b1 = build_batch(
+        0,
+        3_000,
+        &[
+            BatchRecord {
+                timestamp_delta: 0,
+                key: Some(b"k3"),
+                value: Some(b"v3"),
+                headers: vec![],
+            },
+            BatchRecord {
+                timestamp_delta: 1,
+                key: Some(b"k4"),
+                value: Some(b"v4"),
+                headers: vec![],
+            },
+        ],
+    );
+    let req1 = mk_req(1, &b1);
+    assert!(handle_produce(&mut Reader::new(&req1), 2, &sh)
+        .await
+        .unwrap()
+        .is_some());
+    assert_eq!(
+        model::read_meta_published(&sh.store, &prefix, b"elr_tp/q0", None)
+            .unwrap()
+            .live()
+            .unwrap()
+            .len,
+        5
+    );
+
+    let mut dreq = Vec::new();
+    put_array_len(&mut dreq, 1);
+    put_string(&mut dreq, "elr_tp");
+    put_array_len(&mut dreq, 1);
+    put_i32(&mut dreq, 0);
+    put_i64(&mut dreq, 2);
+    put_i32(&mut dreq, 5_000);
+    let dbody = crate::kafka::log_adapter::handle_delete_records(&mut Reader::new(&dreq), 0, &sh)
+        .await
+        .unwrap();
+    let mut rd = Reader::new(&dbody);
+    assert_eq!(rd.i32(), Some(0)); // throttle_time_ms
+    assert_eq!(rd.array_len(), Some(Some(1)));
+    assert_eq!(rd.string(), Some("elr_tp".into()));
+    assert_eq!(rd.array_len(), Some(Some(1)));
+    assert_eq!(rd.i32(), Some(0));
+    let new_lwm = rd.i64().unwrap();
+    assert_eq!(rd.i16(), Some(errors::NONE));
+    let rem_len = model::read_meta_published(&sh.store, &prefix, b"elr_tp/q0", None)
+        .unwrap()
+        .live()
+        .unwrap()
+        .len;
+    assert_eq!(new_lwm as u64 + rem_len, 5);
+}

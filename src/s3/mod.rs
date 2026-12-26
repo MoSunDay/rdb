@@ -31,6 +31,7 @@ pub mod multipart;
 pub mod multipart_store;
 pub mod multipart_xml;
 pub mod object;
+pub(crate) mod ops_ext;
 pub mod router;
 pub mod xml;
 
