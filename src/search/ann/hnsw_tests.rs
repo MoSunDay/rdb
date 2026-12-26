@@ -145,7 +145,7 @@ fn hnsw_binary_snapshot_persists_and_recovers_from_orkv() {
     assert!(hnsw_delete(&mut idx, 7));
 
     let docids: Vec<Vec<u8>> = (0..n).map(|i| format!("doc_{i:04}").into_bytes()).collect();
-    let fp = corpus_fingerprint(&docids, dim);
+    let fp = corpus_fingerprint(&docids, dim, &idx.vectors);
     let encoded = encode_hnsw(&idx, fp);
     let decoded = decode_hnsw(&encoded, Some(fp)).expect("decode valid snapshot");
     assert_eq!(hnsw_len(&decoded), n);
@@ -163,9 +163,45 @@ fn hnsw_binary_snapshot_persists_and_recovers_from_orkv() {
 
     // Store persistence round-trip & stale fingerprint rejection
     let sh = testutil::shared_with(crate::conf::Config::default());
-    let key = hnsw_snapshot_key(b"42/", b"idx", b"emb");
+    let key = hnsw_snapshot_key(b"kv/", b"idx", b"emb");
+    assert!(key.starts_with(crate::search::ann::hnsw_persist::HNSW_SNAPSHOT_ROOT));
     save_hnsw_to_store(&sh.store, &key, &idx, fp).unwrap();
     let loaded = load_hnsw_from_store(&sh.store, &key, fp).unwrap().expect("snapshot hit");
     assert_eq!(hnsw_search(&idx, q, 10, None), hnsw_search(&loaded, q, 10, None));
     assert!(load_hnsw_from_store(&sh.store, &key, fp ^ 1).unwrap().is_none());
+
+    // In-place vector mutation with identical docids must invalidate snapshot (`20-1`).
+    let mut mutated = idx.vectors.clone();
+    mutated[0] += 1.25;
+    let fp_mut = corpus_fingerprint(&docids, dim, &mutated);
+    assert_ne!(fp, fp_mut);
+    assert!(load_hnsw_from_store(&sh.store, &key, fp_mut).unwrap().is_none());
+
+    // Delete by index prefix removes persisted snapshot cleanly.
+    crate::search::ann::hnsw_persist::delete_hnsw_for_index(&sh.store, b"kv/", b"idx");
+    assert!(load_hnsw_from_store(&sh.store, &key, fp).unwrap().is_none());
+}
+
+#[test]
+fn hnsw_filtered_high_selectivity_fallback_never_under_returns() {
+    let dim = 16;
+    let n = 400usize;
+    let (vecs, _) = gen_clustered_pair(n, 0, dim, 16, 0x2001_55aa);
+    let params = HnswParams { m: 8, m0: 16, ef_construction: 40, ef_search: 24 };
+    let mut idx = hnsw_with_capacity(dim, HnswMetric::L2Sq, params, n);
+    for v in &vecs {
+        hnsw_insert(&mut idx, v);
+    }
+    let query = &vecs[0];
+    // Only 8 matching nodes out of 400 (2% selectivity), request k = 6.
+    let pred = |id: u32| id % 50 == 7;
+    let got = hnsw_search_filtered(&idx, query, 6, Some(16), pred);
+    assert_eq!(got.len(), 6, "high-selectivity filtered search must return all 6 matches");
+    for &(id, _) in &got {
+        assert!(pred(id));
+    }
+    // Non-finite query safely returns empty.
+    let mut bad_q = query.clone();
+    bad_q[0] = f32::NAN;
+    assert!(hnsw_search(&idx, &bad_q, 5, None).is_empty());
 }

@@ -83,22 +83,22 @@ pub async fn try_exec_write_run(
             ops::exec_hset_run(shared, &cmds[..hset_n], conn, out).await;
             return hset_n;
         }
-        let zset_n = struct_ops::eligible_zset_run_len(cmds);
+        let zset_n = struct_ops::eligible_zset_run_len(shared, cmds);
         if zset_n >= 2 {
             struct_ops::exec_zset_run(shared, &cmds[..zset_n], conn, out).await;
             return zset_n;
         }
-        let list_n = struct_ops::eligible_list_run_len(cmds);
+        let list_n = struct_ops::eligible_list_run_len(shared, cmds);
         if list_n >= 2 {
             struct_ops::exec_list_run(shared, &cmds[..list_n], conn, out).await;
             return list_n;
         }
-        let xadd_n = struct_ops::eligible_xadd_run_len(cmds);
+        let xadd_n = struct_ops::eligible_xadd_run_len(shared, cmds);
         if xadd_n >= 2 {
             struct_ops::exec_xadd_run(shared, &cmds[..xadd_n], conn, out).await;
             return xadd_n;
         }
-        let pfadd_n = struct_ops::eligible_pfadd_run_len(cmds);
+        let pfadd_n = struct_ops::eligible_pfadd_run_len(shared, cmds);
         if pfadd_n >= 2 {
             struct_ops::exec_pfadd_run(shared, &cmds[..pfadd_n], conn, out).await;
             return pfadd_n;
@@ -714,5 +714,48 @@ mod tests {
         crate::resp::pubsub::append_push_msg(&mut wire3, &p2, 3);
         assert_eq!(wire2, b"*3\r\n$7\r\nmessage\r\n$3\r\nch1\r\n$2\r\nm1\r\n");
         assert_eq!(wire3, b">3\r\n$7\r\nmessage\r\n$3\r\nch1\r\n$2\r\nm2\r\n");
+    }
+
+    #[tokio::test]
+    async fn pipeline_struct_xadd_wrongtype_and_typed_filter_regression() {
+        let mut conf = crate::state::testutil::test_config();
+        conf.keyspace_layout = crate::storage_port::keyspace::KeyspaceLayout::OrderedNative;
+        let shared = crate::state::testutil::shared_with(conf);
+        let mut conn = ConnState::default();
+        let mut out = Vec::new();
+        let zrun = vec![
+            vec![b"ZADD".to_vec(), b"zk".to_vec(), b"1".to_vec(), b"a".to_vec()],
+            vec![b"ZADD".to_vec(), b"zk".to_vec(), b"2".to_vec(), b"b".to_vec()],
+        ];
+        assert_eq!(try_exec_write_run(&shared, &zrun, &mut conn, &mut out).await, 2);
+        let lrun = vec![
+            vec![b"LPUSH".to_vec(), b"lk".to_vec(), b"x".to_vec()],
+            vec![b"RPUSH".to_vec(), b"lk".to_vec(), b"y".to_vec()],
+        ];
+        assert_eq!(try_exec_write_run(&shared, &lrun, &mut conn, &mut out).await, 2);
+        let xrun = vec![
+            vec![b"XADD".to_vec(), b"sk/0".to_vec(), b"*".to_vec(), b"f".to_vec(), b"1".to_vec()],
+            vec![b"XADD".to_vec(), b"sk/0".to_vec(), b"*".to_vec(), b"f".to_vec(), b"2".to_vec()],
+        ];
+        assert_eq!(try_exec_write_run(&shared, &xrun, &mut conn, &mut out).await, 2);
+        let pfx = crate::storage_port::keyspace::KV_SLOT_FREE_PREFIX;
+        assert!(typed_key_filter::might_be_typed(&shared.store, pfx, b"zk"));
+        assert!(typed_key_filter::might_be_typed(&shared.store, pfx, b"lk"));
+        assert!(typed_key_filter::might_be_typed(&shared.store, pfx, b"sk/0"));
+
+        let srun = vec![
+            vec![b"SET".to_vec(), b"str_stream/0".to_vec(), b"v1".to_vec()],
+            vec![b"SET".to_vec(), b"other_k".to_vec(), b"v2".to_vec()],
+        ];
+        out.clear();
+        assert_eq!(try_exec_write_run(&shared, &srun, &mut conn, &mut out).await, 2);
+        out.clear();
+        let bad_xadd = vec![
+            vec![b"XADD".to_vec(), b"str_stream/0".to_vec(), b"*".to_vec(), b"f".to_vec(), b"1".to_vec()],
+            vec![b"XADD".to_vec(), b"str_stream/0".to_vec(), b"*".to_vec(), b"f".to_vec(), b"2".to_vec()],
+        ];
+        assert_eq!(try_exec_write_run(&shared, &bad_xadd, &mut conn, &mut out).await, 2);
+        let reply = String::from_utf8_lossy(&out);
+        assert!(reply.contains("WRONGTYPE"), "expected WRONGTYPE, got: {reply}");
     }
 }

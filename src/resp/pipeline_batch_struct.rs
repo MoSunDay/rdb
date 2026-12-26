@@ -12,6 +12,7 @@ pub(super) use self::stream_hll::{eligible_pfadd_run_len, eligible_xadd_run_len,
 use crate::command::{hash_cmd::WRONGTYPE, keys_core, list_cmd, zset_util};
 use crate::ds::{expire, latch, list_ds, wait, zset_ds};
 use crate::resp::codec::{append_bulk, append_error, append_int, append_null};
+use crate::resp::typed_key_filter;
 use crate::resp::write_group_commit::commit_resp_batch_elr;
 use crate::state::{self, Shared};
 use crate::store::{self, WriteBatch};
@@ -30,7 +31,10 @@ fn is_plain_zrem(args: &[Vec<u8>]) -> bool {
     args.len() >= 3 && args[0].eq_ignore_ascii_case(b"zrem")
 }
 
-pub(super) fn eligible_zset_run_len(cmds: &[Vec<Vec<u8>>]) -> usize {
+pub(super) fn eligible_zset_run_len(shared: &Shared, cmds: &[Vec<Vec<u8>>]) -> usize {
+    if !shared.conf.keyspace_layout.is_ordered_native() {
+        return 0;
+    }
     let mut n = 0usize;
     let lim = cmds.len().min(MAX_WRITE_RUN);
     while n < lim && (is_plain_zadd(&cmds[n]) || is_plain_zrem(&cmds[n])) {
@@ -86,6 +90,7 @@ pub(super) async fn exec_zset_run(
     }
 
     let mut states: HashMap<&[u8], ZSetState<'_>> = HashMap::with_capacity(lkeys.len());
+    let mut stale_cache_keys: Vec<&[u8]> = Vec::new();
     for &key in lkeys.values() {
         match zset_util::zset_state_published(&shared.store, prefix, key, now) {
             zset_util::ZSetState::ZSet { expire_ms, count } => {
@@ -98,6 +103,9 @@ pub(super) async fn exec_zset_run(
                 });
             }
             zset_util::ZSetState::Missing => {
+                if typed_key_filter::might_be_typed(&shared.store, prefix, key) {
+                    stale_cache_keys.push(key);
+                }
                 states.insert(key, ZSetState::Live {
                     expire_ms: 0,
                     count: 0,
@@ -203,6 +211,9 @@ pub(super) async fn exec_zset_run(
     };
     if res.is_ok() {
         if wrote { conn.watches.clear(); }
+        for sk in stale_cache_keys {
+            crate::search::hot_cache::invalidate(&shared.store, prefix, sk);
+        }
         for (k, n) in notify_keys {
             wait::notify_n(&shared.wait_hub, &zset_ds::meta_key(prefix, k), n);
         }
@@ -223,7 +234,10 @@ fn is_plain_list_cmd(args: &[Vec<u8>]) -> bool {
     args.len() == 2 && (args[0].eq_ignore_ascii_case(b"lpop") || args[0].eq_ignore_ascii_case(b"rpop"))
 }
 
-pub(super) fn eligible_list_run_len(cmds: &[Vec<Vec<u8>>]) -> usize {
+pub(super) fn eligible_list_run_len(shared: &Shared, cmds: &[Vec<Vec<u8>>]) -> usize {
+    if !shared.conf.keyspace_layout.is_ordered_native() {
+        return 0;
+    }
     let mut n = 0usize;
     let lim = cmds.len().min(MAX_WRITE_RUN);
     while n < lim && is_plain_list_cmd(&cmds[n]) {
@@ -255,10 +269,14 @@ pub(super) async fn exec_list_run(
     }
 
     let mut metas: HashMap<&[u8], Option<(list_ds::ListMeta, bool)>> = HashMap::with_capacity(lkeys.len());
+    let mut stale_cache_keys: Vec<&[u8]> = Vec::new();
     for &k in lkeys.values() {
         match list_cmd::list_state_published(&shared.store, prefix, k, now) {
             list_cmd::ListState::List { meta, .. } => { metas.insert(k, Some((meta, false))); }
             list_cmd::ListState::Missing => {
+                if typed_key_filter::might_be_typed(&shared.store, prefix, k) {
+                    stale_cache_keys.push(k);
+                }
                 metas.insert(k, Some((list_ds::ListMeta { expire_ms: 0, l_count: 0, l_next: 0, r_count: 0, r_next: 0 }, false)));
             }
             list_cmd::ListState::WrongType => { metas.insert(k, None); }
@@ -339,6 +357,9 @@ pub(super) async fn exec_list_run(
     let res = if !wrote { drop(guards); Ok(()) } else { commit_resp_batch_elr(Arc::clone(&shared.store), batch, guards).await };
     if res.is_ok() {
         if wrote { conn.watches.clear(); }
+        for sk in stale_cache_keys {
+            crate::search::hot_cache::invalidate(&shared.store, prefix, sk);
+        }
         for (k, n) in notifies { wait::notify_n(&shared.wait_hub, &list_ds::meta_key(prefix, k), n); }
         for r in replies {
             match r {

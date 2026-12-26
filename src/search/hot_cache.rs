@@ -505,7 +505,7 @@ pub fn get_or_build_hnsw(
             return Arc::clone(cached);
         }
     }
-    let fp = hnsw_persist::corpus_fingerprint(&mat.docids, mat.dim);
+    let fp = hnsw_persist::corpus_fingerprint(&mat.docids, mat.dim, &mat.data_f32);
     let skey = hnsw_persist::hnsw_snapshot_key(prefix, index, field);
     let built = match hnsw_persist::load_hnsw_from_store(store, &skey, fp) {
         Ok(Some(loaded)) if loaded.metric == metric && hnsw::hnsw_len(&loaded) == mat.len() => {

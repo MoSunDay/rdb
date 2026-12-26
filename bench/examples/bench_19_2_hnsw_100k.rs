@@ -160,7 +160,7 @@ async fn bench_live_es_and_vsim(mat: &VectorMatrix, queries: &[Vec<f32>], hnsw_l
             (id.clone(), mat.data_f32[off..off + DIM].iter().map(|&x| f64::from(x)).collect())
         }).collect())
     }).unwrap();
-    let es_fp = hnsw_persist::corpus_fingerprint(&mat.docids, DIM);
+    let es_fp = hnsw_persist::corpus_fingerprint(&mat.docids, DIM, &mat.data_f32);
     let es_skey = hnsw_persist::hnsw_snapshot_key(&es_prefix, b"bench_vec", b"emb");
     hnsw_persist::save_hnsw_to_store(&shared.store, &es_skey, hnsw_l2, es_fp).unwrap();
     let t_cold = Instant::now();
@@ -221,7 +221,7 @@ async fn bench_live_es_and_vsim(mat: &VectorMatrix, queries: &[Vec<f32>], hnsw_l
     }).unwrap();
     let mut hnsw_cos = hnsw_l2.clone();
     hnsw_cos.metric = HnswMetric::Cosine;
-    let vs_fp = hnsw_persist::corpus_fingerprint(&mat.docids, DIM);
+    let vs_fp = hnsw_persist::corpus_fingerprint(&mat.docids, DIM, &mat.data_f32);
     let vs_skey = hnsw_persist::hnsw_snapshot_key(&v_prefix, vkey, b"vset");
     hnsw_persist::save_hnsw_to_store(&shared.store, &vs_skey, &hnsw_cos, vs_fp).unwrap();
     let _ = rdb::search::hot_cache::get_or_build_hnsw(&shared.store, &v_prefix, vkey, b"vset", mat, HnswMetric::Cosine);
@@ -282,7 +282,7 @@ async fn main() {
     eprintln!("[19-2] Built 100k 768d HNSW in {build_s:.2}s");
 
     // Snapshot encode/decode round-trip check
-    let fp = hnsw_persist::corpus_fingerprint(&mat.docids, DIM);
+    let fp = hnsw_persist::corpus_fingerprint(&mat.docids, DIM, &mat.data_f32);
     let t_enc = Instant::now();
     let snap = hnsw_persist::encode_hnsw(&hnsw_l2, fp);
     let enc_ms = t_enc.elapsed().as_secs_f64() * 1000.0;

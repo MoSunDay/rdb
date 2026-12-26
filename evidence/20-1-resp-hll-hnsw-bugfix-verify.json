@@ -1,0 +1,40 @@
+{
+  "todo": "20-1",
+  "todo_id": "pt-01MASB9D4S3VMMKKACT4QH6VNE",
+  "fixes_verified": {
+    "resp_pipeline_ordered_native_guard": true,
+    "resp_pipeline_xadd_wrongtype_guard": true,
+    "resp_pipeline_typed_filter_and_expired_hot_cache_invalidation": true,
+    "hll_strict_sparse_validation_and_zero_unwrap": true,
+    "hnsw_vector_content_fingerprint": true,
+    "hnsw_internal_namespace_no_keys_pollution": true,
+    "hnsw_snapshot_cleanup_on_del_vrem_drop_flushdb": true,
+    "hnsw_filtered_high_selectivity_exact_fallback": true
+  },
+  "tests": {
+    "clippy_warnings": 0,
+    "lib_resp_hll_vectorset_search_es": "164 passed / 0 failed",
+    "e2e_kv": "169 passed / 0 failed",
+    "e2e_es": "14 passed / 0 failed"
+  },
+  "static_gates": {
+    "files_over_800": 0,
+    "forbidden_deps": "NONE",
+    "touched_line_counts": {
+      "src/resp/pipeline_batch.rs": 761,
+      "src/resp/pipeline_batch_struct.rs": 378,
+      "src/resp/pipeline_batch_stream_hll.rs": 289,
+      "src/command/hll.rs": 470,
+      "src/command/keys_core.rs": 661,
+      "src/command/vectorset_cmd.rs": 308,
+      "src/command/flushdb.rs": 106,
+      "src/search/ann/hnsw.rs": 347,
+      "src/search/ann/hnsw_persist.rs": 321,
+      "src/search/ann/hnsw_tests.rs": 207,
+      "src/search/hot_cache.rs": 526,
+      "src/search/ft_cmd.rs": 533,
+      "src/es/write.rs": 328,
+      "bench/examples/bench_19_2_hnsw_100k.rs": 375
+    }
+  }
+}

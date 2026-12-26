@@ -213,6 +213,7 @@ pub async fn ft_create(ctx: &mut Ctx<'_>) {
     match ctx.commit(batch).await {
         Ok(()) => {
             super::hot_cache::invalidate(&ctx.shared.store, &ctx.prefix_key, &index);
+            super::ann::hnsw_persist::delete_hnsw_for_index(&ctx.shared.store, &ctx.prefix_key, &index);
             append_string(ctx.out, "OK");
         }
         Err(_) => append_error(ctx.out, "ERR: ft.create failed"),

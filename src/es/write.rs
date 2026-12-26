@@ -185,6 +185,7 @@ pub async fn drop_index(shared: &Shared, index: &str) -> Result<bool, EsErr> {
         .await
         .map_err(EsErr::from)?;
     crate::search::hot_cache::invalidate(&shared.store, &prefix, key);
+    crate::search::ann::hnsw_persist::delete_hnsw_for_index(&shared.store, &prefix, key);
     Ok(true)
 }
 

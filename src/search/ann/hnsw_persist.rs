@@ -11,10 +11,20 @@ use crate::store::{ops, Store};
 const MAGIC: &[u8; 8] = b"RDBHNSW1";
 const HEADER_LEN: usize = 8 + 4 + 1 + 2 + 2 + 4 + 4 + 4 + 4 + 4 + 4 + 8 + 8;
 
-/// Deterministic FNV-64 fingerprint of `(dim, docids)` to detect corpus mutations.
-pub fn corpus_fingerprint(docids: &[Vec<u8>], dim: usize) -> u64 {
+/// Internal control-plane prefix for persisted HNSW snapshots (`20-1`).
+/// Lives outside `kv/` so `KEYS *` / `SCAN` / `DBSIZE` never expose snapshots.
+pub const HNSW_SNAPSHOT_ROOT: &[u8] = b"\x00rdb_hnsw/";
+
+/// Deterministic FNV-64 fingerprint of `(dim, docids, vectors)` to detect both
+/// membership changes and in-place vector overwrites (`20-1`).
+pub fn corpus_fingerprint(docids: &[Vec<u8>], dim: usize, vectors: &[f32]) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in (dim as u64).to_le_bytes().iter().chain(&(docids.len() as u64).to_le_bytes()) {
+    for b in (dim as u64)
+        .to_le_bytes()
+        .iter()
+        .chain(&(docids.len() as u64).to_le_bytes())
+        .chain(&(vectors.len() as u64).to_le_bytes())
+    {
         h ^= u64::from(*b);
         h = h.wrapping_mul(0x0100_0000_01b3);
     }
@@ -26,16 +36,28 @@ pub fn corpus_fingerprint(docids: &[Vec<u8>], dim: usize) -> u64 {
         h ^= 0xff;
         h = h.wrapping_mul(0x0100_0000_01b3);
     }
+    for &v in vectors {
+        let bits = if v == 0.0 { 0u32 } else { v.to_bits() };
+        h ^= u64::from(bits);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
     h
+}
+
+/// Prefix covering every persisted HNSW snapshot for `(prefix, index)`.
+pub fn hnsw_index_prefix(prefix: &[u8], index: &[u8]) -> Vec<u8> {
+    let mut key = Vec::with_capacity(HNSW_SNAPSHOT_ROOT.len() + prefix.len() + index.len() + 2);
+    key.extend_from_slice(HNSW_SNAPSHOT_ROOT);
+    key.extend_from_slice(prefix);
+    key.push(0x00);
+    key.extend_from_slice(index);
+    key.push(0x00);
+    key
 }
 
 /// ORkv physical key storing a persisted HNSW snapshot for `(prefix, index, field)`.
 pub fn hnsw_snapshot_key(prefix: &[u8], index: &[u8], field: &[u8]) -> Vec<u8> {
-    let mut key = Vec::with_capacity(prefix.len() + index.len() + field.len() + 16);
-    key.extend_from_slice(prefix);
-    key.extend_from_slice(b"ft_hnsw:");
-    key.extend_from_slice(index);
-    key.push(0x00);
+    let mut key = hnsw_index_prefix(prefix, index);
     key.extend_from_slice(field);
     key
 }
@@ -261,4 +283,39 @@ pub fn load_hnsw_from_store(
         Ok(idx) => Ok(Some(idx)),
         Err(_) => Ok(None), // stale or corrupt snapshot -> safe rebuild
     }
+}
+
+/// Delete all persisted HNSW snapshots belonging to `(prefix, index)`.
+pub fn delete_hnsw_for_index(store: &Store, prefix: &[u8], index: &[u8]) {
+    let pfx = hnsw_index_prefix(prefix, index);
+    let mut keys: Vec<Vec<u8>> = Vec::new();
+    let _ = ops::for_each_prefix(store, &[pfx], &mut |k, _| {
+        keys.push(k.to_vec());
+        true
+    });
+    if keys.is_empty() {
+        return;
+    }
+    let mut batch = crate::store::WriteBatch::default();
+    for k in keys {
+        batch.delete(k);
+    }
+    let _ = ops::batch_write(store, batch);
+}
+
+/// Delete every persisted HNSW snapshot in `store` (`FLUSHDB`).
+pub fn clear_all_hnsw_snapshots(store: &Store) {
+    let mut keys: Vec<Vec<u8>> = Vec::new();
+    let _ = ops::for_each_prefix(store, &[HNSW_SNAPSHOT_ROOT.to_vec()], &mut |k, _| {
+        keys.push(k.to_vec());
+        true
+    });
+    if keys.is_empty() {
+        return;
+    }
+    let mut batch = crate::store::WriteBatch::default();
+    for k in keys {
+        batch.delete(k);
+    }
+    let _ = ops::batch_write(store, batch);
 }

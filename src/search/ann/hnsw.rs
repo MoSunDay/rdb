@@ -293,7 +293,11 @@ pub fn hnsw_search_filtered(
     ef_override: Option<usize>,
     pred: impl Fn(u32) -> bool,
 ) -> Vec<(u32, f32)> {
-    if k == 0 || query.len() != idx.dim || hnsw_live_len(idx) == 0 {
+    if k == 0
+        || query.len() != idx.dim
+        || hnsw_live_len(idx) == 0
+        || query.iter().any(|x| !x.is_finite())
+    {
         return Vec::new();
     }
     let Some(mut ep) = idx.entry_point else { return Vec::new(); };
@@ -309,11 +313,33 @@ pub fn hnsw_search_filtered(
         if idx.deleted[c.id as usize] == 0 && pred(c.id) {
             out.push((c.id, c.dist));
             if out.len() >= k {
-                break;
+                return out;
             }
         }
     }
-    out
+    // High-selectivity exact SIMD fallback (`20-1`): when graph neighborhood
+    // yields fewer than `k` predicate-passing nodes, scan all live nodes so
+    // selective filters never under-return.
+    let mut heap: BinaryHeap<Cand> = BinaryHeap::with_capacity(k + 1);
+    let n = idx.levels.len();
+    for id in 0..n {
+        if idx.deleted[id] != 0 || !pred(id as u32) {
+            continue;
+        }
+        let d = dist_query_node(idx, query, q_inv, id as u32);
+        if !d.is_finite() {
+            continue;
+        }
+        if heap.len() < k || heap.peek().is_none_or(|w| d < w.dist) {
+            heap.push(Cand { dist: d, id: id as u32 });
+            if heap.len() > k {
+                heap.pop();
+            }
+        }
+    }
+    let mut exact = heap.into_vec();
+    exact.sort();
+    exact.into_iter().map(|c| (c.id, c.dist)).collect()
 }
 
 #[cfg(test)]

@@ -46,7 +46,27 @@ pub(crate) fn is_valid_hll(data: &[u8]) -> bool {
     }
     match data[4] {
         HLL_DENSE_ENC => data.len() == HLL_TOTAL_BYTES,
-        HLL_SPARSE_ENC => (data.len() - HLL_HEADER_LEN).is_multiple_of(3),
+        HLL_SPARSE_ENC => {
+            let body = &data[HLL_HEADER_LEN..];
+            if !body.len().is_multiple_of(3) || body.len() / 3 > HLL_REGISTERS {
+                return false;
+            }
+            let mut prev_idx: Option<usize> = None;
+            for chunk in body.as_chunks::<3>().0 {
+                let idx = usize::from(u16::from_le_bytes([chunk[0], chunk[1]]));
+                let rank = chunk[2];
+                if idx >= HLL_REGISTERS || rank == 0 || rank > 63 {
+                    return false;
+                }
+                if let Some(prev) = prev_idx {
+                    if idx <= prev {
+                        return false;
+                    }
+                }
+                prev_idx = Some(idx);
+            }
+            true
+        }
         _ => false,
     }
 }
@@ -73,8 +93,8 @@ fn murmur64a(data: &[u8]) -> u64 {
     let len = data.len();
     let mut h: u64 = SEED ^ ((len as u64).wrapping_mul(M));
     let nblocks = len / 8;
-    for i in 0..nblocks {
-        let mut k = u64::from_le_bytes(data[i * 8..i * 8 + 8].try_into().unwrap());
+    for &chunk in data[..nblocks * 8].as_chunks::<8>().0 {
+        let mut k = u64::from_le_bytes(chunk);
         k = k.wrapping_mul(M);
         k ^= k >> R;
         k = k.wrapping_mul(M);
@@ -400,5 +420,51 @@ mod tests {
         merge_into(&mut a, &b);
         let est_union = estimate(&a);
         assert!((7200..=7800).contains(&est_union), "est_union={est_union}");
+    }
+
+    #[test]
+    fn sparse_hll_validation_rejects_corrupt_and_merges_mixed() {
+        // Valid sparse HLL
+        let mut sp = new_hll_buf();
+        for i in 0..200u32 {
+            add_elem(&mut sp, format!("s:{i}").as_bytes());
+        }
+        assert_eq!(sp[4], HLL_SPARSE_ENC);
+        assert!(is_valid_hll(&sp));
+
+        // Corrupt: duplicate index
+        let mut dup = new_hll_buf();
+        dup.extend_from_slice(&[5, 0, 2, 5, 0, 3]);
+        assert!(!is_valid_hll(&dup));
+
+        // Corrupt: unsorted index
+        let mut uns = new_hll_buf();
+        uns.extend_from_slice(&[10, 0, 2, 5, 0, 3]);
+        assert!(!is_valid_hll(&uns));
+
+        // Corrupt: out-of-range index (>= 16384)
+        let mut oor = new_hll_buf();
+        let bad = (HLL_REGISTERS as u16).to_le_bytes();
+        oor.extend_from_slice(&[bad[0], bad[1], 1]);
+        assert!(!is_valid_hll(&oor));
+
+        // Corrupt: rank == 0 or rank > 63
+        let mut r0 = new_hll_buf();
+        r0.extend_from_slice(&[1, 0, 0]);
+        assert!(!is_valid_hll(&r0));
+        let mut r64 = new_hll_buf();
+        r64.extend_from_slice(&[1, 0, 64]);
+        assert!(!is_valid_hll(&r64));
+
+        // Mixed sparse + dense merge accuracy
+        let mut dn = new_hll_buf();
+        for i in 100..2_500u32 {
+            add_elem(&mut dn, format!("s:{i}").as_bytes());
+        }
+        assert_eq!(dn[4], HLL_DENSE_ENC);
+        let mut merged = sp.clone();
+        merge_into(&mut merged, &dn);
+        let est = estimate(&merged);
+        assert!((2350..=2650).contains(&est), "mixed est={est}");
     }
 }

@@ -258,6 +258,13 @@ pub async fn vrem(ctx: &mut Ctx<'_>) {
             }
             if commit(ctx, batch, "vrem").await {
                 crate::search::hot_cache::invalidate(&ctx.shared.store, &ctx.prefix_key, &key);
+                if count == 1 {
+                    crate::search::ann::hnsw_persist::delete_hnsw_for_index(
+                        &ctx.shared.store,
+                        &ctx.prefix_key,
+                        &key,
+                    );
+                }
                 append_int(ctx.out, 1);
             }
         }

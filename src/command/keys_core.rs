@@ -290,8 +290,9 @@ pub async fn delete_records(
                     if family == codec::STREAM_FAMILY {
                         shared.lite.stream_reaped(&prefix, key);
                     }
-                    if family == codec::SEARCH_FAMILY {
+                    if family == codec::SEARCH_FAMILY || family == codec::VECTORSET_FAMILY {
                         crate::search::hot_cache::invalidate(&shared.store, &prefix, key);
+                        crate::search::ann::hnsw_persist::delete_hnsw_for_index(&shared.store, &prefix, key);
                     }
                     true
                 })
@@ -321,7 +322,7 @@ pub async fn apply_ttl(
     }
     let mut batch = WriteBatch::default();
     let search_touched = matches!(&state, KeyState::Enveloped { kind, .. }
-        if codec::family_of(*kind) == Some(codec::SEARCH_FAMILY));
+        if matches!(codec::family_of(*kind), Some(codec::SEARCH_FAMILY) | Some(codec::VECTORSET_FAMILY)));
     let mut stream_deleted = false;
     if new_ms <= now {
         delete_batch(&mut batch, Some(&shared.store), &prefix, key, &state);
@@ -353,6 +354,9 @@ pub async fn apply_ttl(
             }
             if search_touched {
                 crate::search::hot_cache::invalidate(&shared.store, &prefix, key);
+                if new_ms <= now {
+                    crate::search::ann::hnsw_persist::delete_hnsw_for_index(&shared.store, &prefix, key);
+                }
             }
             true
         })
