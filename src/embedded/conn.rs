@@ -173,16 +173,120 @@ pub async fn conn_run(
     if conn.db.is_secondary {
         refresh_reader(&conn.db)?;
     }
-    let parsed = parse_and_bind_cached(crate::state::sql_ast_cache(&conn.db.shared), sql, params)?;
-    if conn.db.read_only && !is_read_only_stmt(&parsed) {
-        return Err(EmbeddedError::ReadOnly(
-            "write statement refused on read-only embedded database".to_string(),
-        ));
-    }
     let mut sess = conn.sess.lock().await;
-    let out = exec::execute(&conn.db.shared, &mut sess, parsed)
-        .await
-        .map_err(|e| map_sql_error(&e))?;
+    let out = if params.is_empty() {
+        let trimmed = sql.trim();
+        let core = trimmed.strip_suffix(';').unwrap_or(trimmed).trim_end();
+        if core.eq_ignore_ascii_case("BEGIN") {
+            static STMT_BEGIN: Statement = Statement::Begin;
+            exec::execute_ref(&conn.db.shared, &mut sess, &STMT_BEGIN)
+                .await
+                .map_err(|e| map_sql_error(&e))?
+        } else if core.eq_ignore_ascii_case("COMMIT") {
+            static STMT_COMMIT: Statement = Statement::Commit;
+            exec::execute_ref(&conn.db.shared, &mut sess, &STMT_COMMIT)
+                .await
+                .map_err(|e| map_sql_error(&e))?
+        } else if core.eq_ignore_ascii_case("ROLLBACK") {
+            static STMT_ROLLBACK: Statement = Statement::Rollback;
+            exec::execute_ref(&conn.db.shared, &mut sess, &STMT_ROLLBACK)
+                .await
+                .map_err(|e| map_sql_error(&e))?
+        } else if !conn.db.read_only
+            && sess.txn.is_none()
+            && core.len() >= 64
+            && matches!(core.as_bytes()[0], b'I' | b'i')
+        {
+            if let Some(fast_out) = crate::sql::exec::insert_stream::try_direct_bulk_insert_sql(
+                &conn.db.shared,
+                &sess,
+                core,
+            )
+            .map_err(|e| map_sql_error(&e))?
+            {
+                fast_out
+            } else {
+                let parsed = parse_and_bind_cached(
+                    crate::state::sql_ast_cache(&conn.db.shared),
+                    sql,
+                    params,
+                )?;
+                exec::execute(&conn.db.shared, &mut sess, parsed)
+                    .await
+                    .map_err(|e| map_sql_error(&e))?
+            }
+        } else if !conn.db.read_only
+            && core.len() >= 36
+            && matches!(core.as_bytes()[0], b'I' | b'i')
+            && !core.as_bytes().iter().any(|b| matches!(b, b'?' | b'$' | b':' | b'@'))
+        {
+            let stmt = if let Some(s) = crate::sql::parse::insert_fast::try_fast_parse_insert(core) {
+                s
+            } else {
+                parse_and_bind_cached(crate::state::sql_ast_cache(&conn.db.shared), sql, params)?
+            };
+            exec::execute(&conn.db.shared, &mut sess, stmt)
+                .await
+                .map_err(|e| map_sql_error(&e))?
+        } else if let Some(fast_stmt) = ast_cache::try_fast_literal_point(core) {
+            if conn.db.read_only && !is_read_only_stmt(&fast_stmt) {
+                return Err(EmbeddedError::ReadOnly(
+                    "write statement refused on read-only embedded database".to_string(),
+                ));
+            }
+            exec::execute(&conn.db.shared, &mut sess, fast_stmt)
+                .await
+                .map_err(|e| map_sql_error(&e))?
+        } else if !core
+            .as_bytes()
+            .iter()
+            .any(|b| matches!(b, b'?' | b'$' | b':' | b'@'))
+        {
+            let cached = ast_cache::get_or_parse(crate::state::sql_ast_cache(&conn.db.shared), sql)
+                .map_err(|e| map_sql_error(&e))?;
+            if conn.db.read_only && !is_read_only_stmt(&cached.stmt) {
+                return Err(EmbeddedError::ReadOnly(
+                    "write statement refused on read-only embedded database".to_string(),
+                ));
+            }
+            if cached.placeholders == 0 {
+                exec::execute_ref(&conn.db.shared, &mut sess, &cached.stmt)
+                    .await
+                    .map_err(|e| map_sql_error(&e))?
+            } else {
+                let parsed = parse_and_bind_cached(
+                    crate::state::sql_ast_cache(&conn.db.shared),
+                    sql,
+                    params,
+                )?;
+                exec::execute(&conn.db.shared, &mut sess, parsed)
+                    .await
+                    .map_err(|e| map_sql_error(&e))?
+            }
+        } else {
+            let parsed =
+                parse_and_bind_cached(crate::state::sql_ast_cache(&conn.db.shared), sql, params)?;
+            if conn.db.read_only && !is_read_only_stmt(&parsed) {
+                return Err(EmbeddedError::ReadOnly(
+                    "write statement refused on read-only embedded database".to_string(),
+                ));
+            }
+            exec::execute(&conn.db.shared, &mut sess, parsed)
+                .await
+                .map_err(|e| map_sql_error(&e))?
+        }
+    } else {
+        let parsed =
+            parse_and_bind_cached(crate::state::sql_ast_cache(&conn.db.shared), sql, params)?;
+        if conn.db.read_only && !is_read_only_stmt(&parsed) {
+            return Err(EmbeddedError::ReadOnly(
+                "write statement refused on read-only embedded database".to_string(),
+            ));
+        }
+        exec::execute(&conn.db.shared, &mut sess, parsed)
+            .await
+            .map_err(|e| map_sql_error(&e))?
+    };
     conn.last_insert_id
         .store(sess.last_insert_id, Ordering::Relaxed);
     match &out {
@@ -268,6 +372,22 @@ fn parse_and_bind_cached(
         }
     }
     let vals: Vec<Value> = params.iter().map(to_sql_value).collect();
+    let plain_qmark = !sql
+        .as_bytes()
+        .iter()
+        .any(|b| matches!(b, b'$' | b':' | b'@' | b'\'' | b'"'))
+        && !sql
+            .as_bytes()
+            .windows(2)
+            .any(|w| w[0] == b'?' && w[1].is_ascii_digit());
+    if plain_qmark {
+        let cached = ast_cache::get_or_parse(cache, sql).map_err(|e| map_sql_error(&e))?;
+        let mut stmt = (*cached.stmt).clone();
+        if !vals.is_empty() || cached.placeholders > 0 {
+            bind_placeholders(&mut stmt, &vals).map_err(|e| map_sql_error(&e))?;
+        }
+        return Ok(stmt);
+    }
     let (rewritten, bound) = if contains_dollar_digits(sql) {
         let rw = rewrite_pg_sql(sql).map_err(EmbeddedError::InvalidArgument)?;
         let b = bind_pg_values(&rw, &vals).map_err(EmbeddedError::InvalidArgument)?;

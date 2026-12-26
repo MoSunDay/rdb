@@ -420,6 +420,61 @@ def evaluate_round2_20x_gates(data: Dict[str, Any]) -> List[str]:
     return failures
 
 
+
+ROUND3_20X_THRESHOLDS: Dict[str, float] = {
+    "s3_put_16k_md5_c64_ops_per_s": 18000.0,
+    "s3_get_16k_c32_ops_per_s": 70000.0,
+    "s3_head_16k_c32_ops_per_s": 95000.0,
+    "resp_pipe64_set_c16_ops_per_s": 300000.0,
+    "resp_pipe64_get_c8_ops_per_s": 2500000.0,
+    "resp_set_c256_ops_per_s": 70000.0,
+    "amqp_persistent_confirm_ack_speedup_x": 15.0,
+    "kafka_prod_c16_ops_per_s": 600000.0,
+    "kafka_fetch_c8_ops_per_s": 4500000.0,
+    "kafka_fetch_c8_p50_ms": 9.0,
+    "es_bulk_4w_docs_per_s": 40000.0,
+    "es_post_bulk_aggs_hl_p50_ms": 0.35,
+    "es_simd_vsim_cos_speedup_x": 6.0,
+    "es_bm25_wand_http_speedup_x": 3.0,
+    "sql_full_64c_disjoint_qps": 25000.0,
+    "mysql_write_c32_qps": 18000.0,
+    "sql_tpcc_full_64c_tps": 15000.0,
+    "opencoder_16c_full_tps": 10000.0,
+    "xianmeng_64c_tps": 42000.0,
+    "cg_batch_200_rows_per_s": 300000.0,
+    "cg_cascade_delete_ms": 15.0,
+    "proxy_uds_single_step_p50_ms": 0.016,
+    "proxy_uds_cabi_qps": 550000.0,
+}
+
+
+def evaluate_round3_20x_gates(data: Dict[str, Any]) -> List[str]:
+    metrics = data.get("round3_metrics", data)
+    failures: List[str] = []
+    checks = [
+        ("s3_put_16k_md5_c64_ops_per_s", ">="), ("s3_get_16k_c32_ops_per_s", ">="),
+        ("s3_head_16k_c32_ops_per_s", ">="), ("resp_pipe64_set_c16_ops_per_s", ">="),
+        ("resp_pipe64_get_c8_ops_per_s", ">="), ("resp_set_c256_ops_per_s", ">="),
+        ("amqp_persistent_confirm_ack_speedup_x", ">="), ("kafka_prod_c16_ops_per_s", ">="),
+        ("kafka_fetch_c8_ops_per_s", ">="), ("kafka_fetch_c8_p50_ms", "<="),
+        ("es_bulk_4w_docs_per_s", ">="), ("es_post_bulk_aggs_hl_p50_ms", "<="),
+        ("es_simd_vsim_cos_speedup_x", ">="), ("es_bm25_wand_http_speedup_x", ">="),
+        ("sql_full_64c_disjoint_qps", ">="), ("mysql_write_c32_qps", ">="),
+        ("sql_tpcc_full_64c_tps", ">="), ("opencoder_16c_full_tps", ">="),
+        ("xianmeng_64c_tps", ">="), ("cg_batch_200_rows_per_s", ">="),
+        ("cg_cascade_delete_ms", "<="), ("proxy_uds_single_step_p50_ms", "<="),
+        ("proxy_uds_cabi_qps", ">="),
+    ]
+    for key, op in checks:
+        if key not in metrics:
+            failures.append(f"round3.{key} missing from metrics JSON")
+            continue
+        val, limit = float(metrics[key]), ROUND3_20X_THRESHOLDS[key]
+        if (op == "<=" and val > limit) or (op == ">=" and val < limit):
+            failures.append(f"round3.{key}={val} failed gate {op} {limit}")
+    return failures
+
+
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="rdb + ORkv standalone/embedded/HA perf gate")
     p.add_argument("--rdb-bin", default="target/release/rdb")
@@ -436,6 +491,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--v5-storage-json", default="", help="Optional V5 cluster & physical storage metrics JSON to gate")
     p.add_argument("--gap13-json", default="", help="Optional Initiative-13 gap-closure metrics JSON to gate")
     p.add_argument("--round2-json", default="", help="Optional Initiative-15 Round-2 20x metrics JSON to gate")
+    p.add_argument("--round3-json", default="", help="Optional Initiative-17 Round-3 20x metrics JSON to gate")
     p.add_argument("--out", default="", help="Optional JSON output path")
     return p.parse_args()
 
@@ -480,6 +536,9 @@ def main() -> int:
         if args.round2_json:
             r2_metrics = json.loads(Path(args.round2_json).read_text(encoding="utf-8"))
             failures.extend(evaluate_round2_20x_gates(r2_metrics))
+        if args.round3_json:
+            r3_metrics = json.loads(Path(args.round3_json).read_text(encoding="utf-8"))
+            failures.extend(evaluate_round3_20x_gates(r3_metrics))
         report = {
             "ok": not failures,
             "clients": args.clients,

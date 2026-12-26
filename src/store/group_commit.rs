@@ -64,7 +64,7 @@ pub async fn commit_sql_batch(
             if super::orkv_store::open_sync_mode(s) != SyncMode::Full
                 && !super::orkv_store::has_write_dispatcher(s) =>
         {
-            ops::batch_write(&store, batch)?;
+            ops::batch_write_sql_direct(&store, batch)?;
             return Ok(1);
         }
         _ => {

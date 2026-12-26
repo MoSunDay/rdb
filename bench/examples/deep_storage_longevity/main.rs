@@ -306,17 +306,26 @@ fn bench_cold_restart_curve(root: &Path) -> Value {
 
 #[tokio::main(flavor = "multi_thread", worker_threads = 8)]
 async fn main() {
-    let out_path = std::env::args()
-        .nth(1)
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let apps_only = args.iter().any(|a| a == "--apps-only");
+    let out_path = args
+        .iter()
+        .find(|a| !a.starts_with("--"))
+        .cloned()
         .unwrap_or_else(|| "/tmp/12-4-rust.json".to_string());
     let root = std::env::temp_dir().join(format!("rdb-deep-12-4-rs-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).expect("create root");
 
-    eprintln!("[12-4 rs] 1/3: ORkv 1M insert + 50% update + 50% delete WA/SA/GC/Compaction...");
-    let longevity = bench_orkv_wa_sa_gc_compaction(&root);
-    eprintln!("[12-4 rs] 2/3: ORkv Cold-Restart curve (100MB / 500MB / 2GB)...");
-    let cold_curve = bench_cold_restart_curve(&root);
+    let (longevity, cold_curve) = if apps_only {
+        (json!({"skipped": true}), json!({"skipped": true}))
+    } else {
+        eprintln!("[12-4 rs] 1/3: ORkv 1M insert + 50% update + 50% delete WA/SA/GC/Compaction...");
+        let l = bench_orkv_wa_sa_gc_compaction(&root);
+        eprintln!("[12-4 rs] 2/3: ORkv Cold-Restart curve (100MB / 500MB / 2GB)...");
+        let c = bench_cold_restart_curve(&root);
+        (l, c)
+    };
     eprintln!("[12-4 rs] 3/3: 3 Real App Workloads on rdb::embedded (code-grapher / xianmeng / opencoder)...");
     let apps = apps_rdb::run_all_3_apps_rdb(&root).await;
 

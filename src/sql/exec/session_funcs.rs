@@ -39,6 +39,69 @@ pub(crate) struct SessionState {
     pub total_changes: i64,
 }
 
+/// Fast read-only probe: returns `true` iff `expr` contains a session scalar
+/// function requiring per-execution AST mutation (`17-5` zero-clone `execute_ref`).
+pub(crate) fn expr_has_session_func(expr: &Expr) -> bool {
+    match expr {
+        Expr::Func { name, args } => {
+            if args.is_empty()
+                && (name.eq_ignore_ascii_case("database")
+                    || name.eq_ignore_ascii_case("schema")
+                    || name.eq_ignore_ascii_case("user")
+                    || name.eq_ignore_ascii_case("current_user")
+                    || name.eq_ignore_ascii_case("session_user")
+                    || name.eq_ignore_ascii_case("connection_id")
+                    || name.eq_ignore_ascii_case("row_count")
+                    || name.eq_ignore_ascii_case("changes")
+                    || name.eq_ignore_ascii_case("total_changes"))
+            {
+                return true;
+            }
+            args.iter().any(expr_has_session_func)
+        }
+        Expr::Not(x)
+        | Expr::Neg(x)
+        | Expr::InHashSet { expr: x, .. }
+        | Expr::IsNull { expr: x, .. }
+        | Expr::Cast { expr: x, .. } => expr_has_session_func(x),
+        Expr::BinaryOp { left, right, .. } => {
+            expr_has_session_func(left) || expr_has_session_func(right)
+        }
+        Expr::Between { expr, low, high, .. } => {
+            expr_has_session_func(expr)
+                || expr_has_session_func(low)
+                || expr_has_session_func(high)
+        }
+        Expr::InList { expr, list, .. } => {
+            expr_has_session_func(expr) || list.iter().any(expr_has_session_func)
+        }
+        Expr::Like { expr, pattern, .. } => {
+            expr_has_session_func(expr) || expr_has_session_func(pattern)
+        }
+        Expr::Case { operand, branches, else_expr } => {
+            operand.as_deref().is_some_and(expr_has_session_func)
+                || branches
+                    .iter()
+                    .any(|(w, t)| expr_has_session_func(w) || expr_has_session_func(t))
+                || else_expr.as_deref().is_some_and(expr_has_session_func)
+        }
+        Expr::Subquery(_) | Expr::InSubquery { .. } | Expr::Exists { .. } => true,
+        _ => false,
+    }
+}
+
+pub(crate) fn query_has_session_func(q: &Query) -> bool {
+    !matches!(&q.from, TableRef::Table { .. } | TableRef::NoTable)
+        || q.items.iter().any(|it| match it {
+            crate::sql::parse::ast::SelectItem::Expr { expr, .. } => expr_has_session_func(expr),
+            _ => false,
+        })
+        || q.filter.as_ref().is_some_and(expr_has_session_func)
+        || q.group_by.iter().any(expr_has_session_func)
+        || q.having.as_ref().is_some_and(expr_has_session_func)
+        || q.order_by.iter().any(|o| expr_has_session_func(&o.expr))
+}
+
 /// Rewrite every session function call in `stmt` to its literal value.
 ///
 /// Every surface that can host an expression is covered: SELECT

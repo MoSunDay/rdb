@@ -303,12 +303,45 @@ pub fn conflict_check_with_schemas(
     txn: &Txn,
     schemas: &BTreeMap<u32, TableSchema>,
 ) -> SqlResult<()> {
+    conflict_check_inner(store, None, txn, schemas)
+}
+
+/// Shadow-authoritative conflict check (`17-5`): when a table's latest-row shadow
+/// has never been invalidated, a `None` point lookup on the shadow proves no prior
+/// committed version exists without spawning an LSM range-seek iterator.
+pub fn conflict_check_with_oracle(
+    store: &Store,
+    oracle: &Oracle,
+    txn: &Txn,
+    schemas: &BTreeMap<u32, TableSchema>,
+) -> SqlResult<()> {
+    conflict_check_inner(store, Some(oracle), txn, schemas)
+}
+
+fn conflict_check_inner(
+    store: &Store,
+    oracle: Option<&Oracle>,
+    txn: &Txn,
+    schemas: &BTreeMap<u32, TableSchema>,
+) -> SqlResult<()> {
     for (table_id, pk) in txn.writes.keys() {
         let prefix = match schemas.get(table_id) {
             Some(s) => crate::sql::storage::row::version_prefix_for(s, pk),
             None => crate::sql::storage::row::version_prefix(*table_id, pk),
         };
-        if let Some(ts) = newest_version_ts_at_prefix(store, &prefix).map_err(SqlError::from)? {
+        let newest = if let Some(ts) =
+            crate::sql::storage::latest::probe_newest_ts_from_version_prefix(store, &prefix)
+                .map_err(SqlError::from)?
+        {
+            Some(ts)
+        } else if prefix.first() == Some(&crate::storage_port::keyspace::NAMESPACE_SQL_ROW)
+            && oracle.is_some_and(|o| !o.is_shadow_invalidated(store, *table_id))
+        {
+            None
+        } else {
+            newest_version_ts_at_prefix(store, &prefix).map_err(SqlError::from)?
+        };
+        if let Some(ts) = newest {
             if ts > txn.read_ts {
                 return Err(SqlError::new(
                     crate::sql::parse::error::ErrorCode::WriteConflict,

@@ -385,6 +385,34 @@ pub async fn update(
         ));
     }
     crate::sql::exec::returning::validate_returning(&schema, &returning)?;
+    if order_by.is_empty()
+        && limit.is_none()
+        && returning.is_empty()
+        && !or_ignore
+        && assignments.len() == 1
+        && schema.ordered_native
+        && schema.checks.is_empty()
+        && schema.foreign_keys.is_empty()
+        && !cluster_spans_remote(shared)
+        && !crate::sql::exec::trigger::has_triggers_for(
+            shared,
+            sess,
+            &schema.name,
+            crate::sql::storage::constraints_schema::TriggerEvent::Update,
+        )
+    {
+        if let Some(out) = crate::sql::exec::write_apply::try_fast_point_int_update(
+            shared,
+            sess,
+            &schema,
+            &assignments[0],
+            filter.as_ref(),
+        )
+        .await?
+        {
+            return Ok(out);
+        }
+    }
     let scope = single_table_scope(&schema);
     for (col, e) in &assignments {
         schema.column_index(col).ok_or_else(|| bad_field(col))?;

@@ -105,11 +105,12 @@ fn build_http_request(
     host: &str,
     token: &str,
     database: Option<&str>,
+    content_type: &str,
     body: &[u8],
     keep_alive: bool,
 ) -> Vec<u8> {
     let conn_hdr = if keep_alive { "keep-alive" } else { "close" };
-    let mut buf = Vec::with_capacity(224 + token.len() + host.len() + body.len());
+    let mut buf = Vec::with_capacity(256 + token.len() + host.len() + body.len());
     use std::io::Write;
     let _ = write!(buf, "POST {path} HTTP/1.1\r\nHost: {host}\r\n");
     if !token.is_empty() {
@@ -120,7 +121,7 @@ fn build_http_request(
     }
     let _ = write!(
         buf,
-        "Content-Type: application/json\r\nAccept-Encoding: gzip, identity\r\nContent-Length: {}\r\nConnection: {conn_hdr}\r\n\r\n",
+        "Content-Type: {content_type}\r\nAccept: {content_type}\r\nAccept-Encoding: gzip, identity\r\nContent-Length: {}\r\nConnection: {conn_hdr}\r\n\r\n",
         body.len()
     );
     buf.extend_from_slice(body);
@@ -223,7 +224,7 @@ pub(crate) async fn post_pooled_tcp_path(
 ) -> Result<KeepAliveHttpResponse, RdbError> {
     let ep = parse_http_endpoint(url)?;
     let use_pool = custom_tls.is_none();
-    let req_bytes = build_http_request(http_path, &ep.host_header, token, database, body, use_pool);
+    let req_bytes = build_http_request(http_path, &ep.host_header, token, database, "application/json", body, use_pool);
     let key = PoolKey::Tcp {
         is_tls: ep.is_tls,
         connect_addr: ep.connect_addr.clone(),
@@ -269,7 +270,18 @@ pub(crate) async fn post_pooled_unix_path(
     database: Option<&str>,
     body: &[u8],
 ) -> Result<KeepAliveHttpResponse, RdbError> {
-    let req_bytes = build_http_request(http_path, "localhost", token, database, body, true);
+    post_pooled_unix_with_ct(path, http_path, token, database, "application/json", body).await
+}
+
+pub(crate) async fn post_pooled_unix_with_ct(
+    path: &Path,
+    http_path: &str,
+    token: &str,
+    database: Option<&str>,
+    content_type: &str,
+    body: &[u8],
+) -> Result<KeepAliveHttpResponse, RdbError> {
+    let req_bytes = build_http_request(http_path, "localhost", token, database, content_type, body, true);
     let key = PoolKey::Unix {
         path: path.to_path_buf(),
     };

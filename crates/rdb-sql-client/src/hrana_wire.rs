@@ -11,8 +11,10 @@ use rustls::{ClientConfig, RootCertStore};
 use serde_json::{json, Value as Json};
 
 use crate::hrana_http_codec::decode_hrana_http_typed;
+use crate::hrana_bin_codec::{decode_pipeline_resp_auto, RDB_BIN_CONTENT_TYPE};
 use crate::hrana_pool::{
     post_pooled_tcp, post_pooled_tcp_path, post_pooled_unix, post_pooled_unix_path,
+    post_pooled_unix_with_ct,
 };
 use crate::types::{RdbError, RdbValue};
 
@@ -46,6 +48,25 @@ pub async fn post_pipeline_over_unix_db(
 ) -> Result<PipelineResp, RdbError> {
     let resp = post_pooled_unix_path(path, "/v2/pipeline", token, database, body).await?;
     decode_hrana_http_typed(resp.status, &resp.body)
+}
+
+/// Send a compact `RDBB` v1 binary pipeline frame over a pooled Keep-Alive UDS socket (`17-5`).
+pub async fn post_pipeline_bin_over_unix_db(
+    path: &Path,
+    token: &str,
+    database: Option<&str>,
+    body: &[u8],
+) -> Result<PipelineResp, RdbError> {
+    let resp = post_pooled_unix_with_ct(
+        path,
+        "/v2/pipeline",
+        token,
+        database,
+        RDB_BIN_CONTENT_TYPE,
+        body,
+    )
+    .await?;
+    decode_pipeline_resp_auto(resp.status, &resp.body)
 }
 
 /// Send one typed `POST /v2/pipeline` over a pooled Keep-Alive TCP/TLS socket (`10-4` T13/T16).

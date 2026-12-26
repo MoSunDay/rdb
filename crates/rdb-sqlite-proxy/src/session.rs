@@ -6,13 +6,16 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
+#[cfg(unix)]
+use rdb_sql_client::hrana_bin_codec::SyncUdsRdbpConn;
+#[cfg(unix)]
+use rdb_sql_client::hrana_client::{hrana_execute_pipeline_sync_uds, hrana_execute_sync_uds};
 use rdb_sql_client::hrana_client::{
     hrana_close_baton, hrana_drop_database, hrana_execute, hrana_execute_pipeline, HranaTransport,
     PipelineStmtResult, TransportKind,
 };
 use rdb_sql_client::{parse_database_url, RdbEndpoint, RdbError, RdbValue, ReadPreference};
 use tokio::runtime::Runtime;
-use tokio::sync::Mutex;
 
 use crate::descriptor::{
     open_or_create_descriptor, remove_proxy_file, resolve_auth_token, ProxyDescriptor,
@@ -66,7 +69,9 @@ pub struct SqliteFileProxy {
     pub descriptor: ProxyDescriptor,
     pub read_only: bool,
     transport: Arc<HranaTransport>,
-    baton: Mutex<Option<String>>,
+    #[cfg(unix)]
+    sync_uds: Option<std::sync::Mutex<SyncUdsRdbpConn>>,
+    baton: std::sync::Mutex<Option<String>>,
     last_changes: AtomicU64,
     last_rowid: AtomicI64,
     busy_timeout_ms: AtomicU64,
@@ -97,12 +102,23 @@ impl SqliteFileProxy {
         };
         let ep = parse_database_url(&descriptor.endpoint, &token, pref)?;
         let transport = build_transport(ep, Some(descriptor.database_id.clone()))?;
+        #[cfg(unix)]
+        let sync_uds = match &transport.kind {
+            TransportKind::Unix { path } => Some(std::sync::Mutex::new(SyncUdsRdbpConn::new(
+                path.clone(),
+                transport.token.clone(),
+                transport.database.clone(),
+            ))),
+            _ => None,
+        };
         Ok(Self {
             file_path,
             descriptor,
             read_only,
             transport: Arc::new(transport),
-            baton: Mutex::new(None),
+            #[cfg(unix)]
+            sync_uds,
+            baton: std::sync::Mutex::new(None),
             last_changes: AtomicU64::new(0),
             last_rowid: AtomicI64::new(0),
             busy_timeout_ms: AtomicU64::new(5_000),
@@ -137,9 +153,9 @@ impl SqliteFileProxy {
                 "SQLITE_READONLY: attempt to write a readonly database".into(),
             ));
         }
-        let mut guard = self.baton.lock().await;
-        let out = hrana_execute(&self.transport, guard.as_deref(), true, sql, params).await?;
-        *guard = out.baton;
+        let cur_baton = self.baton.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let out = hrana_execute(&self.transport, cur_baton.as_deref(), true, sql, params).await?;
+        *self.baton.lock().unwrap_or_else(|e| e.into_inner()) = out.baton;
         if is_dml_sql(sql) || out.affected > 0 {
             self.last_changes.store(out.affected, Ordering::Relaxed);
         }
@@ -166,9 +182,9 @@ impl SqliteFileProxy {
                 "SQLITE_READONLY: attempt to write a readonly database".into(),
             ));
         }
-        let mut guard = self.baton.lock().await;
-        let out = hrana_execute_pipeline(&self.transport, guard.as_deref(), true, stmts).await?;
-        *guard = out.baton;
+        let cur_baton = self.baton.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let out = hrana_execute_pipeline(&self.transport, cur_baton.as_deref(), true, stmts).await?;
+        *self.baton.lock().unwrap_or_else(|e| e.into_inner()) = out.baton;
         for ((stmt_sql, _), res) in stmts.iter().zip(&out.results) {
             if is_dml_sql(stmt_sql) || res.affected > 0 {
                 self.last_changes.store(res.affected, Ordering::Relaxed);
@@ -183,25 +199,110 @@ impl SqliteFileProxy {
     }
 
     /// Blocking single-statement execution (safe from sync Rust & C-ABI callers).
+    /// Uses direct synchronous `RDBP` UnixSocket I/O when connected via `unix://` (`17-5`).
     pub fn execute_sync(
         &self,
         sql: &str,
         params: &[RdbValue],
     ) -> Result<ProxyQueryResult, RdbError> {
+        #[cfg(unix)]
+        if let Some(uds_mu) = &self.sync_uds {
+            if self.read_only && is_mutating_sql(sql) {
+                return Err(RdbError::Sql(
+                    "SQLITE_READONLY: attempt to write a readonly database".into(),
+                ));
+            }
+            let cur_baton = self.baton.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let out = {
+                let mut conn = uds_mu.lock().unwrap_or_else(|e| e.into_inner());
+                hrana_execute_sync_uds(&mut conn, cur_baton.as_deref(), true, sql, params)?
+            };
+            *self.baton.lock().unwrap_or_else(|e| e.into_inner()) = out.baton;
+            if is_dml_sql(sql) || out.affected > 0 {
+                self.last_changes.store(out.affected, Ordering::Relaxed);
+            }
+            if let Some(id) = out.last_insert_rowid {
+                if id != 0 {
+                    self.last_rowid.store(id, Ordering::Relaxed);
+                }
+            }
+            return Ok(ProxyQueryResult {
+                columns: out.rows.columns,
+                rows: out.rows.rows,
+                affected: out.affected,
+                last_insert_rowid: out.last_insert_rowid,
+            });
+        }
         proxy_runtime().block_on(self.execute_async(sql, params))
     }
 
-    /// Blocking single-RTT multi-statement pipeline execution (`15-5`).
+    /// Blocking single-RTT multi-statement pipeline execution (`15-5`/`17-5`).
     pub fn execute_pipeline_sync(
         &self,
         stmts: &[(&str, Vec<RdbValue>)],
     ) -> Result<Vec<PipelineStmtResult>, RdbError> {
+        #[cfg(unix)]
+        if let Some(uds_mu) = &self.sync_uds {
+            if self.read_only && stmts.iter().any(|(s, _)| is_mutating_sql(s)) {
+                return Err(RdbError::Sql(
+                    "SQLITE_READONLY: attempt to write a readonly database".into(),
+                ));
+            }
+            let cur_baton = self.baton.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let out = {
+                let mut conn = uds_mu.lock().unwrap_or_else(|e| e.into_inner());
+                hrana_execute_pipeline_sync_uds(&mut conn, cur_baton.as_deref(), true, stmts)?
+            };
+            *self.baton.lock().unwrap_or_else(|e| e.into_inner()) = out.baton;
+            for ((stmt_sql, _), res) in stmts.iter().zip(&out.results) {
+                if is_dml_sql(stmt_sql) || res.affected > 0 {
+                    self.last_changes.store(res.affected, Ordering::Relaxed);
+                }
+                if let Some(id) = res.last_insert_rowid {
+                    if id != 0 {
+                        self.last_rowid.store(id, Ordering::Relaxed);
+                    }
+                }
+            }
+            return Ok(out.results);
+        }
         proxy_runtime().block_on(self.execute_pipeline_async(stmts))
     }
 
     /// Blocking multi-statement script execution (`;` separated, quote-aware).
-    /// Automatically pipelines `>= 2` statements into single-RTT Hrana batches (`15-5`).
+    /// Automatically pipelines `>= 2` statements into single-RTT Hrana batches (`15-5`/`17-5`).
     pub fn execute_batch_sync(&self, script: &str) -> Result<Vec<ProxyQueryResult>, RdbError> {
+        #[cfg(unix)]
+        if self.sync_uds.is_some() {
+            let stmts = split_sql_statements(script);
+            if stmts.is_empty() {
+                return Ok(Vec::new());
+            }
+            if stmts.len() == 1 {
+                return Ok(vec![self.execute_sync(&stmts[0], &[])?]);
+            }
+            if self.read_only && stmts.iter().any(|s| is_mutating_sql(s)) {
+                return Err(RdbError::Sql(
+                    "SQLITE_READONLY: attempt to write a readonly database".into(),
+                ));
+            }
+            const CHUNK: usize = 128;
+            let mut out = Vec::with_capacity(stmts.len());
+            for chunk in stmts.chunks(CHUNK) {
+                let batch: Vec<(&str, Vec<RdbValue>)> =
+                    chunk.iter().map(|s| (s.as_str(), Vec::new())).collect();
+                let results = self.execute_pipeline_sync(&batch)?;
+                for r in results {
+                    out.push(ProxyQueryResult {
+                        columns: r.rows.columns,
+                        rows: r.rows.rows,
+                        affected: r.affected,
+                        last_insert_rowid: r.last_insert_rowid,
+                    });
+                }
+            }
+            return Ok(out);
+        }
         proxy_runtime().block_on(self.execute_batch_async(script))
     }
 
@@ -289,7 +390,7 @@ impl SqliteFileProxy {
         if self.closed.swap(true, Ordering::AcqRel) {
             return;
         }
-        let tok = self.baton.lock().await.take();
+        let tok = self.baton.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(b) = tok {
             hrana_close_baton(&self.transport, &b).await;
         }
@@ -299,6 +400,16 @@ impl SqliteFileProxy {
     }
 
     pub fn close_sync(&self) {
+        #[cfg(unix)]
+        if let Some(uds_mu) = &self.sync_uds {
+            if !self.descriptor.ephemeral_memory {
+                if !self.closed.swap(true, Ordering::AcqRel) {
+                    let _ = self.baton.lock().unwrap_or_else(|e| e.into_inner()).take();
+                    uds_mu.lock().unwrap_or_else(|e| e.into_inner()).close_stream();
+                }
+                return;
+            }
+        }
         proxy_runtime().block_on(self.close_async());
     }
 
@@ -318,7 +429,7 @@ impl Drop for SqliteFileProxy {
         if self.closed.swap(true, Ordering::AcqRel) {
             return;
         }
-        let tok = self.baton.get_mut().take();
+        let tok = self.baton.get_mut().unwrap_or_else(|e| e.into_inner()).take();
         let transport = Arc::clone(&self.transport);
         let drop_mem = self.descriptor.ephemeral_memory;
         if tok.is_some() || drop_mem {

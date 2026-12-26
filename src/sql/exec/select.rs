@@ -34,20 +34,24 @@ pub async fn run(
     sess: &SqlSession,
     q: Query,
 ) -> SqlResult<(Vec<ColMeta>, Vec<Vec<Value>>)> {
+    run_ref(shared, sess, &q).await
+}
+
+/// Zero-clone SELECT entry point borrowing `&Query` directly (`17-5`).
+pub async fn run_ref(
+    shared: &Shared,
+    sess: &SqlSession,
+    q: &Query,
+) -> SqlResult<(Vec<ColMeta>, Vec<Vec<Value>>)> {
     let (read_ts, txn) = match sess.txn.as_ref() {
         Some(t) => (t.read_ts, Some(t)),
         None => {
-            // Autocommit read point: fold the raft cursor frontier
-            // before sampling `now()`, same as BEGIN / the write path
-            // -- otherwise a just-committed write stays invisible to a
-            // cross-connection read for up to one refill tick + FSM
-            // lag. In-txn reads keep the ts pinned at BEGIN.
             shared.sql_ts.sync_cursor_frontier();
             (shared.sql_ts.now(), None)
         }
     };
     let ctes = CteScope::default();
-    run_at(shared, read_ts, txn, &q, &ctes).await
+    run_at(shared, read_ts, txn, q, &ctes).await
 }
 
 /// Scope-aware select core shared with the compound path: CTE names

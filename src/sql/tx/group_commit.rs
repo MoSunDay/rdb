@@ -274,16 +274,6 @@ struct OwnedHorizonGuard {
 }
 
 #[cfg(feature = "backend-orkv")]
-impl OwnedHorizonGuard {
-    fn finish(mut self) {
-        if !self.finished {
-            self.finished = true;
-            self.oracle.finish_commit_raw(self.start_ts);
-        }
-    }
-}
-
-#[cfg(feature = "backend-orkv")]
 impl Drop for OwnedHorizonGuard {
     fn drop(&mut self) {
         if !self.finished {
@@ -296,10 +286,9 @@ impl Drop for OwnedHorizonGuard {
 /// Stage-A result for ORkv native Aether 2-stage ELR commit (`15-1`).
 #[cfg(feature = "backend-orkv")]
 pub struct StagedSqlElr {
-    pub staged: orkv_lsm::write::StagedWrite,
     pub target_ts: u64,
     pub bytes: usize,
-    horizon: OwnedHorizonGuard,
+    rx: oneshot::Receiver<Result<usize, String>>,
 }
 
 /// Stage A of ORkv Aether 2-stage ELR explicit SQL commit (`15-1`):
@@ -308,12 +297,12 @@ pub struct StagedSqlElr {
 /// and returns [`StagedSqlElr`] so latches drop BEFORE `fdatasync`.
 #[cfg(feature = "backend-orkv")]
 pub fn try_stage_sql_txn_elr(
-    store: &Store,
+    store: &Arc<Store>,
     oracle: &Arc<Oracle>,
     pending: PendingSqlTxn,
 ) -> SqlResult<Option<StagedSqlElr>> {
     #[allow(irrefutable_let_patterns)]
-    let Store::Orkv(orkv) = store else {
+    let Store::Orkv(orkv) = &**store else {
         return Ok(None);
     };
     if !can_group_commit(store) {
@@ -343,11 +332,18 @@ pub fn try_stage_sql_txn_elr(
     else {
         return Ok(None);
     };
-    Ok(Some(StagedSqlElr {
+    let mut horizon = horizon;
+    horizon.finished = true;
+    let rx = crate::sql::tx::group_commit_elr::enqueue_elr_with_horizon(
+        store,
         staged,
+        Arc::clone(&horizon.oracle),
+        horizon.start_ts,
+    );
+    Ok(Some(StagedSqlElr {
         target_ts,
         bytes,
-        horizon,
+        rx,
     }))
 }
 
@@ -356,29 +352,22 @@ pub fn try_stage_sql_txn_elr(
 /// (`fdatasync`), and only then advances `oracle.now()` for external readers.
 #[cfg(feature = "backend-orkv")]
 pub async fn await_sql_txn_elr(
-    store: Arc<Store>,
+    _store: Arc<Store>,
     committer: Arc<SqlGroupCommitter>,
     elr: StagedSqlElr,
 ) -> SqlResult<CommittedSqlTxn> {
     let StagedSqlElr {
-        staged,
         target_ts,
         bytes,
-        horizon,
+        rx,
     } = elr;
     let prev = committer.elr_waiters.fetch_add(1, Ordering::AcqRel);
-    let res = tokio::task::spawn_blocking(move || -> SqlResult<()> {
-        #[allow(irrefutable_let_patterns)]
-        let Store::Orkv(orkv) = &*store else {
-            return Ok(());
-        };
-        crate::store::orkv_store::wait_staged_durable(orkv, staged).map_err(SqlError::from)
-    })
-    .await
-    .map_err(|e| SqlError::from(e.to_string()))?;
+    let wave_res = rx
+        .await
+        .map_err(|_| SqlError::from("sql elr waiter cancelled".to_string()))
+        .and_then(|r| r.map_err(SqlError::from));
     committer.elr_waiters.fetch_sub(1, Ordering::AcqRel);
-    res?;
-    horizon.finish();
+    let wave_len = wave_res?;
     if prev == 0 {
         committer.waves_total.fetch_add(1, Ordering::Relaxed);
     }
@@ -386,7 +375,7 @@ pub async fn await_sql_txn_elr(
     Ok(CommittedSqlTxn {
         target_ts,
         bytes,
-        wave_len: prev + 1,
+        wave_len: wave_len.max(prev + 1),
     })
 }
 
@@ -425,7 +414,7 @@ pub async fn commit_sql_txn(
         floor::stamp(&mut batch, ts.end - 1);
         floor::stamp_stripe(&mut batch, pending.stripe0, ts.end - 1);
         let bytes = batch.size_in_bytes();
-        ops::batch_write(&store, batch).map_err(SqlError::from)?;
+        ops::batch_write_sql_direct(&store, batch).map_err(SqlError::from)?;
         let target_ts = hg.finish_now();
         Ok(CommittedSqlTxn {
             target_ts,
@@ -447,6 +436,6 @@ mod batch;
 
 pub use self::batch::{
     append_bulk_deletes_to_batch, build_commit_batch, commit_index_ops, conflict_check,
-    conflict_check_with_schemas,
+    conflict_check_with_oracle, conflict_check_with_schemas,
 };
 pub(crate) use self::batch::{newest_version_ts, newest_version_ts_at_prefix};

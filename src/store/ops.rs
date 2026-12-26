@@ -59,6 +59,16 @@ pub async fn batch_write_async(store: Arc<Store>, batch: WriteBatch) -> Result<(
 
 /// SQL commit twin honoring `PRAGMA synchronous` (`0=OFF, 1=NORMAL, 2+=FULL`)
 /// with Group-Commit batch coalescing (`10-3` T10).
+/// Direct standalone LSM batch write for SQL commits already fenced by SQL latches (`17-5`).
+pub fn batch_write_sql_direct(store: &Store, batch: WriteBatch) -> Result<(), String> {
+    match store {
+        #[cfg(feature = "backend-orkv")]
+        Store::Orkv(s) => super::orkv_store::batch_write_direct_lsm(s, batch),
+        #[allow(unreachable_patterns)]
+        _ => batch_write(store, batch),
+    }
+}
+
 pub async fn batch_write_sql_async(
     store: Arc<Store>,
     batch: WriteBatch,

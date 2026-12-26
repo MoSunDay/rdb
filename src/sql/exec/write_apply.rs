@@ -35,17 +35,17 @@ fn index_ops(
     maintain::batch_ops(&shared.store, schema, transitions)
 }
 
-/// Write one live row version at `ts`.
-fn put_version(
+/// Write one live row version at `ts` using a precomputed primary-key byte slice (`17-5`).
+fn put_version_with_pk(
     batch: &mut WriteBatch,
     schema: &TableSchema,
+    key: &[u8],
     values: &[Value],
     ts: u64,
 ) -> SqlResult<()> {
-    let key = pk_key_of(schema, values)?;
-    let slot = row::row_slot(schema, &key);
+    let slot = row::row_slot(schema, key);
     let encoded = row::encode_row(schema, values).map_err(SqlError::from)?;
-    crate::sql::storage::latest::put_version_and_shadow(batch, schema, slot, &key, ts, encoded);
+    crate::sql::storage::latest::put_version_and_shadow(batch, schema, slot, key, ts, encoded);
     Ok(())
 }
 
@@ -67,25 +67,26 @@ struct Sides {
     put: Option<(Vec<u8>, Vec<Value>)>,
 }
 
-fn sides_of(schema: &TableSchema, writes: &[RowWrite]) -> SqlResult<Vec<Sides>> {
+fn sides_of(schema: &TableSchema, writes: Vec<RowWrite>) -> SqlResult<Vec<Sides>> {
     writes
-        .iter()
+        .into_iter()
         .map(|w| {
-            let put = match &w.put {
-                Some(v) => Some((pk_key_of(schema, v)?, v.clone())),
+            let put = match w.put {
+                Some(v) => {
+                    let pk = pk_key_of(schema, &v)?;
+                    Some((pk, v))
+                }
                 None => None,
             };
-            Ok(Sides {
-                dels: w
-                    .deletes
-                    .iter()
-                    .map(|(pk, vals)| {
-                        let tombstone = put.as_ref().map(|(ppk, _)| ppk != pk).unwrap_or(true);
-                        (pk.clone(), vals.clone(), tombstone)
-                    })
-                    .collect(),
-                put,
-            })
+            let dels = w
+                .deletes
+                .into_iter()
+                .map(|(pk, vals)| {
+                    let tombstone = put.as_ref().map(|(ppk, _)| ppk != &pk).unwrap_or(true);
+                    (pk, vals, tombstone)
+                })
+                .collect();
+            Ok(Sides { dels, put })
         })
         .collect()
 }
@@ -155,7 +156,7 @@ pub(crate) async fn apply_writes_raw(
         return Ok(ExecOutcome::Affected(affected));
     }
     shared.sql_ts.invalidate_monotone_pk(schema.id);
-    let sides = sides_of(schema, &writes)?;
+    let sides = sides_of(schema, writes)?;
     let versions = sides
         .iter()
         .map(|s| s.dels.iter().filter(|(_, _, t)| *t).count() as u64 + u64::from(s.put.is_some()))
@@ -255,7 +256,7 @@ pub(crate) async fn apply_writes_raw(
         return Ok(ExecOutcome::Affected(affected));
     }
     let mut batch = WriteBatch::default();
-    let horizon_guard = if versions > 0 {
+    let mut horizon_guard = if versions > 0 {
         let (ts, guard) = shared.sql_ts.begin_commit(versions, read_ts);
         let mut next = ts.start;
         for s in &sides {
@@ -273,13 +274,13 @@ pub(crate) async fn apply_writes_raw(
                     next += 1;
                 }
             }
-            if let Some((_, vals)) = &s.put {
-                put_version(&mut batch, schema, vals, next)?;
+            if let Some((pk, vals)) = &s.put {
+                put_version_with_pk(&mut batch, schema, pk, vals, next)?;
                 next += 1;
             }
         }
         tx::floor::stamp_stripe(&mut batch, stripes.first().copied(), ts.end - 1);
-        Some(guard)
+        Some((guard, ts.start, ts.end - 1))
     } else {
         None
     };
@@ -300,6 +301,7 @@ pub(crate) async fn apply_writes_raw(
     let wave_sz = if can_elr {
         #[cfg(feature = "backend-orkv")]
         {
+            let _ac_guard = crate::sql::tx::group_commit_elr::enter_autocommit_elr(&shared.store);
             #[allow(irrefutable_let_patterns)]
             let staged = if let crate::store::Store::Orkv(orkv) = &*shared.store {
                 crate::store::orkv_store::stage_batch_elr(orkv, batch).map_err(SqlError::from)?
@@ -308,20 +310,29 @@ pub(crate) async fn apply_writes_raw(
             };
             drop(_write_guard);
             if let Some(staged) = staged {
-                let st_arc = Arc::clone(&shared.store);
-                tokio::task::spawn_blocking(move || {
-                    #[allow(irrefutable_let_patterns)]
-                    if let crate::store::Store::Orkv(orkv) = &*st_arc {
-                        crate::store::orkv_store::wait_staged_durable(orkv, staged)
-                    } else {
-                        Ok(())
-                    }
-                })
-                .await
-                .map_err(|e| SqlError::from(e.to_string()))?
-                .map_err(SqlError::from)?;
+                if let Some((hg, start_ts, end_ts)) = horizon_guard.take() {
+                    std::mem::forget(hg);
+                    let ws = crate::sql::tx::group_commit_elr::wait_elr_durable_with_horizon(
+                        Arc::clone(&shared.store),
+                        staged,
+                        Arc::clone(&shared.sql_ts),
+                        start_ts,
+                    )
+                    .await
+                    .map_err(SqlError::from)?;
+                    shared.sql_ts.await_visible(end_ts).await;
+                    ws
+                } else {
+                    crate::sql::tx::group_commit_elr::wait_elr_durable(
+                        Arc::clone(&shared.store),
+                        staged,
+                    )
+                    .await
+                    .map_err(SqlError::from)?
+                }
+            } else {
+                1usize
             }
-            1usize
         }
         #[cfg(not(feature = "backend-orkv"))]
         {
@@ -339,7 +350,7 @@ pub(crate) async fn apply_writes_raw(
         drop(_write_guard);
         ws
     };
-    if let Some(hg) = horizon_guard {
+    if let Some((hg, _, _)) = horizon_guard {
         hg.finish_and_await_visible().await;
     }
     crate::monitor_sql::observe_group_commit(
@@ -352,4 +363,169 @@ pub(crate) async fn apply_writes_raw(
         commit_t0.elapsed().as_secs_f64(),
     );
     Ok(ExecOutcome::Affected(affected))
+}
+
+/// Zero-planner point-PK integer UPDATE fast path (`UPDATE t SET c = V | c +/- D WHERE pk = K`, `17-5`).
+/// Eliminates `FromScope`, `dummy_q`, `plan_query`, `filter_rows`, and `apply_assignments`
+/// when updating a single non-PK, non-indexed integer column on a single-int PK table.
+pub(crate) async fn try_fast_point_int_update(
+    shared: &Shared,
+    sess: &mut SqlSession,
+    schema: &TableSchema,
+    assignment: &(String, crate::sql::parse::ast::Expr),
+    filter: Option<&crate::sql::parse::ast::Expr>,
+) -> SqlResult<Option<ExecOutcome>> {
+    use crate::sql::parse::ast::{BinOp, Expr};
+    use crate::sql::storage::schema::SqlType;
+
+    let pk_indices = schema.pk_indices();
+    if pk_indices.len() != 1 || schema.columns[pk_indices[0]].sql_type != SqlType::Int {
+        return Ok(None);
+    }
+    let pk_col = &schema.columns[pk_indices[0]].name;
+    let Some(Expr::BinaryOp {
+        op: BinOp::Eq,
+        left,
+        right,
+    }) = filter
+    else {
+        return Ok(None);
+    };
+    let pk_id = match (left.as_ref(), right.as_ref()) {
+        (Expr::Col { table: None, name }, Expr::Lit(Value::Int(id)))
+            if name.eq_ignore_ascii_case(pk_col) =>
+        {
+            *id
+        }
+        (Expr::Lit(Value::Int(id)), Expr::Col { table: None, name })
+            if name.eq_ignore_ascii_case(pk_col) =>
+        {
+            *id
+        }
+        _ => return Ok(None),
+    };
+    let Some(col_idx) = schema.column_index(&assignment.0) else {
+        return Ok(None);
+    };
+    if col_idx == pk_indices[0] || schema.columns[col_idx].sql_type != SqlType::Int {
+        return Ok(None);
+    }
+    let col_name = &schema.columns[col_idx].name;
+    let col_indexed = schema.indexes.iter().any(|ix| {
+        ix.predicate.is_some()
+            || ix.columns.iter().any(|c| {
+                c.expr_sql.is_some() || c.name.eq_ignore_ascii_case(col_name)
+            })
+    });
+    if col_indexed {
+        return Ok(None);
+    }
+    enum IntOp {
+        Set(i64),
+        Add(i64),
+        Sub(i64),
+    }
+    let int_op = match &assignment.1 {
+        Expr::Lit(Value::Int(v)) => IntOp::Set(*v),
+        Expr::BinaryOp { op, left, right }
+            if matches!(op, BinOp::Add | BinOp::Sub) =>
+        {
+            match (left.as_ref(), right.as_ref()) {
+                (Expr::Col { table: None, name }, Expr::Lit(Value::Int(d)))
+                    if name.eq_ignore_ascii_case(col_name) =>
+                {
+                    if matches!(op, BinOp::Add) { IntOp::Add(*d) } else { IntOp::Sub(*d) }
+                }
+                _ => return Ok(None),
+            }
+        }
+        _ => return Ok(None),
+    };
+
+    let mut pk = Vec::with_capacity(9);
+    pk.push(0x02);
+    pk.extend_from_slice(&((pk_id as u64) ^ (1u64 << 63)).to_be_bytes());
+
+    if let Some(txn) = sess.txn.as_mut() {
+        let outcome = tx::row_intent::acquire_for_txn(
+            shared.sql_ts.row_intents(),
+            txn.id,
+            schema.id,
+            &pk,
+            tx::row_intent::DEFAULT_INTENT_TIMEOUT,
+        )
+        .await;
+        if outcome != tx::row_intent::IntentOutcome::TimedOut {
+            tx::row_intent::refresh_snapshot_if_clean(shared, txn, sess.txn_had_read);
+        }
+    }
+
+    let read_ts = sess
+        .txn
+        .as_ref()
+        .map_or_else(|| shared.sql_ts.now(), |t| t.read_ts);
+    let old_opt = if let Some(txn) = sess.txn.as_ref() {
+        if let Some(staged) = txn.writes.get(&(schema.id, pk.clone())) {
+            match staged {
+                tx::TxnWrite::Row(r) => Some(r.clone()),
+                tx::TxnWrite::Tombstone => None,
+            }
+        } else {
+            read_point_row_fast(shared, schema, &pk, read_ts)?
+        }
+    } else {
+        read_point_row_fast(shared, schema, &pk, read_ts)?
+    };
+    let Some(old) = old_opt else {
+        return Ok(Some(ExecOutcome::Affected(0)));
+    };
+    let next_val = match (int_op, &old[col_idx]) {
+        (IntOp::Set(v), _) => v,
+        (IntOp::Add(d), Value::Int(cur)) => match cur.checked_add(d) {
+            Some(v) => v,
+            None => return Ok(None),
+        },
+        (IntOp::Sub(d), Value::Int(cur)) => match cur.checked_sub(d) {
+            Some(v) => v,
+            None => return Ok(None),
+        },
+        _ => return Ok(None),
+    };
+    if matches!(old[col_idx], Value::Int(cur) if cur == next_val) {
+        let n = if sess.strict_pk { 1 } else { 0 };
+        return Ok(Some(ExecOutcome::Affected(n)));
+    }
+    let mut new = old.clone();
+    new[col_idx] = Value::Int(next_val);
+    let writes = vec![RowWrite {
+        deletes: vec![(pk, old)],
+        put: Some(new),
+    }];
+    let out = apply_writes(shared, sess, schema, writes, read_ts, 1).await?;
+    Ok(Some(out))
+}
+
+fn read_point_row_fast(
+    shared: &Shared,
+    schema: &TableSchema,
+    pk: &[u8],
+    read_ts: u64,
+) -> SqlResult<Option<Vec<Value>>> {
+    let lkey = crate::sql::storage::latest::latest_key(schema.id, pk);
+    if let Some(raw) = crate::store::ops::get_physical_published(&shared.store, &lkey)
+        .map_err(SqlError::from)?
+    {
+        if let Some((ts, ver)) = crate::sql::storage::latest::decode_shadow(&raw) {
+            if ts <= read_ts {
+                if ver.first().copied() == Some(row::HEADER_TOMBSTONE) {
+                    return Ok(None);
+                }
+                let (_, vals) = row::decode_version(schema, ver).map_err(SqlError::from)?;
+                return Ok(Some(vals));
+            }
+        }
+    } else if !shared.sql_ts.is_shadow_invalidated(&shared.store, schema.id) {
+        return Ok(None);
+    }
+    crate::sql::index::visible_row_at_pk(&shared.store, schema, pk, read_ts).map_err(SqlError::from)
 }

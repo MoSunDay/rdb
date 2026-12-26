@@ -98,7 +98,8 @@ pub fn open_with_sync(path: &str, sync: SyncMode) -> Result<OrkvStore, String> {
         SyncMode::Normal => orkv_core::SyncPolicy::PeriodicMs(100),
         SyncMode::Off => orkv_core::SyncPolicy::NoSync,
     };
-    let cfg = orkv::orkv_config_with_sync(rdb_compat_config(), policy);
+    let mut cfg = orkv::orkv_config_with_sync(rdb_compat_config(), policy);
+    cfg.lsm.memtable_size_bytes = cfg.lsm.memtable_size_bytes.max(64 * 1024 * 1024);
     let store = compat::open_with_config(path, cfg)?;
     Ok(OrkvStore {
         inner: OrkvInner::ReadWrite(SerializedDrop::new(Box::new(store))),
@@ -456,6 +457,34 @@ pub fn batch_write(store: &OrkvStore, batch: WriteBatch) -> Result<(), String> {
 /// commit latches (WAL pwrite + MemTable apply, zero fsync) and returns a
 /// [`orkv_lsm::write::StagedWrite`] handle for lock-free Stage B `fdatasync`.
 /// Whether this store supports 2-stage ELR commit (standalone SyncMode::Full).
+/// Direct standalone LSM batch write for SQL engines that already enforce
+/// their own striped `CommitLatchTable` (bypasses redundant KV `db.tx` 2PC latches
+/// while preserving atomic WAL + MemTable + `SyncMode` durability, `17-5`).
+pub fn batch_write_direct_lsm(store: &OrkvStore, batch: WriteBatch) -> Result<(), String> {
+    if batch.is_empty() {
+        return Ok(());
+    }
+    if store.has_dispatch.load(Ordering::Acquire) {
+        return batch_write(store, batch);
+    }
+    let lsm_wb = into_lsm_batch(batch);
+    match &store.inner {
+        OrkvInner::ReadWrite(s) => {
+            let db = compat::inner_db(s);
+            if matches!(db.mode, orkv::EngineMode::Standalone) {
+                orkv_lsm::lsm_write_batch(&db.lsm, lsm_wb)
+                    .map(|_| ())
+                    .map_err(|e| e.to_string())
+            } else {
+                orkv::orkv_write_batch(db, lsm_wb, None)
+                    .map(|_| ())
+                    .map_err(|e| e.to_string())
+            }
+        }
+        OrkvInner::ReadOnly(_) => Err(ro_err()),
+    }
+}
+
 pub fn supports_elr(store: &OrkvStore) -> bool {
     !store.has_dispatch.load(Ordering::Acquire) && store.open_sync == SyncMode::Full
 }

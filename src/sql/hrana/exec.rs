@@ -189,24 +189,59 @@ async fn exec_stmt(
         .iter()
         .map(|n| (n.name.clone(), hrana_to_value(&n.value)))
         .collect();
-    let sql_attached = rewrite_attached_sql(&raw_sql, &sess.attached_dbs);
-    let (rewritten, bound) = rewrite_params(&sql_attached, &args, &named)
-        .map_err(|m| hrana_err("SQL_INPUT_ERROR", &m))?;
-    let mut parsed =
-        ast_cache::parse_and_bind(crate::state::sql_ast_cache(shared), &rewritten, &bound)
+    let (is_insert, prev_last_id, outcome) = if args.is_empty()
+        && named.is_empty()
+        && sess.db_ns.is_none()
+        && sess.attached_dbs.is_empty()
+    {
+        let cached = ast_cache::get_or_parse(crate::state::sql_ast_cache(shared), &raw_sql)
             .map_err(|e| sql_error_to_hrana(&e))?;
-    if let Some(ref ns) = sess.db_ns {
-        rewrite_stmt_for_namespace(&mut parsed, ns, &sess.attached_dbs);
-    }
-    let is_insert = matches!(parsed, Statement::Insert { .. });
-    let prev_last_id = sess.sql_sess.last_insert_id;
-    let stmt_meta = parsed.clone();
-    let mut outcome = exec::execute(shared, &mut sess.sql_sess, parsed)
-        .await
-        .map_err(|e| sql_error_to_hrana(&e))?;
-    if let Some(ref ns) = sess.db_ns {
-        filter_namespace_outcome(&stmt_meta, ns, &mut outcome);
-    }
+        let is_insert = matches!(*cached.stmt, Statement::Insert { .. });
+        let prev_last_id = sess.sql_sess.last_insert_id;
+        let outcome = exec::execute_ref(shared, &mut sess.sql_sess, &cached.stmt)
+            .await
+            .map_err(|e| sql_error_to_hrana(&e))?;
+        (is_insert, prev_last_id, outcome)
+    } else {
+        let plain_qmark = sess.attached_dbs.is_empty()
+            && named.is_empty()
+            && !raw_sql
+                .as_bytes()
+                .iter()
+                .any(|b| matches!(b, b'$' | b':' | b'@' | b'\'' | b'"'))
+            && !raw_sql
+                .as_bytes()
+                .windows(2)
+                .any(|w| w[0] == b'?' && w[1].is_ascii_digit());
+        let mut parsed = if plain_qmark {
+            ast_cache::parse_and_bind(crate::state::sql_ast_cache(shared), &raw_sql, &args)
+                .map_err(|e| sql_error_to_hrana(&e))?
+        } else {
+            let sql_attached = if sess.attached_dbs.is_empty() {
+                std::borrow::Cow::Borrowed(raw_sql.as_str())
+            } else {
+                std::borrow::Cow::Owned(rewrite_attached_sql(&raw_sql, &sess.attached_dbs))
+            };
+            let (rewritten, bound) = rewrite_params(&sql_attached, &args, &named)
+                .map_err(|m| hrana_err("SQL_INPUT_ERROR", &m))?;
+            ast_cache::parse_and_bind(crate::state::sql_ast_cache(shared), &rewritten, &bound)
+                .map_err(|e| sql_error_to_hrana(&e))?
+        };
+        if let Some(ref ns) = sess.db_ns {
+            rewrite_stmt_for_namespace(&mut parsed, ns, &sess.attached_dbs);
+        }
+        let is_insert = matches!(parsed, Statement::Insert { .. });
+        let prev_last_id = sess.sql_sess.last_insert_id;
+        let mut outcome = exec::execute_ref(shared, &mut sess.sql_sess, &parsed)
+            .await
+            .map_err(|e| sql_error_to_hrana(&e))?;
+        if let Some(ref ns) = sess.db_ns {
+            if raw_sql.as_bytes().windows(6).any(|w| w.eq_ignore_ascii_case(b"sqlite")) {
+                filter_namespace_outcome(&parsed, ns, &mut outcome);
+            }
+        }
+        (is_insert, prev_last_id, outcome)
+    };
     Ok(outcome_to_stmt_result(
         outcome,
         is_insert,
@@ -375,4 +410,119 @@ fn is_readonly_stmt(stmt: &Statement) -> bool {
             | Statement::ShowStatus { .. }
             | Statement::Pragma { is_set: false, .. }
     )
+}
+
+/// Per-stream cached namespaced SQL AST avoiding DashMap + namespace rewrites (`17-5`).
+pub struct StreamStmtCache {
+    pub raw_sql: String,
+    pub db_ns: Option<String>,
+    pub stmt: Statement,
+}
+
+/// Execute a pipeline directly against a stream-pinned [`BatonSession`] (zero DashMap
+/// checkout/checkin, zero `getrandom` baton rotation, `17-5`).
+pub async fn run_pipeline_pinned(
+    shared: &Shared,
+    sess: &mut BatonSession,
+    req: PipelineReq,
+    stmt_cache: &mut Option<StreamStmtCache>,
+) -> (bool, Vec<StreamResult>) {
+    let mut closed = false;
+    let mut results = Vec::with_capacity(req.requests.len());
+    for item in req.requests {
+        if closed {
+            results.push(StreamResult::Error {
+                error: hrana_err("STREAM_CLOSED", "stream has already been closed"),
+            });
+            continue;
+        }
+        let res = match item {
+            StreamReq::Execute { stmt } => {
+                match exec_stmt_cached(shared, sess, stmt, stmt_cache).await {
+                    Ok(result) => StreamResult::Ok {
+                        response: StreamResp::Execute { result },
+                    },
+                    Err(error) => StreamResult::Error { error },
+                }
+            }
+            other => run_stream_req(shared, sess, other, &mut closed).await,
+        };
+        results.push(res);
+    }
+    if closed {
+        rollback_session(&shared.sql_ts, &mut sess.sql_sess);
+    }
+    (closed, results)
+}
+
+async fn exec_stmt_cached(
+    shared: &Shared,
+    sess: &mut BatonSession,
+    stmt: StmtReq,
+    stmt_cache: &mut Option<StreamStmtCache>,
+) -> Result<StmtResult, HranaError> {
+    if stmt.named_args.is_empty() && sess.attached_dbs.is_empty() && stmt.sql_id.is_none() {
+        if let Some(ref raw_sql) = stmt.sql {
+            let plain_qmark = !raw_sql
+                .as_bytes()
+                .iter()
+                .any(|b| matches!(b, b'$' | b':' | b'@' | b'\'' | b'"'))
+                && !raw_sql
+                    .as_bytes()
+                    .windows(2)
+                    .any(|w| w[0] == b'?' && w[1].is_ascii_digit());
+            if plain_qmark
+                && !raw_sql.as_bytes().windows(6).any(|w| {
+                    w.eq_ignore_ascii_case(b"attach")
+                        || w.eq_ignore_ascii_case(b"detach")
+                        || w.eq_ignore_ascii_case(b"sqlite")
+                })
+            {
+                let hit = stmt_cache
+                    .as_ref()
+                    .is_some_and(|c| c.raw_sql == *raw_sql && c.db_ns == sess.db_ns);
+                if !hit {
+                    let cached = ast_cache::get_or_parse(
+                        crate::state::sql_ast_cache(shared),
+                        raw_sql,
+                    )
+                    .map_err(|e| sql_error_to_hrana(&e))?;
+                    let mut parsed = (*cached.stmt).clone();
+                    if let Some(ref ns) = sess.db_ns {
+                        rewrite_stmt_for_namespace(&mut parsed, ns, &sess.attached_dbs);
+                    }
+                    *stmt_cache = Some(StreamStmtCache {
+                        raw_sql: raw_sql.clone(),
+                        db_ns: sess.db_ns.clone(),
+                        stmt: parsed,
+                    });
+                }
+                let template = &stmt_cache.as_ref().expect("populated").stmt;
+                let prev_last_id = sess.sql_sess.last_insert_id;
+                let is_insert = matches!(template, Statement::Insert { .. });
+                let outcome = if stmt.args.is_empty() {
+                    exec::execute_ref(shared, &mut sess.sql_sess, template)
+                        .await
+                        .map_err(|e| sql_error_to_hrana(&e))?
+                } else {
+                    let args: Vec<Value> = stmt.args.iter().map(hrana_to_value).collect();
+                    let mut bound_stmt = template.clone();
+                    crate::sql::parse::bind_placeholders(&mut bound_stmt, &args)
+                        .map_err(|e| sql_error_to_hrana(&e))?;
+                    exec::execute_ref(shared, &mut sess.sql_sess, &bound_stmt)
+                        .await
+                        .map_err(|e| sql_error_to_hrana(&e))?
+                };
+                return Ok(outcome_to_stmt_result(
+                    outcome,
+                    is_insert,
+                    prev_last_id,
+                    sess.sql_sess.last_insert_id,
+                    stmt.want_rows.unwrap_or(true),
+                    0.0,
+                ));
+            }
+        }
+    }
+    exec_stmt(shared, sess, stmt).await
 }

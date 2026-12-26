@@ -355,12 +355,18 @@ pub unsafe extern "C" fn sqlite3_step(stmt: *mut Sqlite3Stmt) -> c_int {
         let db = &mut *st.db;
         match db.proxy.execute_sync(&st.sql, &st.params) {
             Ok(res) => {
-                st.col_names = res
-                    .columns
-                    .iter()
-                    .map(|c| CString::new(c.as_str()).unwrap_or_else(|_| CString::new("").unwrap()))
-                    .collect();
-                st.text_cache = vec![None; st.col_names.len()];
+                if st.col_names.len() != res.columns.len() {
+                    st.col_names = res
+                        .columns
+                        .iter()
+                        .map(|c| CString::new(c.as_str()).unwrap_or_else(|_| CString::new("").unwrap()))
+                        .collect();
+                }
+                if st.text_cache.len() != st.col_names.len() {
+                    st.text_cache = vec![None; st.col_names.len()];
+                } else {
+                    st.text_cache.fill(None);
+                }
                 st.result = Some(res);
                 st.executed = true;
                 st.row_idx = -1;

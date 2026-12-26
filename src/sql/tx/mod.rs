@@ -5,6 +5,7 @@ pub mod commit_latch;
 pub mod floor;
 pub mod global;
 pub mod group_commit;
+pub mod group_commit_elr;
 #[cfg(test)]
 mod group_commit_tests;
 pub mod latch;

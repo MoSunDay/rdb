@@ -314,6 +314,50 @@ impl Oracle {
         self.finish_commit(start_ts);
     }
 
+    /// Batch-release all in-flight commit horizons from one ELR wave under a single
+    /// mutex lock and single `horizon_notify` broadcast (`17-5`).
+    /// Return how many in-flight commit horizons currently have `start_ts <= max_ts` (`17-5`).
+    /// Used by `SqlElrHub` to wait a few microseconds for any Stage-A straggler whose
+    /// smaller `start_ts` would otherwise pin `oracle.now()` and stall the whole wave.
+    pub fn count_in_flight_le(&self, max_ts: u64) -> usize {
+        let inflight = self
+            .in_flight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        inflight
+            .range(..=max_ts)
+            .map(|(_, &cnt)| cnt as usize)
+            .sum()
+    }
+
+    pub fn finish_commit_batch_raw(&self, start_tss: &[u64]) {
+        if start_tss.is_empty() {
+            return;
+        }
+        {
+            let mut inflight = self
+                .in_flight
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for &start_ts in start_tss {
+                if let Some(c) = inflight.get_mut(&start_ts) {
+                    *c -= 1;
+                    if *c == 0 {
+                        inflight.remove(&start_ts);
+                    }
+                }
+            }
+            let safe = match inflight.keys().next().copied() {
+                Some(min_pending) => min_pending.saturating_sub(1),
+                None => self.raw_now(),
+            };
+            self.committed_hi.fetch_max(safe, Ordering::SeqCst);
+            self.in_flight_count
+                .fetch_sub(start_tss.len(), Ordering::SeqCst);
+        }
+        self.horizon_notify.notify_waiters();
+    }
+
     /// Lock-free count of active explicit transaction snapshots.
     pub fn active_snapshot_count(&self) -> usize {
         self.active_snaps.load(Ordering::Relaxed)

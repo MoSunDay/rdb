@@ -14,7 +14,7 @@ use rdb::sql::hrana::proto::{
 use crate::endpoint::ReadPreference;
 use crate::hrana_wire::{
     hrana_val_to_rdb, hrana_wire_error_to_rdb, post_drop_db_over_tcp, post_drop_db_over_unix,
-    post_pipeline_over_tcp_db, post_pipeline_over_unix_db, rdb_val_to_hrana,
+    post_pipeline_bin_over_unix_db, post_pipeline_over_tcp_db, rdb_val_to_hrana,
 };
 use crate::types::{RdbError, RdbRows, RdbValue};
 
@@ -243,14 +243,19 @@ async fn send_pipeline_with_retry(
     prefer_read: bool,
     can_retry: bool,
 ) -> Result<PipelineResp, RdbError> {
-    let bytes = serde_json::to_vec(req).map_err(|e| RdbError::Protocol(e.to_string()))?;
+    let is_unix = matches!(&transport.kind, TransportKind::Unix { .. });
+    let bytes = if is_unix {
+        crate::hrana_bin_codec::encode_uds_pipeline_req(req)
+    } else {
+        serde_json::to_vec(req).map_err(|e| RdbError::Protocol(e.to_string()))?
+    };
     let attempts = if can_retry { MAX_RETRIES } else { 1 };
     let mut last_err = RdbError::Io("no endpoint configured".into());
 
     for attempt in 0..attempts {
         match &transport.kind {
             TransportKind::Unix { path } => {
-                match post_pipeline_over_unix_db(
+                match post_pipeline_bin_over_unix_db(
                     path,
                     &transport.token,
                     transport.database.as_deref(),
@@ -414,4 +419,114 @@ pub async fn hrana_drop_database(transport: &HranaTransport) -> Result<(), RdbEr
             Ok(())
         }
     }
+}
+
+/// Execute one statement directly on a synchronous `RDBP` UDS connection (zero Tokio, `17-5`).
+#[cfg(unix)]
+pub fn hrana_execute_sync_uds(
+    conn: &mut crate::hrana_bin_codec::SyncUdsRdbpConn,
+    baton: Option<&str>,
+    keep_open: bool,
+    sql: &str,
+    params: &[RdbValue],
+) -> Result<HranaExecOut, RdbError> {
+    let mut requests = Vec::with_capacity(if keep_open { 1 } else { 2 });
+    requests.push(StreamReq::Execute {
+        stmt: StmtReq {
+            sql: Some(sql.to_string()),
+            args: params.iter().map(rdb_val_to_hrana).collect(),
+            ..Default::default()
+        },
+    });
+    if !keep_open {
+        requests.push(StreamReq::Close);
+    }
+    let req = PipelineReq {
+        baton: baton.map(str::to_string),
+        requests,
+    };
+    let resp = conn.send_pipeline(&req)?;
+    let next_baton = resp.baton;
+    let first = resp
+        .results
+        .into_iter()
+        .next()
+        .ok_or_else(|| RdbError::Protocol("empty Hrana pipeline response".into()))?;
+    match first {
+        StreamResult::Ok {
+            response: StreamResp::Execute { result },
+        } => {
+            let parsed = stmt_result_into_pipeline(result);
+            Ok(HranaExecOut {
+                rows: parsed.rows,
+                affected: parsed.affected,
+                last_insert_rowid: parsed.last_insert_rowid,
+                baton: next_baton,
+            })
+        }
+        StreamResult::Error { error } => Err(hrana_wire_error_to_rdb(&error)),
+        other => Err(RdbError::Protocol(format!(
+            "unexpected Hrana stream response: {other:?}"
+        ))),
+    }
+}
+
+/// Execute a multi-statement pipeline directly on a synchronous `RDBP` UDS connection (`17-5`).
+#[cfg(unix)]
+pub fn hrana_execute_pipeline_sync_uds(
+    conn: &mut crate::hrana_bin_codec::SyncUdsRdbpConn,
+    baton: Option<&str>,
+    keep_open: bool,
+    stmts: &[(&str, Vec<RdbValue>)],
+) -> Result<HranaPipelineOut, RdbError> {
+    if stmts.is_empty() {
+        return Ok(HranaPipelineOut {
+            results: Vec::new(),
+            baton: baton.map(str::to_string),
+        });
+    }
+    let mut requests = Vec::with_capacity(stmts.len() + usize::from(!keep_open));
+    for (sql, params) in stmts {
+        requests.push(StreamReq::Execute {
+            stmt: StmtReq {
+                sql: Some((*sql).to_string()),
+                args: params.iter().map(rdb_val_to_hrana).collect(),
+                ..Default::default()
+            },
+        });
+    }
+    if !keep_open {
+        requests.push(StreamReq::Close);
+    }
+    let req = PipelineReq {
+        baton: baton.map(str::to_string),
+        requests,
+    };
+    let resp = conn.send_pipeline(&req)?;
+    let next_baton = resp.baton;
+    let mut out = Vec::with_capacity(stmts.len());
+    for item in resp.results.into_iter().take(stmts.len()) {
+        match item {
+            StreamResult::Ok {
+                response: StreamResp::Execute { result },
+            } => out.push(stmt_result_into_pipeline(result)),
+            StreamResult::Error { error } => return Err(hrana_wire_error_to_rdb(&error)),
+            other => {
+                return Err(RdbError::Protocol(format!(
+                    "unexpected Hrana pipeline response: {other:?}"
+                )));
+            }
+        }
+    }
+    if out.len() != stmts.len() {
+        return Err(RdbError::Protocol(format!(
+            "Hrana pipeline returned {} results for {} statements",
+            out.len(),
+            stmts.len()
+        )));
+    }
+    Ok(HranaPipelineOut {
+        results: out,
+        baton: next_baton,
+    })
 }

@@ -16,6 +16,7 @@
 //!   `allow_ip_list`, constant-time Bearer token auth, and 16 MiB body cap.
 
 pub mod baton;
+pub mod bin_codec;
 pub mod codec;
 pub mod exec;
 pub mod http;

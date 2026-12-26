@@ -26,6 +26,7 @@ pub struct HttpReq {
 #[derive(Debug, Clone)]
 pub struct HttpReply {
     pub status: u16,
+    pub content_type: &'static str,
     pub body: Vec<u8>,
 }
 
@@ -39,6 +40,7 @@ struct WireErr<'a> {
 pub fn json_err(status: u16, code: &str, message: &str) -> HttpReply {
     HttpReply {
         status,
+        content_type: "application/json",
         body: serde_json::to_vec(&WireErr { message, code }).unwrap_or_default(),
     }
 }
@@ -47,7 +49,17 @@ pub fn json_err(status: u16, code: &str, message: &str) -> HttpReply {
 pub fn json_ok<T: serde::Serialize>(val: &T) -> HttpReply {
     HttpReply {
         status: 200,
+        content_type: "application/json",
         body: serde_json::to_vec(val).unwrap_or_else(|_| b"{}".to_vec()),
+    }
+}
+
+/// Construct a `200 OK` binary (`application/x-rdb-bin`) reply (`17-5`).
+pub fn bin_ok(body: Vec<u8>) -> HttpReply {
+    HttpReply {
+        status: 200,
+        content_type: super::bin_codec::CONTENT_TYPE_RDB_BIN,
+        body,
     }
 }
 
@@ -125,15 +137,19 @@ pub async fn write_reply<S: AsyncWrite + Unpin>(
     rep: &HttpReply,
     keep_alive: bool,
 ) -> std::io::Result<()> {
+    use std::io::Write;
     let reason = status_reason(rep.status);
     let conn = if keep_alive { "keep-alive" } else { "close" };
-    let head = format!(
-        "HTTP/1.1 {} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: {conn}\r\n\r\n",
+    let mut frame = Vec::with_capacity(128 + rep.body.len());
+    let _ = write!(
+        frame,
+        "HTTP/1.1 {} {reason}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: {conn}\r\n\r\n",
         rep.status,
+        rep.content_type,
         rep.body.len()
     );
-    sock.write_all(head.as_bytes()).await?;
-    sock.write_all(&rep.body).await?;
+    frame.extend_from_slice(&rep.body);
+    sock.write_all(&frame).await?;
     sock.flush().await
 }
 

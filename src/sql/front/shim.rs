@@ -274,7 +274,7 @@ where
         params: ParamParser<'a>,
         results: QueryResultWriter<'a, W>,
     ) -> Result<(), Self::Error> {
-        let Some(stmt) = self.prepared.get(&id).cloned() else {
+        if !self.prepared.contains_key(&id) {
             results
                 .error(
                     ErrorKind::ER_UNKNOWN_STMT_HANDLER,
@@ -282,8 +282,7 @@ where
                 )
                 .await?;
             return Ok(());
-        };
-        let mut stmt = stmt;
+        }
         let mut values = Vec::new();
         for pv in params {
             match conv::param_to_value(&pv) {
@@ -296,11 +295,19 @@ where
                 }
             }
         }
-        if let Err(e) = bind_placeholders(&mut stmt, &values) {
-            results.error(e.kind(), e.msg.as_bytes()).await?;
-            return Ok(());
-        }
-        let (out, insert_id) = {
+        let (out, insert_id) = if values.is_empty() {
+            let stmt_ref = &self.prepared[&id];
+            let mut sess = self.sess.lock().await;
+            let is_insert = matches!(stmt_ref, Statement::Insert { .. });
+            let out = exec::execute_ref(&self.shared, &mut sess, stmt_ref).await;
+            let insert_id = if is_insert { wire_insert_id(&sess) } else { 0 };
+            (out, insert_id)
+        } else {
+            let mut stmt = self.prepared[&id].clone();
+            if let Err(e) = bind_placeholders(&mut stmt, &values) {
+                results.error(e.kind(), e.msg.as_bytes()).await?;
+                return Ok(());
+            }
             let mut sess = self.sess.lock().await;
             let is_insert = matches!(stmt, Statement::Insert { .. });
             let out = exec::execute(&self.shared, &mut sess, stmt).await;
@@ -380,9 +387,11 @@ async fn run_statement(
     }
     match ast_cache::get_or_parse(crate::state::sql_ast_cache(shared), trimmed) {
         Ok(cached) => {
-            let stmt = (*cached.stmt).clone();
-            let is_insert = matches!(stmt, Statement::Insert { .. });
-            (exec::execute(shared, sess, stmt).await, is_insert)
+            let is_insert = matches!(cached.stmt.as_ref(), Statement::Insert { .. });
+            (
+                exec::execute_ref(shared, sess, cached.stmt.as_ref()).await,
+                is_insert,
+            )
         }
         Err(e) => (Err(e), false),
     }

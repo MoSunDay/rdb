@@ -261,7 +261,7 @@ async fn execute_with_tx_state(
                 return Ok((Statement::Rollback, ExecOutcome::Ok));
             }
             Statement::RollbackTo { .. } => {
-                let out = exec::execute(shared, &mut state.sql_sess, parsed.clone())
+                let out = exec::execute_ref(shared, &mut state.sql_sess, &parsed)
                     .await
                     .map_err(|e| (sql_error_to_sqlstate(&e), e.msg))?;
                 state.in_failed_txn = false;
@@ -276,7 +276,7 @@ async fn execute_with_tx_state(
             }
         }
     }
-    let out = exec::execute(shared, &mut state.sql_sess, parsed.clone())
+    let out = exec::execute_ref(shared, &mut state.sql_sess, &parsed)
         .await
         .map_err(|e| {
             mark_txn_failed(state);

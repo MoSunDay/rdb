@@ -9,6 +9,7 @@
 pub mod database;
 mod database_util;
 pub mod endpoint;
+pub mod hrana_bin_codec;
 pub mod hrana_client;
 pub mod hrana_http_codec;
 pub mod hrana_pool;

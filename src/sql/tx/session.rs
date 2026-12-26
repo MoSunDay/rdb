@@ -555,7 +555,7 @@ async fn commit_inner(shared: &Shared, mut txn: Txn, sync_level: i64) -> SqlResu
                 }
             }
         }
-        conflict_check_with_schemas(&shared.store, &txn, &schemas)?;
+        super::group_commit::conflict_check_with_oracle(&shared.store, &shared.sql_ts, &txn, &schemas)?;
     }
     let idx = commit_index_ops(shared, &txn, &schemas)?;
     let mut metas = Vec::new();

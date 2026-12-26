@@ -24,7 +24,7 @@ use crate::sql::exec::expr::coerce;
 use crate::sql::parse::ast::{BinOp, Expr};
 use crate::sql::storage::row;
 use crate::sql::storage::schema::{TableSchema, Value};
-use crate::sql::tx::session::{conflict_check_with_schemas, written_schemas, Txn};
+use crate::sql::tx::session::{written_schemas, Txn};
 use crate::state::Shared;
 
 const STRIPE_COUNT: usize = 1024;
@@ -44,9 +44,11 @@ pub enum IntentOutcome {
 type IntentHolders = HashMap<u64, Vec<(usize, OwnedMutexGuard<()>)>>;
 
 /// Sharded per-row-intent async lock table embedded inside [`crate::sql::tx::Oracle`].
+const HOLDER_SHARDS: usize = 64;
+
 pub struct RowIntentTable {
     stripes: Vec<Arc<AsyncMutex<()>>>,
-    holders: Mutex<IntentHolders>,
+    holders: Vec<Mutex<IntentHolders>>,
     active_txns: AtomicUsize,
 }
 
@@ -62,9 +64,13 @@ impl RowIntentTable {
         for _ in 0..STRIPE_COUNT {
             stripes.push(Arc::new(AsyncMutex::new(())));
         }
+        let mut holders = Vec::with_capacity(HOLDER_SHARDS);
+        for _ in 0..HOLDER_SHARDS {
+            holders.push(Mutex::new(HashMap::new()));
+        }
         Self {
             stripes,
-            holders: Mutex::new(HashMap::new()),
+            holders,
             active_txns: AtomicUsize::new(0),
         }
     }
@@ -92,7 +98,7 @@ pub fn stripe_of(table_id: u32, pk: &[u8]) -> usize {
 
 fn record_guard(table: &RowIntentTable, txn_id: u64, stripe: usize, guard: OwnedMutexGuard<()>) {
     let mut map = table
-        .holders
+        .holders[(txn_id as usize) & (HOLDER_SHARDS - 1)]
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let entry = map.entry(txn_id).or_insert_with(|| {
@@ -118,7 +124,7 @@ pub async fn acquire_for_txn(
     let stripe = stripe_of(table_id, pk);
     {
         let map = table
-            .holders
+            .holders[(txn_id as usize) & (HOLDER_SHARDS - 1)]
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(held) = map.get(&txn_id) {
@@ -148,7 +154,7 @@ pub fn release_txn(table: &RowIntentTable, txn_id: u64) {
     }
     let removed = {
         let mut map = table
-            .holders
+            .holders[(txn_id as usize) & (HOLDER_SHARDS - 1)]
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let entry = map.remove(&txn_id);
@@ -223,7 +229,7 @@ pub fn refresh_snapshot_if_clean(shared: &Shared, txn: &mut Txn, had_read: bool)
     }
     if !txn.writes.is_empty() {
         let schemas = written_schemas(shared, txn);
-        if conflict_check_with_schemas(&shared.store, txn, &schemas).is_err() {
+        if crate::sql::tx::group_commit::conflict_check_with_oracle(&shared.store, &shared.sql_ts, txn, &schemas).is_err() {
             return false;
         }
     }

@@ -206,12 +206,14 @@ pub fn try_fast_literal_point(sql: &str) -> Option<Statement> {
     }
     // Reject any comment, quote, secondary statement, placeholder, or punctuation that
     // could alter parser semantics; fall back cleanly to the full SQL parser.
-    if bytes.iter().any(|&b| {
-        matches!(
-            b,
-            b';' | b'-' | b'/' | b'\'' | b'"' | b'`' | b'?' | b'$' | b':' | b'(' | b')' | b','
-        )
-    }) {
+    if bytes.windows(2).any(|w| w == b"--")
+        || bytes.iter().any(|&b| {
+            matches!(
+                b,
+                b';' | b'/' | b'\'' | b'"' | b'`' | b'?' | b'$' | b':' | b'(' | b')' | b','
+            )
+        })
+    {
         return None;
     }
     let parts: Vec<&str> = core.split_ascii_whitespace().collect();
@@ -249,11 +251,40 @@ pub fn try_fast_literal_point(sql: &str) -> Option<Statement> {
             lock: None,
         }));
     }
+    if parts.len() == 10
+        && parts[0].eq_ignore_ascii_case("UPDATE")
+        && parts[2].eq_ignore_ascii_case("SET")
+        && parts[4] == "="
+        && parts[6].eq_ignore_ascii_case("WHERE")
+        && parts[8] == "="
+        && is_simple_ident(parts[1])
+        && is_simple_ident(parts[3])
+        && is_simple_ident(parts[7])
+    {
+        let val = parse_plain_nonneg_i64(parts[5])?;
+        let pk = parse_plain_nonneg_i64(parts[9])?;
+        return Some(Statement::Update {
+            table: parts[1].to_string(),
+            assignments: vec![(parts[3].to_string(), Expr::Lit(Value::Int(val)))],
+            filter: Some(Expr::BinaryOp {
+                op: BinOp::Eq,
+                left: Box::new(Expr::Col {
+                    table: None,
+                    name: parts[7].to_string(),
+                }),
+                right: Box::new(Expr::Lit(Value::Int(pk))),
+            }),
+            order_by: Vec::new(),
+            limit: None,
+            returning: Vec::new(),
+            or_ignore: false,
+        });
+    }
     if parts.len() == 12
         && parts[0].eq_ignore_ascii_case("UPDATE")
         && parts[2].eq_ignore_ascii_case("SET")
         && parts[4] == "="
-        && parts[6] == "+"
+        && (parts[6] == "+" || parts[6] == "-")
         && parts[8].eq_ignore_ascii_case("WHERE")
         && parts[10] == "="
         && is_simple_ident(parts[1])
@@ -263,12 +294,13 @@ pub fn try_fast_literal_point(sql: &str) -> Option<Statement> {
     {
         let delta = parse_plain_nonneg_i64(parts[7])?;
         let pk = parse_plain_nonneg_i64(parts[11])?;
+        let op = if parts[6] == "+" { BinOp::Add } else { BinOp::Sub };
         return Some(Statement::Update {
             table: parts[1].to_string(),
             assignments: vec![(
                 parts[3].to_string(),
                 Expr::BinaryOp {
-                    op: BinOp::Add,
+                    op,
                     left: Box::new(Expr::Col {
                         table: None,
                         name: parts[5].to_string(),

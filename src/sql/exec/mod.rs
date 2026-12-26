@@ -34,6 +34,7 @@ pub mod info_schema;
 /// Row construction shared by every INSERT source (VALUES / SELECT /
 /// SET-normalized): column-list mapping, coercion, NOT NULL.
 pub(crate) mod insert_common;
+pub(crate) mod insert_stream;
 /// INSERT ... SELECT source materialization: the source query runs to
 /// completion before any write of the statement.
 pub(crate) mod insert_select;
@@ -251,6 +252,106 @@ fn enforce_sql_cluster_fence(shared: &Shared, stmt: &Statement) -> SqlResult<()>
             ))
         }
     }
+}
+
+
+/// Zero-clone execution fast path borrowing `&Statement` directly (`17-5`):
+/// executes read-only `SELECT` (without session scalar funcs) and `BEGIN`/`COMMIT`/
+/// `ROLLBACK` without cloning the AST; falls back to `execute(stmt.clone())` otherwise.
+pub async fn execute_ref(
+    shared: &Shared,
+    sess: &mut SqlSession,
+    stmt: &Statement,
+) -> SqlResult<ExecOutcome> {
+    if sess.pragmas.query_only
+        && is_sql_mutating(stmt)
+        && !matches!(stmt, Statement::Commit)
+        && stmt.metric_kind() != "vacuum"
+    {
+        return Err(SqlError::new(
+            ErrorCode::Unknown,
+            "attempt to write a readonly database (query_only)",
+        ));
+    }
+    enforce_sql_cluster_fence(shared, stmt)?;
+
+    let can_borrow = match stmt {
+        Statement::Select(q) => !session_funcs::query_has_session_func(q),
+        Statement::Begin | Statement::Commit | Statement::Rollback => true,
+        _ => false,
+    };
+    if !can_borrow {
+        return execute(shared, sess, stmt.clone()).await;
+    }
+    #[cfg(feature = "turso-engine")]
+    if let Some(out) = crate::sql::turso::route(shared, sess, stmt).await? {
+        return Ok(out);
+    }
+
+    let start = std::time::Instant::now();
+    let kind = stmt.metric_kind();
+    if let Some(txn) = sess.txn.as_mut() {
+        if !txn.bulk_deletes.is_empty() && !matches!(stmt, Statement::Commit | Statement::Rollback) {
+            tx::materialize_bulk_deletes(txn);
+        }
+    }
+    let out = match stmt {
+        Statement::Select(q) => {
+            if sess.txn.is_some() {
+                sess.txn_had_read = true;
+            }
+            let (res, updated_last_id) = sequence::with_session_last_insert_id(
+                sess.last_insert_id,
+                select::run_ref(shared, sess, q),
+            )
+            .await;
+            sess.last_insert_id = updated_last_id;
+            res.map(|(columns, rows)| ExecOutcome::Rows { columns, rows })
+        }
+        Statement::Begin => {
+            if let Some(txn) = sess.txn.take() {
+                tx::commit_with_sync(shared, txn, sess.pragmas.synchronous).await?;
+            }
+            shared.sql_ts.sync_cursor_frontier();
+            sess.txn = Some(tx::begin(&shared.sql_ts));
+            sess.txn_had_read = false;
+            Ok(ExecOutcome::Ok)
+        }
+        Statement::Commit => {
+            sess.txn_had_read = false;
+            match sess.txn.take() {
+                Some(txn) => {
+                    tx::commit_with_sync(shared, txn, sess.pragmas.synchronous).await?;
+                    Ok(ExecOutcome::Ok)
+                }
+                None => Ok(ExecOutcome::Ok),
+            }
+        }
+        Statement::Rollback => {
+            sess.txn_had_read = false;
+            if let Some(txn) = sess.txn.take() {
+                tx::rollback(&shared.sql_ts, txn);
+            }
+            Ok(ExecOutcome::Ok)
+        }
+        _ => unreachable!(),
+    };
+    if let Ok(ref res) = out {
+        sess.last_row_count = match res {
+            ExecOutcome::Affected(n) => {
+                sess.total_changes = sess.total_changes.saturating_add(*n as i64);
+                *n as i64
+            }
+            ExecOutcome::Rows { .. } => -1,
+            ExecOutcome::Ok => 0,
+        };
+    }
+    crate::monitor::observe_sql_latency(
+        &shared.monitor,
+        kind,
+        start.elapsed().as_secs_f64() * 1000.0,
+    );
+    out
 }
 
 /// Execute one statement against the shared engine state.

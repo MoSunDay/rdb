@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpListener;
 
 use crate::conf::Config;
@@ -15,8 +15,9 @@ use crate::state::Shared;
 use super::baton::{
     create_runtime, spawn_reaper, HranaRuntime, DEFAULT_IDLE_TTL, DEFAULT_MAX_SESSIONS,
 };
-use super::exec::{run_pipeline_in_db, PipelineOutcome};
-use super::http_io::{json_err, json_ok, read_request, write_reply, HttpReply, HttpReq};
+use super::exec::{run_pipeline_in_db, run_pipeline_pinned, PipelineOutcome, StreamStmtCache};
+use super::bin_codec::{decode_pipeline_req, encode_pipeline_resp, CONTENT_TYPE_RDB_BIN};
+use super::http_io::{bin_ok, json_err, json_ok, read_request, write_reply, HttpReply, HttpReq};
 use super::namespace::{drop_namespace_tables, parse_route_db};
 use super::proto::PipelineReq;
 
@@ -132,6 +133,19 @@ pub async fn handle_stream<S: AsyncRead + AsyncWrite + Unpin>(
         return;
     };
     let mut buf: Vec<u8> = Vec::with_capacity(4096);
+    // Peek first 4 bytes to auto-negotiate raw persistent binary framing (`RDBP` v1)
+    // over UDS/TCP while preserving 100% transparent HTTP/1.1 compatibility (`17-5`).
+    let mut first = [0u8; 4096];
+    let n0 = match tokio::time::timeout(HEAD_TIMEOUT, sock.read(&mut first)).await {
+        Ok(Ok(n)) if n > 0 => n,
+        _ => return,
+    };
+    buf.extend_from_slice(&first[..n0]);
+    if buf.len() >= 4 && &buf[..4] == b"RDBP" {
+        handle_rdbp_stream(&mut sock, &mut buf, &shared, &rt, &peer_host).await;
+        let _ = sock.shutdown().await;
+        return;
+    }
     for req_idx in 0..MAX_KEEPALIVE_REQS {
         let head_timeout = if req_idx == 0 {
             HEAD_TIMEOUT
@@ -168,14 +182,17 @@ pub async fn route_request(
     match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/health") => HttpReply {
             status: 200,
+            content_type: "application/json",
             body: br#"{"status":"ok"}"#.to_vec(),
         },
         ("GET", "/v2") => HttpReply {
             status: 200,
+            content_type: "application/json",
             body: br#"{"version":"hrana-2"}"#.to_vec(),
         },
         ("GET", "/v3") => HttpReply {
             status: 200,
+            content_type: "application/json",
             body: br#"{"version":"hrana-3"}"#.to_vec(),
         },
         ("POST", _) => match parse_route_db(&req.path, &req.headers) {
@@ -233,9 +250,25 @@ async fn handle_pipeline(
     if !local_uds && !hrana_authorized(&req.headers, token) {
         return json_err(401, "UNAUTHORIZED", "missing or invalid bearer token");
     }
-    let parsed: PipelineReq = match serde_json::from_slice(&req.body) {
-        Ok(p) => p,
-        Err(e) => return json_err(400, "BAD_REQUEST", &format!("invalid pipeline JSON: {e}")),
+    let is_bin_req = req
+        .headers
+        .iter()
+        .any(|(k, v)| k == "content-type" && v.contains(CONTENT_TYPE_RDB_BIN));
+    let wants_bin_resp = is_bin_req
+        || req
+            .headers
+            .iter()
+            .any(|(k, v)| k == "accept" && v.contains(CONTENT_TYPE_RDB_BIN));
+    let parsed: PipelineReq = if is_bin_req {
+        match decode_pipeline_req(&req.body) {
+            Ok(p) => p,
+            Err(e) => return json_err(400, "BAD_REQUEST", &format!("invalid binary pipeline: {e}")),
+        }
+    } else {
+        match serde_json::from_slice(&req.body) {
+            Ok(p) => p,
+            Err(e) => return json_err(400, "BAD_REQUEST", &format!("invalid pipeline JSON: {e}")),
+        }
     };
     match tokio::time::timeout(
         QUERY_TIMEOUT,
@@ -243,15 +276,195 @@ async fn handle_pipeline(
     )
     .await
     {
-        Ok(PipelineOutcome::Ok(resp)) => json_ok(&resp),
+        Ok(PipelineOutcome::Ok(resp)) => {
+            if wants_bin_resp {
+                bin_ok(encode_pipeline_resp(&resp))
+            } else {
+                json_ok(&resp)
+            }
+        }
         Ok(PipelineOutcome::BadBaton(err)) => HttpReply {
             status: 400,
+            content_type: "application/json",
             body: serde_json::to_vec(&err).unwrap_or_default(),
         },
         Ok(PipelineOutcome::TooManySessions(err)) => HttpReply {
             status: 503,
+            content_type: "application/json",
             body: serde_json::to_vec(&err).unwrap_or_default(),
         },
         Err(_) => json_err(408, "TIMEOUT", "pipeline execution timed out"),
+    }
+}
+
+
+/// Raw persistent binary pipeline loop (`RDBP` v1, zero HTTP headers, zero JSON,
+/// stream-pinned `BatonSession` eliminating DashMap & `getrandom` per query, `17-5`).
+async fn handle_rdbp_stream<S: AsyncRead + AsyncWrite + Unpin>(
+    sock: &mut S,
+    buf: &mut Vec<u8>,
+    shared: &Shared,
+    rt: &HranaRuntime,
+    peer_host: &str,
+) {
+    use super::baton::{checkout_session, InFlightGuard};
+    let expected_tok = effective_token(&shared.conf);
+    let local_uds_noauth = peer_host == "unix" && expected_tok.is_empty();
+    let mut out_frame: Vec<u8> = Vec::with_capacity(512);
+    let mut tmp = [0u8; 4096];
+    let mut pinned: Option<(String, Option<String>, InFlightGuard<'_>)> = None;
+    let mut stmt_cache: Option<StreamStmtCache> = None;
+    let stream_baton_id = format!(
+        "rdbp-{}",
+        rt.baton_seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    );
+
+    for _ in 0..MAX_KEEPALIVE_REQS {
+        while buf.len() < 8 {
+            match tokio::time::timeout(KEEPALIVE_IDLE_TIMEOUT, sock.read(&mut tmp)).await {
+                Ok(Ok(0)) | Err(_) => return,
+                Ok(Ok(n)) => buf.extend_from_slice(&tmp[..n]),
+                Ok(Err(_)) => return,
+            }
+        }
+        if &buf[..4] != b"RDBP" {
+            return;
+        }
+        let payload_len = u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]) as usize;
+        if payload_len > 16 * 1024 * 1024 {
+            return;
+        }
+        let total = 8 + payload_len;
+        while buf.len() < total {
+            match sock.read(&mut tmp).await {
+                Ok(0) | Err(_) => return,
+                Ok(n) => buf.extend_from_slice(&tmp[..n]),
+            }
+        }
+
+        let (status, body) = {
+            let p = &buf[8..total];
+            if p.len() < 4 {
+                (400u16, b"truncated RDBP header".to_vec())
+            } else {
+                let tok_len = u16::from_le_bytes([p[0], p[1]]) as usize;
+                let db_pos = 2 + tok_len;
+                if db_pos + 2 > p.len() {
+                    (400u16, b"truncated RDBP token".to_vec())
+                } else {
+                    let tok = &p[2..db_pos];
+                    let db_len = u16::from_le_bytes([p[db_pos], p[db_pos + 1]]) as usize;
+                    let body_pos = db_pos + 2 + db_len;
+                    if body_pos > p.len() {
+                        (400u16, b"truncated RDBP db".to_vec())
+                    } else if !local_uds_noauth
+                        && (expected_tok.is_empty()
+                            || tok.is_empty()
+                            || !crate::utils::ct_eq(tok, expected_tok.as_bytes()))
+                    {
+                        (401u16, b"missing or invalid bearer token".to_vec())
+                    } else {
+                        let db_ns_res: Result<Option<String>, &'static str> = if db_len == 0 {
+                            Ok(None)
+                        } else {
+                            match std::str::from_utf8(&p[db_pos + 2..body_pos]) {
+                                Ok(s) => super::namespace::sanitize_db_key(s),
+                                Err(_) => Err("non-UTF-8 database id"),
+                            }
+                        };
+                        match db_ns_res {
+                            Err(e) => (400u16, e.as_bytes().to_vec()),
+                            Ok(db_ns) => match decode_pipeline_req(&p[body_pos..]) {
+                                Err(e) => (400u16, format!("invalid RDBB payload: {e}").into_bytes()),
+                                Ok(parsed) => {
+                                    let can_use_pinned = match (&pinned, parsed.baton.as_deref()) {
+                                        (Some((b_id, p_ns, _)), Some(req_b)) => {
+                                            req_b == b_id && *p_ns == db_ns
+                                        }
+                                        (None, None) => true,
+                                        (Some((_, p_ns, _)), None) => *p_ns == db_ns,
+                                        _ => false,
+                                    };
+                                    if can_use_pinned {
+                                        if pinned.is_none() {
+                                            match checkout_session(
+                                                &shared.sql_ts,
+                                                rt,
+                                                None,
+                                                peer_host,
+                                                db_ns.clone(),
+                                            ) {
+                                                Ok(s) => {
+                                                    pinned = Some((
+                                                        stream_baton_id.clone(),
+                                                        db_ns,
+                                                        InFlightGuard {
+                                                            oracle: &shared.sql_ts,
+                                                            session: Some(s),
+                                                        },
+                                                    ));
+                                                }
+                                                Err(err) => {
+                                                    let msg = serde_json::to_vec(&err).unwrap_or_default();
+                                                    out_frame.clear();
+                                                    out_frame.extend_from_slice(b"RDBP");
+                                                    out_frame.extend_from_slice(&400u16.to_le_bytes());
+                                                    out_frame.extend_from_slice(&(msg.len() as u32).to_le_bytes());
+                                                    out_frame.extend_from_slice(&msg);
+                                                    buf.drain(..total);
+                                                    if sock.write_all(&out_frame).await.is_err() {
+                                                        return;
+                                                    }
+                                                    continue;
+                                                }
+                                            }
+                                        }
+                                        let (b_id, _, guard) = pinned.as_mut().expect("pinned");
+                                        let sess = guard.session.as_mut().expect("pinned sess");
+                                        let (closed, results) =
+                                            run_pipeline_pinned(shared, sess, parsed, &mut stmt_cache)
+                                                .await;
+                                        let next_baton = if closed {
+                                            pinned = None;
+                                            stmt_cache = None;
+                                            None
+                                        } else {
+                                            Some(b_id.clone())
+                                        };
+                                        let resp = super::proto::PipelineResp {
+                                            baton: next_baton,
+                                            base_url: None,
+                                            results,
+                                        };
+                                        (200u16, encode_pipeline_resp(&resp))
+                                    } else {
+                                        match run_pipeline_in_db(shared, rt, parsed, peer_host, db_ns).await {
+                                            PipelineOutcome::Ok(resp) => (200u16, encode_pipeline_resp(&resp)),
+                                            PipelineOutcome::BadBaton(err) => {
+                                                (400u16, serde_json::to_vec(&err).unwrap_or_default())
+                                            }
+                                            PipelineOutcome::TooManySessions(err) => {
+                                                (503u16, serde_json::to_vec(&err).unwrap_or_default())
+                                            }
+                                        }
+                                    }
+                                }
+                            },
+                        }
+                    }
+                }
+            }
+        };
+        buf.drain(..total);
+
+        out_frame.clear();
+        out_frame.reserve(10 + body.len());
+        out_frame.extend_from_slice(b"RDBP");
+        out_frame.extend_from_slice(&status.to_le_bytes());
+        out_frame.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        out_frame.extend_from_slice(&body);
+        if sock.write_all(&out_frame).await.is_err() {
+            return;
+        }
     }
 }
