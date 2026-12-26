@@ -39,6 +39,14 @@ pub struct EcStripeRef {
     pub parity_shards: u8,
     pub stripe_bytes: u32,
     pub shard_extents: Vec<(ExtentId, ReplicaTarget)>,
+    #[serde(default)]
+    pub orig_bytes: u64,
+    #[serde(default)]
+    pub stripe_orig_lens: Vec<u32>,
+    #[serde(default)]
+    pub shard_offsets: Vec<Vec<u64>>,
+    #[serde(default)]
+    pub shard_crcs: Vec<Vec<u32>>,
 }
 
 /// S3 Object Manifest stored in ORkv Meta Plane (`<= 16 KiB` inline OR Extent `chunks`).
