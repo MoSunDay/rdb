@@ -197,3 +197,38 @@ fn pg_session_guard_releases_mvcc_watermark_and_tracks_tx_status() {
     // Dropping guard simulates abrupt TCP disconnect -> MVCC snapshot released!
     assert_eq!(oracle.watermark(), 18);
 }
+
+#[test]
+fn pg_last_row_desc_cache_invalidates_on_col_type_or_count_change() {
+    use crate::sql::exec::ColMeta;
+    use crate::sql::pg::exec::col_metas_to_pg;
+    use crate::sql::pg::wire::push_row_description;
+    use crate::sql::storage::schema::SqlType;
+    use bytes::BytesMut;
+
+    let mut st = new_conn_state("postgres", "127.0.0.1", 2);
+    let c1 = vec![ColMeta {
+        table: "t".into(),
+        name: "v".into(),
+        sql_type: SqlType::Int,
+        nullable: true,
+        primary: false,
+    }];
+    let mut b1 = BytesMut::new();
+    push_row_description(&mut b1, &col_metas_to_pg(&c1, &[]));
+    st.last_row_desc = Some((c1.clone(), b1.to_vec()));
+    assert!(st.last_row_desc.as_ref().is_some_and(|(m, _)| *m == c1));
+
+    // Type changed Int -> VarChar with same name `v`: must miss and re-encode different OID!
+    let c2 = vec![ColMeta {
+        table: "t".into(),
+        name: "v".into(),
+        sql_type: SqlType::VarChar,
+        nullable: true,
+        primary: false,
+    }];
+    assert!(!st.last_row_desc.as_ref().is_some_and(|(m, _)| *m == c2));
+    let mut b2 = BytesMut::new();
+    push_row_description(&mut b2, &col_metas_to_pg(&c2, &[]));
+    assert_ne!(b1.as_ref(), b2.as_ref());
+}

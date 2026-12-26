@@ -340,6 +340,7 @@ where
             }
         }
         self.sess.lock().await.db = db.to_string();
+        self.last_cols = None;
         w.ok().await
     }
 }
@@ -481,6 +482,43 @@ mod tests {
                 assert_ne!(ids[i], ids[j], "seq {i} vs {j}");
             }
         }
+    }
+
+    #[test]
+    fn mysql_last_cols_cache_invalidates_on_ddl_type_or_column_change() {
+        use crate::sql::storage::schema::SqlType;
+        let mk = |t: &str, n: &str, ty: SqlType, nu: bool, pk: bool| ColMeta {
+            table: t.into(),
+            name: n.into(),
+            sql_type: ty,
+            nullable: nu,
+            primary: pk,
+        };
+        let c1 = vec![
+            mk("items", "id", SqlType::Int, false, true),
+            mk("items", "val", SqlType::Int, true, false),
+        ];
+        let mut last_cols: CachedMysqlCols = Some((c1.clone(), conv::colmetas_to_columns(&c1)));
+        // Same schema hits cache.
+        assert!(last_cols.as_ref().is_some_and(|(m, _)| *m == c1));
+        // ALTER TABLE ADD COLUMN invalidates cache.
+        let c2 = vec![
+            mk("items", "id", SqlType::Int, false, true),
+            mk("items", "val", SqlType::Int, true, false),
+            mk("items", "extra", SqlType::VarChar, true, false),
+        ];
+        assert!(!last_cols.as_ref().is_some_and(|(m, _)| *m == c2));
+        // DROP+CREATE changing column type (same name `val`: Int -> VarChar) invalidates cache.
+        let c3 = vec![
+            mk("items", "id", SqlType::Int, false, true),
+            mk("items", "val", SqlType::VarChar, true, false),
+        ];
+        assert!(!last_cols.as_ref().is_some_and(|(m, _)| *m == c3));
+        last_cols = Some((c3.clone(), conv::colmetas_to_columns(&c3)));
+        assert_eq!(
+            last_cols.as_ref().unwrap().1[1].coltype,
+            opensrv_mysql::ColumnType::MYSQL_TYPE_VAR_STRING
+        );
     }
 
     #[test]

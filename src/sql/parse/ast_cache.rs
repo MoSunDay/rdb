@@ -163,22 +163,58 @@ pub fn cache_stats(cache: &AstCache) -> (u64, u64) {
 }
 
 
+fn is_reserved_sql_keyword(s: &str) -> bool {
+    const RESERVED: &[&str] = &[
+        "SELECT", "FROM", "WHERE", "UPDATE", "SET", "DELETE", "INSERT", "INTO", "VALUES",
+        "CREATE", "DROP", "ALTER", "TABLE", "INDEX", "AND", "OR", "NOT", "NULL", "TRUE", "FALSE",
+        "AS", "ON", "JOIN", "GROUP", "ORDER", "BY", "LIMIT", "OFFSET", "HAVING", "UNION", "BEGIN",
+        "COMMIT", "ROLLBACK", "PRAGMA", "DISTINCT", "IN", "IS", "LIKE", "CASE", "WHEN", "THEN",
+        "ELSE", "END", "DEFAULT", "PRIMARY", "KEY", "FOREIGN", "REFERENCES", "CHECK", "UNIQUE",
+        "CONSTRAINT", "ALL", "ANY", "EXISTS", "BETWEEN", "CAST", "GLOB", "MATCH", "REGEXP",
+        "USING", "LEFT", "RIGHT", "INNER", "OUTER", "CROSS", "FULL", "NATURAL", "ASC", "DESC",
+        "NULLS", "FIRST", "LAST", "FOR", "SHARE", "WITH", "RECURSIVE", "RETURNING", "CONFLICT",
+        "DO", "NOTHING", "IGNORE", "REPLACE", "EXPLAIN", "VACUUM", "ATTACH", "DETACH", "TRIGGER",
+        "VIEW", "DATABASE", "USE", "SHOW", "DESCRIBE", "SAVEPOINT", "RELEASE",
+    ];
+    RESERVED.iter().any(|kw| s.eq_ignore_ascii_case(kw))
+}
+
 fn is_simple_ident(s: &str) -> bool {
     !s.is_empty()
         && s.as_bytes()[0].is_ascii_alphabetic()
         && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        && !is_reserved_sql_keyword(s)
+}
+
+fn parse_plain_nonneg_i64(s: &str) -> Option<i64> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    s.parse::<i64>().ok()
 }
 
 /// Zero-lexer, zero-DashMap fast path for literal point lookups/updates
-/// (`SELECT * FROM t WHERE pk = N` and `UPDATE t SET c = c + K WHERE pk = N`, `15-5`).
+/// (`SELECT * FROM t WHERE pk = N` and `UPDATE t SET c = c + K WHERE pk = N`, `15-5` / `16-1`).
 pub fn try_fast_literal_point(sql: &str) -> Option<Statement> {
     use super::ast::{BinOp, Expr, IndexHint, LimitValue, Query, SelectItem, TableRef};
     use crate::sql::storage::schema::Value;
-    let bytes = sql.as_bytes();
+    let trimmed = sql.trim();
+    let core = trimmed.strip_suffix(';').unwrap_or(trimmed).trim_end();
+    let bytes = core.as_bytes();
     if bytes.len() < 24 || bytes.len() > 160 {
         return None;
     }
-    let parts: Vec<&str> = sql.split_ascii_whitespace().collect();
+    // Reject any comment, quote, secondary statement, placeholder, or punctuation that
+    // could alter parser semantics; fall back cleanly to the full SQL parser.
+    if bytes.iter().any(|&b| {
+        matches!(
+            b,
+            b';' | b'-' | b'/' | b'\'' | b'"' | b'`' | b'?' | b'$' | b':' | b'(' | b')' | b','
+        )
+    }) {
+        return None;
+    }
+    let parts: Vec<&str> = core.split_ascii_whitespace().collect();
     if parts.len() == 8
         && parts[0].eq_ignore_ascii_case("SELECT")
         && parts[1] == "*"
@@ -188,7 +224,7 @@ pub fn try_fast_literal_point(sql: &str) -> Option<Statement> {
         && is_simple_ident(parts[3])
         && is_simple_ident(parts[5])
     {
-        let n: i64 = parts[7].parse().ok()?;
+        let n = parse_plain_nonneg_i64(parts[7])?;
         return Some(Statement::Select(Query {
             items: vec![SelectItem::Wildcard],
             from: TableRef::Table {
@@ -225,8 +261,8 @@ pub fn try_fast_literal_point(sql: &str) -> Option<Statement> {
         && is_simple_ident(parts[5])
         && is_simple_ident(parts[9])
     {
-        let delta: i64 = parts[7].parse().ok()?;
-        let pk: i64 = parts[11].parse().ok()?;
+        let delta = parse_plain_nonneg_i64(parts[7])?;
+        let pk = parse_plain_nonneg_i64(parts[11])?;
         return Some(Statement::Update {
             table: parts[1].to_string(),
             assignments: vec![(
@@ -281,5 +317,34 @@ mod tests {
             .map(|s| s.lock().unwrap().entries.len())
             .sum();
         assert!(total_entries <= AST_CACHE_SHARDS * 2);
+    }
+
+    #[test]
+    fn fast_literal_point_matches_full_parser_and_rejects_edge_cases() {
+        for ok_sql in [
+            "SELECT * FROM users WHERE id = 42",
+            "  select * from users where id = 0 ; ",
+            "UPDATE accounts SET bal = bal + 5 WHERE id = 100",
+        ] {
+            let fast = try_fast_literal_point(ok_sql).expect("fast path should match");
+            let full = crate::sql::parse::translate::parse_statement(ok_sql).expect("full parser should match");
+            assert_eq!(format!("{fast:?}"), format!("{full:?}"), "mismatch on {ok_sql}");
+        }
+        for reject_sql in [
+            "SELECT * FROM select WHERE id = 1",
+            "SELECT * FROM users WHERE where = 1",
+            "SELECT * FROM users WHERE id = -5",
+            "SELECT * FROM users WHERE id = +5",
+            "SELECT * FROM users WHERE id = 1; DROP TABLE users",
+            "SELECT * FROM users WHERE id = 1 -- comment",
+            "SELECT * FROM users WHERE id = 1 /* comment */",
+            "UPDATE t SET c = c + -1 WHERE id = 1",
+            "UPDATE t SET c = c + 1 WHERE id = 1 AND x = 2",
+        ] {
+            assert!(
+                try_fast_literal_point(reject_sql).is_none(),
+                "fast path must reject and fall back on: {reject_sql}"
+            );
+        }
     }
 }

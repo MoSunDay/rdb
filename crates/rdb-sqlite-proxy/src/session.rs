@@ -19,6 +19,25 @@ use crate::descriptor::{
 };
 use crate::sql_lex::{is_mutating_sql, split_sql_statements};
 
+fn is_dml_sql(sql: &str) -> bool {
+    let mut s = sql.trim_start();
+    loop {
+        if let Some(rest) = s.strip_prefix("--") {
+            s = rest.split_once('\n').map_or("", |(_, r)| r).trim_start();
+        } else if let Some(rest) = s.strip_prefix("/*") {
+            s = rest.split_once("*/").map_or("", |(_, r)| r).trim_start();
+        } else {
+            break;
+        }
+    }
+    let kw: String = s
+        .chars()
+        .take_while(|c| c.is_ascii_alphabetic())
+        .collect::<String>()
+        .to_ascii_uppercase();
+    matches!(kw.as_str(), "INSERT" | "UPDATE" | "DELETE" | "REPLACE")
+}
+
 static SHARED_RT: OnceLock<Runtime> = OnceLock::new();
 
 fn proxy_runtime() -> &'static Runtime {
@@ -121,9 +140,13 @@ impl SqliteFileProxy {
         let mut guard = self.baton.lock().await;
         let out = hrana_execute(&self.transport, guard.as_deref(), true, sql, params).await?;
         *guard = out.baton;
-        self.last_changes.store(out.affected, Ordering::Relaxed);
+        if is_dml_sql(sql) || out.affected > 0 {
+            self.last_changes.store(out.affected, Ordering::Relaxed);
+        }
         if let Some(id) = out.last_insert_rowid {
-            self.last_rowid.store(id, Ordering::Relaxed);
+            if id != 0 {
+                self.last_rowid.store(id, Ordering::Relaxed);
+            }
         }
         Ok(ProxyQueryResult {
             columns: out.rows.columns,
@@ -146,10 +169,14 @@ impl SqliteFileProxy {
         let mut guard = self.baton.lock().await;
         let out = hrana_execute_pipeline(&self.transport, guard.as_deref(), true, stmts).await?;
         *guard = out.baton;
-        if let Some(last) = out.results.last() {
-            self.last_changes.store(last.affected, Ordering::Relaxed);
-            if let Some(id) = last.last_insert_rowid {
-                self.last_rowid.store(id, Ordering::Relaxed);
+        for ((stmt_sql, _), res) in stmts.iter().zip(&out.results) {
+            if is_dml_sql(stmt_sql) || res.affected > 0 {
+                self.last_changes.store(res.affected, Ordering::Relaxed);
+            }
+            if let Some(id) = res.last_insert_rowid {
+                if id != 0 {
+                    self.last_rowid.store(id, Ordering::Relaxed);
+                }
             }
         }
         Ok(out.results)

@@ -13,6 +13,8 @@ use rdb::store;
 use rdb_sql_client::{RdbDatabase, RdbValue};
 use rdb_sqlite_proxy::{SqliteFileProxy, PROXY_MAGIC};
 
+static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 async fn boot_hrana_orkv_server(
     dir: &std::path::Path,
     token: &str,
@@ -54,6 +56,7 @@ async fn boot_hrana_orkv_server(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn multi_file_isolation_tx_concurrency_drop_and_vacuum_into_e2e() {
+    let _env_guard = ENV_LOCK.lock().await;
     let tmp = tempfile::tempdir().unwrap();
     let token = "proxy-test-secret-token-11-4";
     std::env::set_var("RDB_AUTH_TOKEN", token);
@@ -236,5 +239,104 @@ async fn multi_file_isolation_tx_concurrency_drop_and_vacuum_into_e2e() {
     db_a.close_async().await;
     db_b.drop_database_async().await.unwrap();
     assert!(!path_b.exists());
+    srv.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cabi_sqlite3_exec_callback_abort_stops_later_statements_and_preserves_changes() {
+    use std::ffi::{c_char, c_int, c_void, CStr, CString};
+    use std::ptr;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use rdb_sqlite_proxy::cabi::{
+        sqlite3_changes, sqlite3_close, sqlite3_errcode, sqlite3_exec, sqlite3_free,
+        sqlite3_last_insert_rowid, sqlite3_open, SQLITE_ABORT, SQLITE_OK,
+    };
+
+    unsafe extern "C" fn abort_on_first_row(
+        arg: *mut c_void,
+        _ncols: c_int,
+        _vals: *mut *mut c_char,
+        _cols: *mut *mut c_char,
+    ) -> c_int {
+        let counter = &*(arg as *const AtomicUsize);
+        counter.fetch_add(1, Ordering::SeqCst);
+        1 // non-zero -> abort immediately
+    }
+
+    let _env_guard = ENV_LOCK.lock().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let token = "proxy-test-secret-token-16-1";
+    std::env::set_var("RDB_AUTH_TOKEN", token);
+    let (url, srv) = boot_hrana_orkv_server(&tmp.path().join("orkv_cabi"), token).await;
+    std::env::set_var("RDB_SQLITE_SERVER", &url);
+
+    let db_path = tmp.path().join("cabi_abort.db");
+    let c_path = CString::new(db_path.to_str().unwrap()).unwrap();
+
+    let (abort_rc, abort_errcode, abort_msg, rows_seen, changes_after_select, rowid_after_select) =
+        tokio::task::spawn_blocking(move || unsafe {
+            let mut db = ptr::null_mut();
+            assert_eq!(sqlite3_open(c_path.as_ptr(), &mut db), SQLITE_OK);
+            let setup = CString::new(
+                "CREATE TABLE t (id INTEGER PRIMARY KEY AUTOINCREMENT, v TEXT);                  INSERT INTO t (v) VALUES ('a');                  INSERT INTO t (v) VALUES ('b');                  SELECT id, v FROM t;",
+            )
+            .unwrap();
+            let mut errmsg = ptr::null_mut();
+            assert_eq!(
+                sqlite3_exec(db, setup.as_ptr(), None, ptr::null_mut(), &mut errmsg),
+                SQLITE_OK
+            );
+            assert!(errmsg.is_null());
+            // Trailing SELECT in pipeline must NOT wipe sqlite3_changes / last_insert_rowid!
+            let ch = sqlite3_changes(db);
+            let rid = sqlite3_last_insert_rowid(db);
+
+            // Multi-statement sqlite3_exec WITH callback: statement 1 yields rows and aborts;
+            // statement 2 (INSERT) MUST NOT execute on the server!
+            let seen = AtomicUsize::new(0);
+            let script = CString::new(
+                "SELECT id, v FROM t; INSERT INTO t (v) VALUES ('should_not_exist');",
+            )
+            .unwrap();
+            let rc = sqlite3_exec(
+                db,
+                script.as_ptr(),
+                Some(abort_on_first_row),
+                (&seen as *const AtomicUsize) as *mut c_void,
+                &mut errmsg,
+            );
+            let code = sqlite3_errcode(db);
+            assert!(!errmsg.is_null());
+            let msg = CStr::from_ptr(errmsg).to_string_lossy().into_owned();
+            sqlite3_free(errmsg as *mut c_void);
+            sqlite3_free(ptr::null_mut()); // NULL free must be a safe no-op
+
+            assert_eq!(sqlite3_close(db), SQLITE_OK);
+            (rc, code, msg, seen.load(Ordering::SeqCst), ch, rid)
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(abort_rc, SQLITE_ABORT);
+    assert_eq!(abort_errcode, SQLITE_ABORT);
+    assert_eq!(abort_msg, "query aborted");
+    assert_eq!(rows_seen, 1);
+    assert_eq!(changes_after_select, 1);
+    assert_eq!(rowid_after_select, 2);
+
+    // Verify statement 2 ('should_not_exist') was NEVER executed on the server!
+    let verify = SqliteFileProxy::open_with_server(
+        db_path.to_str().unwrap(),
+        Some(&url),
+        true,
+        false,
+    )
+    .unwrap();
+    let cnt = verify
+        .execute_async("SELECT COUNT(*) FROM t WHERE v = 'should_not_exist'", &[])
+        .await
+        .unwrap();
+    assert_eq!(cnt.rows[0][0], RdbValue::Integer(0));
+    verify.close_async().await;
     srv.abort();
 }

@@ -282,6 +282,20 @@ async fn execute_with_tx_state(
             mark_txn_failed(state);
             (sql_error_to_sqlstate(&e), e.msg)
         })?;
+    if matches!(
+        parsed,
+        Statement::CreateTable { .. }
+            | Statement::DropTable { .. }
+            | Statement::AddColumn { .. }
+            | Statement::DropColumn { .. }
+            | Statement::RenameColumn { .. }
+            | Statement::RenameTable { .. }
+            | Statement::TruncateTable { .. }
+            | Statement::CreateIndex { .. }
+            | Statement::DropIndex { .. }
+    ) {
+        state.last_row_desc = None;
+    }
     Ok((parsed, out))
 }
 

@@ -1,0 +1,150 @@
+=== 1. cargo clippy --workspace --all-targets -- -D warnings ===
+    Checking rdb-sqlite-proxy v0.3.0 (/root/rdb/crates/rdb-sqlite-proxy)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.43s
+warning: the following packages contain code that will be rejected by a future version of Rust: proc-macro-error2 v2.0.1
+note: to see what the problems were, use the option `--future-incompat-report`, or run `cargo report future-incompatibilities --id 1`
+=== 2. cargo test -p rdb-sqlite-proxy -p rdb-sql-client ===
+   Compiling rdb-sqlite-proxy v0.3.0 (/root/rdb/crates/rdb-sqlite-proxy)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.93s
+warning: the following packages contain code that will be rejected by a future version of Rust: proc-macro-error2 v2.0.1
+note: to see what the problems were, use the option `--future-incompat-report`, or run `cargo report future-incompatibilities --id 1`
+     Running unittests src/lib.rs (target/debug/build/rdb-sql-client/6139fe8d87960a39/out/rdb_sql_client-6139fe8d87960a39)
+
+running 7 tests
+test tests::parse_database_url_handles_all_modes ... ok
+test hrana_wire_tests::chunked_and_gzip_hrana_response_decode ... ok
+test tests::read_preference_routes_replicas_for_reads_and_primary_for_writes ... ok
+test hrana_wire_tests::drop_remote_connection_closes_baton ... ok
+test tests::rdb_database_memory_params_tx_and_concurrent_connections ... ok
+test hrana_wire_tests::https_uses_tls_never_plaintext ... ok
+test tests::t13_t16_keepalive_pool_pipeline_and_typed_codec_over_tcp ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.08s
+
+     Running unittests src/lib.rs (target/debug/build/rdb-sqlite-proxy/bd7edaaf87808a7b/out/rdb_sqlite_proxy-bd7edaaf87808a7b)
+
+running 3 tests
+test sql_lex::tests::splits_statements_ignoring_semicolons_in_comments_and_quotes ... ok
+test cabi_bind::tests::reset_preserves_bindings_and_clear_bindings_empties_them ... ok
+test sql_lex::tests::detects_comment_and_cte_and_pragma_write_bypasses ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/proxy_e2e.rs (target/debug/build/rdb-sqlite-proxy/d3be9f712d7968ec/out/proxy_e2e-d3be9f712d7968ec)
+
+running 2 tests
+test cabi_sqlite3_exec_callback_abort_stops_later_statements_and_preserves_changes ... ok
+test multi_file_isolation_tx_concurrency_drop_and_vacuum_into_e2e ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.28s
+
+   Doc-tests rdb_sql_client
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests rdb_sqlite_proxy
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+=== 3. cargo test -p rdb --lib sql::parse::ast_cache ===
+   Compiling rdb v0.3.0 (/root/rdb)
+   Compiling rdb-sql-client v0.3.0 (/root/rdb/crates/rdb-sql-client)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 19.35s
+warning: the following packages contain code that will be rejected by a future version of Rust: proc-macro-error2 v2.0.1
+note: to see what the problems were, use the option `--future-incompat-report`, or run `cargo report future-incompatibilities --id 1`
+     Running unittests src/lib.rs (target/debug/build/rdb/3863f2831e870e94/out/rdb-3863f2831e870e94)
+
+running 2 tests
+test sql::parse::ast_cache::tests::fast_literal_point_matches_full_parser_and_rejects_edge_cases ... ok
+test sql::parse::ast_cache::tests::shared_lru_caches_and_evicts_oldest ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 1485 filtered out; finished in 0.00s
+
+=== 4. cargo test -p rdb --lib sql::front:: ===
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.15s
+warning: the following packages contain code that will be rejected by a future version of Rust: proc-macro-error2 v2.0.1
+note: to see what the problems were, use the option `--future-incompat-report`, or run `cargo report future-incompatibilities --id 1`
+     Running unittests src/lib.rs (target/debug/build/rdb/3863f2831e870e94/out/rdb-3863f2831e870e94)
+
+running 46 tests
+test sql::front::auth::tests::empty_password_matches_only_empty_token ... ok
+test sql::front::auth::tests::native_password_known_vector ... ok
+test sql::front::auth::tests::native_password_rejects_mismatches ... ok
+test sql::front::auth::tests::salt_from_seed_range_and_uniqueness ... ok
+test sql::front::auth::tests::native_password_rejects_flipped_bytes ... ok
+test sql::front::auth::tests::sha1_digest_matches_known_input ... ok
+test sql::front::conv::tests::colmetas_build_columns_in_order ... ok
+test sql::front::conv::tests::colmetas_carry_schema_flags ... ok
+test sql::front::conv::tests::columns_mirror_schema_mapping ... ok
+test sql::front::conv::tests::datetime_params_decode_to_micros ... ok
+test sql::front::conv::tests::date_params_decode_to_days ... ok
+test sql::front::conv::tests::decimal_cells_render_fixed_point_text ... ok
+test sql::front::conv::tests::newdecimal_params_parse_exactly ... ok
+test sql::front::conv::tests::params_map_to_engine_values ... ok
+test sql::front::conv::tests::placeholder_columns_are_untyped_markers ... ok
+test sql::front::conv::tests::time_params_stay_rejected ... ok
+test sql::front::conv::tests::temporal_cells_encode_both_protocols ... ok
+test sql::front::conv::tests::u64_above_i64_max_degrades_to_double ... ok
+test sql::front::conv_bin::tests::float_columns_take_numerics ... ok
+test sql::front::conv_bin::tests::integer_widths_and_mismatches ... ok
+test sql::front::conv_bin::tests::matching_pairs_encode_as_before ... ok
+test sql::front::conv_bin::tests::temporal_cross_coercion ... ok
+test sql::front::conv_bin::tests::numeric_cells_coerce_into_text_columns ... ok
+test sql::front::conv_bin::tests::preflight_catches_unencodable_cells ... ok
+test sql::front::conv_bin::tests::text_protocol_bytes_unchanged ... ok
+test sql::front::serve::tests::conn_seed_is_fresh_per_call ... ok
+test sql::front::serve::tests::empty_mysql_user_defaults_to_root ... ok
+test sql::front::shim::tests::allocator_hands_out_distinct_nonzero_ids ... ok
+test sql::front::shim::tests::connection_id_is_never_zero_and_wraps ... ok
+test sql::front::serve::frame_reader_tests::single_packet_reader_never_crosses_mysql_frame_boundary ... ok
+test sql::front::shim::tests::connection_id_rebases_across_seconds_and_restarts ... ok
+test sql::front::shim::tests::connection_ids_within_one_second_are_distinct ... ok
+test sql::front::shim::tests::mysql_last_cols_cache_invalidates_on_ddl_type_or_column_change ... ok
+test sql::front::shim::tests::use_accepts_only_the_canonical_database ... ok
+test sql::front::vars::tests::isolation_defaults_to_mysql_repeatable_read ... ok
+test sql::front::vars::tests::isolation_round_trips_every_session_level ... ok
+test sql::front::vars::tests::non_sysvar_shapes_fall_through ... ok
+test sql::front::vars::tests::outcome_rows_match_requested_names ... ok
+test sql::front::vars::tests::recognizes_client_connect_shapes ... ok
+test sql::front::vars::tests::show_like_match_follows_mysql_convention ... ok
+test sql::front::vars::tests::show_status_rows_are_the_honest_subset ... ok
+test sql::front::vars::tests::show_variables_rows_filter_and_completeness ... ok
+test sql::front::vars::tests::unknown_variable_errors ... ok
+test sql::front::unix::tests::unix_socket_enforces_0600_cleans_stale_refuses_live_and_unlinks ... ok
+test sql::front::serve::tests::bind_error_text_matches_resp_style ... ok
+test sql::front::serve::tests::serve_accepts_bare_connections ... ok
+
+test result: ok. 46 passed; 0 failed; 0 ignored; 0 measured; 1441 filtered out; finished in 0.09s
+
+=== 5. cargo test -p rdb --lib sql::pg:: ===
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.14s
+warning: the following packages contain code that will be rejected by a future version of Rust: proc-macro-error2 v2.0.1
+note: to see what the problems were, use the option `--future-incompat-report`, or run `cargo report future-incompatibilities --id 1`
+     Running unittests src/lib.rs (target/debug/build/rdb/3863f2831e870e94/out/rdb-3863f2831e870e94)
+
+running 6 tests
+test sql::pg::pg_tests::pg_param_rewriter_skips_quotes_comments_and_dollar_quotes ... ok
+test sql::pg::pg_tests::pg_last_row_desc_cache_invalidates_on_col_type_or_count_change ... ok
+test sql::pg::pg_tests::pg_type_oids_text_and_binary_codecs_and_sqlstate ... ok
+test sql::pg::pg_tests::md5_and_cleartext_auth_is_constant_time_and_fail_closed ... ok
+test sql::pg::pg_tests::startup_ssl_and_frame_cap_validation ... ok
+test sql::pg::pg_tests::pg_session_guard_releases_mvcc_watermark_and_tracks_tx_status ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 1481 filtered out; finished in 0.00s
+
+=== 6. LINE COUNTS (16-1) ===
+  375 crates/rdb-sqlite-proxy/src/session.rs
+  404 crates/rdb-sqlite-proxy/src/cabi.rs
+  342 crates/rdb-sqlite-proxy/tests/proxy_e2e.rs
+  350 src/sql/parse/ast_cache.rs
+  569 src/sql/front/shim.rs
+  334 src/sql/pg/exec.rs
+  234 src/sql/pg/pg_tests.rs
+ 2608 total
+FILES_OVER_800=0
+ZERO_FORBIDDEN_DEPS
+ALL_16_1_GATES_PASSED

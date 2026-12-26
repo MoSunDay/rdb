@@ -15,6 +15,7 @@ use crate::session::{ProxyQueryResult, SqliteFileProxy};
 
 pub const SQLITE_OK: c_int = 0;
 pub const SQLITE_ERROR: c_int = 1;
+pub const SQLITE_ABORT: c_int = 4;
 pub const SQLITE_BUSY: c_int = 5;
 pub const SQLITE_READONLY: c_int = 8;
 pub const SQLITE_CANTOPEN: c_int = 14;
@@ -215,46 +216,64 @@ pub unsafe extern "C" fn sqlite3_exec(
     let Ok(script) = CStr::from_ptr(sql).to_str() else {
         return set_db_error(&mut *db, SQLITE_ERROR, "invalid UTF-8 SQL");
     };
-    match (*db).proxy.execute_batch_sync(script) {
-        Ok(results) => {
-            if let Some(cb) = callback {
-                for res in results {
-                    let col_names: Vec<CString> = res
-                        .columns
-                        .iter()
-                        .map(|c| {
-                            CString::new(c.as_str()).unwrap_or_else(|_| CString::new("").unwrap())
-                        })
-                        .collect();
-                    let mut col_ptrs: Vec<*mut c_char> = col_names
-                        .iter()
-                        .map(|c| c.as_ptr() as *mut c_char)
-                        .collect();
-                    for row in res.rows {
-                        let vals: Vec<Option<CString>> = row.iter().map(value_to_cstring).collect();
-                        let mut val_ptrs: Vec<*mut c_char> = vals
-                            .iter()
-                            .map(|o| {
-                                o.as_ref()
-                                    .map_or(ptr::null_mut(), |c| c.as_ptr() as *mut c_char)
-                            })
-                            .collect();
-                        let rc = cb(
-                            arg,
-                            col_ptrs.len() as c_int,
-                            val_ptrs.as_mut_ptr(),
-                            col_ptrs.as_mut_ptr(),
-                        );
-                        if rc != 0 {
-                            return set_db_error(
-                                &mut *db,
-                                SQLITE_ERROR,
-                                "query aborted by callback",
-                            );
+    if let Some(cb) = callback {
+        // Callback-bearing sqlite3_exec MUST execute statement-by-statement so a non-zero
+        // callback abort returns SQLITE_ABORT (4) immediately without executing later statements (`16-1`).
+        let stmts = crate::sql_lex::split_sql_statements(script);
+        for stmt in stmts {
+            let res = match (*db).proxy.execute_sync(&stmt, &[]) {
+                Ok(r) => r,
+                Err(e) => {
+                    let msg = e.to_string();
+                    if !errmsg.is_null() {
+                        if let Ok(cs) = CString::new(msg.replace('\0', " ")) {
+                            *errmsg = cs.into_raw();
                         }
                     }
+                    return set_db_error(&mut *db, map_rdb_err(&e), &msg);
+                }
+            };
+            let col_names: Vec<CString> = res
+                .columns
+                .iter()
+                .map(|c| CString::new(c.as_str()).unwrap_or_else(|_| CString::new("").unwrap()))
+                .collect();
+            let mut col_ptrs: Vec<*mut c_char> = col_names
+                .iter()
+                .map(|c| c.as_ptr() as *mut c_char)
+                .collect();
+            for row in res.rows {
+                let vals: Vec<Option<CString>> = row.iter().map(value_to_cstring).collect();
+                let mut val_ptrs: Vec<*mut c_char> = vals
+                    .iter()
+                    .map(|o| {
+                        o.as_ref()
+                            .map_or(ptr::null_mut(), |c| c.as_ptr() as *mut c_char)
+                    })
+                    .collect();
+                let rc = cb(
+                    arg,
+                    col_ptrs.len() as c_int,
+                    val_ptrs.as_mut_ptr(),
+                    col_ptrs.as_mut_ptr(),
+                );
+                if rc != 0 {
+                    let msg = "query aborted";
+                    if !errmsg.is_null() {
+                        if let Ok(cs) = CString::new(msg) {
+                            *errmsg = cs.into_raw();
+                        }
+                    }
+                    return set_db_error(&mut *db, SQLITE_ABORT, msg);
                 }
             }
+        }
+        (*db).last_errcode = SQLITE_OK;
+        return SQLITE_OK;
+    }
+
+    match (*db).proxy.execute_batch_sync(script) {
+        Ok(_) => {
             (*db).last_errcode = SQLITE_OK;
             SQLITE_OK
         }
