@@ -9,7 +9,7 @@ use std::fs::{self, File};
 use std::io::{self, Seek, SeekFrom};
 use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, AtomicUsize};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -93,6 +93,7 @@ pub(crate) struct BlobPackStore {
     pub(super) waves_total: AtomicU64,
     pub(super) items_total: AtomicU64,
     pub(super) clean_buckets: DashSet<String>,
+    pub(super) gc_running: AtomicBool,
 }
 
 static PACK_REGISTRY: OnceLock<DashMap<PathBuf, Arc<BlobPackStore>>> = OnceLock::new();
@@ -131,6 +132,7 @@ pub(crate) fn get_or_open(store: &ObjectStore) -> io::Result<Arc<BlobPackStore>>
         waves_total: AtomicU64::new(0),
         items_total: AtomicU64::new(0),
         clean_buckets: DashSet::new(),
+        gc_running: AtomicBool::new(false),
     });
     let entry = registry()
         .entry(key.clone())
@@ -385,4 +387,16 @@ pub(crate) fn read_range(
         return Ok(None);
     };
     read_entry(&bp, &entry, offset, len)
+}
+
+/// Trigger an online BlobPack GC compaction pass with default thresholds (`>= 4 MiB`, `>= 50%` dead).
+#[allow(dead_code)]
+pub(crate) fn compact_now(store: &ObjectStore) -> io::Result<super::blob_pack_gc::GcStats> {
+    let bp = get_or_open(store)?;
+    super::blob_pack_gc::compact_with_thresholds(
+        &bp,
+        super::blob_pack_gc::DEFAULT_GC_MIN_SEG_BYTES,
+        super::blob_pack_gc::DEFAULT_GC_DEAD_PCT,
+        true,
+    )
 }

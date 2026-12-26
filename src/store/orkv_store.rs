@@ -296,6 +296,7 @@ pub fn get_physical_published(
 }
 
 pub fn set(store: &OrkvStore, prefix: &[u8], key: &[u8], val: &[u8]) -> Result<(), String> {
+    crate::resp::typed_key_filter::observe_prefixed_key(&store.typed_filter, prefix, key);
     if store.has_dispatch.load(Ordering::Acquire) {
         let full = compose_key(prefix, key);
         let mut wb = new_write_batch();
@@ -384,6 +385,9 @@ pub fn multi_get_physical(
 }
 
 pub fn mset(store: &OrkvStore, prefix: &[u8], pairs: &[Vec<u8>]) -> Result<(), String> {
+    for chunk in pairs.as_chunks::<2>().0 {
+        crate::resp::typed_key_filter::observe_prefixed_key(&store.typed_filter, prefix, &chunk[0]);
+    }
     if store.has_dispatch.load(Ordering::Acquire) {
         let mut wb = new_write_batch();
         let mut first_key: Option<Vec<u8>> = None;
@@ -464,6 +468,7 @@ pub fn batch_write_direct_lsm(store: &OrkvStore, batch: WriteBatch) -> Result<()
     if batch.is_empty() {
         return Ok(());
     }
+    crate::resp::typed_key_filter::observe_batch(&store.typed_filter, &batch);
     if store.has_dispatch.load(Ordering::Acquire) {
         return batch_write(store, batch);
     }

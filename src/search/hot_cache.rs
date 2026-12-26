@@ -140,6 +140,11 @@ pub fn try_get_cached_index(store: &Store, prefix: &[u8], index: &[u8]) -> Optio
 /// so subsequent `_bulk` chunks and immediate post-bulk queries avoid cold LSM rebuilds (`17-4`).
 pub fn init_empty_cache(store: &Store, prefix: &[u8], index: &[u8]) -> Arc<IndexHotCache> {
     let idx = get_index_cache(store, prefix, index);
+    let mut all_g = idx.all_docids.write();
+    if all_g.is_none() {
+        *all_g = Some(Arc::new(Vec::new()));
+    }
+    drop(all_g);
     let mut st_g = idx.slot_table.write();
     if st_g.is_none() {
         *st_g = Some(Arc::new(DocSlotTable::from_pairs(Vec::new())));
@@ -644,9 +649,34 @@ pub fn patch_docs_batch(
         }
     }
 
-    for (docid, rec_opt, src_opt) in docs_patch {
+    // Normalize docs_patch: guarantee strictly ascending unique docids (last-write-wins, `18-3`).
+    let normalized_storage: Vec<&BatchDocPatch>;
+    let docs_norm: Vec<&BatchDocPatch> = if docs_patch.windows(2).all(|w| w[0].0 < w[1].0) {
+        docs_patch.iter().collect()
+    } else {
+        let mut indexed: Vec<(usize, &BatchDocPatch)> = docs_patch.iter().enumerate().collect();
+        indexed.sort_by(|a, b| a.1 .0.cmp(&b.1 .0).then(a.0.cmp(&b.0)));
+        let mut dedup: Vec<&BatchDocPatch> = Vec::with_capacity(indexed.len());
+        for (_, item) in indexed {
+            if dedup.last().is_some_and(|prev| prev.0 == item.0) {
+                if let Some(last) = dedup.last_mut() {
+                    *last = item;
+                }
+            } else {
+                dedup.push(item);
+            }
+        }
+        normalized_storage = dedup;
+        normalized_storage
+    };
+
+    let mut invalidate_vec = touched_vec;
+    for (docid, rec_opt, src_opt) in &docs_norm {
         match rec_opt {
             Some(rec) => {
+                if !rec.vector.is_empty() {
+                    invalidate_vec = true;
+                }
                 if idx.docs.len() < MAX_DOCS_PER_INDEX || idx.docs.contains_key(docid) {
                     idx.docs.insert(docid.clone(), Some(Arc::clone(rec)));
                 }
@@ -655,8 +685,17 @@ pub fn patch_docs_batch(
                 }
             }
             None => {
-                idx.docs.insert(docid.clone(), None);
-                idx.sources.insert(docid.clone(), None);
+                invalidate_vec = true;
+                if idx.docs.len() < MAX_DOCS_PER_INDEX || idx.docs.contains_key(docid) {
+                    idx.docs.insert(docid.clone(), None);
+                } else {
+                    idx.docs.remove(docid);
+                }
+                if idx.sources.len() < MAX_DOCS_PER_INDEX || idx.sources.contains_key(docid) {
+                    idx.sources.insert(docid.clone(), None);
+                } else {
+                    idx.sources.remove(docid);
+                }
             }
         }
     }
@@ -665,24 +704,24 @@ pub fn patch_docs_batch(
     {
         let mut all_g = idx.all_docids.write();
         if let Some(list) = all_g.as_mut() {
-            let mut merged = Vec::with_capacity(list.len() + docs_patch.len());
+            let mut merged = Vec::with_capacity(list.len() + docs_norm.len());
             let (mut i, mut j) = (0usize, 0usize);
-            while i < list.len() && j < docs_patch.len() {
-                match list[i].as_slice().cmp(docs_patch[j].0.as_slice()) {
+            while i < list.len() && j < docs_norm.len() {
+                match list[i].as_slice().cmp(docs_norm[j].0.as_slice()) {
                     std::cmp::Ordering::Less => {
                         merged.push(list[i].clone());
                         i += 1;
                     }
                     std::cmp::Ordering::Equal => {
-                        if docs_patch[j].1.is_some() {
+                        if docs_norm[j].1.is_some() {
                             merged.push(list[i].clone());
                         }
                         i += 1;
                         j += 1;
                     }
                     std::cmp::Ordering::Greater => {
-                        if docs_patch[j].1.is_some() {
-                            merged.push(docs_patch[j].0.clone());
+                        if docs_norm[j].1.is_some() {
+                            merged.push(docs_norm[j].0.clone());
                         }
                         j += 1;
                     }
@@ -692,9 +731,9 @@ pub fn patch_docs_batch(
                 merged.push(list[i].clone());
                 i += 1;
             }
-            while j < docs_patch.len() {
-                if docs_patch[j].1.is_some() {
-                    merged.push(docs_patch[j].0.clone());
+            while j < docs_norm.len() {
+                if docs_norm[j].1.is_some() {
+                    merged.push(docs_norm[j].0.clone());
                 }
                 j += 1;
             }
@@ -706,7 +745,7 @@ pub fn patch_docs_batch(
     {
         let mut st_g = idx.slot_table.write();
         if let Some(tbl) = st_g.as_mut() {
-            let refs: Vec<(&[u8], Option<&DocRecord>, Option<&Value>)> = docs_patch
+            let refs: Vec<(&[u8], Option<&DocRecord>, Option<&Value>)> = docs_norm
                 .iter()
                 .map(|(id, r, s)| (id.as_slice(), r.as_deref(), s.as_deref()))
                 .collect();
@@ -715,7 +754,7 @@ pub fn patch_docs_batch(
         }
     }
 
-    if touched_vec {
+    if invalidate_vec {
         *idx.vectors.write() = None;
     }
 }

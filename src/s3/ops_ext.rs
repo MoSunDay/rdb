@@ -105,9 +105,28 @@ pub(super) async fn copy_object(
             resource,
         );
     };
-    let directive_replace = req
-        .header("x-amz-metadata-directive")
-        .is_some_and(|v| v.eq_ignore_ascii_case("REPLACE"));
+    let directive_hdr = req.header("x-amz-metadata-directive");
+    let directive_replace = match directive_hdr {
+        None => false,
+        Some(v) if v.eq_ignore_ascii_case("COPY") => false,
+        Some(v) if v.eq_ignore_ascii_case("REPLACE") => true,
+        Some(_) => {
+            return error_reply(
+                400,
+                "InvalidArgument",
+                "x-amz-metadata-directive must be COPY or REPLACE",
+                resource,
+            );
+        }
+    };
+    if src_bucket == req.bucket && src_key == dest_key && !directive_replace {
+        return error_reply(
+            400,
+            "InvalidRequest",
+            "This copy request is illegal because it is trying to copy an object to itself without changing the object's metadata",
+            resource,
+        );
+    }
     let req_ct = req
         .header("content-type")
         .unwrap_or("application/octet-stream")
@@ -174,13 +193,17 @@ pub(super) async fn copy_object(
                 };
                 let digest: [u8; 16] = Md5::digest(&data).into();
                 let etag = format!("\"{}\"", hex::encode(digest));
-                if super::blob_pack::is_pack_eligible(data.len()) {
+                let res = if super::blob_pack::is_pack_eligible(data.len()) {
                     super::blob_pack::put_sync(&store, &dst_bucket, &dst_key, &data, &etag, &ct)
                         .map_err(|e| (500, "InternalError", e.to_string()))
                 } else {
                     object::put_bytes_fast(&store, &dst_bucket, &dst_key, &data, &etag, &ct)
                         .map_err(|e| (500, "InternalError", e.to_string()))
+                };
+                if res.is_ok() {
+                    super::meta_cache::invalidate(&store, &dst_bucket, &dst_key);
                 }
+                res
             } else {
                 let (tmp, final_path) = object::stage_paths(&store, &dst_bucket, &dst_key)
                     .map_err(|e| (500, "InternalError", e.to_string()))?;

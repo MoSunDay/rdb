@@ -130,6 +130,45 @@ fn observe_physical_put_key(filter: &TypedKeyFilter, phys: &[u8]) {
     }
 }
 
+/// Observe one physical put key (`prefix + encoded_key`), recording any
+/// `KV_SLOT_FREE_PREFIX` meta-kind write (`18-3`).
+#[inline]
+pub fn observe_physical_key(filter: &TypedKeyFilter, phys: &[u8]) {
+    observe_physical_put_key(filter, phys);
+}
+
+/// Observe one `(prefix, key)` direct write (`OrkvStore::set` / `mset`, `18-3`)
+/// without allocating a combined buffer.
+#[inline]
+pub fn observe_prefixed_key(filter: &TypedKeyFilter, prefix: &[u8], key: &[u8]) {
+    if prefix != KV_SLOT_FREE_PREFIX || key.len() < 5 {
+        return;
+    }
+    let kind = key[0];
+    if kind > codec::KIND_SEARCH_META || !is_meta_kind(kind) {
+        return;
+    }
+    let klen = u32::from_be_bytes([key[1], key[2], key[3], key[4]]) as usize;
+    if 5 + klen == key.len() {
+        mark_user_key(filter, &key[5..]);
+    }
+}
+
+/// Atomically clear all Bloom bits and `any_typed` after `FLUSHDB`/`FLUSHALL` (`18-3`).
+pub fn reset_filter(store: &Store) {
+    #[cfg(feature = "backend-orkv")]
+    #[allow(irrefutable_let_patterns)]
+    if let Store::Orkv(s) = store {
+        let filter = crate::store::orkv_store::typed_key_filter(s);
+        for w in filter.bits.iter() {
+            w.store(0, Ordering::Release);
+        }
+        filter.any_typed.store(false, Ordering::Release);
+    }
+    #[cfg(not(feature = "backend-orkv"))]
+    let _ = store;
+}
+
 /// Observe every `Put` key in `batch`, recording any `KV_SLOT_FREE_PREFIX` meta-kind write.
 #[inline]
 pub fn observe_batch(filter: &TypedKeyFilter, batch: &WriteBatch) {
@@ -210,5 +249,30 @@ mod tests {
         let st2 = store::open_with_sync(path, store::SyncMode::Off).unwrap();
         assert!(might_be_typed(&st2, pfx, b"hkey"));
         assert!(might_be_typed(&st2, pfx, b"ttlkey"));
+    }
+
+    #[test]
+    fn direct_set_mset_and_flushdb_reset_keep_typed_filter_exact() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = store::open_with_sync(dir.path().to_str().unwrap(), store::SyncMode::Off).unwrap();
+        let pfx = KV_SLOT_FREE_PREFIX;
+
+        assert!(!might_be_typed(&st, pfx, b"set_hash"));
+        assert!(!might_be_typed(&st, pfx, b"mset_ttl"));
+
+        // Direct store::set with a typed meta key (without prefix) must be observed.
+        let hash_suffix = &codec::data_key(pfx, codec::KIND_HASH_META, b"set_hash")[pfx.len()..];
+        store::set(&st, pfx, hash_suffix, b"\x00").unwrap();
+        assert!(might_be_typed(&st, pfx, b"set_hash"));
+
+        // Direct store::mset with a typed meta key must be observed.
+        let ttl_suffix = &codec::data_key(pfx, codec::KIND_STRING_TTL, b"mset_ttl")[pfx.len()..];
+        store::mset(&st, pfx, &[ttl_suffix.to_vec(), b"\x01x".to_vec()]).unwrap();
+        assert!(might_be_typed(&st, pfx, b"mset_ttl"));
+
+        // FLUSHDB calls reset_filter -> both keys and any_typed clear back to false.
+        reset_filter(&st);
+        assert!(!might_be_typed(&st, pfx, b"set_hash"));
+        assert!(!might_be_typed(&st, pfx, b"mset_ttl"));
     }
 }

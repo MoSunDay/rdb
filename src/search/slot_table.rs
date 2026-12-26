@@ -420,4 +420,65 @@ mod tests {
             seq.num_cols.get("score").unwrap().value().as_slice()
         );
     }
+
+    #[test]
+    fn patch_docs_batch_dedups_unsorted_overwrites_deletes_and_invalidates_vectors() {
+        use std::sync::Arc;
+        use crate::search::hot_cache;
+        use crate::search::index_codec::DocRecord;
+        use crate::store;
+
+        let dir = tempfile::tempdir().unwrap();
+        let st = store::open_with_sync(dir.path().to_str().unwrap(), store::SyncMode::Off).unwrap();
+        let (pfx, idx_name) = (b"kv/", b"idx_18_3");
+        let idx = hot_cache::init_empty_cache(&st, pfx, idx_name);
+
+        // Warm vectors cache so we can verify invalidation on delete / vector update.
+        let _ = hot_cache::get_or_load_vectors(&st, pfx, idx_name, 2, || {
+            Ok(vec![(b"d1".to_vec(), vec![1.0, 0.0])])
+        })
+        .unwrap();
+
+        let mk_doc = |tag: &str, vec_opt: Option<Vec<f64>>| {
+            let src_val = serde_json::json!({ "title": tag });
+            let rec = Arc::new(DocRecord {
+                doclen: 1,
+                terms: Vec::new(),
+                centroid: 0,
+                vector: vec_opt.unwrap_or_default(),
+                doc: serde_json::to_vec(&src_val).unwrap(),
+            });
+            (Some(rec), Some(Arc::new(src_val)))
+        };
+
+        // Unsorted + duplicate docids in the same batch:
+        // d2 written twice (last wins: "d2_v2"), d3 written then deleted (last wins: None), d1 written once.
+        let (r2a, s2a) = mk_doc("d2_v1", None);
+        let (r1, s1) = mk_doc("d1_v1", Some(vec![0.0, 1.0]));
+        let (r2b, s2b) = mk_doc("d2_v2", None);
+        let (r3, s3) = mk_doc("d3_tmp", None);
+        let patch = vec![
+            (b"d2".to_vec(), r2a, s2a),
+            (b"d1".to_vec(), r1, s1),
+            (b"d2".to_vec(), r2b, s2b),
+            (b"d3".to_vec(), r3, s3),
+            (b"d3".to_vec(), None, None),
+        ];
+        hot_cache::patch_docs_batch(&st, pfx, idx_name, &patch, Vec::new(), false);
+
+        let all = hot_cache::get_or_load_all_docids_in(&idx, Vec::new);
+        assert_eq!(all.as_ref(), &vec![b"d1".to_vec(), b"d2".to_vec()]);
+        let d2 = hot_cache::peek_doc_known(&idx, b"d2").unwrap().unwrap();
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&d2.doc).unwrap()["title"], "d2_v2");
+        assert!(matches!(hot_cache::peek_doc_known(&idx, b"d3"), Some(None)));
+
+        // Vector cache must have been invalidated (reloading invokes loader).
+        let mut reloaded = false;
+        let _ = hot_cache::get_or_load_vectors(&st, pfx, idx_name, 2, || {
+            reloaded = true;
+            Ok(vec![(b"d1".to_vec(), vec![0.0, 1.0])])
+        })
+        .unwrap();
+        assert!(reloaded, "vectors cache must be invalidated by patch_docs_batch");
+    }
 }

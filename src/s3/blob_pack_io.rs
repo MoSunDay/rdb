@@ -228,6 +228,9 @@ pub(super) fn flush_wave_sync(bp: &BlobPackStore, wave: Vec<PendingItem>) -> io:
             if rotated {
                 reclaim_fully_dead_sealed_segments(bp, seg_id);
             }
+            if rotated || bp.waves_total.load(Ordering::Relaxed).is_multiple_of(128) {
+                let _ = super::super::blob_pack_gc::maybe_compact_sync(bp);
+            }
             Ok(())
         }
         Err(e) => {

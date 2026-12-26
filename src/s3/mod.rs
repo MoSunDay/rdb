@@ -24,7 +24,8 @@
 //! - `checkpoint`: the periodic RocksDB checkpoint publisher.
 
 pub(crate) mod blob_pack;
-pub(crate) mod blob_pack_index;
+pub(crate) mod blob_pack_gc;
+mod blob_pack_index;
 #[cfg(test)]
 mod blob_pack_tests;
 pub mod checkpoint;

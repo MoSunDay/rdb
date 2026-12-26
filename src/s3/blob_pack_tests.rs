@@ -70,3 +70,67 @@ async fn concurrent_32_puts_coalesce_and_survive_reopen_and_torn_tail() {
     assert_eq!(head(&store, "bkt", "k01").unwrap().etag, "\"newetag\"");
     assert_eq!(read_all(&store, "bkt", "k01").unwrap().unwrap(), updated);
 }
+
+#[test]
+fn online_gc_reclaims_overwritten_and_deleted_space_by_at_least_45_pct_rpo_zero() {
+    use super::blob_pack::compact_now;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let store = object::open(tmp.path()).unwrap();
+    object::create_bucket(&store, "gcbkt").unwrap();
+
+    let pack_dir = tmp.path().join(".blobpack");
+    let total_pack_bytes = || -> u64 {
+        std::fs::read_dir(&pack_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".pack"))
+            .map(|e| e.metadata().map(|m| m.len()).unwrap_or(0))
+            .sum()
+    };
+
+    // Write 300 x 16 KiB objects (~4.8 MiB >= 4 MiB GC segment threshold).
+    for i in 0..300u32 {
+        let body = vec![(i % 251) as u8; 16 * 1024];
+        put_sync(&store, "gcbkt", &format!("k{i:04}"), &body, &format!("\"v1-{i}\""), "application/octet-stream")
+            .unwrap();
+    }
+    // Overwrite 150 objects with updated payloads & delete 100 objects -> ~250 dead frames (>55% dead).
+    // (Use put_sync so we can measure pre-GC size cleanly before triggering compact_now.)
+    for i in 0..150u32 {
+        let body = vec![((i + 77) % 251) as u8; 16 * 1024];
+        put_sync(&store, "gcbkt", &format!("k{i:04}"), &body, &format!("\"v2-{i}\""), "text/plain")
+            .unwrap();
+    }
+    let peak_bytes = total_pack_bytes();
+    for i in 150..250u32 {
+        assert!(delete_sync(&store, "gcbkt", &format!("k{i:04}")));
+    }
+    let before_gc = total_pack_bytes().max(peak_bytes);
+    let stats = compact_now(&store).unwrap();
+    let after_gc = total_pack_bytes();
+
+    assert!(
+        after_gc * 100 <= before_gc * 55,
+        "expected >= 45% disk space reclamation: before={before_gc}, after={after_gc}, stats={stats:?}"
+    );
+
+    // Reopen from disk (simulating restart/crash recovery): all 200 live objects intact, 100 deleted gone.
+    evict_registry_for_test(&store);
+    for i in 0..150u32 {
+        let m = head(&store, "gcbkt", &format!("k{i:04}")).expect("overwritten live obj");
+        assert_eq!(m.etag, format!("\"v2-{i}\""));
+        assert_eq!(m.content_type, "text/plain");
+        let got = read_all(&store, "gcbkt", &format!("k{i:04}")).unwrap().unwrap();
+        assert_eq!(got, vec![((i + 77) % 251) as u8; 16 * 1024]);
+    }
+    for i in 150..250u32 {
+        assert!(head(&store, "gcbkt", &format!("k{i:04}")).is_none(), "deleted obj {i} resurrected");
+    }
+    for i in 250..300u32 {
+        let m = head(&store, "gcbkt", &format!("k{i:04}")).expect("untouched live obj");
+        assert_eq!(m.etag, format!("\"v1-{i}\""));
+        let got = read_all(&store, "gcbkt", &format!("k{i:04}")).unwrap().unwrap();
+        assert_eq!(got, vec![(i % 251) as u8; 16 * 1024]);
+    }
+}

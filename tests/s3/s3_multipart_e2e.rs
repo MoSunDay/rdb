@@ -365,6 +365,35 @@ async fn s3_copy_object_delete_objects_preconditions_and_bad_digest_cleanup_e2e(
     assert_eq!(body_cp, b"hello-copy-source");
     assert_eq!(header_val(&h_cp, "content-type").as_deref(), Some("text/csv"));
 
+    // 3b. CopyObject self-copy: without REPLACE -> 400 InvalidRequest; with REPLACE -> 200 & updated Content-Type.
+    let (st, _, err_self) = s3(
+        &http,
+        "PUT",
+        "/dstbkt/copied.txt",
+        &[("x-amz-copy-source", "/dstbkt/copied.txt")],
+        b"",
+    )
+    .await;
+    assert_eq!(st, 400, "self-copy without REPLACE must return 400: {}", String::from_utf8_lossy(&err_self));
+    assert!(String::from_utf8_lossy(&err_self).contains("InvalidRequest"));
+
+    let (st, _, ok_self) = s3(
+        &http,
+        "PUT",
+        "/dstbkt/copied.txt",
+        &[
+            ("x-amz-copy-source", "/dstbkt/copied.txt"),
+            ("x-amz-metadata-directive", "REPLACE"),
+            ("Content-Type", "application/json"),
+        ],
+        b"",
+    )
+    .await;
+    assert_eq!(st, 200, "self-copy with REPLACE must succeed: {}", String::from_utf8_lossy(&ok_self));
+    let (st, h_self, _) = s3(&http, "HEAD", "/dstbkt/copied.txt", &[], b"").await;
+    assert_eq!(st, 200);
+    assert_eq!(header_val(&h_self, "content-type").as_deref(), Some("application/json"));
+
     // 4. DeleteObjects batch XML delete + meta_cache invalidation check.
     let (st, _, _) = s3(&http, "PUT", "/srcbkt/second.txt", &[], b"two").await;
     assert_eq!(st, 200);
