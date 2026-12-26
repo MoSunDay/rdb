@@ -12,7 +12,8 @@ use crate::sql::exec::{self, ColMeta, ExecOutcome, SessionInfo, SqlSession};
 use crate::sql::hrana::params::split_sql_sequence;
 use crate::sql::parse::ast::Statement;
 use crate::sql::parse::{ast_cache, bind_placeholders, placeholder_count};
-use crate::sql::storage::schema::Value;
+use crate::sql::exec::select_fast;
+use crate::sql::storage::schema::{TableSchema, Value};
 use crate::sql::tx::{self, Oracle};
 use crate::state::Shared;
 
@@ -52,6 +53,8 @@ pub struct BoundPortal {
 }
 
 /// Per-connection PGv3 execution state.
+pub type FastWireDesc = Option<(Arc<TableSchema>, Option<Vec<usize>>, Vec<u8>)>;
+
 pub struct PgConnState {
     pub sql_sess: SqlSession,
     pub in_failed_txn: bool,
@@ -61,6 +64,7 @@ pub struct PgConnState {
     pub out_buf: BytesMut,
     /// Single-slot pre-encoded PG `RowDescription` wire cache (`15-5`).
     pub last_row_desc: Option<(Vec<ColMeta>, Vec<u8>)>,
+    pub fast_wire_desc: FastWireDesc,
 }
 
 /// RAII guard guaranteeing uncommitted MVCC snapshots and row latches are
@@ -94,6 +98,7 @@ pub fn new_conn_state(user: &str, peer_host: &str, conn_id: i64) -> PgConnState 
         portals: HashMap::new(),
         out_buf: BytesMut::with_capacity(8192),
         last_row_desc: None,
+        fast_wire_desc: None,
     }
 }
 
@@ -163,6 +168,50 @@ async fn handle_simple_query<W: AsyncWrite + Unpin>(
     let raw = read_cstr(payload, 0)
         .map(|(s, _)| s)
         .unwrap_or_else(|| std::str::from_utf8(payload).unwrap_or(""));
+    let trimmed = raw.trim().trim_end_matches(';').trim();
+    if !state.in_failed_txn && !trimmed.contains(';') {
+        if let Some(res) = select_fast::try_fast_wire_read(shared, &state.sql_sess, trimmed) {
+            match res {
+                Ok((schema, proj, rows)) => {
+                    let hit = state
+                        .fast_wire_desc
+                        .as_ref()
+                        .is_some_and(|(s, p, _)| Arc::ptr_eq(s, &schema) && *p == proj);
+                    if !hit {
+                        let metas = select_fast::col_metas_for_wire(&schema, proj.as_deref());
+                        let descs = col_metas_to_pg(&metas, &[]);
+                        let mut encoded = BytesMut::with_capacity(64 + metas.len() * 32);
+                        push_row_description(&mut encoded, &descs);
+                        state.fast_wire_desc = Some((schema, proj, encoded.to_vec()));
+                    }
+                    if let Some((_, _, bytes)) = &state.fast_wire_desc {
+                        state.out_buf.extend_from_slice(bytes);
+                    }
+                    for row in &rows {
+                        push_data_row(&mut state.out_buf, row, &[]);
+                        if state.out_buf.len() >= PG_OUT_FLUSH_THRESHOLD {
+                            flush_out_buf(w, &mut state.out_buf).await?;
+                        }
+                    }
+                    let mut tag_buf = [0u8; 32];
+                    let tag_len = format_select_tag(rows.len() as u64, &mut tag_buf);
+                    let tag_str = std::str::from_utf8(&tag_buf[..tag_len]).unwrap_or("SELECT 0");
+                    push_command_complete(&mut state.out_buf, tag_str);
+                    state.out_buf.extend_from_slice(&[b'Z', 0, 0, 0, 5, tx_status(state)]);
+                    flush_out_buf(w, &mut state.out_buf).await?;
+                    return w.flush().await;
+                }
+                Err(e) => {
+                    mark_txn_failed(state);
+                    flush_out_buf(w, &mut state.out_buf).await?;
+                    write_error(w, "ERROR", sql_error_to_sqlstate(&e), &e.msg).await?;
+                    state.out_buf.extend_from_slice(&[b'Z', 0, 0, 0, 5, tx_status(state)]);
+                    flush_out_buf(w, &mut state.out_buf).await?;
+                    return w.flush().await;
+                }
+            }
+        }
+    }
     let stmts = split_sql_sequence(raw);
     if stmts.is_empty() {
         write_empty_query(w).await?;
@@ -221,6 +270,12 @@ pub async fn run_parsed_sql(
     bound: &[Value],
 ) -> Result<(Statement, ExecOutcome), (&'static str, String)> {
     let normalized = normalize_pg_stmt(sql);
+    if bound.is_empty() {
+        let t = normalized.trim().trim_end_matches(';').trim();
+        if let Some(parsed) = ast_cache::try_fast_literal_point(t) {
+            return execute_with_tx_state(shared, state, parsed).await;
+        }
+    }
     let parsed = ast_cache::parse_and_bind(crate::state::sql_ast_cache(shared), normalized, bound)
         .map_err(|e| {
             mark_txn_failed(state);
@@ -236,6 +291,23 @@ pub async fn run_bound_stmt(
     stmt: &PreparedStmt,
     bound: &[Value],
 ) -> Result<(Statement, ExecOutcome), (&'static str, String)> {
+    if !state.in_failed_txn && !bound.is_empty() {
+        match exec::param_fast::try_execute_param_fast(
+            shared,
+            &mut state.sql_sess,
+            &stmt.parsed_template,
+            bound,
+        )
+        .await
+        {
+            Ok(Some(out)) => return Ok(((*stmt.parsed_template).clone(), out)),
+            Err(e) => {
+                mark_txn_failed(state);
+                return Err((sql_error_to_sqlstate(&e), e.msg));
+            }
+            Ok(None) => {}
+        }
+    }
     let mut parsed = (*stmt.parsed_template).clone();
     if !bound.is_empty() || placeholder_count(&parsed) > 0 {
         bind_placeholders(&mut parsed, bound).map_err(|e| {
@@ -295,6 +367,7 @@ async fn execute_with_tx_state(
             | Statement::DropIndex { .. }
     ) {
         state.last_row_desc = None;
+        state.fast_wire_desc = None;
     }
     Ok((parsed, out))
 }
@@ -331,4 +404,22 @@ pub fn col_metas_to_pg(cols: &[ColMeta], fmts: &[i16]) -> Vec<PgColDesc> {
             }
         })
         .collect()
+}
+
+fn format_select_tag(count: u64, out: &mut [u8; 32]) -> usize {
+    out[..7].copy_from_slice(b"SELECT ");
+    let mut tmp = [0u8; 20];
+    let mut n = count;
+    let mut pos = tmp.len();
+    loop {
+        pos -= 1;
+        tmp[pos] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    let dlen = tmp.len() - pos;
+    out[7..7 + dlen].copy_from_slice(&tmp[pos..]);
+    7 + dlen
 }

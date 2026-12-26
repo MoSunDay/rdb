@@ -353,6 +353,7 @@ pub(crate) async fn apply_writes_raw(
     if let Some((hg, _, _)) = horizon_guard {
         hg.finish_and_await_visible().await;
     }
+    crate::sql::exec::select_htap::invalidate_table(&shared.store, schema.id);
     crate::monitor_sql::observe_group_commit(
         &shared.monitor.sql_storage,
         wave_sz.max(1),

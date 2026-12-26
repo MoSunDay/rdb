@@ -34,6 +34,8 @@
 pub mod auth;
 pub mod conv;
 pub mod conv_bin;
+mod fast_wire;
+mod fast_wire_cache;
 pub mod serve;
 pub mod shim;
 pub mod unix;

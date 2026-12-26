@@ -445,6 +445,7 @@ async fn drop_table(shared: &Shared, name: &str, if_exists: bool) -> SqlResult<E
     }
     if schema.engine.is_columnar() {
         crate::sql::columnar::commit::drop_table_segments(shared, schema.id).await?;
+        crate::sql::exec::select_htap::invalidate_table(&shared.store, schema.id);
     }
     Ok(ExecOutcome::Ok)
 }

@@ -387,6 +387,43 @@ async fn put_object(
             };
         }
     }
+    if let BodyFraming::Fixed(len) = framing {
+        if super::blob_pack_stream::is_stream_pack_eligible(len) {
+            return match super::blob_pack_stream::stream_put_large(
+                &ctx.store,
+                &req.bucket,
+                key,
+                len,
+                expected_md5,
+                &content_type,
+                sock,
+                leftover,
+                super::http::BODY_TIMEOUT,
+            )
+            .await
+            {
+                super::blob_pack_stream::StreamPutOutcome::Ok(meta) => Response {
+                    status: 200,
+                    content_type: "application/xml".into(),
+                    headers: vec![("ETag".into(), meta.etag)],
+                    body: Body::Empty,
+                },
+                super::blob_pack_stream::StreamPutOutcome::BadDigest => error_reply(
+                    400,
+                    "BadDigest",
+                    "The Content-MD5 you specified did not match what we received.",
+                    resource,
+                ),
+                super::blob_pack_stream::StreamPutOutcome::Incomplete(e) => error_reply(
+                    400,
+                    "IncompleteBody",
+                    &format!("request body read failed: {e}"),
+                    resource,
+                ),
+                super::blob_pack_stream::StreamPutOutcome::Internal(e) => internal(&e, resource),
+            };
+        }
+    }
     let store = ctx.store.clone();
     let bucket = req.bucket.clone();
     let key_s = key.to_string();
@@ -395,11 +432,24 @@ async fn put_object(
         Ok(Err(e)) => return internal(&e, resource),
         Err(e) => return error_reply(500, "InternalError", &e.to_string(), resource),
     };
-    let read_res = match framing {
-        BodyFraming::Fixed(len) => read_body_to_file(sock, leftover, len, &tmp).await,
-        BodyFraming::Chunked => read_chunked_to_file(sock, leftover, &tmp, MAX_BODY_BYTES)
-            .await
-            .map(|(etag, digest, _)| (etag, digest)),
+    let (read_res, already_synced) = match framing {
+        BodyFraming::Fixed(len) => (
+            super::stream_io::stream_fixed_to_file(
+                sock,
+                leftover,
+                len,
+                &tmp,
+                super::http::BODY_TIMEOUT,
+            )
+            .await,
+            true,
+        ),
+        BodyFraming::Chunked => (
+            read_chunked_to_file(sock, leftover, &tmp, MAX_BODY_BYTES)
+                .await
+                .map(|(etag, digest, _)| (etag, digest)),
+            false,
+        ),
     };
     match read_res {
         Ok((etag, digest)) => {
@@ -414,7 +464,11 @@ async fn put_object(
             let bucket_c = req.bucket.clone();
             let key_c = key.to_string();
             match tokio::task::spawn_blocking(move || {
-                object::commit(&dst_c, &tmp_c, &etag_c, &ct_c)?;
+                if already_synced {
+                    object::commit_synced(&dst_c, &tmp_c, &etag_c, &ct_c)?;
+                } else {
+                    object::commit(&dst_c, &tmp_c, &etag_c, &ct_c)?;
+                }
                 super::blob_pack::delete_if_present(&store_c, &bucket_c, &key_c);
                 super::meta_cache::refresh_from_dst(&store_c, &bucket_c, &key_c, &dst_c);
                 Ok::<(), std::io::Error>(())

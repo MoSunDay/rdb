@@ -1,0 +1,42 @@
+{
+  "todo": "19-4",
+  "mysql_point_c16": {
+    "ops_per_sec": 343998.0,
+    "p50_ms": 0.043,
+    "p99_ms": 0.094,
+    "errors": 0,
+    "raw": "workload=mysql-point addr=127.0.0.1:28657 clients=16 rows=10000 span=100 duration=5s\nops=1720026 errors=0 wall=5.000\nops/s=343998.0\nrecords_bytes=80275267 records_bytes/s=16054718.8\nrtt_ms avg=0.046 p50=0.043 p99=0.094 max=0.797"
+  },
+  "mysql_range_c16": {
+    "ops_per_sec": 211991.4,
+    "p50_ms": 0.069,
+    "p99_ms": 0.159,
+    "errors": 0,
+    "raw": "workload=mysql-range addr=127.0.0.1:28657 clients=16 rows=10000 span=100 duration=5s\nops=1059982 errors=0 wall=5.000\nops/s=211991.4\nrecords_bytes=4429974141 records_bytes/s=885973814.9\nrtt_ms avg=0.075 p50=0.069 p99=0.159 max=1.808"
+  },
+  "pgwire_500_reads": {
+    "ops": 500,
+    "qps": 61050.9,
+    "p50_ms": 0.017,
+    "p95_ms": 0.017,
+    "p99_ms": 0.024
+  },
+  "s3_4mb_stream": {
+    "object_mib": 4,
+    "workers": 4,
+    "objects": 16,
+    "put_mb_per_s": 1074.4,
+    "get_mb_per_s": 8551.9,
+    "range_206_ok": true
+  },
+  "sql_htap_200k": {
+    "rows": 200000,
+    "row_store_ms": 141.794,
+    "htap_cold_build_ms": 22.285,
+    "htap_avx2_p50_ms": 1.92,
+    "htap_avx2_p95_ms": 2.011,
+    "speedup_x": 73.8,
+    "exact_parity": true,
+    "write_after_read_consistent": true
+  }
+}

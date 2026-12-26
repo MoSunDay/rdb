@@ -15,7 +15,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
 use crate::state::Shared;
@@ -440,33 +440,15 @@ async fn write_response(
                 })??;
         }
         Body::File(path, offset, len) => {
-            tokio::time::timeout(WRITE_TIMEOUT, sock.write_all(head.as_bytes()))
-                .await
-                .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "write timed out"))??;
-            let md = tokio::fs::symlink_metadata(path).await?;
-            if !md.file_type().is_file() {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::PermissionDenied,
-                    "refusing to serve non-regular file",
-                ));
-            }
-            let mut file = tokio::fs::File::open(path).await?;
-            file.seek(std::io::SeekFrom::Start(*offset)).await?;
-            let mut buf = vec![0u8; CHUNK];
-            let mut sent = 0u64;
-            while sent < *len {
-                let want = std::cmp::min(CHUNK as u64, *len - sent) as usize;
-                let n = file.read(&mut buf[..want]).await?;
-                if n == 0 {
-                    break; // truncated underneath us: stop, never panic
-                }
-                tokio::time::timeout(WRITE_TIMEOUT, sock.write_all(&buf[..n]))
-                    .await
-                    .map_err(|_| {
-                        std::io::Error::new(std::io::ErrorKind::TimedOut, "write timed out")
-                    })??;
-                sent += n as u64;
-            }
+            super::stream_io::stream_file_to_sock(
+                sock,
+                head.as_bytes(),
+                path,
+                *offset,
+                *len,
+                WRITE_TIMEOUT,
+            )
+            .await?;
         }
     }
     Ok(())

@@ -339,6 +339,35 @@ pub fn mget(store: &Store, prefix: &[u8], keys: &[Vec<u8>]) -> Vec<Vec<u8>> {
     }
 }
 
+pub fn get_physical_bytes(
+    store: &Store,
+    physical: &[u8],
+) -> Result<Option<bytes::Bytes>, String> {
+    match store {
+        #[cfg(feature = "backend-orkv")]
+        Store::Orkv(s) => super::orkv_store::get_physical_bytes(s, physical),
+        #[cfg(feature = "backend-rocksdb")]
+        Store::LegacyRocks(s) => super::rocks_legacy::get_physical(s, physical)
+            .map(|o| o.map(bytes::Bytes::from)),
+    }
+}
+
+pub fn multi_get_physical_slices(
+    store: &Store,
+    keys: &[&[u8]],
+) -> Result<Vec<Option<bytes::Bytes>>, String> {
+    match store {
+        #[cfg(feature = "backend-orkv")]
+        Store::Orkv(s) => super::orkv_store::multi_get_physical_slices(s, keys),
+        #[cfg(feature = "backend-rocksdb")]
+        Store::LegacyRocks(s) => {
+            let owned: Vec<Vec<u8>> = keys.iter().map(|k| k.to_vec()).collect();
+            super::rocks_legacy::multi_get_physical(s, &owned)
+                .map(|v| v.into_iter().map(|o| o.map(bytes::Bytes::from)).collect())
+        }
+    }
+}
+
 pub fn multi_get_physical_bytes(
     store: &Store,
     keys: &[Vec<u8>],

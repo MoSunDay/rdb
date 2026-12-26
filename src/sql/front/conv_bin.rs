@@ -43,8 +43,8 @@ impl ToMysqlValue for Cell<'_> {
             // null bitmap for `is_null` cells); the TEXT form spells it
             // as the single 0xFB byte, exactly like opensrv's `Option`.
             Value::Null => w.write_all(&[0xfb]),
-            Value::Bool(b) => i8::from(*b).to_mysql_text(w),
-            Value::Int(i) => i.to_mysql_text(w),
+            Value::Bool(b) => lenenc_put(w, if *b { b"1" } else { b"0" }),
+            Value::Int(i) => write_i64_text(w, *i),
             Value::Double(f) => f.to_mysql_text(w),
             Value::Decimal(m, s) => DecimalCell(*m, *s).to_mysql_text(w),
             Value::Date(d) => DateCell(*d).to_mysql_text(w),
@@ -262,3 +262,23 @@ pub fn preflight_binary(rows: &[Vec<Value>], cols: &[Column]) -> io::Result<()> 
 #[cfg(test)]
 #[path = "conv_bin_tests.rs"]
 mod tests;
+
+#[inline]
+fn write_i64_text<W: Write>(w: &mut W, val: i64) -> io::Result<()> {
+    let mut buf = [0u8; 24];
+    let mut n = val.unsigned_abs();
+    let mut pos = buf.len();
+    loop {
+        pos -= 1;
+        buf[pos] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    if val < 0 {
+        pos -= 1;
+        buf[pos] = b'-';
+    }
+    lenenc_put(w, &buf[pos..])
+}

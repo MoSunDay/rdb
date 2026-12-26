@@ -376,6 +376,7 @@ pub async fn try_direct_bulk_insert_sql(
             }
             None => horizon_guard.finish_and_await_visible().await,
         }
+        crate::sql::exec::select_htap::invalidate_table(&shared.store, schema.id);
     }
     sess.last_row_count = nrows as i64;
     sess.total_changes = sess.total_changes.saturating_add(nrows as i64);

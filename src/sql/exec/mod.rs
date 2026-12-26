@@ -56,6 +56,9 @@ pub(crate) mod select_group_fast;
 #[cfg(test)]
 mod select_group_fast_tests;
 pub mod select_fast;
+pub mod select_htap;
+#[cfg(test)]
+mod select_htap_tests;
 pub mod sequence;
 /// Session scalar functions (DATABASE()/USER()/CONNECTION_ID()):
 /// per-execution binding of the immutable session snapshot into the

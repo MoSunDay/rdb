@@ -78,6 +78,9 @@ pub async fn run_at(
         if let Some(res) = crate::sql::exec::select_fast::try_fast_select(shared, read_ts, txn.is_none(), q) {
             return res;
         }
+        if let Some(res) = crate::sql::exec::select_htap::try_fast_htap_select(shared, read_ts, txn.is_none(), q) {
+            return res;
+        }
         if let Some(res) = crate::sql::exec::select_count::try_fast_count(shared, read_ts, txn.is_none(), q) {
             return res;
         }

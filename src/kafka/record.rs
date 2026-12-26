@@ -52,6 +52,38 @@ unsafe fn crc32c_sse42(data: &[u8]) -> u32 {
 }
 
 /// CRC-32C (iSCSI) of `data`; uses hardware SSE4.2 on x86_64 with table fallback.
+/// Incremental Castagnoli CRC32C update (pass `0xFFFF_FFFF` initially, invert `!crc` at end).
+pub fn crc32c_update(seed: u32, data: &[u8]) -> u32 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::is_x86_feature_detected!("sse4.2") {
+            let mut crc = u64::from(seed);
+            let mut i = 0usize;
+            unsafe {
+                while i + 8 <= data.len() {
+                    let v = u64::from_le_bytes([
+                        data[i], data[i + 1], data[i + 2], data[i + 3],
+                        data[i + 4], data[i + 5], data[i + 6], data[i + 7],
+                    ]);
+                    crc = std::arch::x86_64::_mm_crc32_u64(crc, v);
+                    i += 8;
+                }
+                let mut c32 = crc as u32;
+                while i < data.len() {
+                    c32 = std::arch::x86_64::_mm_crc32_u8(c32, data[i]);
+                    i += 1;
+                }
+                return c32;
+            }
+        }
+    }
+    let mut crc = seed;
+    for &b in data {
+        crc = CRC32C_TABLE[((crc ^ b as u32) & 0xFF) as usize] ^ (crc >> 8);
+    }
+    crc
+}
+
 pub fn crc32c(data: &[u8]) -> u32 {
     #[cfg(target_arch = "x86_64")]
     {

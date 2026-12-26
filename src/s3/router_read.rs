@@ -20,6 +20,10 @@ pub(super) fn get_object(ctx: &Ctx, req: &Req, key: &str, resource: &str) -> Res
                         "Content-Range".to_string(),
                         format!("bytes {first}-{last}/{}", entry.meta.size),
                     ));
+                    if len > super::super::stream_io::STREAM_CHUNK as u64 {
+                        let seg_path = super::super::blob_pack::segment_file_path(&bp, entry.seg_id);
+                        return file_reply(206, entry.meta.content_type, headers, seg_path, entry.data_off + first, len);
+                    }
                     if let Ok(Some(bytes)) = super::super::blob_pack::read_entry(&bp, &entry, first, len) {
                         return Response {
                             status: 206,
@@ -41,6 +45,10 @@ pub(super) fn get_object(ctx: &Ctx, req: &Req, key: &str, resource: &str) -> Res
                     return rep;
                 }
             }
+        }
+        if entry.data_len as u64 > super::super::stream_io::STREAM_CHUNK as u64 {
+            let seg_path = super::super::blob_pack::segment_file_path(&bp, entry.seg_id);
+            return file_reply(200, entry.meta.content_type, headers, seg_path, entry.data_off, entry.data_len as u64);
         }
         if let Ok(Some(bytes)) =
             super::super::blob_pack::read_entry(&bp, &entry, 0, entry.data_len as u64)

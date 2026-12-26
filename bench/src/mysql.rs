@@ -9,7 +9,8 @@
 
 use std::time::Instant;
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
+pub type MysqlConn = BufReader<TcpStream>;
 use tokio::net::TcpStream;
 
 use crate::cli::{Config, Workload};
@@ -25,7 +26,7 @@ const WARMUP_QUERIES: u64 = 50;
 
 /// Read one logical packet: the 4-byte header (3-byte LE length +
 /// sequence byte) then the payload, concatenating 16MB-max continuations.
-async fn read_packet(sock: &mut TcpStream) -> Result<Vec<u8>, String> {
+async fn read_packet(sock: &mut MysqlConn) -> Result<Vec<u8>, String> {
     let io = |e: std::io::Error| format!("read packet: {e}");
     let mut payload = Vec::new();
     loop {
@@ -44,7 +45,7 @@ async fn read_packet(sock: &mut TcpStream) -> Result<Vec<u8>, String> {
 
 /// Write `payload` as one framed packet at sequence `seq` (split at the
 /// 16MB boundary the same way the server's reader reassembles it).
-async fn write_packet(sock: &mut TcpStream, seq: u8, payload: &[u8]) -> Result<(), String> {
+async fn write_packet(sock: &mut MysqlConn, seq: u8, payload: &[u8]) -> Result<(), String> {
     let io = |e: std::io::Error| format!("write packet: {e}");
     let mut seq = seq;
     let mut start = 0;
@@ -71,11 +72,12 @@ async fn write_packet(sock: &mut TcpStream, seq: u8, payload: &[u8]) -> Result<(
 /// Open a connection: TCP, HandshakeV10 exchange, mysql_native_password
 /// auth. Fails fast on auth errors (no retry -- a wrong password never
 /// heals); connection-refused is retried by the caller (`mysql_setup`).
-pub async fn connect(addr: &str, user: &str, pass: &str) -> Result<TcpStream, String> {
-    let mut sock = TcpStream::connect(addr)
+pub async fn connect(addr: &str, user: &str, pass: &str) -> Result<MysqlConn, String> {
+    let raw = TcpStream::connect(addr)
         .await
         .map_err(|e| format!("io: connect {addr}: {e}"))?;
-    sock.set_nodelay(true).ok();
+    raw.set_nodelay(true).ok();
+    let mut sock = BufReader::with_capacity(64 * 1024, raw);
     let greeting = read_packet(&mut sock).await?;
     let hello = mysql_reply::parse_greeting(&greeting)?;
     if hello.plugin != mysql_wire::AUTH_PLUGIN {
@@ -112,7 +114,7 @@ pub async fn connect(addr: &str, user: &str, pass: &str) -> Result<TcpStream, St
 /// statements that answer OK without rows); the server's ERR text is
 /// the error. Rows are counted, not decoded: the load loops only need
 /// volume, and one packet = one row in this protocol.
-pub async fn query(sock: &mut TcpStream, sql: &str) -> Result<(u64, u64), String> {
+pub async fn query(sock: &mut MysqlConn, sql: &str) -> Result<(u64, u64), String> {
     write_packet(sock, 0, &mysql_wire::query_packet(sql)).await?;
     let first = read_packet(sock).await?;
     let columns = match mysql_reply::reply_kind(&first) {
@@ -138,7 +140,7 @@ pub async fn query(sock: &mut TcpStream, sql: &str) -> Result<(u64, u64), String
 
 /// First row's first column of a result set, as text (`SELECT COUNT(*)`
 /// style verification queries); Err when the set is empty.
-pub async fn query_first_field(sock: &mut TcpStream, sql: &str) -> Result<String, String> {
+pub async fn query_first_field(sock: &mut MysqlConn, sql: &str) -> Result<String, String> {
     write_packet(sock, 0, &mysql_wire::query_packet(sql)).await?;
     let first = read_packet(sock).await?;
     match mysql_reply::reply_kind(&first) {
@@ -166,7 +168,7 @@ pub async fn query_first_field(sock: &mut TcpStream, sql: &str) -> Result<String
 }
 
 /// Consume the EOF packet that closes a column-definition block.
-async fn expect_eof(sock: &mut TcpStream) -> Result<(), String> {
+async fn expect_eof(sock: &mut MysqlConn) -> Result<(), String> {
     let packet = read_packet(sock).await?;
     match mysql_reply::reply_kind(&packet) {
         ReplyKind::Eof | ReplyKind::Ok => Ok(()),
@@ -329,7 +331,7 @@ pub async fn run_mysql_client(
     Ok(stats)
 }
 
-async fn run_tx_roundtrip(sock: &mut TcpStream, pk: u64) -> Result<u64, String> {
+async fn run_tx_roundtrip(sock: &mut MysqlConn, pk: u64) -> Result<u64, String> {
     query(sock, "BEGIN").await?;
     let (_, b) = match query(sock, &format!("SELECT c2 FROM bench_tx WHERE pk = {pk}")).await {
         Ok(v) => v,

@@ -16,6 +16,7 @@ pub(crate) const VERSION: u8 = 1;
 pub(crate) const OP_PUT: u8 = 1;
 pub(crate) const OP_DEL: u8 = 2;
 pub(crate) const OP_DEL_BUCKET: u8 = 3;
+pub(crate) const OP_NOP: u8 = 4;
 pub(crate) const HEADER_LEN: usize = 32;
 
 /// Located object inside a BlobPack segment file.
@@ -229,6 +230,7 @@ fn replay_one_segment(path: &Path, seg_id: u64, index: &BlobPackIndex) -> io::Re
             break;
         }
         let op = hdr[5];
+        let flags = u16::from_le_bytes([hdr[6], hdr[7]]);
         let want_crc = u32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]);
         let mtime_ms = i64::from_le_bytes([
             hdr[12], hdr[13], hdr[14], hdr[15], hdr[16], hdr[17], hdr[18], hdr[19],
@@ -238,12 +240,22 @@ fn replay_one_segment(path: &Path, seg_id: u64, index: &BlobPackIndex) -> io::Re
         let e_len = u16::from_le_bytes([hdr[24], hdr[25]]) as usize;
         let c_len = u16::from_le_bytes([hdr[26], hdr[27]]) as usize;
         let d_len = u32::from_le_bytes([hdr[28], hdr[29], hdr[30], hdr[31]]) as usize;
-        let body_len = b_len + k_len + e_len + c_len + d_len;
+        let meta_len = b_len + k_len + e_len + c_len;
+        let body_len = meta_len + d_len;
         let frame_len = (HEADER_LEN + body_len) as u64;
         if off + frame_len > file_len {
             break;
         }
-        payload.resize(20 + body_len, 0);
+        if op == OP_NOP {
+            if crc32c(&hdr[12..32]) != want_crc {
+                break;
+            }
+            index.mark_dead(seg_id, frame_len);
+            off += frame_len;
+            continue;
+        }
+        let check_len = if flags == 1 { meta_len } else { body_len };
+        payload.resize(20 + check_len, 0);
         payload[..20].copy_from_slice(&hdr[12..32]);
         if f.read_exact(&mut payload[20..]).is_err() {
             break;

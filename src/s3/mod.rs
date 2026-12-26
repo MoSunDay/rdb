@@ -26,11 +26,13 @@
 pub(crate) mod blob_pack;
 pub(crate) mod blob_pack_gc;
 mod blob_pack_index;
+pub(crate) mod blob_pack_stream;
 #[cfg(test)]
 mod blob_pack_tests;
 pub mod checkpoint;
 pub mod http;
 pub mod http_chunked;
+pub(crate) mod stream_io;
 pub mod meta_cache;
 pub mod multipart;
 pub mod multipart_store;

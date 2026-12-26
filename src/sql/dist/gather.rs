@@ -111,7 +111,7 @@ pub fn gatherable(shared: &Shared, tref: &TableRef) -> Option<Vec<Band>> {
 /// JOIN tree whose sides fan out reads "Gather(join)").
 pub fn headline(shared: &Shared, tref: &TableRef) -> Option<String> {
     if let TableRef::Table { name, .. } = tref {
-        if let Ok(Some(schema)) = catalog::lookup(shared, name) {
+        if let Ok(Some(schema)) = catalog::lookup_arc(shared, name) {
             if schema.engine.is_columnar() {
                 let r = routing(shared)?;
                 return (r.addrs.len() > 1)

@@ -195,6 +195,11 @@ pub(crate) fn sidecar_path(path: &Path) -> PathBuf {
 /// `sync_all` instead of 4 redundant fsyncs.
 pub fn commit(dst: &Path, tmp: &Path, etag: &str, content_type: &str) -> io::Result<()> {
     File::open(tmp)?.sync_data()?;
+    commit_synced(dst, tmp, etag, content_type)
+}
+
+/// Publish an already-`sync_data()`d staged file (`19-4` streaming PUT fast path).
+pub fn commit_synced(dst: &Path, tmp: &Path, etag: &str, content_type: &str) -> io::Result<()> {
     let sc = sidecar_path(dst);
     let n = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let sc_name = sc.file_name().unwrap_or_default().to_string_lossy();

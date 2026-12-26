@@ -282,6 +282,7 @@ pub(crate) async fn try_fast_indexed_delete(
         .map_err(SqlError::from)?;
     drop(_write_guard);
     horizon_guard.finish_and_await_visible().await;
+    crate::sql::exec::select_htap::invalidate_table(&shared.store, schema.id);
     Ok(Some(ExecOutcome::Affected(n)))
 }
 

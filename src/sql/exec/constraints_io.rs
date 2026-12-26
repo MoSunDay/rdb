@@ -359,7 +359,7 @@ pub(crate) async fn apply_multi_table_writes(
     }
     tx::floor::stamp(&mut wb, ts.end - 1);
     ops::batch_write_async(Arc::clone(&shared.store), wb)
-        .await
+        .await.inspect(|_| crate::sql::exec::select_htap::invalidate_store(&shared.store))
         .map_err(SqlError::from)?;
     guard.finish_and_await_visible().await;
     Ok(())

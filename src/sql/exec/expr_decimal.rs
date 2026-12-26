@@ -260,7 +260,7 @@ fn cmp_pos_decimal_pos_f64(ua: u128, scale: u8, f_abs: f64) -> Ordering {
 /// `|ma| * 10^(t - sa + sb)` overflows `i128`, returning MySQL 1264/1292
 /// out-of-range (`WrongValue`) only when the final rounded quotient
 /// exceeds `i128`.
-pub(super) fn div_decimal(ma: i128, mb: i128, sa: u8, sb: u8) -> SqlResult<Value> {
+pub(crate) fn div_decimal(ma: i128, mb: i128, sa: u8, sb: u8) -> SqlResult<Value> {
     debug_assert!(mb != 0);
     let t = (sa + 4).min(MAX_DECIMAL_SCALE);
     let lift = u32::from(t) - u32::from(sa) + u32::from(sb);

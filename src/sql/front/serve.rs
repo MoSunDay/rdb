@@ -6,7 +6,7 @@
 //! owns the whole packet loop; this module never touches MySQL packets
 //! itself.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -15,7 +15,7 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 
 use opensrv_mysql::AsyncMysqlIntermediary;
-use tokio::io::{AsyncRead, BufWriter, ReadBuf};
+use tokio::io::{AsyncRead, AsyncWrite, BufWriter, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 
 use crate::state::Shared;
@@ -93,9 +93,9 @@ async fn handle_conn(sock: TcpStream, shared: Arc<Shared>, user: String, passwor
         .map(|a| a.ip().to_string())
         .unwrap_or_else(|_| "unknown".to_string());
     let (read_half, write_half) = sock.into_split();
-    let framed_read = SinglePacketReader::new(read_half);
-    let buffered_write = BufWriter::with_capacity(64 * 1024, write_half);
-    let shim = new_shim::<BufWriter<tokio::net::tcp::OwnedWriteHalf>>(
+    let shared_write = SharedWriteHalf(Arc::new(std::sync::Mutex::new(write_half)));
+    let buffered_write = BufWriter::with_capacity(64 * 1024, shared_write.clone());
+    let shim = new_shim::<BufWriter<SharedWriteHalf>>(
         Arc::clone(&shared),
         user,
         password,
@@ -103,6 +103,20 @@ async fn handle_conn(sock: TcpStream, shared: Arc<Shared>, user: String, passwor
         peer_host,
     );
     let sess = shim.session_handle();
+    let authed = shim.authed_flag();
+    let framed_read = SinglePacketReader::with_fast_wire(
+        read_half,
+        FastReadCtx {
+            shared: Arc::clone(&shared),
+            sess: Arc::clone(&sess),
+            writer: shared_write,
+            authed,
+            seen_handshake: false,
+            client_caps: 0,
+            wire_state: super::fast_wire::FastWireState::new(),
+            write_off: 0,
+        },
+    );
     let opts = intermediary_options();
     if let Err(e) =
         AsyncMysqlIntermediary::run_with_options(shim, framed_read, buffered_write, &opts).await
@@ -195,15 +209,57 @@ mod tests {
 /// By buffering reads internally and never delivering bytes past the end of
 /// the current MySQL wire frame (`4 + payload_len`), `opensrv-mysql` always
 /// sees `rest.len() == 0` and never triggers the UAF branch.
+#[derive(Clone)]
+struct SharedWriteHalf(Arc<std::sync::Mutex<tokio::net::tcp::OwnedWriteHalf>>);
+
+impl AsyncWrite for SharedWriteHalf {
+    fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+        let mut g = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        Pin::new(&mut *g).poll_write(cx, buf)
+    }
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let mut g = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        Pin::new(&mut *g).poll_flush(cx)
+    }
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let mut g = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        Pin::new(&mut *g).poll_shutdown(cx)
+    }
+    fn is_write_vectored(&self) -> bool {
+        true
+    }
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        let mut g = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        Pin::new(&mut *g).poll_write_vectored(cx, bufs)
+    }
+}
+
+struct FastReadCtx {
+    shared: Arc<Shared>,
+    sess: Arc<tokio::sync::Mutex<crate::sql::exec::SqlSession>>,
+    writer: SharedWriteHalf,
+    authed: Arc<AtomicBool>,
+    seen_handshake: bool,
+    client_caps: u32,
+    wire_state: super::fast_wire::FastWireState,
+    write_off: usize,
+}
+
 struct SinglePacketReader<R> {
     inner: R,
     buf: Vec<u8>,
     pos: usize,
     filled: usize,
     frame_remaining: Option<usize>,
+    fast: Option<FastReadCtx>,
 }
 
 impl<R> SinglePacketReader<R> {
+    #[cfg(test)]
     fn new(inner: R) -> Self {
         Self {
             inner,
@@ -211,6 +267,17 @@ impl<R> SinglePacketReader<R> {
             pos: 0,
             filled: 0,
             frame_remaining: None,
+            fast: None,
+        }
+    }
+    fn with_fast_wire(inner: R, fast: FastReadCtx) -> Self {
+        Self {
+            inner,
+            buf: vec![0u8; 8192],
+            pos: 0,
+            filled: 0,
+            frame_remaining: None,
+            fast: Some(fast),
         }
     }
 }
@@ -227,6 +294,27 @@ impl<R: AsyncRead + Unpin> AsyncRead for SinglePacketReader<R> {
         }
 
         loop {
+            // Drain any pending fast-wire reply before reading the next packet.
+            if let Some(fc) = this.fast.as_mut() {
+                while fc.write_off < fc.wire_state.out_buf.len() {
+                    let mut wg = fc.writer.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    match Pin::new(&mut *wg).poll_write(cx, &fc.wire_state.out_buf[fc.write_off..]) {
+                        Poll::Pending => return Poll::Pending,
+                        Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                        Poll::Ready(Ok(0)) => {
+                            return Poll::Ready(Err(io::Error::new(
+                                io::ErrorKind::WriteZero,
+                                "fast mysql write returned 0",
+                            )));
+                        }
+                        Poll::Ready(Ok(n)) => fc.write_off += n,
+                    }
+                }
+                if fc.write_off > 0 {
+                    fc.wire_state.out_buf.clear();
+                    fc.write_off = 0;
+                }
+            }
             let avail = this.filled - this.pos;
 
             // Mid-frame: deliver up to the end of the current MySQL wire frame.
@@ -246,7 +334,41 @@ impl<R: AsyncRead + Unpin> AsyncRead for SinglePacketReader<R> {
                     this.buf[this.pos + 2],
                     0,
                 ]) as usize;
+                let seq = this.buf[this.pos + 3];
                 let total_frame = 4 + payload_len;
+                if let Some(fc) = this.fast.as_mut() {
+                    if !fc.seen_handshake && seq == 1 && avail >= 8 {
+                        fc.client_caps = u32::from_le_bytes([
+                            this.buf[this.pos + 4],
+                            this.buf[this.pos + 5],
+                            this.buf[this.pos + 6],
+                            this.buf[this.pos + 7],
+                        ]);
+                        fc.seen_handshake = true;
+                    } else if fc.authed.load(Ordering::Acquire)
+                        && seq == 0
+                        && (25..=512).contains(&payload_len)
+                        && avail >= total_frame
+                        && this.buf[this.pos + 4] == 0x03
+                    {
+                        let clean_sess = fc.sess.try_lock().is_ok_and(|s| {
+                            s.txn.is_none()
+                                && (s.db.is_empty() || s.db.eq_ignore_ascii_case("rdb"))
+                        });
+                        if clean_sess
+                            && super::fast_wire::try_encode_fast_query(
+                                &fc.shared,
+                                &this.buf[this.pos + 5..this.pos + total_frame],
+                                fc.client_caps,
+                                &mut fc.wire_state,
+                            )
+                        {
+                            this.pos += total_frame;
+                            fc.write_off = 0;
+                            continue;
+                        }
+                    }
+                }
                 let take = out.remaining().min(avail).min(total_frame);
                 out.put_slice(&this.buf[this.pos..this.pos + take]);
                 this.pos += take;

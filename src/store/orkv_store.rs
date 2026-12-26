@@ -271,6 +271,18 @@ pub fn get(store: &OrkvStore, prefix: &[u8], key: &[u8]) -> Result<Option<Vec<u8
     }
 }
 
+pub fn get_physical_bytes(store: &OrkvStore, physical: &[u8]) -> Result<Option<Bytes>, String> {
+    match &store.inner {
+        OrkvInner::ReadWrite(s) => {
+            orkv::orkv_get(compat::inner_db(s), CF_KV, physical).map_err(|e| e.to_string())
+        }
+        OrkvInner::ReadOnly(lock) => {
+            let lsm = ro_lsm(lock);
+            orkv_lsm::read::lsm_get_at(&lsm, CF_KV, physical, u64::MAX).map_err(|e| e.to_string())
+        }
+    }
+}
+
 pub fn get_physical(store: &OrkvStore, physical: &[u8]) -> Result<Option<Vec<u8>>, String> {
     match &store.inner {
         OrkvInner::ReadWrite(s) => compat::get_physical(s, physical),
@@ -351,21 +363,28 @@ pub fn mget(store: &OrkvStore, prefix: &[u8], keys: &[Vec<u8>]) -> Vec<Vec<u8>> 
     }
 }
 
+pub fn multi_get_physical_slices(
+    store: &OrkvStore,
+    refs: &[&[u8]],
+) -> Result<Vec<Option<Bytes>>, String> {
+    match &store.inner {
+        OrkvInner::ReadWrite(s) => {
+            let db = compat::inner_db(s);
+            orkv::orkv_mget(db, CF_KV, refs).map_err(|e| e.to_string())
+        }
+        OrkvInner::ReadOnly(lock) => {
+            let lsm = ro_lsm(lock);
+            lsm_mget_at(&lsm, CF_KV, refs, u64::MAX).map_err(|e| e.to_string())
+        }
+    }
+}
+
 pub fn multi_get_physical_bytes(
     store: &OrkvStore,
     keys: &[Vec<u8>],
 ) -> Result<Vec<Option<Bytes>>, String> {
     let refs: Vec<&[u8]> = keys.iter().map(Vec::as_slice).collect();
-    match &store.inner {
-        OrkvInner::ReadWrite(s) => {
-            let db = compat::inner_db(s);
-            orkv::orkv_mget(db, CF_KV, &refs).map_err(|e| e.to_string())
-        }
-        OrkvInner::ReadOnly(lock) => {
-            let lsm = ro_lsm(lock);
-            lsm_mget_at(&lsm, CF_KV, &refs, u64::MAX).map_err(|e| e.to_string())
-        }
-    }
+    multi_get_physical_slices(store, &refs)
 }
 
 /// Published-seq multi-get for latched Aether ELR RMW writers (`19-3`): sees Stage-A writes

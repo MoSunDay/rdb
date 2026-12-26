@@ -27,11 +27,11 @@ use super::object::{self, ObjectMeta, ObjectStore};
 
 pub(crate) const MIN_PACK_BYTES: usize = 1024;
 pub(crate) const MAX_PACK_BYTES: usize = 256 * 1024;
-pub(super) const SEGMENT_MAX_BYTES: u64 = 128 * 1024 * 1024;
+pub(super) const SEGMENT_MAX_BYTES: u64 = 512 * 1024 * 1024;
 pub(super) const ADAPTIVE_COALESCE_WINDOW: Duration = Duration::from_micros(200);
 pub(super) const IDLE_DECAY_US: u64 = 20_000;
 pub(super) const MAX_WAVE_ITEMS: usize = 128;
-pub(super) const MAX_WAVE_BYTES: usize = 8 * 1024 * 1024;
+pub(super) const MAX_WAVE_BYTES: usize = 32 * 1024 * 1024;
 
 #[inline]
 pub(crate) fn is_pack_eligible(len: usize) -> bool {
@@ -94,6 +94,7 @@ pub(crate) struct BlobPackStore {
     pub(super) items_total: AtomicU64,
     pub(super) clean_buckets: DashSet<String>,
     pub(super) gc_running: AtomicBool,
+    pub(super) stream_coord: super::blob_pack_stream::StreamSyncCoord,
 }
 
 static PACK_REGISTRY: OnceLock<DashMap<PathBuf, Arc<BlobPackStore>>> = OnceLock::new();
@@ -133,6 +134,7 @@ pub(crate) fn get_or_open(store: &ObjectStore) -> io::Result<Arc<BlobPackStore>>
         items_total: AtomicU64::new(0),
         clean_buckets: DashSet::new(),
         gc_running: AtomicBool::new(false),
+        stream_coord: super::blob_pack_stream::StreamSyncCoord::default(),
     });
     let entry = registry()
         .entry(key.clone())
@@ -399,4 +401,8 @@ pub(crate) fn compact_now(store: &ObjectStore) -> io::Result<super::blob_pack_gc
         super::blob_pack_gc::DEFAULT_GC_DEAD_PCT,
         true,
     )
+}
+
+pub(crate) fn segment_file_path(bp: &BlobPackStore, seg_id: u64) -> PathBuf {
+    super::blob_pack_index::segment_path(&bp.pack_dir, seg_id)
 }

@@ -10,7 +10,6 @@
 
 use std::time::{Duration, Instant};
 
-use tokio::net::TcpStream;
 
 use crate::cli::{Config, Workload};
 use crate::mysql;
@@ -109,7 +108,7 @@ fn insert_statements(cfg: &Config) -> Vec<String> {
 
 /// Connect with retry while the mysql port settles (refused/ECONNRESET
 /// class failures carry the "io:" prefix set by `mysql::connect`).
-async fn connect_retry(cfg: &Config) -> Result<TcpStream, String> {
+async fn connect_retry(cfg: &Config) -> Result<mysql::MysqlConn, String> {
     let deadline = Instant::now() + Duration::from_secs(RETRY_SECS);
     loop {
         match mysql::connect(&cfg.addr, &cfg.mysql_user, &cfg.mysql_pass).await {
@@ -123,7 +122,7 @@ async fn connect_retry(cfg: &Config) -> Result<TcpStream, String> {
 }
 
 /// Run one DDL/INSERT, retrying while the node still answers "leader".
-async fn exec_retry(sock: &mut TcpStream, sql: &str) -> Result<(), String> {
+async fn exec_retry(sock: &mut mysql::MysqlConn, sql: &str) -> Result<(), String> {
     let deadline = Instant::now() + Duration::from_secs(RETRY_SECS);
     loop {
         match mysql::query(sock, sql).await {

@@ -9,7 +9,7 @@
 use std::collections::HashMap;
 use std::io;
 use std::marker::PhantomData;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -20,7 +20,8 @@ use opensrv_mysql::{
 use tokio::io::AsyncWrite;
 use tokio::sync::Mutex;
 
-use crate::sql::exec::{self, ColMeta, ExecOutcome, SqlSession};
+use crate::sql::exec::{self, select_fast, ColMeta, ExecOutcome, SqlSession};
+use crate::sql::storage::schema::TableSchema;
 use crate::sql::front::{auth, conv, conv_bin, vars};
 use crate::sql::parse::ast::Statement;
 use crate::sql::parse::error::SqlResult;
@@ -36,6 +37,8 @@ pub const SERVER_VERSION: &str = "8.0.32-rdb";
 /// Per-connection protocol state. Generic in the write half only so the
 /// `AsyncMysqlShim<W>` impl can be written once; `PhantomData<W>` carries
 /// no runtime state.
+type FastWireCols = Option<(Arc<TableSchema>, Option<Vec<usize>>, Vec<opensrv_mysql::Column>)>;
+
 pub struct SqlShim<W> {
     shared: Arc<Shared>,
     user: String,
@@ -53,6 +56,8 @@ pub struct SqlShim<W> {
     id: u32,
     /// Single-slot column-metadata wire cache avoiding repeated Column allocs (`15-5`).
     last_cols: Option<(Vec<ColMeta>, Vec<opensrv_mysql::Column>)>,
+    fast_wire_cols: FastWireCols,
+    authed: Arc<AtomicBool>,
     _ph: PhantomData<W>,
 }
 
@@ -86,6 +91,8 @@ pub fn new_shim<W>(
         salt: auth::salt_from_seed(seed),
         id,
         last_cols: None,
+        fast_wire_cols: None,
+        authed: Arc::new(AtomicBool::new(false)),
         _ph: PhantomData,
     }
 }
@@ -146,6 +153,9 @@ impl<W> SqlShim<W> {
     pub fn session_handle(&self) -> Arc<Mutex<SqlSession>> {
         Arc::clone(&self.sess)
     }
+    pub fn authed_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.authed)
+    }
 }
 
 /// The databases this engine hosts: the executor's [`exec::DEFAULT_DB`]
@@ -194,9 +204,13 @@ where
         salt: &[u8],
         auth_data: &[u8],
     ) -> bool {
-        plugin == AUTH_PLUGIN
+        let ok = plugin == AUTH_PLUGIN
             && username == self.user.as_bytes()
-            && auth::native_password_matches(salt, &self.password, auth_data)
+            && auth::native_password_matches(salt, &self.password, auth_data);
+        if ok {
+            self.authed.store(true, Ordering::Release);
+        }
+        ok
     }
 
     async fn on_query<'a>(
@@ -204,13 +218,45 @@ where
         query: &'a str,
         results: QueryResultWriter<'a, W>,
     ) -> Result<(), Self::Error> {
+        let trimmed = query.trim().trim_end_matches(';').trim();
+        let fast_hit = {
+            let sess = match self.sess.try_lock() {
+                Ok(g) => g,
+                Err(_) => self.sess.lock().await,
+            };
+            select_fast::try_fast_wire_read(&self.shared, &sess, trimmed)
+        };
+        if let Some(res) = fast_hit {
+            return match res {
+                Ok((schema, proj, rows)) => {
+                    let hit = self
+                        .fast_wire_cols
+                        .as_ref()
+                        .is_some_and(|(s, p, _)| Arc::ptr_eq(s, &schema) && *p == proj);
+                    if !hit {
+                        let metas = select_fast::col_metas_for_wire(&schema, proj.as_deref());
+                        let built = conv::colmetas_to_columns(&metas);
+                        self.fast_wire_cols = Some((schema, proj, built));
+                    }
+                    let cols = &self.fast_wire_cols.as_ref().expect("populated above").2;
+                    let mut w = results.start(cols).await?;
+                    for row in rows {
+                        for cell in &row {
+                            conv_bin::write_value(&mut w, cell)?;
+                        }
+                        w.end_row().await?;
+                    }
+                    w.finish().await
+                }
+                Err(e) => results.error(e.kind(), e.msg.as_bytes()).await,
+            };
+        }
         let (out, insert_id) = {
-            let mut sess = self.sess.lock().await;
+            let mut sess = match self.sess.try_lock() {
+                Ok(g) => g,
+                Err(_) => self.sess.lock().await,
+            };
             let (out, is_insert) = run_statement(&self.shared, &mut sess, query).await;
-            // Only an INSERT reports its generated id on the wire: a
-            // stale id from an earlier INSERT must never ride, say, an
-            // UPDATE's OK packet. The session value itself persists
-            // (SELECT LAST_INSERT_ID() depends on it).
             let insert_id = if is_insert { wire_insert_id(&sess) } else { 0 };
             (out, insert_id)
         };
@@ -303,16 +349,36 @@ where
             let insert_id = if is_insert { wire_insert_id(&sess) } else { 0 };
             (out, insert_id)
         } else {
-            let mut stmt = self.prepared[&id].clone();
-            if let Err(e) = bind_placeholders(&mut stmt, &values) {
-                results.error(e.kind(), e.msg.as_bytes()).await?;
-                return Ok(());
+            let stmt_ref = &self.prepared[&id];
+            let mut sess = match self.sess.try_lock() {
+                Ok(g) => g,
+                Err(_) => self.sess.lock().await,
+            };
+            let is_insert = matches!(stmt_ref, Statement::Insert { .. });
+            match exec::param_fast::try_execute_param_fast(
+                &self.shared,
+                &mut sess,
+                stmt_ref,
+                &values,
+            )
+            .await
+            {
+                Ok(Some(fast_out)) => {
+                    let insert_id = if is_insert { wire_insert_id(&sess) } else { 0 };
+                    (Ok(fast_out), insert_id)
+                }
+                Err(e) => (Err(e), 0),
+                Ok(None) => {
+                let mut stmt = stmt_ref.clone();
+                if let Err(e) = bind_placeholders(&mut stmt, &values) {
+                    results.error(e.kind(), e.msg.as_bytes()).await?;
+                    return Ok(());
+                }
+                    let out = exec::execute(&self.shared, &mut sess, stmt).await;
+                    let insert_id = if is_insert { wire_insert_id(&sess) } else { 0 };
+                    (out, insert_id)
+                }
             }
-            let mut sess = self.sess.lock().await;
-            let is_insert = matches!(stmt, Statement::Insert { .. });
-            let out = exec::execute(&self.shared, &mut sess, stmt).await;
-            let insert_id = if is_insert { wire_insert_id(&sess) } else { 0 };
-            (out, insert_id)
         };
         write_outcome(&mut self.last_cols, results, out, insert_id, true).await
     }
@@ -348,6 +414,7 @@ where
         }
         self.sess.lock().await.db = db.to_string();
         self.last_cols = None;
+        self.fast_wire_cols = None;
         w.ok().await
     }
 }
@@ -372,7 +439,8 @@ async fn run_statement(
 ) -> (SqlResult<ExecOutcome>, bool) {
     let trimmed = query.trim().trim_end_matches(';').trim();
     if let Some(stmt) = ast_cache::try_fast_literal_point(trimmed) {
-        return (exec::execute(shared, sess, stmt).await, false);
+        let is_insert = matches!(stmt, Statement::Insert { .. });
+        return (exec::execute(shared, sess, stmt).await, is_insert);
     }
     if trimmed.contains("@@") || trimmed.contains('(') {
         if let Some(names) = vars::parse_sysvar_query(trimmed) {

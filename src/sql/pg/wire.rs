@@ -355,12 +355,53 @@ pub fn push_row_description(buf: &mut BytesMut, cols: &[PgColDesc]) {
 /// Append one `DataRow ('D')` frame directly into reusable `buf` without allocating
 /// per-row frame or cell-list `Vec`s (`10-5` T18).
 pub fn push_data_row(buf: &mut BytesMut, row: &[crate::sql::storage::schema::Value], fmts: &[i16]) {
+    use crate::sql::storage::schema::Value;
     let start = buf.len();
     buf.put_u8(b'D');
     buf.put_u32(0);
     buf.put_i16(row.len() as i16);
     for (i, val) in row.iter().enumerate() {
         let fmt = super::params::result_fmt_for(fmts, i);
+        if fmt == 0 {
+            match val {
+                Value::Null => {
+                    buf.put_i32(-1);
+                    continue;
+                }
+                Value::Int(v) => {
+                    let mut tmp = [0u8; 24];
+                    let mut n = v.unsigned_abs();
+                    let mut pos = tmp.len();
+                    loop {
+                        pos -= 1;
+                        tmp[pos] = b'0' + (n % 10) as u8;
+                        n /= 10;
+                        if n == 0 {
+                            break;
+                        }
+                    }
+                    if *v < 0 {
+                        pos -= 1;
+                        tmp[pos] = b'-';
+                    }
+                    let slice = &tmp[pos..];
+                    buf.put_i32(slice.len() as i32);
+                    buf.extend_from_slice(slice);
+                    continue;
+                }
+                Value::Str(s) => {
+                    buf.put_i32(s.len() as i32);
+                    buf.extend_from_slice(s.as_bytes());
+                    continue;
+                }
+                Value::Bool(b) => {
+                    buf.put_i32(1);
+                    buf.put_u8(if *b { b't' } else { b'f' });
+                    continue;
+                }
+                _ => {}
+            }
+        }
         match super::types::encode_pg_value(val, fmt) {
             None => buf.put_i32(-1),
             Some(bytes) => {

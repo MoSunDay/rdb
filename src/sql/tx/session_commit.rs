@@ -80,6 +80,7 @@ async fn commit_inner(shared: &Shared, mut txn: Txn, sync_level: i64) -> SqlResu
     // A txn whose rows are all local can still run as 2PC when an index
     // plane hashes to a remote owner, and must fail fast then too.
     let mut schemas = written_schemas(shared, &txn);
+    let htap_tids: Vec<u32> = schemas.keys().copied().collect();
     for bd in &txn.bulk_deletes {
         shared.sql_ts.invalidate_monotone_pk(bd.schema.id);
     }
@@ -332,6 +333,12 @@ async fn commit_inner(shared: &Shared, mut txn: Txn, sync_level: i64) -> SqlResu
         (bytes, wave_sz.max(1), seq_atomic)
     };
     let (batch_bytes, wave_sz, seq_flushed_atomically) = batch_bytes;
+    for tid in htap_tids {
+        crate::sql::exec::select_htap::invalidate_table(&shared.store, tid);
+    }
+    if ddl_commit.is_some() {
+        crate::sql::exec::select_htap::invalidate_store(&shared.store);
+    }
     crate::monitor_sql::observe_group_commit(&shared.monitor.sql_storage, wave_sz, batch_bytes);
     crate::monitor_sql::observe_commit(
         &shared.monitor.sql_storage,

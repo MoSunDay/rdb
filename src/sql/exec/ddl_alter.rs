@@ -280,7 +280,7 @@ async fn backfill_index(shared: &Shared, schema: &TableSchema, index: &IndexRef)
     let mut batch = WriteBatch::default();
     index::maintain::apply_ops(&mut batch, ops);
     ops::batch_write_async(Arc::clone(&shared.store), batch)
-        .await
+        .await.inspect(|_| crate::sql::exec::select_htap::invalidate_store(&shared.store))
         .map_err(SqlError::from)
 }
 
@@ -509,7 +509,7 @@ pub(crate) async fn create_vector_index(
     let mut batch = WriteBatch::default();
     index::maintain::apply_ops(&mut batch, ops);
     ops::batch_write_async(Arc::clone(&shared.store), batch)
-        .await
+        .await.inspect(|_| crate::sql::exec::select_htap::invalidate_store(&shared.store))
         .map_err(SqlError::from)?;
     Ok(ExecOutcome::Ok)
 }
