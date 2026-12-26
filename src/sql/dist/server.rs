@@ -192,12 +192,35 @@ async fn dispatch(req: &Req, shared: &Shared) -> Resp {
             slot_lo,
             slot_hi,
             read_ts,
+            projected_cols,
+            push_filter,
         } => {
             // Read-only band scan: no mutex, it cannot race the 2PC
             // write path any worse than a local scan could (MVCC
             // versions are immutable once written).
-            let res =
-                crate::sql::exec::scan::band_rows(shared, *table_id, *read_ts, *slot_lo, *slot_hi);
+            let res = crate::sql::exec::scan::band_rows(
+                shared, *table_id, *read_ts, *slot_lo, *slot_hi,
+            )
+            .and_then(|rows| {
+                if projected_cols.is_none() && push_filter.is_none() {
+                    return Ok(rows);
+                }
+                let schema = crate::sql::storage::catalog::list_tables(shared)
+                    .into_iter()
+                    .find(|s| s.id == *table_id)
+                    .ok_or_else(|| {
+                        crate::sql::parse::error::SqlError::new(
+                            crate::sql::parse::error::ErrorCode::Unknown,
+                            format!("table id {table_id} unknown"),
+                        )
+                    })?;
+                super::pushdown::apply_pushdown(
+                    &schema,
+                    rows,
+                    projected_cols.as_deref(),
+                    push_filter.as_ref(),
+                )
+            });
             match res {
                 Ok(rows) => Resp::BandRows {
                     rows,
@@ -213,8 +236,17 @@ async fn dispatch(req: &Req, shared: &Shared) -> Resp {
             table_id,
             region_ids,
             read_ts,
+            projected_cols,
+            push_filter,
         } => {
-            let res = super::gather::scan_local_regions(shared, *table_id, *read_ts, region_ids);
+            let res = super::gather::scan_local_regions_pushed(
+                shared,
+                *table_id,
+                *read_ts,
+                region_ids,
+                projected_cols.as_deref(),
+                push_filter.as_ref(),
+            );
             match res {
                 Ok(rows) => Resp::BandRows {
                     rows,

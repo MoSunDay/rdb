@@ -49,7 +49,7 @@
 
 use std::collections::BTreeMap;
 
-use futures::future::join_all;
+use super::pushdown::{self, PushFilter, DIST_FANOUT_MAX_CONCURRENCY};
 
 use super::client;
 use super::proto::{Req, Resp};
@@ -169,6 +169,57 @@ pub async fn materialize_query(
     if headline(shared, &q.from).is_none() {
         return crate::sql::exec::topn::materialize_query(shared, q, read_ts, txn, ctes).await;
     }
+    if let TableRef::Table { name, alias, .. } = &q.from {
+        if ctes.lookup(name).is_none() {
+            if let Some(bs) = gatherable(shared, &q.from) {
+                let schema = crate::sql::exec::txn_ddl::lookup_effective(shared, txn, name)?
+                    .ok_or_else(|| SqlError::no_such_table(name))?;
+                if !schema.engine.is_columnar() {
+                    let mut mask = crate::sql::exec::scan_stream::query_column_mask(
+                        &schema,
+                        alias.as_deref(),
+                        q,
+                    );
+                    if txn.is_some() {
+                        if let Some(ref mut m) = mask {
+                            for pk in &schema.pk {
+                                if let Some(idx) = schema.column_index(pk) {
+                                    m[idx] = true;
+                                }
+                            }
+                            if m.iter().all(|&b| b) {
+                                mask = None;
+                            }
+                        }
+                    }
+                    let proj = mask.as_deref().map(pushdown::projected_cols_from_mask);
+                    let pfilter = if txn.is_none() {
+                        q.filter
+                            .as_ref()
+                            .and_then(|f| pushdown::extract_push_filter(&schema, alias.as_deref(), f))
+                    } else {
+                        None
+                    };
+                    let rows = gather_rows_pushed(
+                        shared,
+                        &bs,
+                        &schema,
+                        read_ts,
+                        proj.as_deref(),
+                        pfilter.as_ref(),
+                    )
+                    .await?;
+                    let rows = match txn {
+                        Some(t) => crate::sql::tx::merge_rows(&schema, rows, t)?,
+                        None => rows,
+                    };
+                    let mut scope = FromScope::default();
+                    scope.sides.push(table_side(&schema, alias));
+                    return Ok(Source { scope, rows });
+                }
+            }
+        }
+    }
     materialize(shared, &q.from, read_ts, txn, q.filter.as_ref(), ctes).await
 }
 
@@ -259,9 +310,21 @@ pub(crate) async fn gather_rows(
     schema: &TableSchema,
     read_ts: u64,
 ) -> SqlResult<Vec<Vec<Value>>> {
+    gather_rows_pushed(shared, bs, schema, read_ts, None, None).await
+}
+
+pub(crate) async fn gather_rows_pushed(
+    shared: &Shared,
+    bs: &[Band],
+    schema: &TableSchema,
+    read_ts: u64,
+    projected_cols: Option<&[usize]>,
+    push_filter: Option<&PushFilter>,
+) -> SqlResult<Vec<Vec<Value>>> {
     if let Some(r) = routing(shared) {
         if r.is_native() {
-            return gather_native_regions(shared, &r, schema, read_ts).await;
+            return gather_native_regions(shared, &r, schema, read_ts, projected_cols, push_filter)
+                .await;
         }
     }
     let mut merged: BTreeMap<Vec<u8>, Vec<Value>> = BTreeMap::new();
@@ -269,14 +332,22 @@ pub(crate) async fn gather_rows(
     for b in bs {
         if b.owner == shared.conf.bind {
             let rows = scan::visible_versions_between(&shared.store, schema, read_ts, b.lo, b.hi)?;
+            let rows = pushdown::apply_pushdown(schema, rows, projected_cols, push_filter)?;
             for (pk, raw) in rows {
                 merged.insert(pk, decode_band_row(schema, &raw)?);
             }
         } else {
-            remote.push(scan_remote(shared, schema, b, read_ts));
+            remote.push(scan_remote(
+                shared,
+                schema,
+                b,
+                read_ts,
+                projected_cols.map(|c| c.to_vec()),
+                push_filter.cloned(),
+            ));
         }
     }
-    for (owner, band) in join_all(remote).await {
+    for (owner, band) in pushdown::run_bounded_fanout(remote, DIST_FANOUT_MAX_CONCURRENCY).await {
         match band {
             Ok(rows) => {
                 for (pk, raw) in rows {
@@ -316,7 +387,7 @@ async fn gather_columnar(
             remote.push(scan_columnar_remote(shared, schema, addr.clone(), read_ts));
         }
     }
-    for (owner, part) in join_all(remote).await {
+    for (owner, part) in pushdown::run_bounded_fanout(remote, DIST_FANOUT_MAX_CONCURRENCY).await {
         match part {
             Ok(part_rows) => rows.extend(part_rows),
             Err(why) => {
@@ -338,6 +409,8 @@ async fn scan_remote(
     schema: &TableSchema,
     band: &Band,
     read_ts: u64,
+    projected_cols: Option<Vec<usize>>,
+    push_filter: Option<PushFilter>,
 ) -> (String, Result<Vec<(Vec<u8>, Vec<u8>)>, String>) {
     let owner = band.owner.clone();
     let req = Req::ScanBand {
@@ -345,6 +418,8 @@ async fn scan_remote(
         slot_lo: band.lo,
         slot_hi: band.hi,
         read_ts,
+        projected_cols,
+        push_filter,
     };
     let res = match sql_rpc_of(shared, &owner) {
         None => Err("no sql_rpc registration".to_string()),
@@ -416,11 +491,23 @@ async fn request_columnar(
 
 /// Participant-side ORkv Region scan: returns visible `(pk, raw)` pairs owned
 /// by `region_ids` (matching `plan.rs`'s deterministic `!ts`-stripped routing key).
+#[cfg(test)]
 pub(crate) fn scan_local_regions(
     shared: &Shared,
     table_id: u32,
     read_ts: u64,
     region_ids: &[u64],
+) -> SqlResult<Vec<(Vec<u8>, Vec<u8>)>> {
+    scan_local_regions_pushed(shared, table_id, read_ts, region_ids, None, None)
+}
+
+pub(crate) fn scan_local_regions_pushed(
+    shared: &Shared,
+    table_id: u32,
+    read_ts: u64,
+    region_ids: &[u64],
+    projected_cols: Option<&[usize]>,
+    push_filter: Option<&PushFilter>,
 ) -> SqlResult<Vec<(Vec<u8>, Vec<u8>)>> {
     let schema = catalog::list_tables(shared)
         .into_iter()
@@ -428,7 +515,7 @@ pub(crate) fn scan_local_regions(
         .ok_or_else(|| SqlError::new(ErrorCode::Unknown, format!("table id {table_id} unknown")))?;
     let all = scan::visible_versions_between(&shared.store, &schema, read_ts, 0, 16383)?;
     #[cfg(feature = "backend-orkv")]
-    if let Some(cluster) = crate::state::lookup_orkv_cluster(&shared.store) {
+    let scoped = if let Some(cluster) = crate::state::lookup_orkv_cluster(&shared.store) {
         let mut out = Vec::with_capacity(all.len());
         for (pk, raw) in all {
             let full = row::version_key(&schema, row::row_slot(&schema, &pk), &pk, 0);
@@ -439,10 +526,17 @@ pub(crate) fn scan_local_regions(
                 }
             }
         }
-        return Ok(out);
-    }
-    let _ = region_ids;
-    Ok(all)
+        out
+    } else {
+        let _ = region_ids;
+        all
+    };
+    #[cfg(not(feature = "backend-orkv"))]
+    let scoped = {
+        let _ = region_ids;
+        all
+    };
+    pushdown::apply_pushdown(&schema, scoped, projected_cols, push_filter)
 }
 
 async fn gather_native_regions(
@@ -450,21 +544,36 @@ async fn gather_native_regions(
     r: &Routing,
     schema: &TableSchema,
     read_ts: u64,
+    projected_cols: Option<&[usize]>,
+    push_filter: Option<&PushFilter>,
 ) -> SqlResult<Vec<Vec<Value>>> {
     let mut merged: BTreeMap<Vec<u8>, Vec<Value>> = BTreeMap::new();
     let mut remote = Vec::new();
     for (owner, region_ids) in native_owner_regions(r) {
         if owner == shared.conf.bind {
-            for (pk, raw) in scan_local_regions(shared, schema.id, read_ts, &region_ids)? {
+            for (pk, raw) in scan_local_regions_pushed(
+                shared,
+                schema.id,
+                read_ts,
+                &region_ids,
+                projected_cols,
+                push_filter,
+            )? {
                 merged.insert(pk, decode_band_row(schema, &raw)?);
             }
         } else {
             remote.push(scan_region_remote(
-                shared, schema.id, owner, region_ids, read_ts,
+                shared,
+                schema.id,
+                owner,
+                region_ids,
+                read_ts,
+                projected_cols.map(|c| c.to_vec()),
+                push_filter.cloned(),
             ));
         }
     }
-    for (owner, res) in join_all(remote).await {
+    for (owner, res) in pushdown::run_bounded_fanout(remote, DIST_FANOUT_MAX_CONCURRENCY).await {
         match res {
             Ok(rows) => {
                 for (pk, raw) in rows {
@@ -488,11 +597,15 @@ async fn scan_region_remote(
     owner: String,
     region_ids: Vec<u64>,
     read_ts: u64,
+    projected_cols: Option<Vec<usize>>,
+    push_filter: Option<PushFilter>,
 ) -> (String, Result<Vec<(Vec<u8>, Vec<u8>)>, String>) {
     let req = Req::ScanRegion {
         table_id,
         region_ids,
         read_ts,
+        projected_cols,
+        push_filter,
     };
     let res = match sql_rpc_of(shared, &owner) {
         None => Err("no sql_rpc registration".to_string()),

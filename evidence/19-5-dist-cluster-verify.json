@@ -1,0 +1,21 @@
+{
+  "todo": "19-5",
+  "dist_scan_pushdown": {
+    "nodes": 4,
+    "total_rows": 400,
+    "matched_rows": 51,
+    "full_wire_bytes": 1277148,
+    "proj_only_wire_bytes": 20403,
+    "proj_and_filter_wire_bytes": 2727,
+    "proj_wire_reduction_pct": 98.4,
+    "proj_filter_wire_reduction_pct": 99.79,
+    "full_gather_p50_ms": 4.965,
+    "pushed_gather_p50_ms": 1.117,
+    "gather_speedup_x": 4.44
+  },
+  "dist_2pc_concurrent_3node": {
+    "txns": 50,
+    "tps": 143.8,
+    "p50_ms": 6.941
+  }
+}

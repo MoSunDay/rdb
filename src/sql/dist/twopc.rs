@@ -38,9 +38,23 @@ pub async fn run(shared: &Shared, plan: &CommitPlan) -> SqlResult<()> {
     let mut voted: Vec<String> = Vec::new();
     let mut veto: Option<SqlError> = None;
     let mut veto_ts: Option<u64> = None;
-    for (addr, pp) in &plan.participants {
-        match prepare_one(shared, plan, addr, pp).await {
-            Ok(()) => voted.push(addr.clone()),
+    let futs: Vec<_> = plan
+        .participants
+        .iter()
+        .enumerate()
+        .map(|(idx, (addr, pp))| async move {
+            (idx, addr.clone(), prepare_one(shared, plan, addr, pp).await)
+        })
+        .collect();
+    let mut outcomes = super::pushdown::run_bounded_fanout(
+        futs,
+        super::pushdown::DIST_FANOUT_MAX_CONCURRENCY,
+    )
+    .await;
+    outcomes.sort_by_key(|(idx, _, _)| *idx);
+    for (_, addr, res) in outcomes {
+        match res {
+            Ok(()) => voted.push(addr),
             Err(e) => {
                 // A veto must not short-circuit the prepare round: a
                 // sibling participant may hold ANOTHER unobserved commit
@@ -207,77 +221,88 @@ async fn broadcast_decides(
     commit: bool,
     voted: &[String],
 ) -> SqlResult<()> {
-    let mut local_err: Option<SqlError> = None;
-    for addr in voted {
-        let ops_for_addr = plan
-            .participants
-            .get(addr)
-            .map(|pp| pp.index_ops.clone())
-            .unwrap_or_default();
-        if addr == &shared.conf.bind {
-            let _write_guard =
-                crate::sql::tx::commit_latch::acquire_exclusive(shared.sql_ts.commit_latches())
-                    .await;
-            let store = Arc::clone(&shared.store);
-            let dir = crate::sql::columnar::writer::columnar_dir(&shared.conf);
-            let registry = crate::sql::columnar::registry_of(shared);
-            let txn_id = plan.txn_id.clone();
-            let bind = shared.conf.bind.clone();
-            let res = tokio::task::spawn_blocking(move || {
-                participant::decide(
-                    &store,
-                    &dir,
-                    &registry,
-                    &txn_id,
-                    &bind,
-                    commit,
-                    &ops_for_addr,
+    let futs: Vec<_> = voted
+        .iter()
+        .map(|addr| async move {
+            let ops_for_addr = plan
+                .participants
+                .get(addr)
+                .map(|pp| pp.index_ops.clone())
+                .unwrap_or_default();
+            if addr == &shared.conf.bind {
+                let _write_guard = crate::sql::tx::commit_latch::acquire_exclusive(
+                    shared.sql_ts.commit_latches(),
                 )
-            })
-            .await;
-            match res {
-                Ok(Ok(_)) => {}
-                Ok(Err(e)) => {
-                    eprintln!("sql2pc: local decide failed for {}: {e}", plan.txn_id);
-                    if commit {
-                        local_err = Some(SqlError::new(
-                            ErrorCode::Unknown,
-                            format!("sql2pc local decide failed: {e}"),
-                        ));
+                .await;
+                let store = Arc::clone(&shared.store);
+                let dir = crate::sql::columnar::writer::columnar_dir(&shared.conf);
+                let registry = crate::sql::columnar::registry_of(shared);
+                let txn_id = plan.txn_id.clone();
+                let bind = shared.conf.bind.clone();
+                let res = tokio::task::spawn_blocking(move || {
+                    participant::decide(
+                        &store,
+                        &dir,
+                        &registry,
+                        &txn_id,
+                        &bind,
+                        commit,
+                        &ops_for_addr,
+                    )
+                })
+                .await;
+                return match res {
+                    Ok(Ok(_)) => None,
+                    Ok(Err(e)) => {
+                        eprintln!("sql2pc: local decide failed for {}: {e}", plan.txn_id);
+                        commit.then(|| {
+                            SqlError::new(
+                                ErrorCode::Unknown,
+                                format!("sql2pc local decide failed: {e}"),
+                            )
+                        })
                     }
-                }
-                Err(e) => {
-                    eprintln!("sql2pc: local decide join failed for {}: {e}", plan.txn_id);
-                    if commit {
-                        local_err = Some(SqlError::new(
-                            ErrorCode::Unknown,
-                            format!("sql2pc local decide join failed: {e}"),
-                        ));
+                    Err(e) => {
+                        eprintln!("sql2pc: local decide join failed for {}: {e}", plan.txn_id);
+                        commit.then(|| {
+                            SqlError::new(
+                                ErrorCode::Unknown,
+                                format!("sql2pc local decide join failed: {e}"),
+                            )
+                        })
                     }
-                }
+                };
             }
-            // Self slice: the coordinator allocated the ts range, so its
-            // read point already sits at/above the commit ts.
-            continue;
-        }
-        let Some(sql_rpc) = sql_rpc_of(shared, addr) else {
-            eprintln!("sql2pc: {} lost sql_rpc registration mid-txn", addr);
-            continue;
-        };
-        let req = Req::Decide {
-            txn_id: plan.txn_id.clone(),
-            commit,
-            watermark: plan.watermark,
-            index_ops: ops_for_addr,
-        };
-        let token = shared.conf.raft_token.clone();
-        match client::request_authed(&sql_rpc, &token, &req).await {
-            Ok(Resp::Ack) => {}
-            Ok(other) => retry_decide(sql_rpc, token, req, format!("unexpected reply {other:?}")),
-            Err(e) => retry_decide(sql_rpc, token, req, e),
-        }
-    }
-    if let Some(e) = local_err {
+            let Some(sql_rpc) = sql_rpc_of(shared, addr) else {
+                eprintln!("sql2pc: {} lost sql_rpc registration mid-txn", addr);
+                return None;
+            };
+            let req = Req::Decide {
+                txn_id: plan.txn_id.clone(),
+                commit,
+                watermark: plan.watermark,
+                index_ops: ops_for_addr,
+            };
+            let token = shared.conf.raft_token.clone();
+            match client::request_authed(&sql_rpc, &token, &req).await {
+                Ok(Resp::Ack) => {}
+                Ok(other) => {
+                    retry_decide(sql_rpc, token, req, format!("unexpected reply {other:?}"))
+                }
+                Err(e) => retry_decide(sql_rpc, token, req, e),
+            }
+            None
+        })
+        .collect();
+    if let Some(e) = super::pushdown::run_bounded_fanout(
+        futs,
+        super::pushdown::DIST_FANOUT_MAX_CONCURRENCY,
+    )
+    .await
+    .into_iter()
+    .flatten()
+    .next()
+    {
         return Err(e);
     }
     Ok(())

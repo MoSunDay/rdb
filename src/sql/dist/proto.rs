@@ -112,12 +112,20 @@ pub enum Req {
         slot_lo: u16,
         slot_hi: u16,
         read_ts: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        projected_cols: Option<Vec<usize>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        push_filter: Option<super::pushdown::PushFilter>,
     },
     /// ORkv native multi-Region scatter-gather (`11-3`, zero Redis 16,384-slot coupling).
     ScanRegion {
         table_id: u32,
         region_ids: Vec<u64>,
         read_ts: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        projected_cols: Option<Vec<usize>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        push_filter: Option<super::pushdown::PushFilter>,
     },
     /// Columnar scatter-gather: every row of `table_id` this node can see
     /// at `read_ts` (its local Live segments; no slot bands involved).
@@ -230,6 +238,15 @@ mod tests {
                 slot_lo: 0,
                 slot_hi: 8191,
                 read_ts: 42,
+                projected_cols: Some(vec![0, 2]),
+                push_filter: None,
+            },
+            Req::ScanRegion {
+                table_id: 5,
+                region_ids: vec![1, 2],
+                read_ts: 42,
+                projected_cols: None,
+                push_filter: None,
             },
             Req::ScanColumnar {
                 table_id: 5,

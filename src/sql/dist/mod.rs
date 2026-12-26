@@ -67,9 +67,13 @@ pub mod gather;
 pub mod participant;
 pub mod plan;
 pub mod proto;
+pub mod pushdown;
 pub mod recover;
 pub mod server;
 pub mod twopc;
+
+#[cfg(test)]
+mod pushdown_tests;
 
 use crate::router::{self, RouteDecision};
 use crate::state::Shared;

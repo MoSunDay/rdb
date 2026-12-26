@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Pure-functional performance & concurrency admission gate for rdb + ORkv (06-3).
+"""Pure-functional performance & concurrency admission gate for rdb + ORkv.
 
 Runs in isolated /tmp directories (auto-cleaned on exit):
   1. Embedded comparison: rdb::embedded (ORkv LocalBypass) vs turso-mvcc / turso-wal
@@ -7,7 +7,7 @@ Runs in isolated /tmp directories (auto-cleaned on exit):
   2. Standalone rdb + ORkv (--disable-legacy-raft --storage-backend orkv):
      RESP, MySQL, and Kafka throughput + RSS.
   3. 3-node HA OrkvNativeCluster kernel decay gate:
-     LeaseRead (< 5% decay vs LocalBypass) & SemiSyncQuorumMem (< 15% decay vs LocalBypass)
+     LeaseRead (< 5% decay vs LocalBypass) & SemiSyncQuorumMem (< 5% Round-4 / < 15% legacy)
      plus SyncQuorumDisk reference.
 
 Zero `class` declarations; zero hardcoded secrets.
@@ -29,16 +29,15 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-
-STAGE0_BASELINE_AB97C16: Dict[str, Any] = {
-    "commit": "ab97c16",
-    "note": "Stage-0 baseline (RocksDB + Redis Slot + 16 clients)",
-    "mysql_point_qps": 14114.0,
-    "mysql_write_qps": 491.0,
-    "mysql_mixed_qps": 3918.0,
-    "turso_mvcc_point_qps_ref": 305109.4,
-    "turso_mvcc_write_qps_ref": 537.7,
-}
+from perf_gate_thresholds import (
+    STAGE0_BASELINE_AB97C16,
+    evaluate_gap13_gates,
+    evaluate_opt10_gates,
+    evaluate_round2_20x_gates,
+    evaluate_round3_20x_gates,
+    evaluate_round4_20x_gates,
+    evaluate_v5_storage_gates,
+)
 
 
 def parse_bench_output(raw: str) -> Dict[str, Any]:
@@ -76,23 +75,25 @@ def wait_port(host: str, port: int, timeout_s: float = 15.0) -> bool:
     return False
 
 
-def pick_free_block(host: str, stride: int = 16) -> int:
-    for base in range(29000, 58000, stride):
-        socks = []
+def pick_free_block(host: str, span: int = 16) -> int:
+    for _ in range(64):
+        base = 20000 + secrets.randbelow(20000)
+        socks: List[socket.socket] = []
         ok = True
-        for off in range(stride):
+        for offset in range(span):
             s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             try:
-                s.bind((host, base + off))
+                s.bind((host, base + offset))
                 socks.append(s)
             except OSError:
                 ok = False
+                s.close()
                 break
         for s in socks:
             s.close()
         if ok:
             return base
-    raise RuntimeError(f"no free {stride}-port block on {host}")
+    raise RuntimeError("failed to find free ephemeral port block")
 
 
 def read_rss_kib(pid: int) -> int:
@@ -106,41 +107,43 @@ def read_rss_kib(pid: int) -> int:
 
 
 def run_case(bench_bin: Path, name: str, args: List[str]) -> Dict[str, Any]:
-    proc = subprocess.run([str(bench_bin), *args], capture_output=True, text=True, check=False)
-    combined = proc.stdout + "\n" + proc.stderr
-    parsed = parse_bench_output(combined)
+    proc = subprocess.run(
+        [str(bench_bin), *args],
+        capture_output=True,
+        text=True,
+        check=False,
+        env=os.environ.copy(),
+    )
+    parsed = parse_bench_output(proc.stdout + "\n" + proc.stderr)
     parsed["name"] = name
     parsed["exit_code"] = proc.returncode
-    if proc.returncode != 0 and "first_error" not in parsed:
-        parsed["first_error"] = combined.strip().splitlines()[-1] if combined.strip() else "failed"
     return parsed
 
 
 def run_embedded_suite(
     bench_bin: Path, tmp_dir: Path, clients: int, duration: int, rows: int, skip_turso: bool
 ) -> Dict[str, Dict[str, Any]]:
+    ops = ("point", "write", "mixed", "tx", "range", "json-each")
     out: Dict[str, Dict[str, Any]] = {}
-    sql_ops = ["point", "write", "mixed", "tx", "range", "json-each"]
-    for op in sql_ops:
-        path = tmp_dir / f"emb_rdb_{op}"
+    for op in ops:
+        rpath = tmp_dir / f"emb_rdb_{op}"
         out[f"rdb_embedded_{op}"] = run_case(
             bench_bin,
             f"rdb_embedded_{op}",
             [
-                "--workload", "rdb-embedded", "--turso-op", op, "--turso-path", str(path),
+                "--workload", "rdb-embedded", "--turso-op", op, "--turso-path", str(rpath),
                 "--clients", str(clients), "--rows", str(rows), "--duration", str(duration),
                 "--write-ratio", "20",
             ],
         )
         if not skip_turso:
-            for eng in ("turso-mvcc", "turso-wal"):
-                tpath = tmp_dir / f"{eng}_{op}.db"
-                key = f"{eng.replace('-', '_')}_{op}"
-                out[key] = run_case(
+            for mode in ("turso-mvcc", "turso-wal"):
+                tpath = tmp_dir / f"emb_{mode}_{op}.db"
+                out[f"{mode.replace('-', '_')}_{op}"] = run_case(
                     bench_bin,
-                    key,
+                    f"{mode.replace('-', '_')}_{op}",
                     [
-                        "--workload", eng, "--turso-op", op, "--turso-path", str(tpath),
+                        "--workload", mode, "--turso-op", op, "--turso-path", str(tpath),
                         "--clients", str(clients), "--rows", str(rows), "--duration", str(duration),
                         "--write-ratio", "20",
                     ],
@@ -236,6 +239,7 @@ def evaluate_gates(
     ha: Dict[str, Any],
     min_qps: Dict[str, float],
     skip_turso: bool,
+    ha_semi_sync_max_decay: float,
 ) -> List[str]:
     failures: List[str] = []
     all_cases = [*standalone, *embedded.values(), *ha["cases"].values()]
@@ -255,223 +259,10 @@ def evaluate_gates(
                 failures.append(f"embedded_{op}: rdb({rq:.1f}) < turso-mvcc({tq:.1f})")
     if ha["ha_lease_read_decay_pct"] >= 5.0:
         failures.append(f"ha_lease_read_decay={ha['ha_lease_read_decay_pct']}% >= 5.0%")
-    if ha["ha_semi_sync_write_decay_pct"] >= 15.0:
-        failures.append(f"ha_semi_sync_write_decay={ha['ha_semi_sync_write_decay_pct']}% >= 15.0%")
-    return failures
-
-
-OPT10_THRESHOLDS: Dict[str, Any] = {
-    "count_212k_max_ms": 200.0,
-    "wide_scan_mem_drop_min_pct": 60.0,
-    "mget_500pk_min_speedup_x": 5.0,
-    "join_like_150k_min_speedup_x": 3.0,
-    "ast_cache_parse_drop_min_pct": 85.0,
-    "write_8way_normal_min_tps": 500.0,
-    "hrana_pipeline_min_speedup_x": 3.0,
-    "hrana_p95_drop_min_pct": 50.0,
-    "migrate_244mb_max_s": 30.0,
-    "verify_244mb_max_s": 3.0,
-    "amqp_8q_min_speedup_x": 2.5,
-}
-
-
-def evaluate_opt10_gates(metrics: Dict[str, Any]) -> List[str]:
-    failures: List[str] = []
-    checks = [
-        ("count_212k_ms", "<=", OPT10_THRESHOLDS["count_212k_max_ms"]),
-        ("wide_scan_mem_drop_pct", ">=", OPT10_THRESHOLDS["wide_scan_mem_drop_min_pct"]),
-        ("mget_500pk_speedup_x", ">=", OPT10_THRESHOLDS["mget_500pk_min_speedup_x"]),
-        ("join_like_150k_speedup_x", ">=", OPT10_THRESHOLDS["join_like_150k_min_speedup_x"]),
-        ("ast_cache_parse_drop_pct", ">=", OPT10_THRESHOLDS["ast_cache_parse_drop_min_pct"]),
-        ("write_8way_normal_tps", ">=", OPT10_THRESHOLDS["write_8way_normal_min_tps"]),
-        ("hrana_pipeline_speedup_x", ">=", OPT10_THRESHOLDS["hrana_pipeline_min_speedup_x"]),
-        ("hrana_p95_drop_pct", ">=", OPT10_THRESHOLDS["hrana_p95_drop_min_pct"]),
-        ("migrate_244mb_s", "<=", OPT10_THRESHOLDS["migrate_244mb_max_s"]),
-        ("verify_244mb_s", "<=", OPT10_THRESHOLDS["verify_244mb_max_s"]),
-        ("amqp_8q_speedup_x", ">=", OPT10_THRESHOLDS["amqp_8q_min_speedup_x"]),
-    ]
-    for key, op, limit in checks:
-        if key not in metrics:
-            continue
-        val = float(metrics[key])
-        if (op == "<=" and val > limit) or (op == ">=" and val < limit):
-            failures.append(f"opt10.{key}={val} failed gate {op} {limit}")
-    return failures
-
-
-
-V5_STORAGE_THRESHOLDS: Dict[str, Any] = {
-    "lz4_wire_savings_min_pct": 30.0,
-    "epoch_fence_reject_min_pct": 100.0,
-    "ha5_dual_kill_rpo_zero": 1.0,
-    "ha7_dual_kill_rpo_zero": 1.0,
-    "orkv_sa_after_gc_max": 2.5,
-    "orkv_gc_reclaim_min_pct": 15.0,
-    "orkv_cold_restart_2gb_max_ms": 5000.0,
-}
-
-
-def evaluate_v5_storage_gates(metrics: Dict[str, Any]) -> List[str]:
-    failures: List[str] = []
-    checks = [
-        ("lz4_wire_savings_pct", ">=", V5_STORAGE_THRESHOLDS["lz4_wire_savings_min_pct"]),
-        ("epoch_fence_reject_pct", ">=", V5_STORAGE_THRESHOLDS["epoch_fence_reject_min_pct"]),
-        ("ha5_dual_kill_rpo_zero", ">=", V5_STORAGE_THRESHOLDS["ha5_dual_kill_rpo_zero"]),
-        ("ha7_dual_kill_rpo_zero", ">=", V5_STORAGE_THRESHOLDS["ha7_dual_kill_rpo_zero"]),
-        ("orkv_sa_after_gc", "<=", V5_STORAGE_THRESHOLDS["orkv_sa_after_gc_max"]),
-        ("orkv_gc_reclaim_pct", ">=", V5_STORAGE_THRESHOLDS["orkv_gc_reclaim_min_pct"]),
-        ("orkv_cold_restart_2gb_ms", "<=", V5_STORAGE_THRESHOLDS["orkv_cold_restart_2gb_max_ms"]),
-    ]
-    for key, op, limit in checks:
-        if key not in metrics:
-            continue
-        val = float(metrics[key])
-        if (op == "<=" and val > limit) or (op == ">=" and val < limit):
-            failures.append(f"v5_storage.{key}={val} failed gate {op} {limit}")
-    return failures
-
-
-GAP13_THRESHOLDS: Dict[str, Any] = {
-    "sql_full_64c_min_tps": 3000.0,
-    "sql_complex_3way_join_max_ms": 3.5,
-    "cg_repos_list_max_ms": 12.0,
-    "cg_batch_200_min_rows_per_s": 135000.0,
-    "cg_symbols_search_max_ms": 0.5,
-    "resp_pipe16_set_min_ops_per_s": 7500.0,
-    "resp_pipe64_set_min_ops_per_s": 15000.0,
-    "resp_pubsub_min_ops_per_s": 3000.0,
-    "s3_multipart_ok": 1.0,
-    "es_bulk_5k_min_docs_per_s": 1500.0,
-    "es_bm25_p50_max_ms": 15.0,
-    "es_knn_p50_max_ms": 15.0,
-    "es_hybrid_p50_max_ms": 15.0,
-}
-
-
-def evaluate_gap13_gates(metrics: Dict[str, Any]) -> List[str]:
-    data = metrics.get("gap13_metrics", metrics)
-    failures: List[str] = []
-    checks = [
-        ("sql_full_64c_tps", ">=", GAP13_THRESHOLDS["sql_full_64c_min_tps"]),
-        ("sql_complex_3way_join_p50_ms", "<=", GAP13_THRESHOLDS["sql_complex_3way_join_max_ms"]),
-        ("cg_repos_list_p50_ms", "<=", GAP13_THRESHOLDS["cg_repos_list_max_ms"]),
-        ("cg_batch_200_rows_per_s", ">=", GAP13_THRESHOLDS["cg_batch_200_min_rows_per_s"]),
-        ("cg_symbols_search_p50_ms", "<=", GAP13_THRESHOLDS["cg_symbols_search_max_ms"]),
-        ("resp_pipe16_set_ops_per_s", ">=", GAP13_THRESHOLDS["resp_pipe16_set_min_ops_per_s"]),
-        ("resp_pipe64_set_ops_per_s", ">=", GAP13_THRESHOLDS["resp_pipe64_set_min_ops_per_s"]),
-        ("resp_pubsub_ops_per_s", ">=", GAP13_THRESHOLDS["resp_pubsub_min_ops_per_s"]),
-        ("s3_multipart_ok", ">=", GAP13_THRESHOLDS["s3_multipart_ok"]),
-        ("es_bulk_5k_docs_per_s", ">=", GAP13_THRESHOLDS["es_bulk_5k_min_docs_per_s"]),
-        ("es_bm25_p50_ms", "<=", GAP13_THRESHOLDS["es_bm25_p50_max_ms"]),
-        ("es_knn_p50_ms", "<=", GAP13_THRESHOLDS["es_knn_p50_max_ms"]),
-        ("es_hybrid_p50_ms", "<=", GAP13_THRESHOLDS["es_hybrid_p50_max_ms"]),
-    ]
-    for key, op, limit in checks:
-        if key not in data:
-            failures.append(f"gap13.{key} missing from metrics JSON")
-            continue
-        val = float(data[key])
-        if (op == "<=" and val > limit) or (op == ">=" and val < limit):
-            failures.append(f"gap13.{key}={val} failed gate {op} {limit}")
-    return failures
-
-
-ROUND2_20X_THRESHOLDS: Dict[str, float] = {
-    "sql_full_64c_tps": 12000.0,
-    "cg_batch_200_rows_per_s": 260000.0,
-    "cg_cascade_delete_ms": 20.0,
-    "resp_set_c64_ops_per_s": 25000.0,
-    "resp_pipe64_get_ops_per_s": 350000.0,
-    "s3_put_16k_md5_ops_per_s": 1800.0,
-    "s3_get_16k_ops_per_s": 5000.0,
-    "s3_head_ops_per_s": 8000.0,
-    "es_aggs_hl_p50_ms": 0.8,
-    "es_mixed_speedup_x": 10.0,
-    "kafka_prod_p50_ms": 4.0,
-    "kafka_prod_ops_per_s": 100000.0,
-    "kafka_fetch_p50_ms": 25.0,
-    "kafka_fetch_ops_per_s": 400000.0,
-    "proxy_uds_cabi_qps": 60000.0,
-    "mysql_point_qps": 200000.0,
-    "mysql_write_qps": 10000.0,
-}
-
-
-def evaluate_round2_20x_gates(data: Dict[str, Any]) -> List[str]:
-    failures: List[str] = []
-    checks = [
-        ("sql_full_64c_tps", ">="), ("cg_batch_200_rows_per_s", ">="),
-        ("cg_cascade_delete_ms", "<="), ("resp_set_c64_ops_per_s", ">="),
-        ("resp_pipe64_get_ops_per_s", ">="), ("s3_put_16k_md5_ops_per_s", ">="),
-        ("s3_get_16k_ops_per_s", ">="), ("s3_head_ops_per_s", ">="),
-        ("es_aggs_hl_p50_ms", "<="), ("es_mixed_speedup_x", ">="),
-        ("kafka_prod_p50_ms", "<="), ("kafka_prod_ops_per_s", ">="),
-        ("kafka_fetch_p50_ms", "<="), ("kafka_fetch_ops_per_s", ">="),
-        ("proxy_uds_cabi_qps", ">="), ("mysql_point_qps", ">="),
-        ("mysql_write_qps", ">="),
-    ]
-    for key, op in checks:
-        if key not in data:
-            failures.append(f"round2.{key} missing from metrics JSON")
-            continue
-        val, limit = float(data[key]), ROUND2_20X_THRESHOLDS[key]
-        if (op == "<=" and val > limit) or (op == ">=" and val < limit):
-            failures.append(f"round2.{key}={val} failed gate {op} {limit}")
-    return failures
-
-
-
-ROUND3_20X_THRESHOLDS: Dict[str, float] = {
-    "s3_put_16k_md5_c64_ops_per_s": 18000.0,
-    "s3_get_16k_c32_ops_per_s": 70000.0,
-    "s3_head_16k_c32_ops_per_s": 95000.0,
-    "resp_pipe64_set_c16_ops_per_s": 300000.0,
-    "resp_pipe64_get_c8_ops_per_s": 2500000.0,
-    "resp_set_c256_ops_per_s": 70000.0,
-    "amqp_persistent_confirm_ack_speedup_x": 15.0,
-    "kafka_prod_c16_ops_per_s": 600000.0,
-    "kafka_fetch_c8_ops_per_s": 4500000.0,
-    "kafka_fetch_c8_p50_ms": 9.0,
-    "es_bulk_4w_docs_per_s": 40000.0,
-    "es_post_bulk_aggs_hl_p50_ms": 0.35,
-    "es_simd_vsim_cos_speedup_x": 6.0,
-    "es_bm25_wand_http_speedup_x": 3.0,
-    "sql_full_64c_disjoint_qps": 25000.0,
-    "mysql_write_c32_qps": 18000.0,
-    "sql_tpcc_full_64c_tps": 15000.0,
-    "opencoder_16c_full_tps": 10000.0,
-    "xianmeng_64c_tps": 42000.0,
-    "cg_batch_200_rows_per_s": 300000.0,
-    "cg_cascade_delete_ms": 15.0,
-    "proxy_uds_single_step_p50_ms": 0.016,
-    "proxy_uds_cabi_qps": 550000.0,
-}
-
-
-def evaluate_round3_20x_gates(data: Dict[str, Any]) -> List[str]:
-    metrics = data.get("round3_metrics", data)
-    failures: List[str] = []
-    checks = [
-        ("s3_put_16k_md5_c64_ops_per_s", ">="), ("s3_get_16k_c32_ops_per_s", ">="),
-        ("s3_head_16k_c32_ops_per_s", ">="), ("resp_pipe64_set_c16_ops_per_s", ">="),
-        ("resp_pipe64_get_c8_ops_per_s", ">="), ("resp_set_c256_ops_per_s", ">="),
-        ("amqp_persistent_confirm_ack_speedup_x", ">="), ("kafka_prod_c16_ops_per_s", ">="),
-        ("kafka_fetch_c8_ops_per_s", ">="), ("kafka_fetch_c8_p50_ms", "<="),
-        ("es_bulk_4w_docs_per_s", ">="), ("es_post_bulk_aggs_hl_p50_ms", "<="),
-        ("es_simd_vsim_cos_speedup_x", ">="), ("es_bm25_wand_http_speedup_x", ">="),
-        ("sql_full_64c_disjoint_qps", ">="), ("mysql_write_c32_qps", ">="),
-        ("sql_tpcc_full_64c_tps", ">="), ("opencoder_16c_full_tps", ">="),
-        ("xianmeng_64c_tps", ">="), ("cg_batch_200_rows_per_s", ">="),
-        ("cg_cascade_delete_ms", "<="), ("proxy_uds_single_step_p50_ms", "<="),
-        ("proxy_uds_cabi_qps", ">="),
-    ]
-    for key, op in checks:
-        if key not in metrics:
-            failures.append(f"round3.{key} missing from metrics JSON")
-            continue
-        val, limit = float(metrics[key]), ROUND3_20X_THRESHOLDS[key]
-        if (op == "<=" and val > limit) or (op == ">=" and val < limit):
-            failures.append(f"round3.{key}={val} failed gate {op} {limit}")
+    if ha["ha_semi_sync_write_decay_pct"] >= ha_semi_sync_max_decay:
+        failures.append(
+            f"ha_semi_sync_write_decay={ha['ha_semi_sync_write_decay_pct']}% >= {ha_semi_sync_max_decay}%"
+        )
     return failures
 
 
@@ -492,6 +283,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--gap13-json", default="", help="Optional Initiative-13 gap-closure metrics JSON to gate")
     p.add_argument("--round2-json", default="", help="Optional Initiative-15 Round-2 20x metrics JSON to gate")
     p.add_argument("--round3-json", default="", help="Optional Initiative-17 Round-3 20x metrics JSON to gate")
+    p.add_argument("--round4-json", default="", help="Optional Initiative-19 Round-4 20x metrics JSON to gate")
     p.add_argument("--out", default="", help="Optional JSON output path")
     return p.parse_args()
 
@@ -523,22 +315,22 @@ def main() -> int:
             rdb_bin, bench_bin, tmp_dir, args.host, port,
             args.clients, args.duration, args.rows, args.extra_rdb_arg,
         )
-        failures = evaluate_gates(standalone, embedded, ha, min_qps, args.skip_turso)
-        if args.opt10_json:
-            opt10_metrics = json.loads(Path(args.opt10_json).read_text(encoding="utf-8"))
-            failures.extend(evaluate_opt10_gates(opt10_metrics))
-        if args.v5_storage_json:
-            v5_metrics = json.loads(Path(args.v5_storage_json).read_text(encoding="utf-8"))
-            failures.extend(evaluate_v5_storage_gates(v5_metrics))
-        if args.gap13_json:
-            gap13_metrics = json.loads(Path(args.gap13_json).read_text(encoding="utf-8"))
-            failures.extend(evaluate_gap13_gates(gap13_metrics))
-        if args.round2_json:
-            r2_metrics = json.loads(Path(args.round2_json).read_text(encoding="utf-8"))
-            failures.extend(evaluate_round2_20x_gates(r2_metrics))
-        if args.round3_json:
-            r3_metrics = json.loads(Path(args.round3_json).read_text(encoding="utf-8"))
-            failures.extend(evaluate_round3_20x_gates(r3_metrics))
+        ha_max_decay = 5.0 if args.round4_json else 15.0
+        failures = evaluate_gates(
+            standalone, embedded, ha, min_qps, args.skip_turso, ha_max_decay
+        )
+        gate_specs = [
+            (args.opt10_json, evaluate_opt10_gates),
+            (args.v5_storage_json, evaluate_v5_storage_gates),
+            (args.gap13_json, evaluate_gap13_gates),
+            (args.round2_json, evaluate_round2_20x_gates),
+            (args.round3_json, evaluate_round3_20x_gates),
+            (args.round4_json, evaluate_round4_20x_gates),
+        ]
+        for json_path, evaluator in gate_specs:
+            if json_path:
+                metrics = json.loads(Path(json_path).read_text(encoding="utf-8"))
+                failures.extend(evaluator(metrics))
         report = {
             "ok": not failures,
             "clients": args.clients,
