@@ -1,6 +1,5 @@
 //! String / basic commands (Go `internal/command/string.go` + `othes.go`).
 
-use std::sync::Arc;
 
 use crate::store::WriteBatch;
 
@@ -16,7 +15,6 @@ use crate::resp::codec::{
     append_array, append_bulk, append_bulk_string, append_error, append_int, append_null,
     append_string,
 };
-use crate::store::{self};
 
 pub(crate) fn arity(out: &mut Vec<u8>, cmd: &str) {
     append_error(
@@ -231,7 +229,9 @@ pub async fn del(ctx: &mut Ctx<'_>) {
     }
     let key = std::mem::take(&mut ctx.args[0]);
     ctx.wrote = true; // write command: implicit UNWATCH outside MULTI
-    let res = store::del_async(Arc::clone(&ctx.shared.store), ctx.prefix_key.clone(), key).await;
+    let mut wb = WriteBatch::with_capacity(1);
+    wb.delete(codec::string_key(&ctx.prefix_key, &key));
+    let res = ctx.commit(wb).await.map(|_| true);
     append_int(ctx.out, i64::from(matches!(res, Ok(true))));
 }
 

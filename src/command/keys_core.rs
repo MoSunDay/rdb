@@ -18,7 +18,7 @@ use crate::ds::codec;
 use crate::ds::expire;
 use crate::ds::latch;
 use crate::state::Shared;
-use crate::store::{self, ops, Store};
+use crate::store::{ops, Store};
 
 /// What one user key currently is. Store errors resolve as `Missing`
 /// (key-space reads are best-effort, matching Go).
@@ -237,7 +237,11 @@ pub async fn delete_records(
     match state {
         KeyState::Missing => Ok(false),
         KeyState::RawString { .. } => {
-            store::del_async(Arc::clone(&shared.store), prefix.to_vec(), key.to_vec()).await
+            let mut wb = WriteBatch::with_capacity(1);
+            wb.delete(codec::string_key(&prefix, key));
+            crate::resp::write_group_commit::commit_resp_batch(Arc::clone(&shared.store), wb)
+                .await
+                .map(|_| true)
         }
         KeyState::Enveloped {
             kind, expire_ms, ..
@@ -252,7 +256,7 @@ pub async fn delete_records(
                 key,
                 expire_ms,
             );
-            ops::batch_write_async(Arc::clone(&shared.store), batch)
+            crate::resp::write_group_commit::commit_resp_batch(Arc::clone(&shared.store), batch)
                 .await
                 .map(|_| {
                     // A deleted stream family must not leave dirty cached
@@ -320,7 +324,7 @@ pub async fn apply_ttl(
             KeyState::Missing => unreachable!("checked above"),
         }
     }
-    ops::batch_write_async(Arc::clone(&shared.store), batch)
+    crate::resp::write_group_commit::commit_resp_batch(Arc::clone(&shared.store), batch)
         .await
         .map(|_| {
             // See delete_records: same protection for the past-deadline
@@ -362,7 +366,7 @@ pub async fn persist_key(
                 batch.put(&root, codec::encode_envelope(0, &payload));
             }
             expire::set_ttl_entries(&mut batch, &prefix, root, expire_ms, 0);
-            ops::batch_write_async(Arc::clone(&shared.store), batch)
+            crate::resp::write_group_commit::commit_resp_batch(Arc::clone(&shared.store), batch)
                 .await
                 .map(|_| {
                     if kind == codec::KIND_SEARCH_META {
@@ -524,7 +528,7 @@ async fn rename_under(
         }
         KeyState::Missing => unreachable!("checked above"),
     }
-    ops::batch_write_async(Arc::clone(&shared.store), batch)
+    crate::resp::write_group_commit::commit_resp_batch(Arc::clone(&shared.store), batch)
         .await
         .map(|_| {
             if stream {

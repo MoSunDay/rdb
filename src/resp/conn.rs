@@ -63,7 +63,7 @@ const OUT_FLUSH_THRESHOLD: usize = 64 * 1024;
 /// lift for the rest of the connection.
 const PREAUTH_DEADLINE: Duration = Duration::from_secs(30);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
-const SHRINK_THRESHOLD: usize = 64 * 1024;
+const SHRINK_THRESHOLD: usize = 256 * 1024;
 
 async fn write_all_timed(wr: &mut tokio::net::tcp::OwnedWriteHalf, data: &[u8]) -> Result<(), ()> {
     tokio::time::timeout(WRITE_TIMEOUT, wr.write_all(data))
@@ -119,9 +119,10 @@ async fn handle_conn_inner(sock: TcpStream, shared: Arc<state::Shared>) {
     let client_id = crate::command::client_cmd::register_client(peer_addr.clone());
     let _client_guard = ClientGuard(client_id);
     let (mut rd, mut wr) = sock.into_split();
-    let mut buf: Vec<u8> = Vec::with_capacity(1024);
-    let mut out: Vec<u8> = Vec::with_capacity(1024);
+    let mut buf: Vec<u8> = Vec::with_capacity(16 * 1024);
+    let mut out: Vec<u8> = Vec::with_capacity(16 * 1024);
     let mut chunk = vec![0u8; 65_536];
+    let mut parsed_cmds: Vec<Vec<Vec<u8>>> = Vec::with_capacity(64);
     let mut authed = false;
     // Per-connection transaction + RESP protocol state; dropped with the socket.
     let mut conn_state = ConnState {
@@ -200,10 +201,11 @@ async fn handle_conn_inner(sock: TcpStream, shared: Arc<state::Shared>) {
             return;
         }
 
-        // Parse all complete commands currently buffered (pipelining + write coalescing).
-        let mut parsed_cmds: Vec<Vec<Vec<u8>>> = Vec::new();
+        // Parse all complete commands currently buffered in O(N) single pass (`15-2`: zero O(N^2) drain).
+        parsed_cmds.clear();
+        let mut parse_off = 0usize;
         loop {
-            match codec::parse_command(&buf) {
+            match codec::parse_command(&buf[parse_off..]) {
                 codec::ParseOutcome::Incomplete => break,
                 codec::ParseOutcome::ProtocolError { msg, .. } => {
                     codec::append_error(&mut out, &format!("ERR {msg}"));
@@ -211,27 +213,47 @@ async fn handle_conn_inner(sock: TcpStream, shared: Arc<state::Shared>) {
                     return;
                 }
                 codec::ParseOutcome::Complete { args, consumed } => {
-                    buf.drain(..consumed);
+                    parse_off += consumed;
                     parsed_cmds.push(args);
                 }
             }
+        }
+        if parse_off == buf.len() {
+            buf.clear();
+        } else if parse_off > 0 {
+            buf.drain(..parse_off);
         }
 
         let mut close = false;
         let mut idx = 0usize;
         while idx < parsed_cmds.len() {
-            // Fast path: coalesce >= 2 consecutive plain SET commands into ONE atomic WriteBatch!
+            // Fast paths (`15-2`): batched reads (GET/EXISTS/MGET) & coalesced writes (SET/DEL/INCR/HSET).
             if authed && !conn_state.in_multi() && !super::pubsub::is_active(&pubsub_sess) {
-                let run_len = super::pipeline_batch::eligible_set_run_len(&shared, &parsed_cmds[idx..]);
-                if run_len >= 2 {
-                    super::pipeline_batch::exec_set_run(
-                        &shared,
-                        &parsed_cmds[idx..idx + run_len],
-                        &mut conn_state,
-                        &mut out,
-                    )
-                    .await;
-                    idx += run_len;
+                let read_n = super::pipeline_read::try_exec_read_run(
+                    &shared,
+                    &parsed_cmds[idx..],
+                    conn_state.proto_ver,
+                    &mut out,
+                );
+                if read_n >= 2 {
+                    idx += read_n;
+                    if out.len() >= OUT_FLUSH_THRESHOLD {
+                        if write_all_timed(&mut wr, &out).await.is_err() {
+                            return;
+                        }
+                        out.clear();
+                    }
+                    continue;
+                }
+                let write_n = super::pipeline_batch::try_exec_write_run(
+                    &shared,
+                    &parsed_cmds[idx..],
+                    &mut conn_state,
+                    &mut out,
+                )
+                .await;
+                if write_n >= 2 {
+                    idx += write_n;
                     if out.len() >= OUT_FLUSH_THRESHOLD {
                         if write_all_timed(&mut wr, &out).await.is_err() {
                             return;
@@ -316,10 +338,10 @@ async fn handle_conn_inner(sock: TcpStream, shared: Arc<state::Shared>) {
             out.clear();
         }
         if buf.is_empty() && buf.capacity() > SHRINK_THRESHOLD {
-            buf.shrink_to(4096);
+            buf.shrink_to(16 * 1024);
         }
         if out.is_empty() && out.capacity() > SHRINK_THRESHOLD {
-            out.shrink_to(4096);
+            out.shrink_to(16 * 1024);
         }
         if close {
             return;

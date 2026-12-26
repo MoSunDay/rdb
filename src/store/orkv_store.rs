@@ -20,6 +20,7 @@ use orkv_rdb_compat as compat;
 
 use super::batch::{into_lsm_batch, WriteBatch};
 use super::group_commit::GroupCommitCoalescer;
+use crate::resp::write_group_commit::RespGroupCommitter;
 use super::rocksdb::SyncMode;
 
 #[path = "orkv_scan.rs"]
@@ -76,6 +77,7 @@ pub struct OrkvStore {
     path: PathBuf,
     open_sync: SyncMode,
     coalescer: Arc<GroupCommitCoalescer>,
+    resp_gc: Arc<RespGroupCommitter>,
     has_dispatch: AtomicBool,
     write_dispatch: RwLock<Option<WriteDispatchFn>>,
 }
@@ -102,6 +104,7 @@ pub fn open_with_sync(path: &str, sync: SyncMode) -> Result<OrkvStore, String> {
         path: PathBuf::from(path),
         open_sync: sync,
         coalescer: Arc::new(GroupCommitCoalescer::default()),
+        resp_gc: Arc::new(RespGroupCommitter::default()),
         has_dispatch: AtomicBool::new(false),
         write_dispatch: RwLock::new(None),
     })
@@ -117,6 +120,11 @@ pub(super) fn group_commit_coalescer(store: &OrkvStore) -> Arc<GroupCommitCoales
     Arc::clone(&store.coalescer)
 }
 
+/// Shared cross-connection RESP write group-commit coordinator (`15-2`).
+pub fn resp_group_committer(store: &OrkvStore) -> Arc<RespGroupCommitter> {
+    Arc::clone(&store.resp_gc)
+}
+
 pub fn open_read_only(path: &str) -> Result<OrkvStore, String> {
     let lsm =
         open_lsm_readonly(Path::new(path), rdb_compat_config().lsm).map_err(|e| e.to_string())?;
@@ -125,6 +133,7 @@ pub fn open_read_only(path: &str) -> Result<OrkvStore, String> {
         path: PathBuf::from(path),
         open_sync: SyncMode::Full,
         coalescer: Arc::new(GroupCommitCoalescer::default()),
+        resp_gc: Arc::new(RespGroupCommitter::default()),
         has_dispatch: AtomicBool::new(false),
         write_dispatch: RwLock::new(None),
     })

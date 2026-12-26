@@ -9,7 +9,9 @@ pub mod client;
 pub mod codec;
 pub mod conn;
 pub mod pipeline_batch;
+pub mod pipeline_read;
 pub mod pubsub;
+pub mod write_group_commit;
 pub mod pubsub_cmd;
 pub mod resp3;
 

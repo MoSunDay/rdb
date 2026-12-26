@@ -93,7 +93,11 @@ impl<'a> Ctx<'a> {
     /// during EXEC replays, is covered by the transaction's latches.
     pub async fn commit(&mut self, batch: crate::store::WriteBatch) -> Result<(), String> {
         self.wrote = true;
-        crate::store::ops::batch_write_async(std::sync::Arc::clone(&self.shared.store), batch).await
+        crate::resp::write_group_commit::commit_resp_batch(
+            std::sync::Arc::clone(&self.shared.store),
+            batch,
+        )
+        .await
     }
 }
 

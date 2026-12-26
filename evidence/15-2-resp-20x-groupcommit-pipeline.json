@@ -1,0 +1,167 @@
+{
+  "todo": "15-2",
+  "title": "RESP 跨连接写组提交 + 全命令管线批读/批写与响应缓冲复用",
+  "durability_disclosure": {
+    "storage_backend": "ORkv default SyncMode::Full (GroupCommitSync fdatasync per flush wave, strict RPO=0)",
+    "sigkill_verified": true
+  },
+  "cross_conn_redispy_async_full_fsync": {
+    "set_c32": {
+      "ops": 4800,
+      "elapsed_s": 0.3643,
+      "ops_per_s": 13174.2,
+      "p50_ms": 2.319,
+      "p95_ms": 3.496,
+      "p99_ms": 4.021
+    },
+    "set_c64": {
+      "ops": 9600,
+      "elapsed_s": 0.3684,
+      "ops_per_s": 26060.3,
+      "p50_ms": 2.281,
+      "p95_ms": 3.246,
+      "p99_ms": 5.572
+    },
+    "hset_c64": {
+      "ops": 9600,
+      "elapsed_s": 0.386,
+      "ops_per_s": 24868.2,
+      "p50_ms": 2.432,
+      "p95_ms": 3.857,
+      "p99_ms": 5.553
+    },
+    "lpush_c64": {
+      "ops": 5120,
+      "elapsed_s": 0.2146,
+      "ops_per_s": 23854.7,
+      "p50_ms": 2.417,
+      "p95_ms": 4.799,
+      "p99_ms": 5.661
+    },
+    "del_c64": {
+      "ops": 9600,
+      "elapsed_s": 0.3315,
+      "ops_per_s": 28957.9,
+      "p50_ms": 2.113,
+      "p95_ms": 2.784,
+      "p99_ms": 4.904
+    },
+    "incr_c64": {
+      "ops": 9600,
+      "elapsed_s": 0.3694,
+      "ops_per_s": 25990.2,
+      "p50_ms": 2.338,
+      "p95_ms": 3.299,
+      "p99_ms": 5.327
+    }
+  },
+  "cross_conn_raw_tcp_full_fsync": {
+    "set_c32": {
+      "ops": 6400,
+      "elapsed_s": 0.4227,
+      "ops_per_s": 15140.2,
+      "p50_ms": 2.058,
+      "p95_ms": 2.467,
+      "p99_ms": 2.91
+    },
+    "set_c64": {
+      "ops": 12800,
+      "elapsed_s": 0.4489,
+      "ops_per_s": 28515.3,
+      "p50_ms": 2.187,
+      "p95_ms": 2.723,
+      "p99_ms": 3.262
+    },
+    "hset_c64": {
+      "ops": 12800,
+      "elapsed_s": 0.4858,
+      "ops_per_s": 26348.8,
+      "p50_ms": 2.402,
+      "p95_ms": 2.86,
+      "p99_ms": 3.332
+    },
+    "lpush_c64": {
+      "ops": 6400,
+      "elapsed_s": 0.2413,
+      "ops_per_s": 26525.7,
+      "p50_ms": 2.368,
+      "p95_ms": 2.952,
+      "p99_ms": 3.271
+    },
+    "del_c64": {
+      "ops": 12800,
+      "elapsed_s": 0.4285,
+      "ops_per_s": 29868.2,
+      "p50_ms": 2.089,
+      "p95_ms": 2.578,
+      "p99_ms": 3.014
+    }
+  },
+  "pipeline64_redispy": {
+    "get": {
+      "ops": 25600,
+      "elapsed_s": 0.2201,
+      "ops_per_s": 116308.9,
+      "p50_ms": 0.441,
+      "p95_ms": 1.112,
+      "p99_ms": 1.153
+    },
+    "set": {
+      "ops": 9600,
+      "elapsed_s": 0.4597,
+      "ops_per_s": 20883.9,
+      "p50_ms": 3.045,
+      "p95_ms": 4.028,
+      "p99_ms": 4.157
+    },
+    "hset": {
+      "ops": 9600,
+      "elapsed_s": 0.3272,
+      "ops_per_s": 29341.4,
+      "p50_ms": 2.012,
+      "p95_ms": 3.144,
+      "p99_ms": 3.758
+    },
+    "del": {
+      "ops": 9600,
+      "elapsed_s": 0.3215,
+      "ops_per_s": 29860.6,
+      "p50_ms": 2.003,
+      "p95_ms": 2.686,
+      "p99_ms": 2.787
+    },
+    "incr": {
+      "ops": 9600,
+      "elapsed_s": 0.2858,
+      "ops_per_s": 33593.8,
+      "p50_ms": 1.826,
+      "p95_ms": 2.399,
+      "p99_ms": 2.545
+    }
+  },
+  "pipeline64_raw_tcp": {
+    "get_c1": {
+      "ops": 51200,
+      "elapsed_s": 0.0356,
+      "ops_per_s": 1438624.7,
+      "p50_ms": 0.043,
+      "p95_ms": 0.047,
+      "p99_ms": 0.05
+    },
+    "get_c8": {
+      "ops": 256000,
+      "elapsed_s": 0.1004,
+      "ops_per_s": 2550116.8,
+      "p50_ms": 0.164,
+      "p95_ms": 0.411,
+      "p99_ms": 0.596
+    }
+  },
+  "sigkill_rpo_zero": {
+    "acked_writes": 1600,
+    "recovered_writes": 1600,
+    "lost_writes": 0,
+    "rpo_zero": true,
+    "sigkill_restart_ms": 1830.23
+  }
+}
