@@ -194,7 +194,11 @@ pub(crate) fn try_fast_group_count(
     }
 
     let groups_res = if is_autocommit && !plan.group_nullable {
-        if let Some(idx_def) = find_covering_group_index(&plan.schema, plan.group_col_idx) {
+        let idx_clean = find_covering_group_index(&plan.schema, plan.group_col_idx).filter(|d| {
+            let cp = composite::index_ns_id(&plan.schema, d);
+            !shared.sql_ts.is_index_dirty(&shared.store, plan.schema.id, cp)
+        });
+        if let Some(idx_def) = idx_clean {
             crate::monitor_sql::inc_scan_path(&shared.monitor.sql_storage, "index_lookup");
             scan_index_only_group_count(&shared.store, &plan.schema, idx_def, plan.group_col_type)
         } else {

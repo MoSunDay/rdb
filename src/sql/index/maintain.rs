@@ -172,12 +172,16 @@ pub fn apply_ops(batch: &mut WriteBatch, ops: IndexOps) {
         match val {
             Some(v) => puts.push((key, v)),
             None => {
-                batch.delete(key);
+                batch.delete_owned(key);
             }
         }
     }
     for (key, v) in puts {
-        batch.put(key, v);
+        if v.is_empty() {
+            batch.put_empty_owned(key);
+        } else {
+            batch.put_bytes_owned(key, bytes::Bytes::from(v));
+        }
     }
 }
 

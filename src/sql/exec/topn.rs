@@ -216,7 +216,9 @@ pub async fn materialize_query(
             t.staged_schemas
                 .contains_key(&schema.name.to_ascii_lowercase())
         });
-        let allow_covering = !has_staged_ddl && txn.is_none_or(|t| t.writes.is_empty());
+        let allow_covering = !has_staged_ddl
+            && txn.is_none_or(|t| t.writes.is_empty())
+            && !shared.sql_ts.has_dirty_index_on_table(&shared.store, schema.id);
         let path = if has_staged_ddl {
             plan::Path::SeqScan
         } else {

@@ -62,6 +62,7 @@ pub(crate) fn substitute(stmt: &mut Statement, sess: &SessionState) {
                         }
                     }
                 }
+                InsertSource::LiteralValues(_) => {}
                 InsertSource::Select(cq) => substitute_compound(cq, sess),
             }
             // ODKU assignments evaluate in the same statement: a

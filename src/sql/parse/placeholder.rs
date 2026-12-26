@@ -32,6 +32,7 @@ fn walk_stmt(stmt: &Statement, f: &mut impl FnMut(&Expr)) {
         } => {
             match source {
                 InsertSource::Values(rows) => rows.iter().flatten().for_each(|e| walk_expr(e, f)),
+                InsertSource::LiteralValues(_) => {}
                 InsertSource::Select(cq) => walk_compound(cq, f),
             }
             if let Some(a) = conflict.assignments() {

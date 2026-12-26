@@ -20,7 +20,6 @@
 //! nothing staged ever touched the store.
 
 use std::collections::BTreeMap;
-use std::ops::Range;
 use std::sync::Arc;
 
 use crate::store::WriteBatch;
@@ -33,7 +32,6 @@ use crate::sql::tx::floor;
 use crate::sql::tx::Oracle;
 use crate::state::Shared;
 use crate::store::ops;
-use crate::store::Store;
 
 /// Buffered write identity: `(table_id, encoded primary key)`.
 pub type TxnKey = (u32, Vec<u8>);
@@ -67,6 +65,17 @@ pub struct Savepoint {
     pub staged_sequences: BTreeMap<String, (i64, i64)>,
 }
 
+/// Deferred bulk indexed DELETE staged in a transaction (`15-1`): avoids per-row
+/// `mget` + `BTreeMap` overhead when deleting `>= 256` rows by non-unique secondary index.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BulkIndexDelete {
+    pub schema: TableSchema,
+    pub filter_col_pos: u32,
+    pub filter_prefix: Vec<u8>,
+    pub other_sec_cols: Vec<u32>,
+    pub pks: Vec<Vec<u8>>,
+}
+
 /// One open snapshot transaction: pure state, no behavior attached.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Txn {
@@ -94,6 +103,10 @@ pub struct Txn {
     pub staged_schemas: BTreeMap<String, Option<TableSchema>>,
     /// Transaction-local AUTO_INCREMENT bumps (`table_name -> (next, hwm)`), flushed at COMMIT.
     pub staged_sequences: BTreeMap<String, (i64, i64)>,
+    /// Whole-value secondary-index prefix deletes `(table_id, col_pos, prefix)` (`15-1`).
+    pub bulk_idx_deletes: Vec<(u32, u32, Vec<u8>)>,
+    /// Deferred bulk indexed deletes flushed directly into `WriteBatch` at COMMIT (`15-1`).
+    pub bulk_deletes: Vec<BulkIndexDelete>,
 }
 
 /// BEGIN: pin the latest committed timestamp and register the snapshot
@@ -112,6 +125,25 @@ pub fn begin(oracle: &Oracle) -> Txn {
         staged_ddl: Vec::new(),
         staged_schemas: BTreeMap::new(),
         staged_sequences: BTreeMap::new(),
+        bulk_idx_deletes: Vec::new(),
+        bulk_deletes: Vec::new(),
+    }
+}
+
+/// Materialize any staged `bulk_deletes` into `txn.writes` so subsequent intra-txn
+/// reads/writes/savepoints observe 100% exact transactional overlay semantics.
+pub fn materialize_bulk_deletes(txn: &mut Txn) {
+    if txn.bulk_deletes.is_empty() {
+        return;
+    }
+    let staged = std::mem::take(&mut txn.bulk_deletes);
+    for bd in staged {
+        let tid = bd.schema.id;
+        txn.bulk_idx_deletes
+            .push((tid, bd.filter_col_pos, bd.filter_prefix));
+        for pk in bd.pks {
+            txn.writes.insert((tid, pk), TxnWrite::Tombstone);
+        }
     }
 }
 
@@ -312,90 +344,10 @@ pub fn merge_rows(
     Ok(merged.into_values().collect())
 }
 
-/// First-committer-wins validation: every staged pk must have its
-/// newest committed version at `ts <= read_ts`. A version committed
-/// after our snapshot means someone else won the race -> 1213.
-pub fn conflict_check(store: &Store, txn: &Txn) -> SqlResult<()> {
-    for (table_id, pk) in txn.writes.keys() {
-        if let Some(ts) = newest_version_ts(store, *table_id, pk).map_err(SqlError::from)? {
-            if ts > txn.read_ts {
-                return Err(SqlError::new(
-                    ErrorCode::WriteConflict,
-                    format!(
-                        "write-write conflict on PK (table {table_id}, key {}): \
-                         committed at ts {ts} after snapshot ts {}",
-                        hex(pk),
-                        txn.read_ts
-                    ),
-                ));
-            }
-        }
-    }
-    Ok(())
-}
+pub use super::group_commit::{conflict_check, conflict_check_with_schemas};
+pub(crate) use super::group_commit::{newest_version_ts, newest_version_ts_at_prefix};
 
-/// Newest committed version ts of (table_id, pk_key), if any. The
-/// versions of one pk sort newest-first, so the FIRST store key at or
-/// after the version prefix is the newest one -- one seek per staged pk.
-/// Prepared (0x02) versions count too: an in-flight 2PC write must
-/// lose a racing prepare exactly like a committed one.
-/// Schema-aware first-committer-wins conflict check (supports both slot-free
-/// `ordered_native` tables and legacy slotted tables).
-pub fn conflict_check_with_schemas(
-    store: &Store,
-    txn: &Txn,
-    schemas: &BTreeMap<u32, TableSchema>,
-) -> SqlResult<()> {
-    for (table_id, pk) in txn.writes.keys() {
-        let prefix = match schemas.get(table_id) {
-            Some(s) => row::version_prefix_for(s, pk),
-            None => row::version_prefix(*table_id, pk),
-        };
-        if let Some(ts) = newest_version_ts_at_prefix(store, &prefix).map_err(SqlError::from)? {
-            if ts > txn.read_ts {
-                return Err(SqlError::new(
-                    ErrorCode::WriteConflict,
-                    format!(
-                        "write-write conflict on PK (table {table_id}, key {}):                          committed at ts {ts} after snapshot ts {}",
-                        hex(pk),
-                        txn.read_ts
-                    ),
-                ));
-            }
-        }
-    }
-    Ok(())
-}
-
-pub(crate) fn newest_version_ts(
-    store: &Store,
-    table_id: u32,
-    pk_key: &[u8],
-) -> Result<Option<u64>, String> {
-    let prefix = row::version_prefix(table_id, pk_key);
-    newest_version_ts_at_prefix(store, &prefix)
-}
-
-pub(crate) fn newest_version_ts_at_prefix(
-    store: &Store,
-    prefix: &[u8],
-) -> Result<Option<u64>, String> {
-    if let Some(ts) =
-        crate::sql::storage::latest::probe_newest_ts_from_version_prefix(store, prefix)?
-    {
-        return Ok(Some(ts));
-    }
-    let Some(key) = ops::first_key_from(store, prefix)? else {
-        return Ok(None);
-    };
-    if !key.starts_with(prefix) {
-        return Ok(None);
-    }
-    Ok(row::parse_version_key(&key).map(|(_, _, _, ts)| ts))
-}
-
-/// Schemas of every table the write set touches, by table id.
-pub fn written_schemas(shared: &Shared, txn: &Txn) -> BTreeMap<u32, TableSchema> {
+pub(crate) fn written_schemas(shared: &Shared, txn: &Txn) -> BTreeMap<u32, TableSchema> {
     let ids: Vec<u32> = txn.writes.keys().map(|(id, _)| *id).collect();
     catalog::list_tables(shared)
         .into_iter()
@@ -404,44 +356,7 @@ pub fn written_schemas(shared: &Shared, txn: &Txn) -> BTreeMap<u32, TableSchema>
         .collect()
 }
 
-/// The commit MVCC batch: staged writes in deterministic
-/// `(table_id, pk_key)` order, one timestamp each from `ts_range`
-/// (consumed sequentially). Exactly one version per staged write --
-/// intra-txn overwrite already collapsed in the buffer.
-pub fn build_commit_batch(
-    writes: &BTreeMap<TxnKey, TxnWrite>,
-    schemas: &BTreeMap<u32, TableSchema>,
-    ts_range: Range<u64>,
-) -> SqlResult<WriteBatch> {
-    let mut batch = WriteBatch::default();
-    for (i, ((table_id, pk), w)) in writes.iter().enumerate() {
-        let next = ts_range.start + i as u64;
-        let schema = schemas.get(table_id).ok_or_else(|| {
-            SqlError::new(
-                ErrorCode::NoSuchTable,
-                format!("table {table_id} was dropped during the transaction"),
-            )
-        })?;
-        let val = match w {
-            TxnWrite::Row(values) => row::encode_row(schema, values).map_err(SqlError::from)?,
-            TxnWrite::Tombstone => row::encode_tombstone(),
-        };
-        crate::sql::storage::latest::put_version_and_shadow(
-            &mut batch,
-            schema,
-            row::slot_of(*table_id, pk),
-            pk,
-            next,
-            val,
-        );
-    }
-    // Same-batch ts floor (restart clock fencing, see tx::floor): the
-    // caller re-stamps with the WHOLE txn's range end - 1 when columnar
-    // segment metas (which take the range's tail timestamps) join this
-    // batch -- last stamp wins, so the floor stays the batch max.
-    floor::stamp(&mut batch, ts_range.end - 1);
-    Ok(batch)
-}
+pub use super::group_commit::build_commit_batch;
 
 /// COMMIT: validate -> stamp -> flush. The snapshot is released on every
 /// exit path; a failed commit leaves nothing behind (the caller dropped
@@ -452,21 +367,30 @@ pub async fn commit(shared: &Shared, txn: Txn) -> SqlResult<()> {
 
 /// Commit `txn` honoring session `PRAGMA synchronous` (`0=OFF, 1=NORMAL, 2+=FULL`).
 pub async fn commit_with_sync(shared: &Shared, txn: Txn, sync_level: i64) -> SqlResult<()> {
-    let out = commit_inner(shared, &txn, sync_level).await;
-    shared.sql_ts.unregister_snapshot(txn.read_ts);
-    // Every exit path releases the txn's row latches (success,
+    let read_ts = txn.read_ts;
+    let txn_id = txn.id;
+    let out = commit_inner(shared, txn, sync_level).await;
+    shared.sql_ts.unregister_snapshot(read_ts);
+    // Every exit path releases the txn's row latches & row intents (success,
     // conflict, io error): a failed commit must not strand locks.
-    crate::sql::tx::latch::release_owner(txn.id);
+    crate::sql::tx::latch::release_owner(txn_id);
+    crate::sql::tx::row_intent::release_txn(shared.sql_ts.row_intents(), txn_id);
     out
 }
 
-async fn commit_inner(shared: &Shared, txn: &Txn, sync_level: i64) -> SqlResult<()> {
+async fn commit_inner(shared: &Shared, mut txn: Txn, sync_level: i64) -> SqlResult<()> {
     if txn.writes.is_empty()
+        && txn.bulk_deletes.is_empty()
         && txn.appends.is_empty()
         && txn.staged_ddl.is_empty()
         && txn.staged_sequences.is_empty()
     {
         return Ok(()); // read-only txn: nothing to validate or write
+    }
+    if !txn.bulk_deletes.is_empty()
+        && (!txn.staged_ddl.is_empty() || !txn.appends.is_empty() || !txn.savepoints.is_empty())
+    {
+        materialize_bulk_deletes(&mut txn);
     }
     let ddl_commit = if !txn.staged_ddl.is_empty() {
         Some(
@@ -476,24 +400,15 @@ async fn commit_inner(shared: &Shared, txn: &Txn, sync_level: i64) -> SqlResult<
     } else {
         None
     };
-    let mut txn_owned;
-    let txn = if let Some(ref dc) = ddl_commit {
+    if let Some(ref dc) = ddl_commit {
         if !dc.dropped_table_ids.is_empty() {
-            txn_owned = txn.clone();
-            txn_owned
-                .writes
+            txn.writes
                 .retain(|(tid, _), _| !dc.dropped_table_ids.contains(tid));
-            txn_owned
-                .olds
+            txn.olds
                 .retain(|(tid, _), _| !dc.dropped_table_ids.contains(tid));
-            &txn_owned
-        } else {
-            txn
         }
-    } else {
-        txn
-    };
-    if txn.writes.is_empty() && txn.appends.is_empty() {
+    }
+    if txn.writes.is_empty() && txn.bulk_deletes.is_empty() && txn.appends.is_empty() {
         if let Some(dc) = ddl_commit {
             crate::sql::exec::txn_ddl::backfill_staged_indexes(shared, dc.backfill_targets).await?;
         }
@@ -513,13 +428,20 @@ async fn commit_inner(shared: &Shared, txn: &Txn, sync_level: i64) -> SqlResult<
     // range can never stamp versions below the txn's read point; the
     // plan (or the local batch below) allocates one ts per staged
     // write plus one per appended segment.
-    let want = txn.writes.len() as u64 + txn.appends.len() as u64;
+    let bulk_count: u64 = txn.bulk_deletes.iter().map(|b| b.pks.len() as u64).sum();
+    let want = txn.writes.len() as u64 + bulk_count + txn.appends.len() as u64;
     // Index ops derived BEFORE the reserve: the strict predicate must
     // see the same key set `dist::plan::build` routes -- row versions
     // PLUS unique reservations and secondary ops, each by its own slot.
     // A txn whose rows are all local can still run as 2PC when an index
     // plane hashes to a remote owner, and must fail fast then too.
-    let mut schemas = written_schemas(shared, txn);
+    let mut schemas = written_schemas(shared, &txn);
+    for bd in &txn.bulk_deletes {
+        shared.sql_ts.invalidate_monotone_pk(bd.schema.id);
+    }
+    for tid in schemas.keys() {
+        shared.sql_ts.invalidate_monotone_pk(*tid);
+    }
     if let Some(ref dc) = ddl_commit {
         if !dc.added_index_ids.is_empty() {
             for (tid, s) in schemas.iter_mut() {
@@ -541,13 +463,22 @@ async fn commit_inner(shared: &Shared, txn: &Txn, sync_level: i64) -> SqlResult<
             .extend(crate::sql::index::vector::lock_schema_indexes(&shared.latch, schema).await);
     }
     // Enforce row-latch conflicts held by other transactions before committing.
-    let latch_keys: Vec<crate::sql::tx::latch::LatchKey> = txn.writes.keys().cloned().collect();
+    let latch_keys: Vec<crate::sql::tx::latch::LatchKey> =
+        if crate::sql::tx::latch::has_active_latches() {
+            txn.writes.keys().cloned().collect()
+        } else {
+            Vec::new()
+        };
     crate::sql::tx::latch::check_write_conflict(txn.id, &latch_keys)?;
 
     let is_remote =
         crate::sql::dist::routing(shared).is_some_and(|r| r.addrs.iter().any(|a| a != &r.host));
     if is_remote {
-        let idx = commit_index_ops(shared, txn, &schemas)?;
+        if !txn.bulk_deletes.is_empty() {
+            materialize_bulk_deletes(&mut txn);
+            schemas = written_schemas(shared, &txn);
+        }
+        let idx = commit_index_ops(shared, &txn, &schemas)?;
         let mut probes: Vec<Vec<u8>> = txn
             .writes
             .keys()
@@ -559,7 +490,7 @@ async fn commit_inner(shared: &Shared, txn: &Txn, sync_level: i64) -> SqlResult<
             .sql_ts
             .reserve_write_frontier(txn.read_ts, want, strict)
             .await?;
-        if let Some(plan) = crate::sql::dist::plan::try_plan_txn(shared, txn)? {
+        if let Some(plan) = crate::sql::dist::plan::try_plan_txn(shared, &txn)? {
             return crate::sql::dist::twopc::run(shared, &plan).await;
         }
     }
@@ -586,51 +517,137 @@ async fn commit_inner(shared: &Shared, txn: &Txn, sync_level: i64) -> SqlResult<
             }
         }
     }
-    let stripes =
-        crate::sql::tx::commit_latch::stripes_for_txn(&txn.writes, &schemas, &old_unique_rows);
+    let bulk_total: usize = txn.bulk_deletes.iter().map(|b| b.pks.len()).sum();
+    let use_barrier = txn.writes.len() + bulk_total >= 1024;
+    let stripes = if use_barrier {
+        Vec::new()
+    } else {
+        crate::sql::tx::commit_latch::stripes_for_txn(&txn.writes, &schemas, &old_unique_rows)
+    };
     // H2-1 (02-1): sharded per-key commit latch serializes conflicting PK and
-    // unique-index writers while disjoint commits run fully in parallel.
+    // unique-index writers; large >= 1024-row commits take the O(1) barrier lock.
     let commit_t0 = std::time::Instant::now();
-    let _write_guard =
+    let _write_guard = if use_barrier {
+        crate::sql::tx::commit_latch::acquire_exclusive(shared.sql_ts.commit_latches()).await
+    } else {
         crate::sql::tx::commit_latch::acquire_stripes(shared.sql_ts.commit_latches(), &stripes)
-            .await;
+            .await
+    };
     crate::monitor_sql::observe_lock_wait(
         &shared.monitor.sql_storage,
         commit_t0.elapsed().as_secs_f64(),
     );
     crate::sql::tx::latch::check_write_conflict(txn.id, &latch_keys)?;
-    conflict_check_with_schemas(&shared.store, txn, &schemas)?;
-    let idx = commit_index_ops(shared, txn, &schemas)?;
+    if shared.sql_ts.raw_now_ts() > txn.read_ts {
+        if !txn.bulk_deletes.is_empty() {
+            // Concurrent writes happened since read_ts: verify no conflict on bulk-deleted PKs too.
+            for bd in &txn.bulk_deletes {
+                for pk in &bd.pks {
+                    let prefix = row::version_prefix_for(&bd.schema, pk);
+                    if let Some(newest) = newest_version_ts_at_prefix(&shared.store, &prefix).map_err(SqlError::from)? {
+                        if newest > txn.read_ts {
+                            return Err(SqlError::new(
+                                ErrorCode::WriteConflict,
+                                format!("write-write conflict on table {} pk {}", bd.schema.id, hex(pk)),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        conflict_check_with_schemas(&shared.store, &txn, &schemas)?;
+    }
+    let idx = commit_index_ops(shared, &txn, &schemas)?;
     let mut metas = Vec::new();
     let batch_bytes = if txn.appends.is_empty() {
-        let mut seq_batch = WriteBatch::default();
+        let mut seq_batch = WriteBatch::with_capacity(txn.bulk_idx_deletes.len() + 2);
+        for (_, _, prefix) in &txn.bulk_idx_deletes {
+            let upper = crate::store::rocksdb::key_upper_bound(prefix);
+            seq_batch.delete_range(prefix, upper.as_deref().unwrap_or(&[]));
+        }
         let local_seq_updates = crate::sql::exec::sequence::stage_local_sequences_in_batch(
             shared,
             &txn.staged_sequences,
             &mut seq_batch,
         );
-        let res = super::group_commit::commit_sql_txn(
-            Arc::clone(&shared.store),
-            Arc::clone(&shared.sql_ts),
-            super::group_commit::PendingSqlTxn {
-                writes: txn.writes.clone(),
-                schemas,
-                idx,
-                extra_batch: seq_batch,
-                read_ts: txn.read_ts,
-                stripe0: stripes.first().copied(),
-            },
-            sync_level,
-        )
-        .await?;
-        let (target_ts, bytes, wave_sz) = (res.target_ts, res.bytes, res.wave_len);
-        let seq_atomic = local_seq_updates.is_some();
-        if let Some(updates) = local_seq_updates {
-            crate::sql::exec::sequence::apply_local_sequence_updates(shared, updates);
-        }
-        drop(_write_guard);
-        shared.sql_ts.await_visible(target_ts).await;
-        (bytes, wave_sz.max(1), seq_atomic)
+        let bulk_markers: Vec<(u32, Vec<u32>)> = txn
+            .bulk_deletes
+            .iter()
+            .map(|b| (b.schema.id, b.other_sec_cols.clone()))
+            .collect();
+        let pending = super::group_commit::PendingSqlTxn {
+            writes: std::mem::take(&mut txn.writes),
+            bulk_deletes: std::mem::take(&mut txn.bulk_deletes),
+            schemas,
+            idx,
+            extra_batch: seq_batch,
+            read_ts: txn.read_ts,
+            stripe0: stripes.first().copied(),
+        };
+        #[cfg(feature = "backend-orkv")]
+        let all_ordered = pending.schemas.values().all(|sc| sc.ordered_native);
+        let res = if all_ordered && super::group_commit::can_group_commit(&shared.store) {
+            let elr = super::group_commit::try_stage_sql_txn_elr(
+                &shared.store,
+                &shared.sql_ts,
+                pending,
+            )?
+            .expect("can_group_commit guaranteed ELR stage");
+            if let Some(updates) = local_seq_updates {
+                crate::sql::exec::sequence::apply_local_sequence_updates(shared, updates);
+            }
+            for (tid, cols) in &bulk_markers {
+                shared.sql_ts.mark_shadow_invalidated(*tid);
+                for &cpos in cols {
+                    shared.sql_ts.mark_index_dirty(*tid, cpos);
+                }
+            }
+            drop(_write_guard);
+            crate::sql::tx::row_intent::release_txn(shared.sql_ts.row_intents(), txn.id);
+            let committed =
+                super::group_commit::await_sql_txn_elr(Arc::clone(&shared.store), shared.sql_ts.group_committer(), elr).await?;
+            shared.sql_ts.await_visible(committed.target_ts).await;
+            (committed.bytes, committed.wave_len.max(1), true)
+        } else {
+            let res = super::group_commit::commit_sql_txn(
+                Arc::clone(&shared.store),
+                Arc::clone(&shared.sql_ts),
+                pending,
+                sync_level,
+            )
+            .await?;
+            let seq_atomic = local_seq_updates.is_some();
+            if let Some(updates) = local_seq_updates {
+                crate::sql::exec::sequence::apply_local_sequence_updates(shared, updates);
+            }
+            for (tid, cols) in &bulk_markers {
+                shared.sql_ts.mark_shadow_invalidated(*tid);
+                for &cpos in cols {
+                    shared.sql_ts.mark_index_dirty(*tid, cpos);
+                }
+            }
+            drop(_write_guard);
+            shared.sql_ts.await_visible(res.target_ts).await;
+            (res.bytes, res.wave_len.max(1), seq_atomic)
+        };
+        #[cfg(not(feature = "backend-orkv"))]
+        let res = {
+            let res = super::group_commit::commit_sql_txn(
+                Arc::clone(&shared.store),
+                Arc::clone(&shared.sql_ts),
+                pending,
+                sync_level,
+            )
+            .await?;
+            let seq_atomic = local_seq_updates.is_some();
+            if let Some(updates) = local_seq_updates {
+                crate::sql::exec::sequence::apply_local_sequence_updates(shared, updates);
+            }
+            drop(_write_guard);
+            shared.sql_ts.await_visible(res.target_ts).await;
+            (res.bytes, res.wave_len.max(1), seq_atomic)
+        };
+        res
     } else {
         // Rows and columnar appends share ONE ts range and publish in one
         // atomic batch: rows take the head, one ts per columnar table's
@@ -687,72 +704,15 @@ async fn commit_inner(shared: &Shared, txn: &Txn, sync_level: i64) -> SqlResult<
     Ok(())
 }
 
-/// Index-entry ops of a whole staged write set, per table, with unique
-/// constraints checked at the txn snapshot. Rows the txn inserts (no
-/// visible old version) plan as inserts; staged rows replace their
-/// snapshot-visible predecessors; tombstones plan as deletes. Unique
-/// claims therefore see exactly what a serial re-execution would.
-pub fn commit_index_ops(
-    shared: &Shared,
-    txn: &Txn,
-    schemas: &BTreeMap<u32, TableSchema>,
-) -> SqlResult<crate::sql::index::IndexOps> {
-    use crate::sql::index::{maintain, RowSide};
-
-    let mut ops = crate::sql::index::IndexOps::new();
-    for (table_id, schema) in schemas {
-        if schema.indexes.is_empty() {
-            continue;
-        }
-        // old row sides recovered at the snapshot (owned here, borrowed
-        // by the transitions below)
-        let mut olds: Vec<(Vec<u8>, Option<Vec<Value>>)> = Vec::new();
-        let mut news: Vec<(&Vec<u8>, Option<&Vec<Value>>)> = Vec::new();
-        for ((tid, pk), w) in &txn.writes {
-            if tid != table_id {
-                continue;
-            }
-            let old = match txn.olds.get(&(*table_id, pk.clone())) {
-                Some(captured) => captured.clone(),
-                None => {
-                    crate::sql::index::visible_row_at_pk(&shared.store, schema, pk, txn.read_ts)
-                        .map_err(SqlError::from)?
-                }
-            };
-            olds.push((pk.clone(), old));
-            news.push((
-                pk,
-                match w {
-                    crate::sql::tx::TxnWrite::Row(values) => Some(values),
-                    crate::sql::tx::TxnWrite::Tombstone => None,
-                },
-            ));
-        }
-        let transitions: Vec<maintain::Transition<'_>> = olds
-            .iter()
-            .zip(news.iter())
-            .map(|((pk, old), (npk, new))| maintain::Transition {
-                old: old.as_ref().map(|o| RowSide {
-                    pk_key: pk,
-                    values: o,
-                }),
-                new: new.map(|n| RowSide {
-                    pk_key: npk,
-                    values: n,
-                }),
-            })
-            .collect();
-        ops.extend(maintain::batch_ops(&shared.store, schema, &transitions)?);
-    }
-    Ok(ops)
-}
+pub use super::group_commit::commit_index_ops;
 
 /// ROLLBACK (and connection-end cleanup): release the snapshot and
 /// discard the staged writes -- none of them ever reached the store.
 pub fn rollback(oracle: &Oracle, txn: Txn) {
     oracle.unregister_snapshot(txn.read_ts);
-    // Savepoints and row latches die with the txn.
+    // Savepoints, row latches, and row intents die with the txn.
     crate::sql::tx::latch::release_owner(txn.id);
+    crate::sql::tx::row_intent::release_txn(oracle.row_intents(), txn.id);
 }
 
 fn hex(bytes: &[u8]) -> String {

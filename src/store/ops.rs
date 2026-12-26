@@ -20,6 +20,16 @@ pub fn get_physical(store: &Store, physical: &[u8]) -> Result<Option<Vec<u8>>, S
     }
 }
 
+/// Get by full physical key at `published_seq` (sees Stage-A ELR writes for SQL FCW/row-intent).
+pub fn get_physical_published(store: &Store, physical: &[u8]) -> Result<Option<Vec<u8>>, String> {
+    match store {
+        #[cfg(feature = "backend-orkv")]
+        Store::Orkv(s) => super::orkv_store::get_physical_published(s, physical),
+        #[cfg(feature = "backend-rocksdb")]
+        Store::LegacyRocks(s) => super::rocks_legacy::get_physical(s, physical),
+    }
+}
+
 /// Range delete `[lower, upper)`. Empty `upper` means to the end of the keyspace.
 pub fn delete_range(store: &Store, lower: &[u8], upper: &[u8]) -> Result<(), String> {
     match store {

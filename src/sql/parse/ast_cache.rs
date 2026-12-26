@@ -137,6 +137,15 @@ pub fn get_or_parse(cache: &AstCache, sql: &str) -> SqlResult<CachedAst> {
 
 /// Look up or parse `sql` and bind positional `?` placeholders if required.
 pub fn parse_and_bind(cache: &AstCache, sql: &str, bound: &[Value]) -> SqlResult<Statement> {
+    let key = normalize_cache_key(sql);
+    if key.len() > MAX_CACHEABLE_SQL_BYTES {
+        cache.misses.fetch_add(1, Ordering::Relaxed);
+        let mut stmt = parse_statement(key)?;
+        if !bound.is_empty() || placeholder_count(&stmt) > 0 {
+            bind_placeholders(&mut stmt, bound)?;
+        }
+        return Ok(stmt);
+    }
     let cached = get_or_parse(cache, sql)?;
     let mut stmt = (*cached.stmt).clone();
     if !bound.is_empty() || cached.placeholders > 0 {

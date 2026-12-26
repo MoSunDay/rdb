@@ -236,7 +236,9 @@ pub(crate) fn conflict_label(
         (ConflictAction::OnConflict(_), _) => "ON CONFLICT",
         (ConflictAction::OnDuplicate(_), _) => "ON DUPLICATE KEY UPDATE",
         (ConflictAction::Error, InsertSource::Select(_)) => "INSERT ... SELECT",
-        (ConflictAction::Error, InsertSource::Values(_)) => "INSERT",
+        (ConflictAction::Error, InsertSource::Values(_) | InsertSource::LiteralValues(_)) => {
+            "INSERT"
+        }
     }
 }
 
@@ -293,6 +295,12 @@ pub(crate) fn check_strict_pk_insert(
                     {
                         return Err(pk_dup_entry(schema, &full_rows[*idx]));
                     }
+                } else if shared.sql_ts.is_shadow_invalidated(&shared.store, schema.id)
+                    && crate::sql::index::visible_row_at_pk(&shared.store, schema, pk, read_ts)
+                        .map_err(crate::sql::parse::error::SqlError::from)?
+                        .is_some()
+                {
+                    return Err(pk_dup_entry(schema, &full_rows[*idx]));
                 }
             }
         }

@@ -400,6 +400,7 @@ async fn create_table(shared: &Shared, body: &CreateTableBody<'_>) -> SqlResult<
         )
         .await?;
     }
+    shared.sql_ts.seed_monotone_pk(schema.id);
     Ok(ExecOutcome::Ok)
 }
 

@@ -53,6 +53,14 @@ pub type LatchKey = (u32, Vec<u8>);
 /// one number. Ids start above 0; `Txn::default()` keeps 0 and never
 /// touches the registry.
 static NEXT_OWNER: AtomicU64 = AtomicU64::new(1);
+static ACTIVE_LATCH_KEYS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// O(1) lock-free check: true iff any `SELECT ... FOR UPDATE/SHARE` latch is active.
+#[inline]
+pub fn has_active_latches() -> bool {
+    ACTIVE_LATCH_KEYS.load(Ordering::Relaxed) > 0
+}
 
 /// Allocate the next unique latch owner id.
 pub fn next_owner_id() -> u64 {
@@ -224,29 +232,31 @@ fn registry() -> &'static Mutex<LatchMap> {
 
 /// [`acquire_in`] on the process-wide registry.
 pub fn acquire(owner: u64, keys: &[LatchKey], exclusive: bool) -> SqlResult<()> {
-    acquire_in(
-        &mut registry().lock().expect("latch registry poisoned"),
-        owner,
-        keys,
-        exclusive,
-    )
+    let mut m = registry().lock().expect("latch registry poisoned");
+    let res = acquire_in(&mut m, owner, keys, exclusive);
+    ACTIVE_LATCH_KEYS.store(m.len(), Ordering::Relaxed);
+    res
 }
 
 /// [`release_keys_in`] on the process-wide registry.
 pub fn release_keys(owner: u64, keys: &[LatchKey]) {
-    release_keys_in(
-        &mut registry().lock().expect("latch registry poisoned"),
-        owner,
-        keys,
-    );
+    if ACTIVE_LATCH_KEYS.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    let mut m = registry().lock().expect("latch registry poisoned");
+    release_keys_in(&mut m, owner, keys);
+    ACTIVE_LATCH_KEYS.store(m.len(), Ordering::Relaxed);
 }
 
 /// [`release_owner_in`] on the process-wide registry.
 pub fn release_owner(owner: u64) -> usize {
-    release_owner_in(
-        &mut registry().lock().expect("latch registry poisoned"),
-        owner,
-    )
+    if ACTIVE_LATCH_KEYS.load(Ordering::Relaxed) == 0 {
+        return 0;
+    }
+    let mut m = registry().lock().expect("latch registry poisoned");
+    let n = release_owner_in(&mut m, owner);
+    ACTIVE_LATCH_KEYS.store(m.len(), Ordering::Relaxed);
+    n
 }
 
 /// [`held_by_in`] on the process-wide registry.
@@ -269,6 +279,9 @@ pub fn check_write_conflict_in(m: &LatchMap, owner: u64, keys: &[LatchKey]) -> S
 
 /// [`check_write_conflict_in`] on the process-wide registry.
 pub fn check_write_conflict(owner: u64, keys: &[LatchKey]) -> SqlResult<()> {
+    if keys.is_empty() || ACTIVE_LATCH_KEYS.load(Ordering::Relaxed) == 0 {
+        return Ok(());
+    }
     let m = registry()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);

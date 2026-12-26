@@ -41,8 +41,17 @@ pub fn render_insert(stmt: &Statement, cols: Option<&TableColumns>) -> SqlResult
             "INSERT with an explicit conflict or RETURNING clause",
         ));
     }
-    let InsertSource::Values(rows) = source else {
-        return Err(engine::turso_unsupported("INSERT ... SELECT"));
+    let owned_rows;
+    let rows: &[Vec<Expr>] = match source {
+        InsertSource::Values(r) => r,
+        InsertSource::LiteralValues(lits) => {
+            owned_rows = lits
+                .iter()
+                .map(|r| r.iter().cloned().map(Expr::Lit).collect::<Vec<_>>())
+                .collect::<Vec<_>>();
+            &owned_rows
+        }
+        InsertSource::Select(_) => return Err(engine::turso_unsupported("INSERT ... SELECT")),
     };
     if rows.is_empty() {
         return Err(engine::turso_unsupported(

@@ -234,6 +234,8 @@ pub enum InsertSource {
     /// `VALUES (e, ...), (e, ...)`: per-row expressions, evaluated
     /// with no row context (column references reject).
     Values(Vec<Vec<Expr>>),
+    /// Fast-path pre-evaluated literal rows (`15-1`): skips Expr wrapping & session_funcs walk.
+    LiteralValues(Vec<Vec<Value>>),
     /// `INSERT ... SELECT ...`: a compound query materialized to
     /// completion BEFORE any write of the statement lands, so
     /// `INSERT INTO t SELECT ... FROM t` reads the pre-statement

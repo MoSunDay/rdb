@@ -40,6 +40,7 @@ fn bind_stmt(stmt: &mut Statement, next: &mut usize, values: &[Value]) {
                         .flatten()
                         .for_each(|e| bind_expr(e, next, values));
                 }
+                InsertSource::LiteralValues(_) => {}
                 InsertSource::Select(cq) => bind_compound(cq, next, values),
             }
             if let Some(a) = conflict.assignments_mut() {

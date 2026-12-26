@@ -85,7 +85,8 @@ pub async fn insert(
     // Row sources converge on evaluated cell values first: VALUES
     // tuples evaluate here, a SELECT source materializes to completion
     // BEFORE any write (pre-statement snapshot for same-table reads).
-    let cell_rows: Vec<Vec<Value>> = match &source {
+    let cell_rows: Vec<Vec<Value>> = match source {
+        InsertSource::LiteralValues(rows) => rows,
         InsertSource::Values(rows) => {
             let all_lits = rows
                 .iter()
@@ -96,20 +97,20 @@ pub async fn insert(
                     let mut row = Vec::with_capacity(exprs.len());
                     for e in exprs {
                         if let crate::sql::parse::ast::Expr::Lit(v) = e {
-                            row.push(v.clone());
+                            row.push(v);
                         }
                     }
                     out.push(row);
                 }
             } else {
-                for exprs in rows {
+                for exprs in &rows {
                     out.push(eval_cells(&schema, exprs)?);
                 }
             }
             out
         }
         InsertSource::Select(cq) => {
-            crate::sql::exec::insert_select::materialize(shared, sess, cq, &columns, &schema)
+            crate::sql::exec::insert_select::materialize(shared, sess, &cq, &columns, &schema)
                 .await?
         }
     };
@@ -255,6 +256,13 @@ async fn plain_insert(
             .collect();
         return apply_writes(shared, sess, schema, writes, read_ts, n).await;
     }
+    if let Some(fast_out) = crate::sql::exec::insert_common::try_fast_autocommit_insert(
+        shared, sess, schema, &full_rows, strict,
+    )
+    .await?
+    {
+        return Ok(fast_out);
+    }
     let read_ts = shared.sql_ts.now();
     if strict {
         crate::sql::exec::returning::check_strict_pk_insert(
@@ -387,6 +395,23 @@ pub async fn update(
     if let Some(f) = &filter {
         scan::check_expr(f, &scope)?;
     }
+    if let Some(txn) = sess.txn.as_mut() {
+        if !cluster_spans_remote(shared) {
+            if let Some(pk) = tx::row_intent::extract_point_pk(&schema, filter.as_ref()) {
+                let outcome = tx::row_intent::acquire_for_txn(
+                    shared.sql_ts.row_intents(),
+                    txn.id,
+                    schema.id,
+                    &pk,
+                    tx::row_intent::DEFAULT_INTENT_TIMEOUT,
+                )
+                .await;
+                if outcome != tx::row_intent::IntentOutcome::TimedOut {
+                    tx::row_intent::refresh_snapshot_if_clean(shared, txn, sess.txn_had_read);
+                }
+            }
+        }
+    }
     let matched = matched_rows(
         shared,
         &schema,
@@ -515,6 +540,19 @@ pub async fn delete(
         crate::sql::exec::returning::rewrite_dml_filter(shared, sess, &scope, filter).await?;
     if let Some(f) = &filter {
         scan::check_expr(f, &scope)?;
+    }
+    if let Some(fast_out) = crate::sql::exec::delete_fast::try_fast_indexed_delete(
+        shared,
+        sess,
+        &schema,
+        filter.as_ref(),
+        &order_by,
+        limit.as_ref(),
+        &returning,
+    )
+    .await?
+    {
+        return Ok(fast_out);
     }
     let matched = matched_rows(
         shared,

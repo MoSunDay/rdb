@@ -48,6 +48,7 @@ pub const NAMESPACE_JSON: u8 = 0x05;
 pub const NAMESPACE_MQ_META: u8 = 0x06;
 pub const NAMESPACE_SEARCH: u8 = 0x07;
 pub const NAMESPACE_COLUMNAR: u8 = 0x08;
+pub const NAMESPACE_SQL_META: u8 = 0x1C;
 pub const NAMESPACE_SQL_IDX: u8 = 0x1E;
 pub const NAMESPACE_SQL_ROW: u8 = 0x1F;
 

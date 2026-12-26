@@ -4,6 +4,71 @@ use super::row::{is_prepared, HEADER_LIVE, HEADER_LIVE_VERSIONED, HEADER_TOMBSTO
 use crate::sql::storage::schema::{SqlType, TableSchema, Value};
 
 /// Encode a live row value: header + null bitmap + typed payloads.
+/// Encode a live row value into a caller-provided reusable buffer (`15-1`).
+/// Append a live row value directly into `out` without clearing existing prefix bytes (`15-1`).
+pub fn encode_row_append(
+    schema: &TableSchema,
+    values: &[Value],
+    out: &mut Vec<u8>,
+) -> Result<(), String> {
+    if values.len() != schema.columns.len() {
+        return Err(format!(
+            "row has {} values, schema has {} columns",
+            values.len(),
+            schema.columns.len()
+        ));
+    }
+    let bitmap_len = schema.columns.len().div_ceil(8);
+    if schema.base_column_count.is_some() {
+        out.push(HEADER_LIVE_VERSIONED);
+        out.extend_from_slice(&(schema.columns.len() as u16).to_be_bytes());
+    } else {
+        out.push(HEADER_LIVE);
+    }
+    let bm_start = out.len();
+    out.resize(bm_start + bitmap_len, 0u8);
+    for (i, (col, val)) in schema.columns.iter().zip(values.iter()).enumerate() {
+        if matches!(val, Value::Null) {
+            out[bm_start + i / 8] |= 1 << (i % 8);
+        } else {
+            encode_payload(out, col.sql_type, val)?;
+        }
+    }
+    Ok(())
+}
+
+pub fn encode_row_into(
+    schema: &TableSchema,
+    values: &[Value],
+    out: &mut Vec<u8>,
+) -> Result<(), String> {
+    out.clear();
+    if values.len() != schema.columns.len() {
+        return Err(format!(
+            "row has {} values, schema has {} columns",
+            values.len(),
+            schema.columns.len()
+        ));
+    }
+    let bitmap_len = schema.columns.len().div_ceil(8);
+    if schema.base_column_count.is_some() {
+        out.push(HEADER_LIVE_VERSIONED);
+        out.extend_from_slice(&(schema.columns.len() as u16).to_be_bytes());
+    } else {
+        out.push(HEADER_LIVE);
+    }
+    let bm_start = out.len();
+    out.resize(bm_start + bitmap_len, 0u8);
+    for (i, (col, val)) in schema.columns.iter().zip(values.iter()).enumerate() {
+        if matches!(val, Value::Null) {
+            out[bm_start + i / 8] |= 1 << (i % 8);
+        } else {
+            encode_payload(out, col.sql_type, val)?;
+        }
+    }
+    Ok(())
+}
+
 pub fn encode_row(schema: &TableSchema, values: &[Value]) -> Result<Vec<u8>, String> {
     if values.len() != schema.columns.len() {
         return Err(format!(

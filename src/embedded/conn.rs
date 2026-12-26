@@ -250,15 +250,21 @@ fn parse_and_bind_cached(
     sql: &str,
     params: &[EmbeddedValue],
 ) -> Result<Statement, EmbeddedError> {
-    if params.is_empty()
-        && !sql
+    if params.is_empty() {
+        if sql.len() >= 64 {
+            if let Some(stmt) = crate::sql::parse::insert_fast::try_fast_parse_insert(sql) {
+                return Ok(stmt);
+            }
+        }
+        if !sql
             .as_bytes()
             .iter()
             .any(|b| matches!(b, b'?' | b'$' | b':' | b'@'))
-    {
-        let cached = ast_cache::get_or_parse(cache, sql).map_err(|e| map_sql_error(&e))?;
-        if cached.placeholders == 0 {
-            return Ok((*cached.stmt).clone());
+        {
+            let cached = ast_cache::get_or_parse(cache, sql).map_err(|e| map_sql_error(&e))?;
+            if cached.placeholders == 0 {
+                return Ok(std::sync::Arc::unwrap_or_clone(cached.stmt));
+            }
         }
     }
     let vals: Vec<Value> = params.iter().map(to_sql_value).collect();

@@ -255,6 +255,26 @@ pub fn get_physical(store: &OrkvStore, physical: &[u8]) -> Result<Option<Vec<u8>
     }
 }
 
+/// Point read at `lsm_published_seq` (includes Stage-A ELR writes for MVCC
+/// conflict checks and write-only row-intent followers).
+pub fn get_physical_published(
+    store: &OrkvStore,
+    physical: &[u8],
+) -> Result<Option<Vec<u8>>, String> {
+    match &store.inner {
+        OrkvInner::ReadWrite(s) => {
+            let lsm = &compat::inner_db(s).lsm;
+            let seq = lsm_published_seq(lsm);
+            orkv_lsm::read::lsm_get_at(lsm, CF_KV, physical, seq)
+                .map(|opt| opt.map(|b| b.to_vec()))
+                .map_err(|e| e.to_string())
+        }
+        OrkvInner::ReadOnly(lock) => {
+            lsm_get_vec(&ro_lsm(lock), CF_KV, physical).map_err(|e| e.to_string())
+        }
+    }
+}
+
 pub fn set(store: &OrkvStore, prefix: &[u8], key: &[u8], val: &[u8]) -> Result<(), String> {
     if store.has_dispatch.load(Ordering::Acquire) {
         let full = compose_key(prefix, key);
@@ -301,6 +321,23 @@ pub fn mget(store: &OrkvStore, prefix: &[u8], keys: &[Vec<u8>]) -> Vec<Vec<u8>> 
                     .collect(),
                 Err(_) => vec![Vec::new(); keys.len()],
             }
+        }
+    }
+}
+
+pub fn multi_get_physical_bytes(
+    store: &OrkvStore,
+    keys: &[Vec<u8>],
+) -> Result<Vec<Option<Bytes>>, String> {
+    let refs: Vec<&[u8]> = keys.iter().map(Vec::as_slice).collect();
+    match &store.inner {
+        OrkvInner::ReadWrite(s) => {
+            let db = compat::inner_db(s);
+            orkv::orkv_mget(db, CF_KV, &refs).map_err(|e| e.to_string())
+        }
+        OrkvInner::ReadOnly(lock) => {
+            let lsm = ro_lsm(lock);
+            lsm_mget_at(&lsm, CF_KV, &refs, u64::MAX).map_err(|e| e.to_string())
         }
     }
 }
@@ -389,6 +426,47 @@ pub fn batch_write(store: &OrkvStore, batch: WriteBatch) -> Result<(), String> {
         OrkvInner::ReadWrite(s) => {
             orkv::orkv_write_batch(compat::inner_db(s), lsm_wb, route.as_deref())
                 .map(|_| ())
+                .map_err(|e| e.to_string())
+        }
+        OrkvInner::ReadOnly(_) => Err(ro_err()),
+    }
+}
+
+/// Stage A of ORkv Aether 2-stage ELR commit (`15-1`): runs in ~3-5us inside
+/// commit latches (WAL pwrite + MemTable apply, zero fsync) and returns a
+/// [`orkv_lsm::write::StagedWrite`] handle for lock-free Stage B `fdatasync`.
+pub fn stage_batch_elr(
+    store: &OrkvStore,
+    batch: WriteBatch,
+) -> Result<Option<orkv_lsm::write::StagedWrite>, String> {
+    if batch.is_empty() {
+        return Ok(None);
+    }
+    if store.has_dispatch.load(Ordering::Acquire) || store.open_sync != SyncMode::Full {
+        return Ok(None);
+    }
+    let lsm_wb = into_lsm_batch(batch);
+    match &store.inner {
+        OrkvInner::ReadWrite(s) => {
+            let db = compat::inner_db(s);
+            orkv_lsm::write::lsm_stage_write_batch_tracked(&db.lsm, lsm_wb, None, |_, _, _, _| {})
+                .map(Some)
+                .map_err(|e| e.to_string())
+        }
+        OrkvInner::ReadOnly(_) => Err(ro_err()),
+    }
+}
+
+/// Stage B of ORkv Aether 2-stage ELR commit (`15-1`): runs completely outside
+/// latches and awaits strict `wal_durable_lsn >= staged.wal_lsn` (`fdatasync`, RPO=0).
+pub fn wait_staged_durable(
+    store: &OrkvStore,
+    staged: orkv_lsm::write::StagedWrite,
+) -> Result<(), String> {
+    match &store.inner {
+        OrkvInner::ReadWrite(s) => {
+            let db = compat::inner_db(s);
+            orkv_lsm::write::lsm_wait_staged_durable(&db.lsm, staged, 0)
                 .map_err(|e| e.to_string())
         }
         OrkvInner::ReadOnly(_) => Err(ro_err()),

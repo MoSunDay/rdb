@@ -380,7 +380,11 @@ pub fn try_fast_select(
         Ok(Some(s)) => s,
         _ => return None,
     };
-    if !schema.ordered_native || schema.engine.is_columnar() || schema.pk.len() != 1 {
+    if !schema.ordered_native
+        || schema.engine.is_columnar()
+        || schema.pk.len() != 1
+        || shared.sql_ts.is_shadow_invalidated(&shared.store, schema.id)
+    {
         return None;
     }
     let (metas, idxs, proj_mask) = resolve_projection(&q.items, &schema, alias.as_deref())?;

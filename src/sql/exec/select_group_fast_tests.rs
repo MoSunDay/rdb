@@ -121,7 +121,7 @@ fn fast_insert_parser_handles_literals_and_defers_complex_sql() {
     let Statement::Insert {
         table,
         columns,
-        source: InsertSource::Values(rows),
+        source: InsertSource::LiteralValues(rows),
         ..
     } = stmt
     else {
@@ -134,4 +134,138 @@ fn fast_insert_parser_handles_literals_and_defers_complex_sql() {
     // Complex expression / ON CONFLICT must fall back cleanly to sqlparser and still succeed!
     let complex = "INSERT INTO syms (id, name) VALUES (1 + 2, 'x') ON CONFLICT(id) DO NOTHING";
     assert!(parse_statement(complex).is_ok());
+}
+
+#[tokio::test]
+async fn bulk_indexed_delete_preserves_counts_indexes_reinsert_and_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().to_str().unwrap();
+    let (table_id, other_col_pos);
+    {
+        let db = crate::embedded::EmbeddedDb::open(
+            db_path,
+            crate::embedded::EmbeddedOpts {
+                synchronous: crate::embedded::SyncMode::Off,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let c = db.connect();
+        c.execute(
+            "CREATE TABLE syms (id INTEGER PRIMARY KEY, repo_id INTEGER NOT NULL, name TEXT NOT NULL)",
+            &[],
+        )
+        .await
+        .unwrap();
+        c.execute("CREATE INDEX idx_repo ON syms (repo_id)", &[])
+            .await
+            .unwrap();
+        c.execute("CREATE INDEX idx_name ON syms (name)", &[])
+            .await
+            .unwrap();
+
+        // Insert 600 rows across repo_id=1 (300 rows) and repo_id=2 (300 rows).
+        let mut vals = Vec::with_capacity(600);
+        for i in 1..=600i64 {
+            let repo = if i <= 300 { 1 } else { 2 };
+            vals.push(format!("({i}, {repo}, 'sym_{i:04}')"));
+        }
+        c.execute(&format!("INSERT INTO syms VALUES {}", vals.join(",")), &[])
+            .await
+            .unwrap();
+
+        // Transactional >= 256-row indexed DELETE hits BulkIndexDelete fast path.
+        c.execute("BEGIN", &[]).await.unwrap();
+        let del = c
+            .execute("DELETE FROM syms WHERE repo_id = 1", &[])
+            .await
+            .unwrap();
+        assert_eq!(del, 300);
+        c.execute("COMMIT", &[]).await.unwrap();
+
+        // Verify exact counts, point lookups, secondary index lookups, GROUP BY, and re-insert.
+        let cnt = c.query("SELECT COUNT(*) FROM syms", &[]).await.unwrap();
+        assert_eq!(cnt.rows, vec![vec![crate::embedded::EmbeddedValue::Integer(300)]]);
+
+        let gone_pk = c.query("SELECT id FROM syms WHERE id = 42", &[]).await.unwrap();
+        assert!(gone_pk.rows.is_empty());
+        let live_pk = c.query("SELECT id FROM syms WHERE id = 350", &[]).await.unwrap();
+        assert_eq!(live_pk.rows.len(), 1);
+
+        let gone_name = c
+            .query("SELECT id FROM syms WHERE name = 'sym_0042'", &[])
+            .await
+            .unwrap();
+        assert!(gone_name.rows.is_empty());
+        let gone_name_cnt = c
+            .query("SELECT COUNT(*) FROM syms WHERE name = 'sym_0042'", &[])
+            .await
+            .unwrap();
+        assert_eq!(
+            gone_name_cnt.rows,
+            vec![vec![crate::embedded::EmbeddedValue::Integer(0)]]
+        );
+        let grp = c
+            .query("SELECT repo_id, COUNT(*) FROM syms GROUP BY repo_id", &[])
+            .await
+            .unwrap();
+        assert_eq!(
+            grp.rows,
+            vec![vec![
+                crate::embedded::EmbeddedValue::Integer(2),
+                crate::embedded::EmbeddedValue::Integer(300)
+            ]]
+        );
+
+        // Re-inserting a deleted PK must succeed and be immediately readable.
+        c.execute("INSERT INTO syms VALUES (42, 3, 'sym_reborn')", &[])
+            .await
+            .unwrap();
+        let reborn = c
+            .query("SELECT name FROM syms WHERE id = 42", &[])
+            .await
+            .unwrap();
+        assert_eq!(
+            reborn.rows,
+            vec![vec![crate::embedded::EmbeddedValue::Text("sym_reborn".into())]]
+        );
+
+        let schema = crate::sql::storage::catalog::lookup(&db.shared, "syms")
+            .unwrap()
+            .unwrap();
+        table_id = schema.id;
+        other_col_pos = schema.column_index("name").unwrap() as u32;
+    }
+
+    // Reopen fresh DB + Oracle: 0x1C durable markers MUST reload and preserve exact query semantics!
+    let db2 = crate::embedded::EmbeddedDb::open(
+        db_path,
+        crate::embedded::EmbeddedOpts {
+            synchronous: crate::embedded::SyncMode::Off,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(db2.shared
+        .sql_ts
+        .is_shadow_invalidated(&db2.shared.store, table_id));
+    assert!(db2.shared
+        .sql_ts
+        .is_index_dirty(&db2.shared.store, table_id, other_col_pos));
+    let c2 = db2.connect();
+    let cnt2 = c2.query("SELECT COUNT(*) FROM syms", &[]).await.unwrap();
+    assert_eq!(cnt2.rows, vec![vec![crate::embedded::EmbeddedValue::Integer(301)]]);
+    let gone2 = c2
+        .query("SELECT id FROM syms WHERE name = 'sym_0042'", &[])
+        .await
+        .unwrap();
+    assert!(gone2.rows.is_empty());
+    let reborn2 = c2
+        .query("SELECT name FROM syms WHERE id = 42", &[])
+        .await
+        .unwrap();
+    assert_eq!(
+        reborn2.rows,
+        vec![vec![crate::embedded::EmbeddedValue::Text("sym_reborn".into())]]
+    );
 }

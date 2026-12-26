@@ -91,7 +91,8 @@ pub async fn acquire_stripes<'a>(
 }
 
 /// Acquire exclusive whole-store barrier (blocks all concurrent commits until
-/// dropped; used only for recovery/legacy paths without explicit key sets).
+/// dropped; used for recovery paths and large `>= 1024`-row commits instead of
+/// locking all 4,096 stripes one by one).
 pub async fn acquire_exclusive(table: &CommitLatchTable) -> CommitLatchGuard<'_> {
     let write_guard = table.barrier.write().await;
     CommitLatchGuard {
@@ -99,6 +100,18 @@ pub async fn acquire_exclusive(table: &CommitLatchTable) -> CommitLatchGuard<'_>
         _read: None,
         _write: Some(write_guard),
     }
+}
+
+/// Non-blocking exclusive barrier fast path for uncontended bulk batches (`15-1`):
+/// takes ~15ns when no concurrent writer holds `barrier.read()`; returns `None`
+/// immediately if contended so callers fall back to parallel striped locking.
+pub fn try_acquire_barrier_write(table: &CommitLatchTable) -> Option<CommitLatchGuard<'_>> {
+    let write_guard = table.barrier.try_write().ok()?;
+    Some(CommitLatchGuard {
+        _stripes: Vec::new(),
+        _read: None,
+        _write: Some(write_guard),
+    })
 }
 
 /// Collect unique-index stripe indices for a row's non-null unique columns.
@@ -146,6 +159,9 @@ pub fn stripes_for_txn(
     schemas: &BTreeMap<u32, TableSchema>,
     old_rows: &[(u32, Vec<Value>)],
 ) -> Vec<usize> {
+    if writes.len() >= STRIPE_COUNT * 4 && old_rows.is_empty() {
+        return (0..STRIPE_COUNT).collect();
+    }
     let mut out = Vec::with_capacity(writes.len() * 2 + old_rows.len());
     for ((table_id, pk), w) in writes {
         out.push(stripe_of(0x01, *table_id, pk));

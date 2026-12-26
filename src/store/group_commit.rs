@@ -59,6 +59,14 @@ pub async fn commit_sql_batch(
         {
             super::orkv_store::group_commit_coalescer(s)
         }
+        #[cfg(feature = "backend-orkv")]
+        Store::Orkv(s)
+            if super::orkv_store::open_sync_mode(s) != SyncMode::Full
+                && !super::orkv_store::has_write_dispatcher(s) =>
+        {
+            ops::batch_write(&store, batch)?;
+            return Ok(1);
+        }
         _ => {
             ops::batch_write_async(store, batch).await?;
             return Ok(1);

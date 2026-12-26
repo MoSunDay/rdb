@@ -298,7 +298,7 @@ pub fn visible_row_at_pk(
 ) -> Result<Option<Vec<Value>>, String> {
     if schema.ordered_native {
         let sk = crate::sql::storage::latest::latest_key(schema.id, pk_key);
-        if let Some(buf) = ops::get_physical(store, &sk)? {
+        if let Some(buf) = ops::get_physical_published(store, &sk)? {
             if let Some((ts, raw)) = crate::sql::storage::latest::decode_shadow(&buf) {
                 if ts <= read_ts && !row::is_prepared(raw) {
                     let (header, values) = row::decode_version(schema, raw)?;

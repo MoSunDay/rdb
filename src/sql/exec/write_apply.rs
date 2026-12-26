@@ -154,6 +154,7 @@ pub(crate) async fn apply_writes_raw(
         }
         return Ok(ExecOutcome::Affected(affected));
     }
+    shared.sql_ts.invalidate_monotone_pk(schema.id);
     let sides = sides_of(schema, &writes)?;
     let versions = sides
         .iter()

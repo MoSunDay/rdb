@@ -74,7 +74,7 @@ pub fn probe_newest_ts_from_version_prefix(
     let mut sk = Vec::with_capacity(version_prefix.len());
     sk.push(LATEST_ROW_TAG);
     sk.extend_from_slice(&version_prefix[1..]);
-    let Some(buf) = ops::get_physical(store, &sk)? else {
+    let Some(buf) = ops::get_physical_published(store, &sk)? else {
         return Ok(None);
     };
     Ok(decode_shadow(&buf).map(|(ts, _)| ts))

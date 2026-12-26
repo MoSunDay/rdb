@@ -230,6 +230,29 @@ pub fn value_of_tail(tail: &[u8], ty: SqlType) -> Option<Value> {
 
 /// Order-preserving encoding of one indexed value (NULL is rejected by
 /// callers before key building).
+/// Append order-preserving index column key bytes directly into `out` (zero alloc, `15-1`).
+#[inline]
+pub fn col_key_append(value: &Value, out: &mut Vec<u8>) -> Result<(), String> {
+    match value {
+        Value::Int(i) => {
+            out.push(0x02);
+            out.extend_from_slice(&((*i as u64) ^ (1u64 << 63)).to_be_bytes());
+            Ok(())
+        }
+        Value::Str(s) if !s.as_bytes().contains(&0) => {
+            out.push(0x04);
+            out.extend_from_slice(s.as_bytes());
+            out.push(0x00);
+            Ok(())
+        }
+        _ => {
+            let tmp = col_key_of(value)?;
+            out.extend_from_slice(&tmp);
+            Ok(())
+        }
+    }
+}
+
 pub fn col_key_of(value: &Value) -> Result<Vec<u8>, String> {
     encode_key(value)
 }

@@ -9,13 +9,15 @@ pub mod group_commit;
 mod group_commit_tests;
 pub mod latch;
 pub mod nodes;
+pub mod row_intent;
 pub mod session;
 pub mod ts;
 
 pub use global::ClusterTs;
 pub use session::{
-    begin, commit, commit_with_sync, conflict_check, merge_rows, release_savepoint, rollback,
-    rollback_to, savepoint, stage_append, stage_delete, stage_delete_with_old, stage_upsert,
-    stage_upsert_with_old, unknown_savepoint, Savepoint, Txn, TxnKey, TxnWrite,
+    begin, commit, commit_with_sync, conflict_check, materialize_bulk_deletes, merge_rows,
+    release_savepoint, rollback, rollback_to, savepoint, stage_append, stage_delete,
+    stage_delete_with_old, stage_upsert, stage_upsert_with_old, unknown_savepoint,
+    BulkIndexDelete, Savepoint, Txn, TxnKey, TxnWrite,
 };
 pub use ts::Oracle;

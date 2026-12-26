@@ -14,6 +14,7 @@ pub(crate) mod correlated;
 mod correlated_decorr;
 mod correlated_map;
 pub mod ddl;
+mod delete_fast;
 /// ALTER-family DDL (M4): CREATE/DROP INDEX backfills, TRUNCATE and
 /// RENAME TABLE, all riding `ddl`'s raft-guarded catalog machinery.
 pub(crate) mod ddl_alter;
@@ -156,6 +157,8 @@ pub struct SqlSession {
     pub trigger_depth: usize,
     /// SQLite/Embedded strict PK uniqueness: reject duplicate PK on plain `INSERT`.
     pub strict_pk: bool,
+    /// True once a SELECT/SetOp has observed the active txn's snapshot (`15-1`).
+    pub txn_had_read: bool,
     /// Pinned turso-engine connection of the session's current turso
     /// database (None while the session sits on a host-engine db; see
     /// `sql::turso`). One connection per (session, database), held
@@ -270,22 +273,30 @@ pub async fn execute(
     let start = std::time::Instant::now();
     let kind = stmt.metric_kind();
     let is_row_count_query = matches!(&stmt, Statement::Select(q) if q.items.iter().any(|it| matches!(it, crate::sql::parse::ast::SelectItem::Expr { expr: crate::sql::parse::ast::Expr::Func { name, .. }, .. } if name.eq_ignore_ascii_case("row_count") || name.eq_ignore_ascii_case("changes") || name.eq_ignore_ascii_case("total_changes"))));
-    // Session scalar functions bind PER EXECUTION (a prepared statement
-    // re-run after a `USE` must see the new database): the substitution
-    // runs on every execute, before dispatch.
-    session_funcs::substitute(
-        &mut stmt,
-        &session_funcs::SessionState {
-            db: if sess.db.is_empty() {
-                DEFAULT_DB.to_string()
-            } else {
-                sess.db.clone()
-            },
-            info: sess.info.clone(),
-            row_count: sess.last_row_count,
-            total_changes: sess.total_changes,
-        },
+    let skip_subst = matches!(
+        &stmt,
+        Statement::Insert {
+            source: crate::sql::parse::ast::InsertSource::LiteralValues(_),
+            conflict: crate::sql::parse::ast::ConflictAction::Error,
+            returning,
+            ..
+        } if returning.is_empty()
     );
+    if !skip_subst {
+        session_funcs::substitute(
+            &mut stmt,
+            &session_funcs::SessionState {
+                db: if sess.db.is_empty() {
+                    DEFAULT_DB.to_string()
+                } else {
+                    sess.db.clone()
+                },
+                info: sess.info.clone(),
+                row_count: sess.last_row_count,
+                total_changes: sess.total_changes,
+            },
+        );
+    }
     let (out, updated_last_id) =
         sequence::with_session_last_insert_id(sess.last_insert_id, dispatch(shared, sess, stmt))
             .await;
@@ -353,6 +364,21 @@ async fn dispatch(
             }
         }
     }
+    if let Some(txn) = sess.txn.as_mut() {
+        if !txn.bulk_deletes.is_empty() {
+            let keep_deferred = match &stmt {
+                Statement::Commit | Statement::Rollback => true,
+                Statement::Delete { table, .. } => !txn
+                    .bulk_deletes
+                    .iter()
+                    .any(|b| b.schema.name.eq_ignore_ascii_case(table)),
+                _ => false,
+            };
+            if !keep_deferred {
+                tx::materialize_bulk_deletes(txn);
+            }
+        }
+    }
     if sess.txn.is_some() {
         match &stmt {
             Statement::CreateTable { .. }
@@ -393,16 +419,21 @@ async fn dispatch(
             // follower's own block lease can lag the raft cursor).
             shared.sql_ts.sync_cursor_frontier();
             sess.txn = Some(tx::begin(&shared.sql_ts));
+            sess.txn_had_read = false;
             Ok(ExecOutcome::Ok)
         }
-        Statement::Commit => match sess.txn.take() {
-            Some(txn) => {
-                tx::commit_with_sync(shared, txn, sess.pragmas.synchronous).await?;
-                Ok(ExecOutcome::Ok)
+        Statement::Commit => {
+            sess.txn_had_read = false;
+            match sess.txn.take() {
+                Some(txn) => {
+                    tx::commit_with_sync(shared, txn, sess.pragmas.synchronous).await?;
+                    Ok(ExecOutcome::Ok)
+                }
+                None => Ok(ExecOutcome::Ok),
             }
-            None => Ok(ExecOutcome::Ok),
-        },
+        }
         Statement::Rollback => {
+            sess.txn_had_read = false;
             if let Some(txn) = sess.txn.take() {
                 tx::rollback(&shared.sql_ts, txn);
             }
@@ -422,10 +453,16 @@ async fn dispatch(
         Statement::Update { .. } => write::update(shared, sess, stmt).await,
         Statement::Delete { .. } => write::delete(shared, sess, stmt).await,
         Statement::Select(q) => {
+            if sess.txn.is_some() {
+                sess.txn_had_read = true;
+            }
             let (columns, rows) = select::run(shared, sess, q).await?;
             Ok(ExecOutcome::Rows { columns, rows })
         }
         Statement::SelectCompound(cq) => {
+            if sess.txn.is_some() {
+                sess.txn_had_read = true;
+            }
             let (columns, rows) = set_ops::run_statement(shared, sess, &cq).await?;
             Ok(ExecOutcome::Rows { columns, rows })
         }
