@@ -138,6 +138,32 @@ ROUND4_20X_THRESHOLDS: Dict[str, float] = {
 }
 
 
+ROUND5_20X_THRESHOLDS: Dict[str, float] = {
+    "dist_2pc_3node_c64_tps": 3500.0,
+    "dist_scan_wire_reduction_pct": 95.0,
+    "cg_repos_list_200k_p50_ms": 0.5,
+    "pgwire_point_c16_qps": 280000.0,
+    "mysql_write_c32_rpo0_qps": 20000.0,
+    "hnsw_100k_par_build_s": 8.0,
+    "hnsw_sq8_mem_drop_pct": 65.0,
+    "hnsw_sq8_100k_p50_ms": 0.25,
+    "hnsw_sq8_100k_recall10": 0.96,
+    "live_hybrid_rrf_100k_p50_ms": 1.0,
+    "live_es_msearch_c16_subq_s": 800000.0,
+    "resp_pipe64_hget_ops_s": 800000.0,
+    "resp_pipe64_zscore_ops_s": 800000.0,
+    "resp_pipe64_zrange_ops_s": 300000.0,
+    "resp_pipe64_lrange_ops_s": 300000.0,
+    "resp_pipe64_xrange_ops_s": 300000.0,
+    "s3_list_10k_p50_ms": 1.5,
+    "s3_multipart_16mb_rpo0_mb_s": 600.0,
+    "ha3_semi_sync_coalesced_c64_ops_s": 150000.0,
+    "orkv_native_log_coalesced_c64_ops_s": 100000.0,
+    "kafka_active_fetch_p99_ms": 15.0,
+    "rpo0_and_fence_all_ok": 1.0,
+}
+
+
 def _check_rules(
     prefix: str,
     metrics: Dict[str, Any],
@@ -246,3 +272,17 @@ def evaluate_round4_20x_gates(data: Dict[str, Any]) -> List[str]:
     }
     rules = [(k, ops.get(k, ">="), v) for k, v in ROUND4_20X_THRESHOLDS.items()]
     return _check_rules("round4", metrics, rules, require_all=True)
+
+
+def evaluate_round5_20x_gates(data: Dict[str, Any]) -> List[str]:
+    metrics = data.get("round5_metrics", data)
+    ops = {
+        "cg_repos_list_200k_p50_ms": "<=",
+        "hnsw_100k_par_build_s": "<=",
+        "hnsw_sq8_100k_p50_ms": "<=",
+        "live_hybrid_rrf_100k_p50_ms": "<=",
+        "s3_list_10k_p50_ms": "<=",
+        "kafka_active_fetch_p99_ms": "<=",
+    }
+    rules = [(k, ops.get(k, ">="), v) for k, v in ROUND5_20X_THRESHOLDS.items()]
+    return _check_rules("round5", metrics, rules, require_all=True)

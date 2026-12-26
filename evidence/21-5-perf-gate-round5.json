@@ -1,0 +1,291 @@
+{
+  "ok": true,
+  "clients": 16,
+  "duration_s": 3,
+  "rows": 5000,
+  "stage0_baseline": {
+    "commit": "ab97c16",
+    "note": "Stage-0 baseline (RocksDB + Redis Slot + 16 clients)",
+    "mysql_point_qps": 14114.0,
+    "mysql_write_qps": 491.0,
+    "mysql_mixed_qps": 3918.0,
+    "turso_mvcc_point_qps_ref": 305109.4,
+    "turso_mvcc_write_qps_ref": 537.7
+  },
+  "standalone_rss_kib": 286604,
+  "standalone": [
+    {
+      "ops": 1208444,
+      "errors": 0,
+      "wall_s": 3.0,
+      "ops_per_sec": 402802.2,
+      "avg_ms": 0.039,
+      "p50_ms": 0.037,
+      "p99_ms": 0.077,
+      "max_ms": 0.724,
+      "name": "resp_get",
+      "exit_code": 0
+    },
+    {
+      "ops": 41231,
+      "errors": 0,
+      "wall_s": 3.001,
+      "ops_per_sec": 13739.4,
+      "avg_ms": 1.163,
+      "p50_ms": 1.175,
+      "p99_ms": 1.328,
+      "max_ms": 6.162,
+      "name": "resp_set",
+      "exit_code": 0
+    },
+    {
+      "ops": 1003683,
+      "errors": 0,
+      "wall_s": 3.0,
+      "ops_per_sec": 334550.8,
+      "avg_ms": 0.048,
+      "p50_ms": 0.045,
+      "p99_ms": 0.097,
+      "max_ms": 1.055,
+      "name": "mysql_point",
+      "exit_code": 0
+    },
+    {
+      "ops": 39597,
+      "errors": 0,
+      "wall_s": 3.0,
+      "ops_per_sec": 13197.7,
+      "avg_ms": 1.187,
+      "p50_ms": 1.186,
+      "p99_ms": 1.97,
+      "max_ms": 4.43,
+      "name": "mysql_write",
+      "exit_code": 0
+    },
+    {
+      "ops": 143978,
+      "errors": 0,
+      "wall_s": 3.001,
+      "ops_per_sec": 47974.9,
+      "avg_ms": 0.33,
+      "p50_ms": 0.029,
+      "p99_ms": 2.598,
+      "max_ms": 4.222,
+      "name": "mysql_mixed",
+      "exit_code": 0
+    },
+    {
+      "ops": 31483,
+      "errors": 0,
+      "wall_s": 3.0,
+      "ops_per_sec": 10492.8,
+      "avg_ms": 1.492,
+      "p50_ms": 1.484,
+      "p99_ms": 1.824,
+      "max_ms": 6.221,
+      "name": "mysql_tx",
+      "exit_code": 0
+    },
+    {
+      "ops": 658710,
+      "errors": 0,
+      "wall_s": 3.0,
+      "ops_per_sec": 219562.2,
+      "avg_ms": 0.073,
+      "p50_ms": 0.067,
+      "p99_ms": 0.158,
+      "max_ms": 1.342,
+      "name": "mysql_range",
+      "exit_code": 0
+    },
+    {
+      "ops": 1674200,
+      "errors": 0,
+      "wall_s": 3.001,
+      "ops_per_sec": 557817.9,
+      "avg_ms": 1.358,
+      "p50_ms": 1.345,
+      "p99_ms": 1.663,
+      "max_ms": 5.464,
+      "name": "kafka_prod",
+      "exit_code": 0
+    },
+    {
+      "ops": 146695890,
+      "errors": 0,
+      "wall_s": 3.019,
+      "ops_per_sec": 48592326.0,
+      "avg_ms": 1.784,
+      "p50_ms": 1.517,
+      "p99_ms": 4.754,
+      "max_ms": 27.832,
+      "name": "kafka_fetch",
+      "exit_code": 0
+    }
+  ],
+  "embedded": {
+    "rdb_embedded_point": {
+      "ops": 5207915,
+      "errors": 0,
+      "wall_s": 3.003,
+      "ops_per_sec": 1734431.2,
+      "avg_ms": 0.009,
+      "p50_ms": 0.006,
+      "p99_ms": 0.049,
+      "max_ms": 4.032,
+      "name": "rdb_embedded_point",
+      "exit_code": 0
+    },
+    "rdb_embedded_write": {
+      "ops": 43100,
+      "errors": 0,
+      "wall_s": 3.005,
+      "ops_per_sec": 14345.1,
+      "avg_ms": 1.092,
+      "p50_ms": 1.027,
+      "p99_ms": 1.37,
+      "max_ms": 6.386,
+      "name": "rdb_embedded_write",
+      "exit_code": 0
+    },
+    "rdb_embedded_mixed": {
+      "ops": 180150,
+      "errors": 0,
+      "wall_s": 3.003,
+      "ops_per_sec": 59984.1,
+      "avg_ms": 0.264,
+      "p50_ms": 0.004,
+      "p99_ms": 2.28,
+      "max_ms": 5.153,
+      "name": "rdb_embedded_mixed",
+      "exit_code": 0
+    },
+    "rdb_embedded_tx": {
+      "ops": 40189,
+      "errors": 0,
+      "wall_s": 3.005,
+      "ops_per_sec": 13373.4,
+      "avg_ms": 1.171,
+      "p50_ms": 1.183,
+      "p99_ms": 1.458,
+      "max_ms": 3.877,
+      "name": "rdb_embedded_tx",
+      "exit_code": 0
+    },
+    "rdb_embedded_range": {
+      "ops": 888504,
+      "errors": 0,
+      "wall_s": 3.003,
+      "ops_per_sec": 295875.5,
+      "avg_ms": 0.054,
+      "p50_ms": 0.05,
+      "p99_ms": 0.066,
+      "max_ms": 12.012,
+      "name": "rdb_embedded_range",
+      "exit_code": 0
+    },
+    "rdb_embedded_json-each": {
+      "ops": 2604599,
+      "errors": 0,
+      "wall_s": 3.003,
+      "ops_per_sec": 867398.1,
+      "avg_ms": 0.018,
+      "p50_ms": 0.017,
+      "p99_ms": 0.027,
+      "max_ms": 7.862,
+      "name": "rdb_embedded_json-each",
+      "exit_code": 0
+    },
+    "orkv_native_hybrid": {
+      "ops": 1271825,
+      "errors": 0,
+      "wall_s": 3.001,
+      "ops_per_sec": 423829.1,
+      "avg_ms": 0.038,
+      "p50_ms": 0.032,
+      "p99_ms": 0.056,
+      "max_ms": 35.968,
+      "name": "orkv_native_hybrid",
+      "exit_code": 0
+    },
+    "orkv_native_log": {
+      "ops": 22682,
+      "errors": 0,
+      "wall_s": 3.003,
+      "ops_per_sec": 7553.4,
+      "avg_ms": 2.117,
+      "p50_ms": 2.004,
+      "p99_ms": 4.078,
+      "max_ms": 12.265,
+      "name": "orkv_native_log",
+      "exit_code": 0
+    }
+  },
+  "ha_3node": {
+    "cases": {
+      "local-read": {
+        "ops": 6622621,
+        "errors": 0,
+        "wall_s": 3.0,
+        "ops_per_sec": 2207350.2,
+        "avg_ms": 0.007,
+        "p50_ms": 0.001,
+        "p99_ms": 0.055,
+        "max_ms": 3.852,
+        "name": "ha_local-read",
+        "exit_code": 0
+      },
+      "lease-read": {
+        "ops": 7351038,
+        "errors": 0,
+        "wall_s": 3.0,
+        "ops_per_sec": 2450118.0,
+        "avg_ms": 0.006,
+        "p50_ms": 0.002,
+        "p99_ms": 0.048,
+        "max_ms": 3.45,
+        "name": "ha_lease-read",
+        "exit_code": 0
+      },
+      "local-write": {
+        "ops": 40795,
+        "errors": 0,
+        "wall_s": 3.001,
+        "ops_per_sec": 13595.6,
+        "avg_ms": 1.176,
+        "p50_ms": 1.04,
+        "p99_ms": 2.145,
+        "max_ms": 7.625,
+        "name": "ha_local-write",
+        "exit_code": 0
+      },
+      "semi-sync-write": {
+        "ops": 41532,
+        "errors": 0,
+        "wall_s": 3.002,
+        "ops_per_sec": 13833.0,
+        "avg_ms": 1.155,
+        "p50_ms": 1.023,
+        "p99_ms": 2.345,
+        "max_ms": 12.18,
+        "name": "ha_semi-sync-write",
+        "exit_code": 0
+      },
+      "sync-disk-write": {
+        "ops": 41747,
+        "errors": 0,
+        "wall_s": 3.002,
+        "ops_per_sec": 13905.6,
+        "avg_ms": 1.149,
+        "p50_ms": 1.025,
+        "p99_ms": 2.34,
+        "max_ms": 4.897,
+        "name": "ha_sync-disk-write",
+        "exit_code": 0
+      }
+    },
+    "ha_lease_read_decay_pct": -11.0,
+    "ha_semi_sync_write_decay_pct": -1.75
+  },
+  "failures": []
+}

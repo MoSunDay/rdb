@@ -36,6 +36,7 @@ from perf_gate_thresholds import (
     evaluate_round2_20x_gates,
     evaluate_round3_20x_gates,
     evaluate_round4_20x_gates,
+    evaluate_round5_20x_gates,
     evaluate_v5_storage_gates,
 )
 
@@ -284,6 +285,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--round2-json", default="", help="Optional Initiative-15 Round-2 20x metrics JSON to gate")
     p.add_argument("--round3-json", default="", help="Optional Initiative-17 Round-3 20x metrics JSON to gate")
     p.add_argument("--round4-json", default="", help="Optional Initiative-19 Round-4 20x metrics JSON to gate")
+    p.add_argument("--round5-json", default="", help="Optional Initiative-21 Round-5 20x metrics JSON to gate")
     p.add_argument("--out", default="", help="Optional JSON output path")
     return p.parse_args()
 
@@ -315,7 +317,7 @@ def main() -> int:
             rdb_bin, bench_bin, tmp_dir, args.host, port,
             args.clients, args.duration, args.rows, args.extra_rdb_arg,
         )
-        ha_max_decay = 5.0 if args.round4_json else 15.0
+        ha_max_decay = 5.0 if (args.round4_json or args.round5_json) else 15.0
         failures = evaluate_gates(
             standalone, embedded, ha, min_qps, args.skip_turso, ha_max_decay
         )
@@ -326,6 +328,7 @@ def main() -> int:
             (args.round2_json, evaluate_round2_20x_gates),
             (args.round3_json, evaluate_round3_20x_gates),
             (args.round4_json, evaluate_round4_20x_gates),
+            (args.round5_json, evaluate_round5_20x_gates),
         ]
         for json_path, evaluator in gate_specs:
             if json_path:

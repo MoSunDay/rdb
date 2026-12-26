@@ -1,7 +1,7 @@
 //! AMQP 0-9-1 TCP listener, heartbeat loop, multi-channel frame assembly & method dispatch (04-4).
 
 use std::collections::{BTreeMap, BTreeSet};
-use bytes::BytesMut;
+use std::io::IoSlice;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -115,24 +115,25 @@ async fn handle_conn(mut sock: TcpStream, rt: Arc<AmqpRuntime>, expected_token: 
             let secs = (hb_secs / 2).max(1) as u64;
             tokio::time::interval(Duration::from_secs(secs))
         });
-        let mut out = BytesMut::with_capacity(16 * 1024);
+        let mut batch: Vec<Vec<u8>> = Vec::with_capacity(32);
         loop {
             tokio::select! {
                 msg = rx.recv() => match msg {
                     Some(bytes) => {
-                        out.clear();
-                        out.extend_from_slice(&bytes);
-                        while out.len() < 64 * 1024 {
+                        batch.clear();
+                        let mut queued_bytes = bytes.len();
+                        batch.push(bytes);
+                        while batch.len() < 32 && queued_bytes < 128 * 1024 {
                             match rx.try_recv() {
-                                Ok(more) => out.extend_from_slice(&more),
+                                Ok(more) => {
+                                    queued_bytes += more.len();
+                                    batch.push(more);
+                                }
                                 Err(_) => break,
                             }
                         }
-                        if wr.write_all(&out).await.is_err() {
+                        if write_vectored_batch(&mut wr, &batch).await.is_err() {
                             break;
-                        }
-                        if out.capacity() > 256 * 1024 {
-                            out = BytesMut::with_capacity(16 * 1024);
                         }
                     }
                     None => break,
@@ -397,4 +398,50 @@ async fn handle_frame(
             .await
         }
     }
+}
+
+/// Zero-copy scatter-gather batch write for queued AMQP delivery/confirm frames (`21-5`).
+async fn write_vectored_batch<W: AsyncWriteExt + Unpin>(
+    wr: &mut W,
+    frames: &[Vec<u8>],
+) -> std::io::Result<()> {
+    if frames.len() == 1 {
+        return wr.write_all(&frames[0]).await;
+    }
+    let mut idx = 0usize;
+    let mut off = 0usize;
+    while idx < frames.len() {
+        let mut slices = [IoSlice::new(&[]); 32];
+        let mut cnt = 0usize;
+        for (j, f) in frames[idx..].iter().enumerate().take(32) {
+            let slice = if j == 0 { &f[off..] } else { f.as_slice() };
+            if !slice.is_empty() {
+                slices[cnt] = IoSlice::new(slice);
+                cnt += 1;
+            }
+        }
+        if cnt == 0 {
+            break;
+        }
+        let n = wr.write_vectored(&slices[..cnt]).await?;
+        if n == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "amqp vectored write returned 0",
+            ));
+        }
+        let mut rem = n;
+        while idx < frames.len() && rem > 0 {
+            let avail = frames[idx].len() - off;
+            if rem >= avail {
+                rem -= avail;
+                idx += 1;
+                off = 0;
+            } else {
+                off += rem;
+                rem = 0;
+            }
+        }
+    }
+    Ok(())
 }

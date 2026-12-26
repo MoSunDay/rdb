@@ -1,0 +1,36 @@
+{
+  "todo": "21-5",
+  "ha3_semi_sync_coalesced_c64": {
+    "clients": 64,
+    "ops_per_sec": 175799.4,
+    "p50_ms": 1.396,
+    "p99_ms": 2.811,
+    "waves_total": 2834,
+    "batches_merged": 175984,
+    "avg_batches_per_wave": 62.1,
+    "follower_rpo0_recovered": 256,
+    "follower_rpo0_expected": 256,
+    "epoch_fence_rejected": true
+  },
+  "orkv_native_log_coalesced_c64": {
+    "clients": 64,
+    "records_total": 742840,
+    "ops_per_sec": 185458.3,
+    "p50_ms": 1.373,
+    "p99_ms": 2.121,
+    "reopen_rpo0_exact_ok": true
+  },
+  "kafka_active_tail": {
+    "active_prod_ops_per_sec": 294583.6,
+    "active_fetch_ops_per_sec": 1282562.7,
+    "active_fetch_p50_ms": 5.449,
+    "active_fetch_p99_ms": 6.49,
+    "active_fetch_errors": 0
+  },
+  "amqp_vectored_delivery": {
+    "messages": 4000,
+    "publish_msg_per_sec": 75656.0,
+    "deliver_vectored_msg_per_sec": 259632.9,
+    "byte_exact_ok": true
+  }
+}

@@ -88,6 +88,8 @@ struct TopicTargets {
     targets: Vec<Target>,
 }
 
+type ScanResult = (Vec<(String, Vec<PartOut>)>, usize, bool);
+
 /// One response partition with zero-copy `Bytes` record batches (`17-3`).
 struct PartOut {
     partition: i32,
@@ -143,14 +145,7 @@ pub async fn handle_fetch_vectored(
     keys.sort();
     keys.dedup();
 
-    let mut parked_ms: u64 = 0;
-    loop {
-        // Register BEFORE deciding (closes the lost-notify race): a
-        // produce that lands after this scan still wakes the park.
-        let waiter = Arc::new(wait::new_waiter());
-        for k in &keys {
-            wait::register_shared(&shared.wait_hub, k, &waiter);
-        }
+    let scan_once = || -> Result<ScanResult, String> {
         let mut parts: Vec<(String, Vec<PartOut>)> = Vec::with_capacity(topics.len());
         let mut total = 0usize;
         let mut live = false;
@@ -184,6 +179,28 @@ pub async fn handle_fetch_vectored(
             }
             parts.push((t.name.clone(), outs));
         }
+        Ok((parts, total, live))
+    };
+
+    // Fast path (`21-5`): scan once BEFORE touching wait_hub so hot non-empty fetches
+    // skip Arc<Waiter> + DashMap register/unregister completely.
+    let (first_parts, first_total, first_live) = scan_once()?;
+    if first_total >= min
+        || deadline.is_none_or(|d| Instant::now() >= d)
+        || keys.is_empty()
+        || !first_live
+    {
+        return Ok((fetch_body_vectored(version, &first_parts), 0));
+    }
+
+    let mut parked_ms: u64 = 0;
+    loop {
+        // Double-checked park: register BEFORE re-scanning (closes the lost-notify race).
+        let waiter = Arc::new(wait::new_waiter());
+        for k in &keys {
+            wait::register_shared(&shared.wait_hub, k, &waiter);
+        }
+        let (parts, total, live) = scan_once()?;
         let spent = deadline.is_none_or(|d| Instant::now() >= d);
         if total >= min || spent || keys.is_empty() || !live {
             for k in &keys {

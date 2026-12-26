@@ -11,9 +11,9 @@ use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use orkv_cluster::{
-    dispatch_write_batch, follower_addr, follower_stop, learner_stop, lease_renew,
-    lease_revoke_term, new_failover_coordinator, new_leader_lease, open_local_control_plane,
-    replicator_as_hook, replicator_stop, router_route_key_arc, start_analytical_learner,
+    follower_addr, follower_stop, learner_stop, lease_renew,
+    new_failover_coordinator, new_leader_lease, open_local_control_plane,
+    replicator_as_hook, replicator_stop, start_analytical_learner,
     start_follower_server, AnalyticalLearner, ControlPlane, DispatchMetrics, EngineMode,
     EpochFence, FailoverCoordinator, FlatLeaseTable, FollowerServer, LeaderLease, LeaderReplicator,
     LocalControlPlane, PeerTransportPool, RegionEpoch as OrkvEpoch, RegionRouter, ReplicateOutcome,
@@ -27,7 +27,7 @@ use crate::storage_port::types::{PortError, PortResult};
 use crate::store::orkv_store::WriteDispatchFn;
 
 use super::orkv_cluster_view::{
-    default_learner_schema, orkv_cluster_current_epoch, peer_specs_to_orkv, primary_leader_hint,
+    default_learner_schema, peer_specs_to_orkv,
 };
 use super::orkv_v5_wiring::{
     attach_flat_lease_table, build_initial_regions, create_transport_pool, start_pooled_replicator,
@@ -59,6 +59,7 @@ pub struct OrkvNativeCluster {
     pub(crate) engine_mode: RwLock<Arc<EngineMode>>,
     pub(crate) role: RwLock<OrkvNodeRole>,
     pub(crate) repl_addr: RwLock<String>,
+    pub(crate) coalescer: Arc<super::write_coalesce::ClusterWriteCoalescer>,
     pub(crate) ready: AtomicBool,
 }
 
@@ -262,6 +263,7 @@ pub fn open_orkv_native_cluster(
         engine_mode: RwLock::new(engine_mode),
         role: RwLock::new(role),
         repl_addr: RwLock::new(bound_repl_addr),
+        coalescer: Arc::new(super::write_coalesce::ClusterWriteCoalescer::default()),
         ready: AtomicBool::new(true),
     }))
 }
@@ -296,58 +298,14 @@ pub fn orkv_cluster_close(c: &OrkvNativeCluster) {
     }
 }
 
-/// Execute one Single-WAL write batch through `orkv_cluster::dispatch_write_batch`.
+/// Execute one Single-WAL write batch through `orkv_cluster::dispatch_write_batch`
+/// with adaptive cross-caller group-commit coalescing (`21-5`).
 pub fn orkv_cluster_dispatch_write(
     c: &OrkvNativeCluster,
     batch: LsmWriteBatch,
     routing_key: Option<&[u8]>,
 ) -> PortResult<(u64, ReplicateOutcome)> {
-    let role = current_role(c);
-    if matches!(role, OrkvNodeRole::Follower | OrkvNodeRole::Learner) {
-        let ep = orkv_cluster_current_epoch(c);
-        return Err(PortError::EpochStale {
-            current_epoch: ep.term,
-            leader_hint: primary_leader_hint(c),
-        });
-    }
-    let mode = Arc::clone(
-        &c.engine_mode
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner),
-    );
-    let hint = if matches!(*mode, EngineMode::Clustered { .. }) {
-        let region = routing_key
-            .and_then(|k| router_route_key_arc(&c.router, k))
-            .or_else(|| orkv_cluster::router_get_region_arc(&c.router, DEFAULT_REGION_ID));
-        region.map(|m| (m.region_id, m.epoch))
-    } else {
-        None
-    };
-    match dispatch_write_batch(
-        &mode,
-        &c.lsm,
-        batch,
-        hint,
-        routing_key,
-        Some(&c.dispatch_metrics),
-    ) {
-        Ok(res) => Ok(res),
-        Err(OrkvError::StaleEpoch {
-            expected,
-            leader_hint,
-            ..
-        }) => {
-            lease_revoke_term(&c.lease, expected);
-            *c.role
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = OrkvNodeRole::Follower;
-            Err(PortError::EpochStale {
-                current_epoch: expected,
-                leader_hint: leader_hint.or_else(|| primary_leader_hint(c)),
-            })
-        }
-        Err(e) => Err(map_cluster_err(e)),
-    }
+    super::write_coalesce::orkv_cluster_dispatch_write_coalesced(c, batch, routing_key)
 }
 
 /// Build a [`WriteDispatchFn`] suitable for attaching to [`crate::store::orkv_store::OrkvStore`].

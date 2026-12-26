@@ -19,6 +19,8 @@ pub mod orkv_cluster_view;
 pub mod orkv_v5_wiring;
 pub mod region_ops;
 pub mod types;
+#[cfg(feature = "backend-orkv")]
+pub mod write_coalesce;
 
 use std::sync::{Arc, RwLock};
 
@@ -54,6 +56,8 @@ pub use orkv_cluster_view::{
     orkv_cluster_topology_snapshot,
 };
 pub use region_ops::{advance_region_epoch, split_region_route, validate_region_ranges};
+#[cfg(feature = "backend-orkv")]
+pub use write_coalesce::{coalescer_stats, orkv_cluster_dispatch_write_coalesced};
 pub use types::{
     ClusterMode, ClusterRuntimePort, ClusterTopologySnapshot, HealthReadiness, KeyRegionRoute,
     NativeRegionState, OrkvClusterConfig, OrkvClusterStatus, OrkvNodeRole, OrkvPeerSpec,

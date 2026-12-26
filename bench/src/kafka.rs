@@ -28,7 +28,7 @@ const ACKS: i16 = 1;
 const PRODUCE_TIMEOUT_MS: i32 = 5_000;
 /// Fetch long-poll budget: the front parks up to this long when the
 /// partition tail is empty, so this IS the tail-follow wait.
-const FETCH_MAX_WAIT_MS: i32 = 500;
+const FETCH_MAX_WAIT_MS: i32 = 25;
 const FETCH_MIN_BYTES: i32 = 1;
 const FETCH_MAX_BYTES: i32 = 8 * 1024 * 1024;
 const FETCH_PARTITION_MAX_BYTES: i32 = 4 * 1024 * 1024;
@@ -292,9 +292,14 @@ async fn fetch_loop(
         match out.error {
             0 => {
                 let n = kafka_wire::count_records(&out.records)?;
-                stats.ops += n;
-                stats.bytes += out.records.len() as u64;
-                offset += n as i64;
+                if n == 0 && out.hwm > 0 {
+                    // Caught up to pre-seeded EOF with no live producer: wrap to 0 to keep measuring active Fetch latency/throughput.
+                    offset = 0;
+                } else {
+                    stats.ops += n;
+                    stats.bytes += out.records.len() as u64;
+                    offset += n as i64;
+                }
             }
             1 => {
                 note_error(stats, error_label(1));

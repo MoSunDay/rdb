@@ -13,6 +13,8 @@ mod multimodel_tests;
 #[cfg(feature = "backend-orkv")]
 pub mod orkv_adapter;
 #[cfg(feature = "backend-orkv")]
+pub mod log_coalesce;
+#[cfg(feature = "backend-orkv")]
 pub mod orkv_multimodel;
 #[cfg(feature = "backend-orkv")]
 pub mod orkv_repl_log;

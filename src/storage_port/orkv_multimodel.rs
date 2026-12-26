@@ -6,7 +6,7 @@ use std::sync::Arc;
 use bytes::Bytes;
 use orkv::{
     orkv_get_vec, orkv_htap_aggregate, orkv_hybrid_search_shared, orkv_json_delete, orkv_json_get,
-    orkv_json_put, orkv_json_query_eq, orkv_log_append, orkv_log_append_async, orkv_log_fetch,
+    orkv_json_put, orkv_json_query_eq, orkv_log_append_async, orkv_log_fetch,
     orkv_log_wait_durable, orkv_open_htap_table,
     orkv_open_hybrid_index, orkv_put,
 };
@@ -151,8 +151,7 @@ pub fn log_append(
             headers: encode_headers(&e.headers),
         })
         .collect();
-    let assigned = orkv_log_append(db, &stream, 1, &payloads).map_err(map_orkv_err)?;
-    Ok(assigned.first().map(|(off, _)| *off).unwrap_or(0))
+    super::log_coalesce::log_append_coalesced(db, &stream, 1, payloads)
 }
 
 /// Stage a batch into `orkv-log`'s 2 MiB DMA ring without an extra serial
@@ -187,8 +186,7 @@ pub fn log_append_bytes(
         value,
         headers: Bytes::new(),
     };
-    let assigned = orkv_log_append(db, &stream, 1, &[payload]).map_err(map_orkv_err)?;
-    Ok(assigned.first().map(|(off, _)| *off).unwrap_or(0))
+    super::log_coalesce::log_append_coalesced(db, &stream, 1, vec![payload])
 }
 
 /// Zero-copy batch `LogPort` append (`17-3`): appends N pre-built `(ts_ms, key, value)`
@@ -227,8 +225,7 @@ pub fn log_append_bytes_batch(
             headers: Bytes::new(),
         })
         .collect();
-    let assigned = orkv_log_append(db, &stream, 1, &payloads).map_err(map_orkv_err)?;
-    Ok(assigned.first().map(|(off, _)| *off).unwrap_or(0))
+    super::log_coalesce::log_append_coalesced(db, &stream, 1, payloads)
 }
 
 /// Non-blocking Stage-A `orkv-log` append returning `(offset, LogDurableTicket)` for

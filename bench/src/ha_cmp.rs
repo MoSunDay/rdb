@@ -72,7 +72,7 @@ fn run_multimodel_bench(cfg: &Config) -> Result<(f64, Vec<ClientStats>), String>
             };
             let mut seq = 0u64;
             let qv = [1.1f32, 1.0, 0.5, 0.25, 0.1, 0.2, 0.3, 0.4];
-            let topic = format!("bench_log_{cid}");
+            let topic = format!("bench_log_p{}", cid % 2);
             let payload = vec![LogAppendInput {
                 ts_ms: 1_700_000_000_000,
                 flags: 0,
