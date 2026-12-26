@@ -30,6 +30,10 @@ pub(crate) mod blob_pack_stream;
 #[cfg(test)]
 mod blob_pack_tests;
 pub mod checkpoint;
+pub mod cluster_backend;
+pub(crate) mod cluster_multipart;
+#[cfg(test)]
+mod cluster_tests;
 pub mod http;
 pub mod http_chunked;
 pub(crate) mod stream_io;
@@ -42,6 +46,7 @@ pub mod multipart_xml;
 pub mod object;
 pub(crate) mod ops_ext;
 pub mod router;
+pub(crate) mod cluster_read;
 pub mod xml;
 
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};

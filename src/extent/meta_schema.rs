@@ -76,6 +76,8 @@ pub struct MultipartPartMeta {
     pub etag: String,
     pub size: u64,
     pub chunk: ChunkRef,
+    #[serde(default)]
+    pub extra_chunks: Vec<ChunkRef>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

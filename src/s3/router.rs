@@ -28,6 +28,9 @@ pub(crate) async fn route(
     leftover: &mut Vec<u8>,
     framing: BodyFraming,
 ) -> Response {
+    if let Some(ref be) = ctx.cluster {
+        return super::cluster_backend::route_cluster(be, req, sock, leftover, framing).await;
+    }
     match req.key.as_deref() {
         None | Some("") => bucket_route(ctx, &req, sock, leftover, framing).await,
         Some(key) => object_route(ctx, &req, key, sock, leftover, framing).await,

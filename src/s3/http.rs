@@ -64,6 +64,7 @@ pub async fn serve(listener: TcpListener, shared: Arc<Shared>) {
         Ok(store) => Arc::new(Ctx {
             store,
             token: conf.s3_token.clone(),
+            cluster: None,
         }),
         Err(e) => {
             eprintln!("s3: open object store at {} failed: {e}", root.display());
@@ -100,6 +101,7 @@ pub async fn serve(listener: TcpListener, shared: Arc<Shared>) {
 pub(crate) struct Ctx {
     pub(crate) store: ObjectStore,
     pub(crate) token: String,
+    pub(crate) cluster: Option<Arc<super::cluster_backend::S3ClusterBackend>>,
 }
 
 /// One parsed request: routing info + lowercased headers + query.
@@ -140,6 +142,12 @@ pub(crate) enum Body {
     Empty,
     Bytes(Vec<u8>),
     File(PathBuf, u64, u64),
+    ExtentStream {
+        cluster: Arc<crate::extent::ReplicatedExtentCluster>,
+        chunks: Vec<crate::extent::meta_schema::ChunkRef>,
+        start_offset: u64,
+        total_len: u64,
+    },
 }
 
 impl Response {
@@ -148,6 +156,7 @@ impl Response {
             Body::Empty => 0,
             Body::Bytes(b) => b.len() as u64,
             Body::File(_, _, n) => *n,
+            Body::ExtentStream { total_len, .. } => *total_len,
         }
     }
 }
@@ -450,6 +459,18 @@ async fn write_response(
             )
             .await?;
         }
+        Body::ExtentStream { cluster, chunks, start_offset, total_len } => {
+            super::cluster_read::stream_extent_body_to_sock(
+                sock,
+                head.as_bytes(),
+                cluster,
+                chunks,
+                *start_offset,
+                *total_len,
+                WRITE_TIMEOUT,
+            )
+            .await?;
+        }
     }
     Ok(())
 }
@@ -494,3 +515,28 @@ async fn read_head(
 #[path = "http_parse.rs"]
 mod parse;
 use self::parse::{build_req, parse_head, Head};
+
+/// Serve S3 HTTP/1.1 backed by ORkv Meta Plane + Multi-Node Extent Store (`22-3`).
+pub async fn serve_with_cluster(
+    listener: TcpListener,
+    store: ObjectStore,
+    token: String,
+    cluster: Arc<super::cluster_backend::S3ClusterBackend>,
+) {
+    let ctx = Arc::new(Ctx { store, token, cluster: Some(cluster) });
+    let sem = Arc::new(tokio::sync::Semaphore::new(MAX_S3_CONNS));
+    loop {
+        match listener.accept().await {
+            Ok((sock, _)) => {
+                let _ = sock.set_nodelay(true);
+                let Ok(permit) = sem.clone().try_acquire_owned() else { continue; };
+                let ctx_c = Arc::clone(&ctx);
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    handle_conn(sock, ctx_c).await;
+                });
+            }
+            Err(_) => tokio::time::sleep(Duration::from_millis(10)).await,
+        }
+    }
+}

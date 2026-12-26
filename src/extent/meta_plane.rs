@@ -304,6 +304,11 @@ pub fn list_objects_ordered(
 pub fn put_mp_session(mp: &ExtentMetaPlane, s: &MultipartSessionMeta) -> ExtentResult<()> {
     storage_port::kv_put(&mp.port, META_CF, &mp_session_key(&s.bucket, &s.upload_id), &enc(s)?).map_err(map_port)
 }
+pub fn get_mp_session(mp: &ExtentMetaPlane, bucket: &str, upload_id: &str) -> ExtentResult<Option<MultipartSessionMeta>> {
+    match storage_port::kv_get(&mp.port, META_CF, &mp_session_key(bucket, upload_id)).map_err(map_port)? {
+        Some(v) => Ok(Some(dec(&v)?)), None => Ok(None),
+    }
+}
 pub fn put_mp_part(mp: &ExtentMetaPlane, bucket: &str, upload_id: &str, p: &MultipartPartMeta) -> ExtentResult<()> {
     storage_port::kv_put(&mp.port, META_CF, &mp_part_key(bucket, upload_id, p.part_number), &enc(p)?).map_err(map_port)
 }
