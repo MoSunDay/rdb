@@ -134,3 +134,12 @@ async fn main() {
     }
     std::process::exit(code);
 }
+
+#[cfg(test)]
+mod dev_dep_smoke {
+    #[test]
+    fn lapin_dev_dep_is_linked() {
+        // Keep `lapin` dev-dep exercised by unit tests as well as `examples/deep_multiprotocol_cmp`.
+        assert!(!std::any::type_name::<lapin::Connection>().is_empty());
+    }
+}
