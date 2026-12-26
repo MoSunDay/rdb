@@ -168,8 +168,16 @@ fn sweep_retention(root: &Path, bucket: &str, node: &str, retention: u32) {
     // ckpt_<unix_ms>: numeric descending, lexicographic tiebreak.
     let ts_of = |n: &str| n.trim_start_matches("ckpt_").parse::<u128>().unwrap_or(0);
     ids.sort_by(|a, b| (ts_of(b), b).cmp(&(ts_of(a), a)));
+    let mut removed = false;
     for old in ids.iter().skip(keep) {
-        let _ = fs::remove_dir_all(dir.join(old));
+        if fs::remove_dir_all(dir.join(old)).is_ok() {
+            removed = true;
+        }
+    }
+    if removed {
+        if let Ok(s3_store) = super::object::open(root) {
+            super::prefix_index::on_delete_bucket(&s3_store, bucket);
+        }
     }
 }
 

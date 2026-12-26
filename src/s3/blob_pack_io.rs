@@ -2,7 +2,7 @@
 //! compaction for `s3::blob_pack` (`17-1`).
 
 use std::fs::OpenOptions;
-use std::io::Write;
+use std::os::unix::fs::FileExt;
 use std::sync::atomic::Ordering;
 
 use super::super::blob_pack_index::segment_path;
@@ -171,7 +171,7 @@ pub(super) fn flush_wave_sync(bp: &BlobPackStore, wave: Vec<PendingItem>) -> io:
         }
         let base_off = w.offset;
         let write_buf = std::mem::take(&mut w.buf);
-        let res = w.file.write_all(&write_buf).and_then(|()| w.file.sync_data());
+        let res = w.file.write_all_at(&write_buf, base_off).and_then(|()| w.file.sync_data());
         w.buf = write_buf;
         if let Err(e) = res {
             let _ = w.file.seek(SeekFrom::Start(base_off));

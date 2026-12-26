@@ -27,7 +27,7 @@ use super::rocksdb::SyncMode;
 mod scan;
 
 pub use scan::{
-    first_key_from, for_each_down_from, for_each_from, for_each_prefix, for_each_range,
+    first_key_from, for_each_down_from, for_each_batch, for_each_from, for_each_prefix, for_each_range,
     iter_prefix, prefix_iter_collect, prefix_keys_collect,
 };
 

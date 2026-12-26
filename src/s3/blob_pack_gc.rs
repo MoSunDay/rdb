@@ -9,7 +9,7 @@
 //! are never clobbered), and the obsolete segment file is unlinked.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
+use std::io;
 use std::os::unix::fs::FileExt;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -189,7 +189,7 @@ pub(crate) fn compact_with_thresholds(
                 let start_off = w.offset;
                 let dst_id = w.seg_id;
                 let mut tmp = std::mem::take(&mut w.buf);
-                let res = w.file.write_all(&tmp).and_then(|()| w.file.sync_data());
+                let res = w.file.write_all_at(&tmp, start_off).and_then(|()| w.file.sync_data());
                 w.buf = {
                     tmp.clear();
                     tmp

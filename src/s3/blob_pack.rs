@@ -98,6 +98,7 @@ pub(crate) struct BlobPackStore {
 }
 
 static PACK_REGISTRY: OnceLock<DashMap<PathBuf, Arc<BlobPackStore>>> = OnceLock::new();
+static OPEN_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
 fn registry() -> &'static DashMap<PathBuf, Arc<BlobPackStore>> {
     PACK_REGISTRY.get_or_init(DashMap::new)
@@ -108,6 +109,17 @@ pub(crate) fn get_or_open(store: &ObjectStore) -> io::Result<Arc<BlobPackStore>>
         return Ok(Arc::clone(bp));
     }
     let key = store.canonical.as_ref();
+    if let Some(hit) = registry().get(key) {
+        let bp = Arc::clone(hit.value());
+        let _ = store.pack.set(Arc::clone(&bp));
+        return Ok(bp);
+    }
+    // Serialize cold replay_dir so concurrent first-time PUTs never run overlapping
+    // `replay_dir` + `set_len(0)` truncation against a live segment writer.
+    let _open_guard = OPEN_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Some(hit) = registry().get(key) {
         let bp = Arc::clone(hit.value());
         let _ = store.pack.set(Arc::clone(&bp));
@@ -216,7 +228,9 @@ pub(crate) async fn put_async(
         remove_legacy_file_if_any(store, bucket, key);
         super::meta_cache::invalidate(store, bucket, key);
     }
-    out.ok_or_else(|| io::Error::other("missing blob_pack put meta"))
+    let meta_out = out.ok_or_else(|| io::Error::other("missing blob_pack put meta"))?;
+    super::prefix_index::on_put(store, bucket, meta_out.clone());
+    Ok(meta_out)
 }
 
 /// Blocking PUT helper (for sync callers such as `CopyObject` and unit tests).
@@ -228,7 +242,9 @@ pub(crate) fn put_sync(
     etag: &str,
     content_type: &str,
 ) -> io::Result<ObjectMeta> {
-    self::blob_pack_io::put_sync_impl(store, bucket, key, data, etag, content_type)
+    let meta = self::blob_pack_io::put_sync_impl(store, bucket, key, data, etag, content_type)?;
+    super::prefix_index::on_put(store, bucket, meta.clone());
+    Ok(meta)
 }
 
 pub(super) fn remove_legacy_file_if_any(store: &ObjectStore, bucket: &str, key: &str) {
@@ -350,6 +366,22 @@ pub(crate) fn bucket_is_empty(store: &ObjectStore, bucket: &str) -> bool {
         .is_none_or(|b| b.is_empty())
 }
 
+pub(crate) fn extend_bucket_metas(
+    store: &ObjectStore,
+    bucket: &str,
+    out: &mut std::collections::BTreeMap<String, ObjectMeta>,
+) {
+    let Some(bp) = try_get_loaded(store) else {
+        return;
+    };
+    if let Some(b) = bp.index.buckets.get(bucket) {
+        for e in b.iter() {
+            out.insert(e.key().clone(), e.value().meta.clone());
+        }
+    };
+}
+
+#[allow(dead_code)]
 pub(crate) fn extend_bucket_keys(store: &ObjectStore, bucket: &str, out: &mut Vec<String>) {
     let Some(bp) = try_get_loaded(store) else {
         return;

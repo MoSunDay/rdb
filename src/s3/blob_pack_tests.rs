@@ -134,3 +134,41 @@ fn online_gc_reclaims_overwritten_and_deleted_space_by_at_least_45_pct_rpo_zero(
         assert_eq!(got, vec![(i % 251) as u8; 16 * 1024]);
     }
 }
+
+#[test]
+fn cold_open_16_concurrent_puts_never_truncate_segment() {
+    let dir = std::env::temp_dir().join(format!("rdb-bp-cold-open-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let store = object::open(&dir).expect("open");
+    object::create_bucket(&store, "bcold").expect("bucket");
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(16));
+    let mut handles = Vec::new();
+    for tid in 0..16usize {
+        let s = store.clone();
+        let b = std::sync::Arc::clone(&barrier);
+        handles.push(std::thread::spawn(move || {
+            b.wait();
+            for j in 0..4usize {
+                let key = format!("k_{tid:02}_{j}");
+                let val = vec![(tid * 13 + j) as u8; 512];
+                put_sync(&s, "bcold", &key, &val, "\"e\"", "application/octet-stream")
+                    .expect("put_sync");
+            }
+        }));
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+    evict_registry_for_test(&store);
+    let reopened = object::open(&dir).expect("reopen");
+    for tid in 0..16usize {
+        for j in 0..4usize {
+            let key = format!("k_{tid:02}_{j}");
+            let got = read_all(&reopened, "bcold", &key)
+                .expect("read")
+                .expect("present after reopen");
+            assert_eq!(got, vec![(tid * 13 + j) as u8; 512]);
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

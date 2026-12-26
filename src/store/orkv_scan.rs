@@ -254,3 +254,45 @@ pub fn first_key_from(store: &OrkvStore, from: &[u8]) -> Result<Option<Vec<u8>>,
         }
     }
 }
+
+pub fn for_each_batch(
+    store: &OrkvStore,
+    reqs: &[crate::store::ops::BatchScanReq<'_>],
+    f: crate::store::ops::BatchScanCb<'_>,
+) -> Result<(), String> {
+    if reqs.is_empty() {
+        return Ok(());
+    }
+    let mut run = |lsm: &LsmEngine| -> Result<(), String> {
+        let snap = lsm_acquire_durable_snapshot(lsm).map_err(|e| e.to_string())?;
+        let mut succ_buf = Vec::with_capacity(64);
+        for (idx, req) in reqs.iter().enumerate() {
+            let lower_slice: &[u8] = if req.excl_lower {
+                succ_buf.clear();
+                succ_buf.extend_from_slice(req.lower);
+                succ_buf.push(0);
+                &succ_buf
+            } else {
+                req.lower
+            };
+            lsm_snapshot_for_each(
+                lsm,
+                &snap,
+                CF_KV,
+                Some(lower_slice),
+                req.upper,
+                req.prefix_hint,
+                false,
+                req.keys_only,
+                req.limit,
+                |k, v| f(idx, k, v),
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    };
+    match &store.inner {
+        OrkvInner::ReadWrite(s) => run(&compat::inner_db(s).lsm),
+        OrkvInner::ReadOnly(lock) => run(&ro_lsm(lock)),
+    }
+}

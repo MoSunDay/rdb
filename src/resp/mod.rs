@@ -8,7 +8,11 @@
 pub mod client;
 pub mod codec;
 pub mod conn;
+pub mod frame_slice;
 pub mod pipeline_batch;
+pub mod pipeline_batch_range;
+mod pipeline_batch_stream;
+pub mod pipeline_batch_read;
 pub mod pipeline_read;
 pub mod pubsub;
 pub mod typed_key_filter;

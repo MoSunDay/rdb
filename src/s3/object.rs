@@ -18,6 +18,7 @@ pub struct ObjectStore {
     pub(crate) root: PathBuf,
     pub(crate) canonical: Arc<PathBuf>,
     pub(crate) pack: Arc<OnceLock<Arc<super::blob_pack::BlobPackStore>>>,
+    pub(crate) prefix_idx: Arc<OnceLock<Arc<super::prefix_index::StorePrefixIndex>>>,
 }
 
 /// Object metadata as served by `head`/`list`.
@@ -57,6 +58,7 @@ pub fn open(root: &Path) -> io::Result<ObjectStore> {
         root: root.to_path_buf(),
         canonical,
         pack: Arc::new(OnceLock::new()),
+        prefix_idx: Arc::new(OnceLock::new()),
     };
     if store.canonical.join(".blobpack").is_dir() {
         let _ = super::blob_pack::get_or_open(&store);
@@ -127,6 +129,7 @@ pub fn bucket_exists(store: &ObjectStore, bucket: &str) -> bool {
 /// object-free bucket is always deletable, never a 500 ENOTEMPTY.
 pub fn delete_bucket(store: &ObjectStore, bucket: &str) -> io::Result<()> {
     super::meta_cache::invalidate_bucket(store, bucket);
+    super::prefix_index::on_delete_bucket(store, bucket);
     let root = bucket_path(store, bucket).ok_or_else(|| invalid("invalid bucket name"))?;
     if !super::blob_pack::bucket_is_empty(store, bucket) {
         return Err(invalid("bucket not empty"));
@@ -291,6 +294,7 @@ pub fn put_bytes_fast(
     super::blob_pack::mark_legacy_bucket(store, bucket);
     super::blob_pack::delete_if_present(store, bucket, key);
     super::meta_cache::put(store, bucket, key, meta.clone(), sc_mtime_ns);
+    super::prefix_index::on_put(store, bucket, meta.clone());
     Ok(meta)
 }
 
@@ -322,6 +326,7 @@ pub fn put_file(
     drop(out);
     let etag = format!("\"{}\"", hex::encode(hasher.finalize()));
     commit(&final_path, &tmp, &etag, content_type)?;
+    super::meta_cache::refresh_from_dst(store, bucket, key, &final_path);
     Ok(PutResult { etag, size })
 }
 
@@ -390,6 +395,7 @@ pub fn head(store: &ObjectStore, bucket: &str, key: &str) -> Option<ObjectMeta> 
 /// including) the bucket root, so an emptied bucket stays deletable.
 pub fn delete(store: &ObjectStore, bucket: &str, key: &str) -> bool {
     super::meta_cache::invalidate(store, bucket, key);
+    super::prefix_index::on_delete(store, bucket, key);
     let packed = super::blob_pack::delete_sync(store, bucket, key);
     let Some(path) = object_path(store, bucket, key) else {
         return packed;
@@ -417,6 +423,10 @@ fn prune_empty_dirs(root: &Path, file: &Path) {
 
 /// Recursively collect relative keys: skip `.`-prefixed entries and
 /// `*.s3meta.json` sidecars, never follow symlinks, files only.
+pub(crate) fn walk_disk_keys(dir: &Path, rel: &str, out: &mut Vec<String>) -> io::Result<()> {
+    walk(dir, rel, out)
+}
+
 fn walk(dir: &Path, rel: &str, out: &mut Vec<String>) -> io::Result<()> {
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
@@ -450,49 +460,7 @@ pub fn list(
     delimiter: &str,
     max_keys: usize,
 ) -> io::Result<ListPage> {
-    let root = bucket_path(store, bucket).ok_or_else(|| invalid("invalid bucket name"))?;
-    let mut keys = Vec::new();
-    walk(&root, "", &mut keys)?;
-    super::blob_pack::extend_bucket_keys(store, bucket, &mut keys);
-    keys.sort(); // byte order (Rust String Ord is bytewise)
-    keys.dedup();
-    let mut page = ListPage {
-        objects: Vec::new(),
-        common_prefixes: Vec::new(),
-        truncated: false,
-        next_after: None,
-    };
-    if max_keys == 0 {
-        return Ok(page);
-    }
-    let mut count = 0usize;
-    let mut last_prefix: Option<String> = None;
-    for key in keys.iter().filter(|k| k.starts_with(prefix)) {
-        if count >= max_keys {
-            page.truncated = true; // at least one more entry exists
-            break;
-        }
-        let tail = &key[prefix.len()..];
-        if let Some(i) = (!delimiter.is_empty())
-            .then(|| tail.find(delimiter))
-            .flatten()
-        {
-            let cp = format!("{}{}{}", &key[..prefix.len()], &tail[..i], delimiter);
-            if last_prefix.as_deref() != Some(cp.as_str()) {
-                last_prefix = Some(cp.clone());
-                page.common_prefixes.push(cp.clone());
-                page.next_after = Some(cp);
-                count += 1;
-            }
-            continue;
-        }
-        if let Some(meta) = head(store, bucket, key) {
-            page.objects.push(meta);
-            page.next_after = Some(key.clone());
-            count += 1;
-        }
-    }
-    Ok(page)
+    super::prefix_index::list_page_after(store, bucket, prefix, delimiter, "", max_keys)
 }
 
 /// Percent-encode one component set: keep [A-Za-z0-9.-_~/] (the S3

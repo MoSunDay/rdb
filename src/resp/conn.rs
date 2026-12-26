@@ -201,9 +201,42 @@ async fn handle_conn_inner(sock: TcpStream, shared: Arc<state::Shared>) {
             return;
         }
 
-        // Parse all complete commands in O(N) reusing inner Vec<Vec<u8>> buffers (`17-2`).
-        let mut parsed_len = 0usize;
+        // Zero-alloc RESP slice read burst (`21-4`): handle GET/EXISTS/MGET/HGET/HMGET/
+        // ZSCORE/ZRANGE/LRANGE/XRANGE directly from `&buf[..]` without Vec<Vec<u8>> copies.
         let mut parse_off = 0usize;
+        if authed && !conn_state.in_multi() && !super::pubsub::is_active(&pubsub_sess) {
+            while parse_off < buf.len() {
+                let consumed = super::pipeline_batch_read::try_exec_raw_read_burst(
+                    &shared,
+                    &buf[parse_off..],
+                    conn_state.proto_ver,
+                    &mut out,
+                );
+                if consumed == 0 {
+                    break;
+                }
+                parse_off += consumed;
+                if out.len() >= OUT_FLUSH_THRESHOLD {
+                    if write_all_timed(&mut wr, &out).await.is_err() {
+                        return;
+                    }
+                    out.clear();
+                }
+            }
+            if parse_off == buf.len() {
+                buf.clear();
+                if !out.is_empty() {
+                    if write_all_timed(&mut wr, &out).await.is_err() {
+                        return;
+                    }
+                    out.clear();
+                }
+                continue;
+            }
+        }
+
+        // Parse remaining complete commands in O(N) reusing inner Vec<Vec<u8>> buffers (`17-2`).
+        let mut parsed_len = 0usize;
         loop {
             if parsed_len == parsed_cmds.len() {
                 parsed_cmds.push(Vec::with_capacity(4));

@@ -1,0 +1,28 @@
+{
+  "todo": "21-4",
+  "resp_read_pipeline": {
+    "single_c1_hget_ops_s": 91156.7,
+    "pipe64_c16_ops_s": {
+      "hget": 10699013.2,
+      "zscore": 9492555.8,
+      "zrange_10": 4142910.4,
+      "lrange_10": 3683921.7,
+      "xrange_10": 1729551.0
+    },
+    "hget_speedup_vs_single_x": 117.4
+  },
+  "s3_btree_and_multipart": {
+    "list_objects_v2_10k": {
+      "objects": 10000,
+      "page_size": 100,
+      "p50_ms": 0.141,
+      "p99_ms": 0.262
+    },
+    "multipart_16mb_4part_rpo0": {
+      "median_mb_s": 637.1,
+      "peak_mb_s": 670.4,
+      "composite_etag": "\"af5e3ec1d149876fb1c2ebf0937c913e-4\"",
+      "cold_restart_byte_exact_ok": true
+    }
+  }
+}

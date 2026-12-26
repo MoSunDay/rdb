@@ -294,3 +294,47 @@ pub fn first_key_from(store: &Store, from: &[u8]) -> Result<Option<Vec<u8>>, Str
 #[cfg(test)]
 #[path = "ops_tests.rs"]
 mod tests;
+
+/// Single forward-scan request inside a shared-snapshot [`for_each_batch`] call (`21-4`).
+pub struct BatchScanReq<'a> {
+    pub lower: &'a [u8],
+    pub upper: Option<&'a [u8]>,
+    pub prefix_hint: Option<&'a [u8]>,
+    pub excl_lower: bool,
+    pub keys_only: bool,
+    pub limit: usize,
+}
+
+/// Execute multiple forward scans under ONE pinned storage snapshot, amortizing
+/// snapshot acquisition across pipelined `ZRANGE` / `LRANGE` / `XRANGE` bursts.
+pub type BatchScanCb<'a> = &'a mut dyn FnMut(usize, &[u8], &[u8]) -> bool;
+
+pub fn for_each_batch(
+    store: &Store,
+    reqs: &[BatchScanReq<'_>],
+    f: BatchScanCb<'_>,
+) -> Result<(), String> {
+    match store {
+        #[cfg(feature = "backend-orkv")]
+        Store::Orkv(s) => super::orkv_store::for_each_batch(s, reqs, f),
+        #[cfg(feature = "backend-rocksdb")]
+        Store::LegacyRocks(s) => {
+            for (idx, req) in reqs.iter().enumerate() {
+                let mut seen = 0usize;
+                super::rocks_legacy::for_each_from(s, req.lower, req.excl_lower, &mut |k, v| {
+                    if let Some(u) = req.upper {
+                        if k >= u {
+                            return false;
+                        }
+                    }
+                    if req.limit > 0 && seen >= req.limit {
+                        return false;
+                    }
+                    seen += 1;
+                    f(idx, k, v)
+                })?;
+            }
+            Ok(())
+        }
+    }
+}

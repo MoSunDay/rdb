@@ -24,7 +24,7 @@ use super::multipart_xml::{
 };
 use super::now_ms;
 use super::object;
-use super::router::{decode_base64_md5, empty_reply, internal, read_body_to_file};
+use super::router::{decode_base64_md5, empty_reply, internal};
 
 const MAX_PART_NUMBER: u32 = 10_000;
 const MAX_COMPLETE_XML_BYTES: u64 = 4 * 1024 * 1024;
@@ -189,9 +189,17 @@ async fn upload_part(
     let tmp = udir.join(format!("part_{part_num:05}.tmp"));
     let dst = part_bin_path(&udir, part_num);
     let read_res = match framing {
-        BodyFraming::Fixed(len) => read_body_to_file(sock, leftover, len, &tmp)
+        BodyFraming::Fixed(len) => {
+            super::multipart_stream::stream_upload_part_fixed(
+                sock,
+                leftover,
+                len,
+                &tmp,
+                std::time::Duration::from_secs(300),
+            )
             .await
-            .map(|(etag, digest)| (etag, digest, len)),
+            .map(|(etag, digest)| (etag, digest, len))
+        }
         BodyFraming::Chunked => read_chunked_to_file(sock, leftover, &tmp, MAX_BODY_BYTES).await,
     };
     match read_res {
@@ -294,46 +302,79 @@ async fn complete_upload(
     let bucket_s = req.bucket.clone();
     let key_s = key.to_string();
     let res_s = resource.to_string();
-    let res = tokio::task::spawn_blocking(move || -> Result<String, Response> {
+    let udir_c = udir.clone();
+    let res_v = res_s.clone();
+    let validated = tokio::task::spawn_blocking(move || -> Result<(Vec<std::path::PathBuf>, String, u64), Response> {
         let mut part_files = Vec::with_capacity(req_parts.len());
         let mut md5_concat = Vec::with_capacity(req_parts.len() * 16);
         let mut prev_num = 0u32;
+        let mut total_len = 0u64;
         for cp in &req_parts {
             if cp.part_number == 0 || cp.part_number > MAX_PART_NUMBER {
-                return Err(error_reply(400, "InvalidPart", "part number out of range", &res_s));
+                return Err(error_reply(400, "InvalidPart", "part number out of range", &res_v));
             }
             if cp.part_number <= prev_num {
-                return Err(error_reply(400, "InvalidPartOrder", "The list of parts was not in ascending order.", &res_s));
+                return Err(error_reply(400, "InvalidPartOrder", "The list of parts was not in ascending order.", &res_v));
             }
             prev_num = cp.part_number;
-            let raw = fs::read(part_meta_path(&udir, cp.part_number))
-                .map_err(|_| error_reply(400, "InvalidPart", "specified part was not found", &res_s))?;
+            let raw = fs::read(part_meta_path(&udir_c, cp.part_number))
+                .map_err(|_| error_reply(400, "InvalidPart", "specified part was not found", &res_v))?;
             let sidecar: PartSidecar = serde_json::from_slice(&raw)
-                .map_err(|_| error_reply(400, "InvalidPart", "corrupt part metadata", &res_s))?;
+                .map_err(|_| error_reply(400, "InvalidPart", "corrupt part metadata", &res_v))?;
             if sidecar.etag.trim().trim_matches('"') != cp.etag.trim().trim_matches('"') {
-                return Err(error_reply(400, "InvalidPart", "part ETag mismatch", &res_s));
+                return Err(error_reply(400, "InvalidPart", "part ETag mismatch", &res_v));
             }
             let raw_md5 = hex::decode(&sidecar.md5_hex)
-                .map_err(|_| error_reply(400, "InvalidPart", "corrupt part digest", &res_s))?;
+                .map_err(|_| error_reply(400, "InvalidPart", "corrupt part digest", &res_v))?;
             md5_concat.extend_from_slice(&raw_md5);
-            part_files.push(part_bin_path(&udir, cp.part_number));
+            total_len = total_len.saturating_add(sidecar.size);
+            part_files.push(part_bin_path(&udir_c, cp.part_number));
         }
         let composite_etag = format!("\"{}-{}\"", hex::encode(Md5::digest(&md5_concat)), part_files.len());
-        let (tmp_final, dst_final) = object::stage_paths(&store, &bucket_s, &key_s).map_err(|e| internal(&e, &res_s))?;
-        if let Err(e) = assemble_parts(&part_files, &tmp_final) {
-            let _ = fs::remove_file(&tmp_final);
-            return Err(internal(&e, &res_s));
-        }
-        if let Err(e) = object::commit(&dst_final, &tmp_final, &composite_etag, &meta.content_type) {
-            let _ = fs::remove_file(&tmp_final);
-            return Err(internal(&e, &res_s));
-        }
-        super::blob_pack::delete_if_present(&store, &bucket_s, &key_s);
-        super::meta_cache::refresh_from_dst(&store, &bucket_s, &key_s, &dst_final);
-        let _ = fs::remove_dir_all(&udir);
-        Ok(composite_etag)
+        Ok((part_files, composite_etag, total_len))
     })
     .await;
+    let (part_files, composite_etag, total_len) = match validated {
+        Ok(Ok(v)) => v,
+        Ok(Err(resp)) => return resp,
+        Err(e) => return error_reply(500, "InternalError", &e.to_string(), resource),
+    };
+    let res: Result<Result<String, Response>, tokio::task::JoinError> =
+        if total_len <= super::blob_pack_stream::MAX_STREAM_PACK_BYTES {
+            match super::multipart_stream::complete_into_blobpack(
+                &store,
+                &bucket_s,
+                &key_s,
+                &meta.content_type,
+                &composite_etag,
+                total_len,
+                part_files,
+                udir,
+            )
+            .await
+            {
+                Ok(_) => Ok(Ok(composite_etag)),
+                Err(e) => Ok(Err(internal(&e, &res_s))),
+            }
+        } else {
+            tokio::task::spawn_blocking(move || -> Result<String, Response> {
+                let (tmp_final, dst_final) =
+                    object::stage_paths(&store, &bucket_s, &key_s).map_err(|e| internal(&e, &res_s))?;
+                if let Err(e) = assemble_parts(&part_files, &tmp_final) {
+                    let _ = fs::remove_file(&tmp_final);
+                    return Err(internal(&e, &res_s));
+                }
+                if let Err(e) = object::commit(&dst_final, &tmp_final, &composite_etag, &meta.content_type) {
+                    let _ = fs::remove_file(&tmp_final);
+                    return Err(internal(&e, &res_s));
+                }
+                super::blob_pack::delete_if_present(&store, &bucket_s, &key_s);
+                super::meta_cache::refresh_from_dst(&store, &bucket_s, &key_s, &dst_final);
+                let _ = fs::remove_dir_all(&udir);
+                Ok(composite_etag)
+            })
+            .await
+        };
     match res {
         Ok(Ok(composite_etag)) => {
             let xml_body = complete_result(resource, &req.bucket, key, &composite_etag);

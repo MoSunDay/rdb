@@ -72,13 +72,14 @@ pub(crate) enum StreamPutOutcome {
     Internal(io::Error),
 }
 
-struct ReservedSlot {
-    seg_id: u64,
-    seg_off: u64,
-    data_off: u64,
-    frame_len: u64,
-    file: Arc<File>,
+pub(crate) struct ReservedSlot {
+    pub(crate) seg_id: u64,
+    pub(crate) seg_off: u64,
+    pub(crate) data_off: u64,
+    pub(crate) frame_len: u64,
+    pub(crate) file: Arc<File>,
 }
+pub(crate) fn reserve_slot_pub(bp: &BlobPackStore, frame_len: u64) -> io::Result<ReservedSlot> { reserve_slot(bp, frame_len) }
 fn reserve_slot(bp: &BlobPackStore, frame_len: u64) -> io::Result<ReservedSlot> {
     let mut w = bp.writer.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     if w.offset > 0 && w.offset + frame_len > SEGMENT_MAX_BYTES {
@@ -118,6 +119,7 @@ fn reserve_slot(bp: &BlobPackStore, frame_len: u64) -> io::Result<ReservedSlot> 
         file,
     })
 }
+pub(crate) fn finish_slot_pub(bp: &BlobPackStore, seg_id: u64, seg_off: u64) { finish_slot(bp, seg_id, seg_off); }
 fn finish_slot(bp: &BlobPackStore, seg_id: u64, seg_off: u64) {
     {
         let mut slots = bp
@@ -129,6 +131,7 @@ fn finish_slot(bp: &BlobPackStore, seg_id: u64, seg_off: u64) {
     }
     bp.stream_coord.slot_done.notify_waiters();
 }
+pub(crate) fn stamp_nop_pub(file: &File, seg_off: u64, frame_len: u64, mtime_ms: i64) -> io::Result<()> { stamp_nop(file, seg_off, frame_len, mtime_ms) }
 fn stamp_nop(file: &File, seg_off: u64, frame_len: u64, mtime_ms: i64) -> io::Result<()> {
     let payload_len = (frame_len as usize).saturating_sub(HEADER_LEN);
     let mut hdr = [0u8; HEADER_LEN];
@@ -142,6 +145,7 @@ fn stamp_nop(file: &File, seg_off: u64, frame_len: u64, mtime_ms: i64) -> io::Re
     file.write_all_at(&hdr, seg_off)
 }
 
+pub(crate) async fn await_prior_slots_pub(bp: &BlobPackStore, seg_id: u64, my_off: u64) { await_prior_slots(bp, seg_id, my_off).await; }
 async fn await_prior_slots(bp: &BlobPackStore, seg_id: u64, my_off: u64) {
     loop {
         let notified = bp.stream_coord.slot_done.notified();
@@ -223,6 +227,7 @@ async fn run_one_sync_wave(bp: &Arc<BlobPackStore>) -> io::Result<()> {
     res
 }
 
+pub(crate) async fn coalesce_segment_sync_pub(bp: &Arc<BlobPackStore>, seg_id: u64, file: Arc<File>) -> io::Result<()> { coalesce_segment_sync(bp, seg_id, file).await }
 async fn coalesce_segment_sync(
     bp: &Arc<BlobPackStore>,
     seg_id: u64,
@@ -472,6 +477,7 @@ pub(crate) async fn stream_put_large(
         blob_pack::remove_legacy_file_if_any(store, bucket, key);
         super::meta_cache::invalidate(store, bucket, key);
     }
+    super::prefix_index::on_put(store, bucket, meta.clone());
     bp.items_total.fetch_add(1, Ordering::Relaxed);
     StreamPutOutcome::Ok(meta)
 }

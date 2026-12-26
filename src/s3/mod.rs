@@ -36,6 +36,8 @@ pub(crate) mod stream_io;
 pub mod meta_cache;
 pub mod multipart;
 pub mod multipart_store;
+pub(crate) mod multipart_stream;
+pub(crate) mod prefix_index;
 pub mod multipart_xml;
 pub mod object;
 pub(crate) mod ops_ext;

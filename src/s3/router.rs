@@ -154,8 +154,9 @@ async fn list_objects(ctx: &Ctx, req: &Req, resource: &str) -> Response {
     let bucket = req.bucket.clone();
     let pfx = prefix.clone();
     let delim = delimiter.clone();
+    let after_c = after.clone();
     let page = match tokio::task::spawn_blocking(move || {
-        object::list(&store, &bucket, &pfx, &delim, usize::MAX)
+        super::prefix_index::list_page_after(&store, &bucket, &pfx, &delim, &after_c, max_keys)
     })
     .await
     {
@@ -163,20 +164,6 @@ async fn list_objects(ctx: &Ctx, req: &Req, resource: &str) -> Response {
         Ok(Err(e)) => return internal(&e, resource),
         Err(e) => return internal(&std::io::Error::other(e.to_string()), resource),
     };
-    let mut entries = merge_entries(page.objects, page.common_prefixes);
-    entries.retain(|(k, _)| k.as_str() > after.as_str());
-    // S3: max-keys=0 answers an empty, NOT truncated page.
-    let truncated = max_keys > 0 && entries.len() > max_keys;
-    entries.truncate(max_keys);
-    let next_after = entries.last().map(|(k, _)| k.clone());
-    let mut objects = Vec::new();
-    let mut prefixes = Vec::new();
-    for (k, meta) in entries {
-        match meta {
-            Some(m) => objects.push(m),
-            None => prefixes.push(k),
-        }
-    }
     xml_reply(
         200,
         xml::list_bucket_result(&xml::ListArgs {
@@ -184,10 +171,10 @@ async fn list_objects(ctx: &Ctx, req: &Req, resource: &str) -> Response {
             prefix: &prefix,
             delimiter: &delimiter,
             max_keys,
-            is_truncated: truncated,
-            objects: &objects,
-            common_prefixes: &prefixes,
-            next_token: next_after.as_deref(),
+            is_truncated: page.truncated,
+            objects: &page.objects,
+            common_prefixes: &page.common_prefixes,
+            next_token: page.next_after.as_deref(),
             encoded,
             v1,
         }),
@@ -215,6 +202,7 @@ fn max_keys_of(req: &Req) -> Result<usize, Response> {
 /// list: a folded prefix `d/` occupies exactly the sort slot of its
 /// first folded key (`d/1` etc. sort right after `d/`, before `d0`),
 /// so plain byte comparison interleaves correctly.
+#[allow(dead_code)]
 fn merge_entries(
     objects: Vec<ObjectMeta>,
     common_prefixes: Vec<String>,
@@ -499,6 +487,7 @@ async fn put_object(
 
 /// Drain `leftover`, then the socket, into `tmp` in CHUNK-sized reads
 /// under BODY_TIMEOUT; returns the quoted-md5 etag.
+#[allow(dead_code)]
 pub(super) async fn read_body_to_file(
     sock: &mut TcpStream,
     leftover: &mut Vec<u8>,

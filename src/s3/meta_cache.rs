@@ -126,19 +126,15 @@ pub(crate) fn refresh_from_dst(store: &ObjectStore, bucket: &str, key: &str, dst
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0);
-    put(
-        store,
-        bucket,
-        key,
-        ObjectMeta {
-            key: key.to_string(),
-            size: obj_md.len(),
-            etag: etag.to_string(),
-            last_modified_ms: mtime_ms,
-            content_type: ct.to_string(),
-        },
-        mtime_ns(&sc_md),
-    );
+    let meta = ObjectMeta {
+        key: key.to_string(),
+        size: obj_md.len(),
+        etag: etag.to_string(),
+        last_modified_ms: mtime_ms,
+        content_type: ct.to_string(),
+    };
+    super::prefix_index::on_put(store, bucket, meta.clone());
+    put(store, bucket, key, meta, mtime_ns(&sc_md));
 }
 
 /// Evict one object entry (called on `DELETE`).
