@@ -29,17 +29,28 @@ pub enum TxnDdlOp {
 }
 
 /// Effective catalog lookup honoring an open transaction's staged schema overlay.
+/// Zero-clone `Arc<TableSchema>` effective lookup honoring staged transactional DDL (`19-1`).
+pub(crate) fn lookup_effective_arc(
+    shared: &Shared,
+    txn: Option<&Txn>,
+    table: &str,
+) -> SqlResult<Option<std::sync::Arc<TableSchema>>> {
+    if let Some(t) = txn {
+        if !t.staged_schemas.is_empty() {
+            if let Some(entry) = t.staged_schemas.get(&table.to_ascii_lowercase()) {
+                return Ok(entry.as_ref().map(|s| std::sync::Arc::new(s.clone())));
+            }
+        }
+    }
+    catalog::lookup_arc(shared, table).map_err(SqlError::from)
+}
+
 pub(crate) fn lookup_effective(
     shared: &Shared,
     txn: Option<&Txn>,
     table: &str,
 ) -> SqlResult<Option<TableSchema>> {
-    if let Some(t) = txn {
-        if let Some(entry) = t.staged_schemas.get(&table.to_ascii_lowercase()) {
-            return Ok(entry.clone());
-        }
-    }
-    catalog::lookup(shared, table).map_err(SqlError::from)
+    lookup_effective_arc(shared, txn, table).map(|opt| opt.map(|a| (*a).clone()))
 }
 
 /// Effective table list merging an open transaction's staged DDL overlay over the live catalog.

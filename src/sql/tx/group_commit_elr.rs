@@ -31,9 +31,13 @@ use crate::sql::tx::ts::Oracle;
 use crate::store::{self, Store};
 
 #[cfg(feature = "backend-orkv")]
-const IDLE_GAP: Duration = Duration::from_micros(45);
+const IDLE_GAP: Duration = Duration::from_micros(80);
 #[cfg(feature = "backend-orkv")]
-const COALESCE_CAP: Duration = Duration::from_micros(320);
+const IDLE_GAP_HIGH: Duration = Duration::from_micros(90);
+#[cfg(feature = "backend-orkv")]
+const COALESCE_CAP: Duration = Duration::from_micros(420);
+#[cfg(feature = "backend-orkv")]
+const COALESCE_CAP_HIGH: Duration = Duration::from_micros(700);
 #[cfg(feature = "backend-orkv")]
 const IDLE_EXIT: Duration = Duration::from_secs(30);
 #[cfg(feature = "backend-orkv")]
@@ -194,7 +198,12 @@ fn run_elr_flusher(hub: Arc<SqlElrHub>) {
             }
             let target = hub.explicit_target(&st);
             if target > 1 && st.pending.len() < target {
-                let hard_deadline = Instant::now() + COALESCE_CAP;
+                let (cap, gap) = if target >= 32 {
+                    (COALESCE_CAP_HIGH, IDLE_GAP_HIGH)
+                } else {
+                    (COALESCE_CAP, IDLE_GAP)
+                };
+                let hard_deadline = Instant::now() + cap;
                 loop {
                     let cur_len = st.pending.len();
                     let cur_target = hub.explicit_target(&st);
@@ -207,7 +216,7 @@ fn run_elr_flusher(hub: Arc<SqlElrHub>) {
                     }
                     let (next_st, timeout) = hub
                         .cv
-                        .wait_timeout(st, rem.min(IDLE_GAP))
+                        .wait_timeout(st, rem.min(gap))
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
                     st = next_st;
                     if timeout.timed_out() && st.pending.len() == cur_len {

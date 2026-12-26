@@ -114,7 +114,7 @@ pub fn try_plan_simple(
     let Some(r) = routing(shared) else {
         return Ok(None);
     };
-    let schemas = BTreeMap::from([(schema.id, schema.clone())]);
+    let schemas = BTreeMap::from([(schema.id, std::sync::Arc::new(schema.clone()))]);
     let full: Vec<PlanWrite> = writes
         .iter()
         .map(|(pk, values)| (schema.id, pk.clone(), *values))
@@ -132,7 +132,7 @@ fn build(
     shared: &Shared,
     r: &Routing,
     read_ts: u64,
-    schemas: &BTreeMap<u32, TableSchema>,
+    schemas: &BTreeMap<u32, std::sync::Arc<TableSchema>>,
     writes: &[PlanWrite],
     idx: &IndexOps,
     appends: &BTreeMap<String, Vec<Vec<Value>>>,

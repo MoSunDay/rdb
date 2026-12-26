@@ -110,6 +110,16 @@ pub fn raft_get(state: &RaftState, key: &str) -> String {
     state.kv.get(key).cloned().unwrap_or_default()
 }
 
+/// Zero-clone catalog/FSM lookup invoking `f` with `Option<&str>` under the read guard (`19-1`).
+#[inline]
+pub fn raft_with_val<R>(state: &RaftState, key: &str, f: impl FnOnce(Option<&str>) -> R) -> R {
+    if let Some(live) = &state.live_kv {
+        let g = live.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+        return f(g.get(key).map(String::as_str));
+    }
+    f(state.kv.get(key).map(String::as_str))
+}
+
 /// Go stats[key]: missing key -> "".
 pub fn raft_stats_get(state: &RaftState, key: &str) -> String {
     state

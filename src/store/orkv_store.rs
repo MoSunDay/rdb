@@ -99,7 +99,12 @@ pub fn open_with_sync(path: &str, sync: SyncMode) -> Result<OrkvStore, String> {
         SyncMode::Off => orkv_core::SyncPolicy::NoSync,
     };
     let mut cfg = orkv::orkv_config_with_sync(rdb_compat_config(), policy);
-    cfg.lsm.memtable_size_bytes = cfg.lsm.memtable_size_bytes.max(64 * 1024 * 1024);
+    if sync == SyncMode::Off {
+        cfg.lsm.memtable_size_bytes = cfg.lsm.memtable_size_bytes.max(128 * 1024 * 1024);
+        cfg.lsm.ahi_max_entries = 0;
+    } else {
+        cfg.lsm.memtable_size_bytes = cfg.lsm.memtable_size_bytes.max(64 * 1024 * 1024);
+    }
     let store = compat::open_with_config(path, cfg)?;
     Ok(OrkvStore {
         inner: OrkvInner::ReadWrite(SerializedDrop::new(Box::new(store))),
@@ -468,7 +473,9 @@ pub fn batch_write_direct_lsm(store: &OrkvStore, batch: WriteBatch) -> Result<()
     if batch.is_empty() {
         return Ok(());
     }
-    crate::resp::typed_key_filter::observe_batch(&store.typed_filter, &batch);
+    if batch.first_routing_key().is_some_and(|k| k.starts_with(b"kv/")) {
+        crate::resp::typed_key_filter::observe_batch(&store.typed_filter, &batch);
+    }
     if store.has_dispatch.load(Ordering::Acquire) {
         return batch_write(store, batch);
     }
@@ -504,7 +511,9 @@ pub fn stage_batch_elr(
     if store.has_dispatch.load(Ordering::Acquire) || store.open_sync != SyncMode::Full {
         return Ok(None);
     }
-    crate::resp::typed_key_filter::observe_batch(&store.typed_filter, &batch);
+    if batch.first_routing_key().is_some_and(|k| k.starts_with(b"kv/")) {
+        crate::resp::typed_key_filter::observe_batch(&store.typed_filter, &batch);
+    }
     let lsm_wb = into_lsm_batch(batch);
     match &store.inner {
         OrkvInner::ReadWrite(s) => {

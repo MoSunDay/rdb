@@ -523,12 +523,24 @@ async fn exec_stmt_cached(
                         .map_err(|e| sql_error_to_hrana(&e))?
                 } else {
                     let args: Vec<Value> = stmt.args.iter().map(hrana_to_value).collect();
-                    let mut bound_stmt = template.clone();
-                    crate::sql::parse::bind_placeholders(&mut bound_stmt, &args)
-                        .map_err(|e| sql_error_to_hrana(&e))?;
-                    exec::execute_ref(shared, &mut sess.sql_sess, &bound_stmt)
-                        .await
-                        .map_err(|e| sql_error_to_hrana(&e))?
+                    if let Some(fast_out) = crate::sql::exec::param_fast::try_execute_param_fast(
+                        shared,
+                        &mut sess.sql_sess,
+                        template,
+                        &args,
+                    )
+                    .await
+                    .map_err(|e| sql_error_to_hrana(&e))?
+                    {
+                        fast_out
+                    } else {
+                        let mut bound_stmt = template.clone();
+                        crate::sql::parse::bind_placeholders(&mut bound_stmt, &args)
+                            .map_err(|e| sql_error_to_hrana(&e))?;
+                        exec::execute_ref(shared, &mut sess.sql_sess, &bound_stmt)
+                            .await
+                            .map_err(|e| sql_error_to_hrana(&e))?
+                    }
                 };
                 return Ok(outcome_to_stmt_result(
                     outcome,

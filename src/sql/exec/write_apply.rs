@@ -365,89 +365,28 @@ pub(crate) async fn apply_writes_raw(
     Ok(ExecOutcome::Affected(affected))
 }
 
-/// Zero-planner point-PK integer UPDATE fast path (`UPDATE t SET c = V | c +/- D WHERE pk = K`, `17-5`).
-/// Eliminates `FromScope`, `dummy_q`, `plan_query`, `filter_rows`, and `apply_assignments`
-/// when updating a single non-PK, non-indexed integer column on a single-int PK table.
-pub(crate) async fn try_fast_point_int_update(
+/// Integer column mutation for zero-planner point-PK UPDATE fast path (`17-5`/`19-1`).
+#[derive(Clone, Copy)]
+pub(crate) enum FastIntOp {
+    Set(i64),
+    Add(i64),
+    Sub(i64),
+}
+
+/// Apply 1..=4 validated non-PK, non-indexed integer column updates directly on `pk_id` (`19-1`).
+pub(crate) async fn apply_fast_point_int_updates(
     shared: &Shared,
     sess: &mut SqlSession,
     schema: &TableSchema,
-    assignment: &(String, crate::sql::parse::ast::Expr),
-    filter: Option<&crate::sql::parse::ast::Expr>,
+    pk_id: i64,
+    ops: &[(usize, FastIntOp)],
 ) -> SqlResult<Option<ExecOutcome>> {
-    use crate::sql::parse::ast::{BinOp, Expr};
-    use crate::sql::storage::schema::SqlType;
-
     if sess.pragmas.query_only {
         return Err(SqlError::new(
             crate::sql::parse::error::ErrorCode::Unknown,
             "attempt to write a readonly database (query_only)",
         ));
     }
-    let pk_indices = schema.pk_indices();
-    if pk_indices.len() != 1 || schema.columns[pk_indices[0]].sql_type != SqlType::Int {
-        return Ok(None);
-    }
-    let pk_col = &schema.columns[pk_indices[0]].name;
-    let Some(Expr::BinaryOp {
-        op: BinOp::Eq,
-        left,
-        right,
-    }) = filter
-    else {
-        return Ok(None);
-    };
-    let pk_id = match (left.as_ref(), right.as_ref()) {
-        (Expr::Col { table: None, name }, Expr::Lit(Value::Int(id)))
-            if name.eq_ignore_ascii_case(pk_col) =>
-        {
-            *id
-        }
-        (Expr::Lit(Value::Int(id)), Expr::Col { table: None, name })
-            if name.eq_ignore_ascii_case(pk_col) =>
-        {
-            *id
-        }
-        _ => return Ok(None),
-    };
-    let Some(col_idx) = schema.column_index(&assignment.0) else {
-        return Ok(None);
-    };
-    if col_idx == pk_indices[0] || schema.columns[col_idx].sql_type != SqlType::Int {
-        return Ok(None);
-    }
-    let col_name = &schema.columns[col_idx].name;
-    let col_indexed = schema.indexes.iter().any(|ix| {
-        ix.predicate.is_some()
-            || ix.columns.iter().any(|c| {
-                c.expr_sql.is_some() || c.name.eq_ignore_ascii_case(col_name)
-            })
-    });
-    if col_indexed {
-        return Ok(None);
-    }
-    enum IntOp {
-        Set(i64),
-        Add(i64),
-        Sub(i64),
-    }
-    let int_op = match &assignment.1 {
-        Expr::Lit(Value::Int(v)) => IntOp::Set(*v),
-        Expr::BinaryOp { op, left, right }
-            if matches!(op, BinOp::Add | BinOp::Sub) =>
-        {
-            match (left.as_ref(), right.as_ref()) {
-                (Expr::Col { table: None, name }, Expr::Lit(Value::Int(d)))
-                    if name.eq_ignore_ascii_case(col_name) =>
-                {
-                    if matches!(op, BinOp::Add) { IntOp::Add(*d) } else { IntOp::Sub(*d) }
-                }
-                _ => return Ok(None),
-            }
-        }
-        _ => return Ok(None),
-    };
-
     let mut pk = Vec::with_capacity(9);
     pk.push(0x02);
     pk.extend_from_slice(&((pk_id as u64) ^ (1u64 << 63)).to_be_bytes());
@@ -485,24 +424,30 @@ pub(crate) async fn try_fast_point_int_update(
     let Some(old) = old_opt else {
         return Ok(Some(ExecOutcome::Affected(0)));
     };
-    let next_val = match (int_op, &old[col_idx]) {
-        (IntOp::Set(v), _) => v,
-        (IntOp::Add(d), Value::Int(cur)) => match cur.checked_add(d) {
-            Some(v) => v,
-            None => return Ok(None),
-        },
-        (IntOp::Sub(d), Value::Int(cur)) => match cur.checked_sub(d) {
-            Some(v) => v,
-            None => return Ok(None),
-        },
-        _ => return Ok(None),
-    };
-    if matches!(old[col_idx], Value::Int(cur) if cur == next_val) {
+    let mut new = old.clone();
+    let mut changed = false;
+    for &(col_idx, op) in ops {
+        let next_val = match (op, &new[col_idx]) {
+            (FastIntOp::Set(v), _) => v,
+            (FastIntOp::Add(d), Value::Int(cur)) => match cur.checked_add(d) {
+                Some(v) => v,
+                None => return Ok(None),
+            },
+            (FastIntOp::Sub(d), Value::Int(cur)) => match cur.checked_sub(d) {
+                Some(v) => v,
+                None => return Ok(None),
+            },
+            _ => return Ok(None),
+        };
+        if !matches!(new[col_idx], Value::Int(cur) if cur == next_val) {
+            new[col_idx] = Value::Int(next_val);
+            changed = true;
+        }
+    }
+    if !changed {
         let n = if sess.strict_pk { 1 } else { 0 };
         return Ok(Some(ExecOutcome::Affected(n)));
     }
-    let mut new = old.clone();
-    new[col_idx] = Value::Int(next_val);
     let writes = vec![RowWrite {
         deletes: vec![(pk, old)],
         put: Some(new),
@@ -511,7 +456,71 @@ pub(crate) async fn try_fast_point_int_update(
     Ok(Some(out))
 }
 
-fn read_point_row_fast(
+/// Zero-planner point-PK integer UPDATE fast path supporting 1..=4 columns (`17-5`/`19-1`).
+pub(crate) async fn try_fast_point_int_update(
+    shared: &Shared,
+    sess: &mut SqlSession,
+    schema: &TableSchema,
+    assignments: &[(String, crate::sql::parse::ast::Expr)],
+    filter: Option<&crate::sql::parse::ast::Expr>,
+) -> SqlResult<Option<ExecOutcome>> {
+    use crate::sql::parse::ast::{BinOp, Expr};
+    use crate::sql::storage::schema::SqlType;
+
+    if assignments.is_empty() || assignments.len() > 4 {
+        return Ok(None);
+    }
+    let pk_indices = schema.pk_indices();
+    if pk_indices.len() != 1 || schema.columns[pk_indices[0]].sql_type != SqlType::Int {
+        return Ok(None);
+    }
+    let pk_col = &schema.columns[pk_indices[0]].name;
+    let Some(Expr::BinaryOp { op: BinOp::Eq, left, right }) = filter else {
+        return Ok(None);
+    };
+    let pk_id = match (left.as_ref(), right.as_ref()) {
+        (Expr::Col { table: None, name }, Expr::Lit(Value::Int(id)))
+            if name.eq_ignore_ascii_case(pk_col) => *id,
+        (Expr::Lit(Value::Int(id)), Expr::Col { table: None, name })
+            if name.eq_ignore_ascii_case(pk_col) => *id,
+        _ => return Ok(None),
+    };
+    let mut ops = [(0usize, FastIntOp::Set(0)); 4];
+    for (slot, (col_name_in, expr)) in ops.iter_mut().zip(assignments.iter()) {
+        let Some(col_idx) = schema.column_index(col_name_in) else {
+            return Ok(None);
+        };
+        if col_idx == pk_indices[0] || schema.columns[col_idx].sql_type != SqlType::Int {
+            return Ok(None);
+        }
+        let col_name = &schema.columns[col_idx].name;
+        if schema.indexes.iter().any(|ix| {
+            ix.predicate.is_some()
+                || ix.columns.iter().any(|c| c.expr_sql.is_some() || c.name.eq_ignore_ascii_case(col_name))
+                || ix.column.eq_ignore_ascii_case(col_name)
+        }) {
+            return Ok(None);
+        }
+        let op = match expr {
+            Expr::Lit(Value::Int(v)) => FastIntOp::Set(*v),
+            Expr::BinaryOp { op, left, right } if matches!(op, BinOp::Add | BinOp::Sub) => {
+                match (left.as_ref(), right.as_ref()) {
+                    (Expr::Col { table: None, name }, Expr::Lit(Value::Int(d)))
+                        if name.eq_ignore_ascii_case(col_name) =>
+                    {
+                        if matches!(op, BinOp::Add) { FastIntOp::Add(*d) } else { FastIntOp::Sub(*d) }
+                    }
+                    _ => return Ok(None),
+                }
+            }
+            _ => return Ok(None),
+        };
+        *slot = (col_idx, op);
+    }
+    apply_fast_point_int_updates(shared, sess, schema, pk_id, &ops[..assignments.len()]).await
+}
+
+pub(crate) fn read_point_row_fast(
     shared: &Shared,
     schema: &TableSchema,
     pk: &[u8],

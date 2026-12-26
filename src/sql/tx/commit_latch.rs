@@ -156,7 +156,7 @@ pub fn stripes_for_table_batch(
 /// snapshot old rows (when unique indexes exist).
 pub fn stripes_for_txn(
     writes: &BTreeMap<(u32, Vec<u8>), super::session::TxnWrite>,
-    schemas: &BTreeMap<u32, TableSchema>,
+    schemas: &BTreeMap<u32, std::sync::Arc<TableSchema>>,
     old_rows: &[(u32, Vec<Value>)],
 ) -> Vec<usize> {
     if writes.len() >= STRIPE_COUNT * 4 && old_rows.is_empty() {

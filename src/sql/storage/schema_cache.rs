@@ -1,8 +1,10 @@
-//! Hash-and-content-verified in-memory `TableSchema` cache eliminating
-//! repeated `serde_json::from_str` on every SQL query and commit.
+//! Lock-free hash-and-content-verified `Arc<TableSchema>` cache eliminating
+//! repeated `serde_json::from_str` and `TableSchema` deep clones on every SQL
+//! query and commit (`19-1`).
 
-use std::collections::HashMap;
-use std::sync::{OnceLock, RwLock};
+use std::sync::{Arc, OnceLock};
+
+use dashmap::DashMap;
 
 use super::schema::TableSchema;
 
@@ -10,14 +12,15 @@ const MAX_ENTRIES: usize = 4096;
 
 struct CachedEntry {
     raw: String,
-    schema: TableSchema,
+    schema: Arc<TableSchema>,
 }
 
-fn cache() -> &'static RwLock<HashMap<u64, CachedEntry>> {
-    static CACHE: OnceLock<RwLock<HashMap<u64, CachedEntry>>> = OnceLock::new();
-    CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+fn cache() -> &'static DashMap<u64, CachedEntry> {
+    static CACHE: OnceLock<DashMap<u64, CachedEntry>> = OnceLock::new();
+    CACHE.get_or_init(DashMap::new)
 }
 
+#[inline]
 fn fnv64(bytes: &[u8]) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for &b in bytes {
@@ -27,38 +30,38 @@ fn fnv64(bytes: &[u8]) -> u64 {
     h
 }
 
-/// Decode `TableSchema` from raw catalog JSON, returning a cloned cached copy
-/// when an identical JSON entry is already cached.
-pub fn parse_cached(raw: &str) -> Result<TableSchema, serde_json::Error> {
+/// Decode `Arc<TableSchema>` from raw catalog JSON, returning a refcount-bumped
+/// cached `Arc` when an identical JSON entry is already cached (zero clone, lock-free).
+pub fn parse_cached_arc(raw: &str) -> Result<Arc<TableSchema>, serde_json::Error> {
     let key = fnv64(raw.as_bytes());
-    if let Ok(guard) = cache().read() {
-        if let Some(hit) = guard.get(&key) {
-            if hit.raw == raw {
-                return Ok(hit.schema.clone());
-            }
+    let map = cache();
+    if let Some(hit) = map.get(&key) {
+        if hit.raw == raw {
+            return Ok(Arc::clone(&hit.schema));
         }
     }
-    let parsed: TableSchema = serde_json::from_str(raw)?;
-    if let Ok(mut guard) = cache().write() {
-        if guard.len() >= MAX_ENTRIES {
-            guard.clear();
-        }
-        guard.insert(
-            key,
-            CachedEntry {
-                raw: raw.to_string(),
-                schema: parsed.clone(),
-            },
-        );
+    let parsed = Arc::new(serde_json::from_str::<TableSchema>(raw)?);
+    if map.len() >= MAX_ENTRIES {
+        map.clear();
     }
+    map.insert(
+        key,
+        CachedEntry {
+            raw: raw.to_string(),
+            schema: Arc::clone(&parsed),
+        },
+    );
     Ok(parsed)
+}
+
+/// Decode `TableSchema` from raw catalog JSON, returning a cloned cached copy.
+pub fn parse_cached(raw: &str) -> Result<TableSchema, serde_json::Error> {
+    parse_cached_arc(raw).map(|s| (*s).clone())
 }
 
 /// Clear all cached schemas (called after transactional DDL COMMIT).
 pub fn invalidate_all() {
-    if let Ok(mut guard) = cache().write() {
-        guard.clear();
-    }
+    cache().clear();
 }
 
 #[cfg(test)]
@@ -90,8 +93,10 @@ mod tests {
             raw_sql: None,
         };
         let raw1 = serde_json::to_string(&s1).unwrap();
-        assert_eq!(parse_cached(&raw1).unwrap(), s1);
-        assert_eq!(parse_cached(&raw1).unwrap(), s1);
+        let a1 = parse_cached_arc(&raw1).unwrap();
+        let a2 = parse_cached_arc(&raw1).unwrap();
+        assert!(Arc::ptr_eq(&a1, &a2));
+        assert_eq!(*a1, s1);
 
         let mut s2 = s1.clone();
         s2.id = 78;

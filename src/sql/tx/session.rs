@@ -107,6 +107,8 @@ pub struct Txn {
     pub bulk_idx_deletes: Vec<(u32, u32, Vec<u8>)>,
     /// Deferred bulk indexed deletes flushed directly into `WriteBatch` at COMMIT (`15-1`).
     pub bulk_deletes: Vec<BulkIndexDelete>,
+    /// Cached schemas for tables touched by this txn (eliminates `catalog::list_tables` on COMMIT).
+    pub cached_schemas: BTreeMap<u32, Arc<TableSchema>>,
 }
 
 /// BEGIN: pin the latest committed timestamp and register the snapshot
@@ -127,6 +129,7 @@ pub fn begin(oracle: &Oracle) -> Txn {
         staged_sequences: BTreeMap::new(),
         bulk_idx_deletes: Vec::new(),
         bulk_deletes: Vec::new(),
+        cached_schemas: BTreeMap::new(),
     }
 }
 
@@ -168,6 +171,30 @@ pub fn stage_upsert(txn: &mut Txn, schema: &TableSchema, values: Vec<Value>) -> 
     check_engine(txn, Engine::Row)?;
     txn.mode = Some(Engine::Row);
     let pk = row::pk_encode_row(schema, &values).map_err(SqlError::from)?;
+    txn.writes.insert((schema.id, pk), TxnWrite::Row(values));
+    Ok(())
+}
+
+/// Cache `schema` on `txn` so `COMMIT` avoids scanning the full catalog.
+#[inline]
+pub fn cache_schema(txn: &mut Txn, schema: &Arc<TableSchema>) {
+    txn.cached_schemas
+        .entry(schema.id)
+        .or_insert_with(|| Arc::clone(schema));
+}
+
+/// Zero-clone stage helper when caller already holds `Arc<TableSchema>` and encoded `pk`.
+pub fn stage_upsert_arc_pk(
+    txn: &mut Txn,
+    schema: &Arc<TableSchema>,
+    pk: Vec<u8>,
+    values: Vec<Value>,
+    old: Option<Vec<Value>>,
+) -> SqlResult<()> {
+    check_engine(txn, Engine::Row)?;
+    txn.mode = Some(Engine::Row);
+    cache_schema(txn, schema);
+    txn.olds.entry((schema.id, pk.clone())).or_insert(old);
     txn.writes.insert((schema.id, pk), TxnWrite::Row(values));
     Ok(())
 }
@@ -347,12 +374,32 @@ pub fn merge_rows(
 pub use super::group_commit::{conflict_check, conflict_check_with_schemas};
 pub(crate) use super::group_commit::{newest_version_ts, newest_version_ts_at_prefix};
 
-pub(crate) fn written_schemas(shared: &Shared, txn: &Txn) -> BTreeMap<u32, TableSchema> {
+pub(crate) fn written_schemas(shared: &Shared, txn: &Txn) -> BTreeMap<u32, Arc<TableSchema>> {
+    if txn.staged_schemas.is_empty() && !txn.cached_schemas.is_empty() {
+        let mut out = BTreeMap::new();
+        let mut missing = false;
+        let mut last_id = None;
+        for &(tid, _) in txn.writes.keys() {
+            if last_id == Some(tid) {
+                continue;
+            }
+            last_id = Some(tid);
+            if let Some(sc) = txn.cached_schemas.get(&tid) {
+                out.insert(tid, Arc::clone(sc));
+            } else {
+                missing = true;
+                break;
+            }
+        }
+        if !missing {
+            return out;
+        }
+    }
     let ids: Vec<u32> = txn.writes.keys().map(|(id, _)| *id).collect();
     catalog::list_tables(shared)
         .into_iter()
         .filter(|s| ids.contains(&s.id))
-        .map(|s| (s.id, s))
+        .map(|s| (s.id, Arc::new(s)))
         .collect()
 }
 

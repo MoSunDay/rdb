@@ -89,7 +89,8 @@ async fn commit_inner(shared: &Shared, mut txn: Txn, sync_level: i64) -> SqlResu
     if let Some(ref dc) = ddl_commit {
         if !dc.added_index_ids.is_empty() {
             for (tid, s) in schemas.iter_mut() {
-                s.indexes
+                Arc::make_mut(s)
+                    .indexes
                     .retain(|ix| !dc.added_index_ids.contains(&(*tid, ix.id)));
             }
         }

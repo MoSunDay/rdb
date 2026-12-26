@@ -10,7 +10,7 @@ use super::*;
 pub fn commit_index_ops(
     shared: &Shared,
     txn: &Txn,
-    schemas: &BTreeMap<u32, TableSchema>,
+    schemas: &BTreeMap<u32, Arc<TableSchema>>,
 ) -> SqlResult<crate::sql::index::IndexOps> {
     use crate::sql::index::{maintain, RowSide};
 
@@ -21,22 +21,36 @@ pub fn commit_index_ops(
         }
         let range_lo = (table_id, Vec::new());
         let range_hi = (table_id.saturating_add(1), Vec::new());
-        let plain_sec_only = schema.indexes.iter().all(|ix| {
+        let fast_sec_only = schema.indexes.iter().all(|ix| {
             !ix.unique
                 && ix.vector.is_none()
                 && ix.predicate.is_none()
-                && !ix.force_index_id_ns
-                && ix.columns.len() <= 1
                 && ix.columns.iter().all(|c| c.asc && c.expr_sql.is_none())
         });
-        if plain_sec_only {
-            use crate::sql::index::{self, keys, IndexRef};
-            let sec_cols: Vec<usize> = schema
-                .indexes
-                .iter()
-                .map(|ix| index::column_pos(schema, &IndexRef::of(ix)))
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(SqlError::from)?;
+        if fast_sec_only {
+            use crate::sql::index::{self, composite, keys, IndexRef};
+            enum FastSec {
+                Plain { cpos: usize },
+                Composite { ns_id: u32, cols: Vec<usize> },
+            }
+            let mut specs = Vec::with_capacity(schema.indexes.len());
+            for ix in &schema.indexes {
+                let iref = IndexRef::of(ix);
+                if iref.uses_composite_codec() {
+                    let ns_id = composite::index_ns_id_ref(schema, &iref).map_err(SqlError::from)?;
+                    let mut cols = Vec::with_capacity(ix.columns.len().max(1));
+                    for c in iref.effective_columns() {
+                        let ci = schema.column_index(&c.name).ok_or_else(|| {
+                            SqlError::from(format!("index column '{}' missing", c.name))
+                        })?;
+                        cols.push(ci);
+                    }
+                    specs.push(FastSec::Composite { ns_id, cols });
+                } else {
+                    let cpos = index::column_pos(schema, &iref).map_err(SqlError::from)?;
+                    specs.push(FastSec::Plain { cpos });
+                }
+            }
             let bulk_prefixes: Vec<(usize, &[u8])> = txn
                 .bulk_idx_deletes
                 .iter()
@@ -64,48 +78,91 @@ pub fn commit_index_ops(
                     crate::sql::tx::TxnWrite::Row(values) => Some(values.as_slice()),
                     crate::sql::tx::TxnWrite::Tombstone => None,
                 };
-                for &cpos in &sec_cols {
-                    let ov = old_ref.and_then(|r| r.get(cpos)).filter(|v| !matches!(v, Value::Null));
-                    let nv = new_ref.and_then(|r| r.get(cpos)).filter(|v| !matches!(v, Value::Null));
-                    if ov == nv {
-                        continue;
-                    }
-                    if let Some(v) = ov {
-                        if schema.ordered_native {
-                            let mut ikey = Vec::with_capacity(26 + pk.len());
-                            ikey.push(crate::storage_port::keyspace::NAMESPACE_SQL_IDX);
-                            ikey.push(crate::sql::storage::codec::KIND_SQL_INDEX);
-                            ikey.extend_from_slice(&tid_be);
-                            ikey.extend_from_slice(&(cpos as u32).to_be_bytes());
-                            keys::col_key_append(v, &mut ikey).map_err(SqlError::from)?;
-                            let covered = bulk_prefixes
-                                .iter()
-                                .any(|(bc, bpfx)| *bc == cpos && ikey.as_slice() == *bpfx);
-                            if !covered {
-                                ikey.extend_from_slice(pk);
-                                ops.push((ikey, None));
+                for spec in &specs {
+                    match spec {
+                        FastSec::Plain { cpos } => {
+                            let cpos = *cpos;
+                            let ov = old_ref.and_then(|r| r.get(cpos)).filter(|v| !matches!(v, Value::Null));
+                            let nv = new_ref.and_then(|r| r.get(cpos)).filter(|v| !matches!(v, Value::Null));
+                            if ov == nv {
+                                continue;
                             }
-                        } else {
-                            let ck = keys::col_key_of(v).map_err(SqlError::from)?;
-                            ops.push((keys::secondary_key_for(schema, cpos as u32, &ck, pk), None));
+                            if let Some(v) = ov {
+                                if schema.ordered_native {
+                                    let mut ikey = Vec::with_capacity(26 + pk.len());
+                                    ikey.push(crate::storage_port::keyspace::NAMESPACE_SQL_IDX);
+                                    ikey.push(crate::sql::storage::codec::KIND_SQL_INDEX);
+                                    ikey.extend_from_slice(&tid_be);
+                                    ikey.extend_from_slice(&(cpos as u32).to_be_bytes());
+                                    keys::col_key_append(v, &mut ikey).map_err(SqlError::from)?;
+                                    let covered = bulk_prefixes
+                                        .iter()
+                                        .any(|(bc, bpfx)| *bc == cpos && ikey.as_slice() == *bpfx);
+                                    if !covered {
+                                        ikey.extend_from_slice(pk);
+                                        ops.push((ikey, None));
+                                    }
+                                } else {
+                                    let ck = keys::col_key_of(v).map_err(SqlError::from)?;
+                                    ops.push((keys::secondary_key_for(schema, cpos as u32, &ck, pk), None));
+                                }
+                            }
+                            if let Some(v) = nv {
+                                if schema.ordered_native {
+                                    let mut ikey = Vec::with_capacity(26 + pk.len());
+                                    ikey.push(crate::storage_port::keyspace::NAMESPACE_SQL_IDX);
+                                    ikey.push(crate::sql::storage::codec::KIND_SQL_INDEX);
+                                    ikey.extend_from_slice(&tid_be);
+                                    ikey.extend_from_slice(&(cpos as u32).to_be_bytes());
+                                    keys::col_key_append(v, &mut ikey).map_err(SqlError::from)?;
+                                    ikey.extend_from_slice(pk);
+                                    ops.push((ikey, Some(Vec::new())));
+                                } else {
+                                    let ck = keys::col_key_of(v).map_err(SqlError::from)?;
+                                    ops.push((
+                                        keys::secondary_key_for(schema, cpos as u32, &ck, pk),
+                                        Some(Vec::new()),
+                                    ));
+                                }
+                            }
                         }
-                    }
-                    if let Some(v) = nv {
-                        if schema.ordered_native {
-                            let mut ikey = Vec::with_capacity(26 + pk.len());
-                            ikey.push(crate::storage_port::keyspace::NAMESPACE_SQL_IDX);
-                            ikey.push(crate::sql::storage::codec::KIND_SQL_INDEX);
-                            ikey.extend_from_slice(&tid_be);
-                            ikey.extend_from_slice(&(cpos as u32).to_be_bytes());
-                            keys::col_key_append(v, &mut ikey).map_err(SqlError::from)?;
-                            ikey.extend_from_slice(pk);
-                            ops.push((ikey, Some(Vec::new())));
-                        } else {
-                            let ck = keys::col_key_of(v).map_err(SqlError::from)?;
-                            ops.push((
-                                keys::secondary_key_for(schema, cpos as u32, &ck, pk),
-                                Some(Vec::new()),
-                            ));
+                        FastSec::Composite { ns_id, cols } => {
+                            let same = match (old_ref, new_ref) {
+                                (Some(o), Some(n)) => cols.iter().all(|&c| o.get(c) == n.get(c)),
+                                (None, None) => true,
+                                _ => false,
+                            };
+                            if same {
+                                continue;
+                            }
+                            let ns_be = ns_id.to_be_bytes();
+                            let emit = |row: &[Value], ops: &mut crate::sql::index::IndexOps, val: Option<Vec<u8>>| -> SqlResult<()> {
+                                if schema.ordered_native {
+                                    let mut ikey = Vec::with_capacity(10 + cols.len() * 10 + pk.len());
+                                    ikey.push(crate::storage_port::keyspace::NAMESPACE_SQL_IDX);
+                                    ikey.push(crate::sql::storage::codec::KIND_SQL_INDEX);
+                                    ikey.extend_from_slice(&tid_be);
+                                    ikey.extend_from_slice(&ns_be);
+                                    for &c in cols {
+                                        composite::append_col_part_asc(&row[c], &mut ikey).map_err(SqlError::from)?;
+                                    }
+                                    ikey.extend_from_slice(pk);
+                                    ops.push((ikey, val));
+                                } else {
+                                    let mut ck = Vec::with_capacity(cols.len() * 10);
+                                    for &c in cols {
+                                        composite::append_col_part_asc(&row[c], &mut ck).map_err(SqlError::from)?;
+                                    }
+                                    ops.push((keys::secondary_key_for(schema, *ns_id, &ck, pk), val));
+                                }
+                                Ok(())
+                            };
+                            if let Some(o) = old_ref {
+                                emit(o, &mut ops, None)?;
+                            }
+                            if let Some(n) = new_ref {
+                                emit(n, &mut ops, Some(Vec::new()))?;
+                            }
                         }
                     }
                 }
@@ -156,7 +213,7 @@ pub fn commit_index_ops(
 /// one timestamp each from `ts_range`.
 pub fn build_commit_batch(
     writes: &BTreeMap<TxnKey, TxnWrite>,
-    schemas: &BTreeMap<u32, TableSchema>,
+    schemas: &BTreeMap<u32, Arc<TableSchema>>,
     ts_range: std::ops::Range<u64>,
 ) -> SqlResult<WriteBatch> {
     use crate::sql::parse::error::ErrorCode;
@@ -301,7 +358,7 @@ pub fn conflict_check(store: &Store, txn: &Txn) -> SqlResult<()> {
 pub fn conflict_check_with_schemas(
     store: &Store,
     txn: &Txn,
-    schemas: &BTreeMap<u32, TableSchema>,
+    schemas: &BTreeMap<u32, Arc<TableSchema>>,
 ) -> SqlResult<()> {
     conflict_check_inner(store, None, txn, schemas)
 }
@@ -313,7 +370,7 @@ pub fn conflict_check_with_oracle(
     store: &Store,
     oracle: &Oracle,
     txn: &Txn,
-    schemas: &BTreeMap<u32, TableSchema>,
+    schemas: &BTreeMap<u32, Arc<TableSchema>>,
 ) -> SqlResult<()> {
     conflict_check_inner(store, Some(oracle), txn, schemas)
 }
@@ -322,7 +379,7 @@ fn conflict_check_inner(
     store: &Store,
     oracle: Option<&Oracle>,
     txn: &Txn,
-    schemas: &BTreeMap<u32, TableSchema>,
+    schemas: &BTreeMap<u32, Arc<TableSchema>>,
 ) -> SqlResult<()> {
     for (table_id, pk) in txn.writes.keys() {
         let prefix = match schemas.get(table_id) {

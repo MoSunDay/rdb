@@ -41,49 +41,52 @@ pub fn index_ns_id_ref(schema: &TableSchema, index: &IndexRef) -> Result<u32, St
 /// - `Double` -> `[0x01] ++ total_order_f64_bits(v).to_be_bytes()`
 /// - `Decimal(m, _)` -> `[0x01] ++ (m ^ SIGN_BIT_128).to_be_bytes()`
 /// - `Str`/`Bytes` -> `[0x01] ++ escape_00(bytes) ++ [0x00, 0x00]`
-pub fn encode_col_part(value: &Value, asc: bool) -> Result<Vec<u8>, String> {
-    let mut raw = Vec::with_capacity(16);
+///
+/// Append the ASC order-preserving encoding of one column value directly into `out`.
+pub fn append_col_part_asc(value: &Value, out: &mut Vec<u8>) -> Result<(), String> {
     match value {
-        Value::Null => raw.push(0x00),
+        Value::Null => out.push(0x00),
         Value::Bool(b) => {
-            raw.push(0x01);
-            raw.push(u8::from(*b));
+            out.push(0x01);
+            out.push(u8::from(*b));
         }
         Value::Int(i) | Value::Date(i) | Value::DateTime(i) => {
-            raw.push(0x01);
+            out.push(0x01);
             let ordered = (*i as u64) ^ (1u64 << 63);
-            raw.extend_from_slice(&ordered.to_be_bytes());
+            out.extend_from_slice(&ordered.to_be_bytes());
         }
         Value::Double(d) => {
-            raw.push(0x01);
+            out.push(0x01);
             let norm = if *d == 0.0 { 0.0 } else { *d };
             let bits = norm.to_bits();
-            let ordered = if (bits >> 63) != 0 {
-                !bits
-            } else {
-                bits ^ (1u64 << 63)
-            };
-            raw.extend_from_slice(&ordered.to_be_bytes());
+            let ordered = if (bits >> 63) != 0 { !bits } else { bits ^ (1u64 << 63) };
+            out.extend_from_slice(&ordered.to_be_bytes());
         }
         Value::Decimal(m, _) => {
-            raw.push(0x01);
+            out.push(0x01);
             let ordered = (*m as u128) ^ (1u128 << 127);
-            raw.extend_from_slice(&ordered.to_be_bytes());
+            out.extend_from_slice(&ordered.to_be_bytes());
         }
         Value::Str(s) => {
-            raw.push(0x01);
-            escape_bytes_into(s.as_bytes(), &mut raw);
-            raw.extend_from_slice(&[0x00, 0x00]);
+            out.push(0x01);
+            escape_bytes_into(s.as_bytes(), out);
+            out.extend_from_slice(&[0x00, 0x00]);
         }
         Value::Bytes(b) => {
-            raw.push(0x01);
-            escape_bytes_into(b, &mut raw);
-            raw.extend_from_slice(&[0x00, 0x00]);
+            out.push(0x01);
+            escape_bytes_into(b, out);
+            out.extend_from_slice(&[0x00, 0x00]);
         }
         Value::Vector(_) => {
             return Err("VECTOR columns cannot be encoded into B-tree index keys".into())
         }
     }
+    Ok(())
+}
+
+pub fn encode_col_part(value: &Value, asc: bool) -> Result<Vec<u8>, String> {
+    let mut raw = Vec::with_capacity(16);
+    append_col_part_asc(value, &mut raw)?;
     if !asc {
         invert_bytes(&mut raw);
     }

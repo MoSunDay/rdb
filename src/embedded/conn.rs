@@ -278,16 +278,43 @@ pub async fn conn_run(
                 .map_err(|e| map_sql_error(&e))?
         }
     } else {
-        let parsed =
-            parse_and_bind_cached(crate::state::sql_ast_cache(&conn.db.shared), sql, params)?;
-        if conn.db.read_only && !is_read_only_stmt(&parsed) {
+        // Zero-clone parameterized execution fast path (`19-1`): borrow cached `&Statement`
+        // directly with `&[Value]` (zero AST clone, zero `bind_placeholders` tree rewrite).
+        let cached = ast_cache::get_or_parse(crate::state::sql_ast_cache(&conn.db.shared), sql)
+            .map_err(|e| map_sql_error(&e))?;
+        if conn.db.read_only && !is_read_only_stmt(&cached.stmt) {
             return Err(EmbeddedError::ReadOnly(
                 "write statement refused on read-only embedded database".to_string(),
             ));
         }
-        exec::execute(&conn.db.shared, &mut sess, parsed)
+        let vals: Vec<crate::sql::storage::schema::Value> =
+            params.iter().map(to_sql_value).collect();
+        if cached.placeholders == vals.len() {
+            if let Some(fast_out) = crate::sql::exec::param_fast::try_execute_param_fast(
+                &conn.db.shared,
+                &mut sess,
+                &cached.stmt,
+                &vals,
+            )
             .await
             .map_err(|e| map_sql_error(&e))?
+            {
+                fast_out
+            } else {
+                let mut stmt = (*cached.stmt).clone();
+                crate::sql::parse::bind_placeholders(&mut stmt, &vals)
+                    .map_err(|e| map_sql_error(&e))?;
+                exec::execute(&conn.db.shared, &mut sess, stmt)
+                    .await
+                    .map_err(|e| map_sql_error(&e))?
+            }
+        } else {
+            let parsed =
+                parse_and_bind_cached(crate::state::sql_ast_cache(&conn.db.shared), sql, params)?;
+            exec::execute(&conn.db.shared, &mut sess, parsed)
+                .await
+                .map_err(|e| map_sql_error(&e))?
+        }
     };
     conn.last_insert_id
         .store(sess.last_insert_id, Ordering::Relaxed);

@@ -224,8 +224,8 @@ fn build_commit_batch_assigns_sequential_ts_in_key_order() {
     writes.insert((1, pk_key(1)), TxnWrite::Row(row_of(1, "a1")));
     writes.insert((2, pk_key(1)), TxnWrite::Tombstone);
     let mut schemas = BTreeMap::new();
-    schemas.insert(1u32, s1.clone());
-    schemas.insert(2u32, s2.clone());
+    schemas.insert(1u32, Arc::new(s1.clone()));
+    schemas.insert(2u32, Arc::new(s2.clone()));
 
     let shared = shared();
     let batch = build_commit_batch(&writes, &schemas, 100..103).unwrap();

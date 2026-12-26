@@ -35,7 +35,7 @@ const MAX_WAVE_OPS: usize = 512;
 pub struct PendingSqlTxn {
     pub writes: BTreeMap<TxnKey, TxnWrite>,
     pub bulk_deletes: Vec<BulkIndexDelete>,
-    pub schemas: BTreeMap<u32, TableSchema>,
+    pub schemas: BTreeMap<u32, Arc<TableSchema>>,
     pub idx: IndexOps,
     pub extra_batch: WriteBatch,
     pub read_ts: u64,

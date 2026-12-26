@@ -40,6 +40,7 @@ pub(crate) mod insert_stream;
 pub(crate) mod insert_select;
 mod join_hash;
 pub mod on_conflict;
+pub mod param_fast;
 pub mod pragma;
 mod pragma_meta;
 pub mod relation;

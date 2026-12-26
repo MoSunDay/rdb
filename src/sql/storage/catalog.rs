@@ -217,22 +217,54 @@ pub fn lookup_raft(
 
 /// [`lookup_raft`] over an already-borrowed state (a DDL critical
 /// section reads through its held write guard).
+/// Zero-clone `Arc<TableSchema>` catalog lookup (`19-1`).
+pub fn lookup_arc(shared: &Shared, table: &str) -> Result<Option<std::sync::Arc<TableSchema>>, String> {
+    lookup_raft_arc(&shared.raft, table)
+}
+
+pub fn lookup_raft_arc(
+    raft: &std::sync::RwLock<RaftState>,
+    table: &str,
+) -> Result<Option<std::sync::Arc<TableSchema>>, String> {
+    let guard = raft.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+    lookup_state_arc(&guard, table)
+}
+
+pub fn lookup_state_arc(
+    raft: &RaftState,
+    table: &str,
+) -> Result<Option<std::sync::Arc<TableSchema>>, String> {
+    // Stack-build `sql_catalog/<table>` verbatim for <= 84-byte table names (zero heap alloc).
+    let mut stack = [0u8; 96];
+    let key_owned: String;
+    let pfx = CATALOG_PREFIX.as_bytes();
+    let key: &str = if pfx.len() + table.len() <= stack.len() {
+        stack[..pfx.len()].copy_from_slice(pfx);
+        stack[pfx.len()..pfx.len() + table.len()].copy_from_slice(table.as_bytes());
+        std::str::from_utf8(&stack[..pfx.len() + table.len()]).unwrap_or("")
+    } else {
+        key_owned = catalog_key(table);
+        &key_owned
+    };
+    state::raft_with_val(raft, key, |raw_opt| {
+        let Some(raw) = raw_opt else {
+            return Ok(None);
+        };
+        if raw.is_empty() {
+            return Ok(None);
+        }
+        if let Ok(schema) = super::schema_cache::parse_cached_arc(raw) {
+            return Ok(Some(schema));
+        }
+        if raw.parse::<u32>().is_ok() {
+            return Ok(None);
+        }
+        Err(format!("corrupt catalog entry for {table}"))
+    })
+}
+
 pub fn lookup_state(raft: &RaftState, table: &str) -> Result<Option<TableSchema>, String> {
-    let raw = state::raft_get(raft, &catalog_key(table));
-    if raw.is_empty() {
-        return Ok(None); // pre-upgrade `""` tombstone: absent
-    }
-    if let Ok(schema) = super::schema_cache::parse_cached(&raw) {
-        return Ok(Some(schema));
-    }
-    // A bare decimal is the dropped-table tombstone (its id) and reads
-    // as absent. Anything else is a genuinely corrupt entry and errors:
-    // the M5 columnar GC relies on that distinction ("unreadable =
-    // unknown, keep its metas").
-    if raw.parse::<u32>().is_ok() {
-        return Ok(None);
-    }
-    Err(format!("corrupt catalog entry for {table}"))
+    lookup_state_arc(raft, table).map(|opt| opt.map(|a| (*a).clone()))
 }
 
 /// All live schemas, ordered by name. `Shared`-shaped wrapper over

@@ -45,7 +45,7 @@ pub async fn insert(
     else {
         unreachable!("dispatch maps only Insert here");
     };
-    let schema = lookup_txn(shared, sess.txn.as_ref(), &table)?;
+    let schema = lookup_txn(shared, sess.txn.as_mut(), &table)?;
     if schema.engine.is_columnar() {
         // The explicit conflict paths need the row engine (unique-index
         // reads/migration), and INSERT ... SELECT needs the pre-write
@@ -181,7 +181,7 @@ pub async fn insert_rows_direct(
     if rows.is_empty() {
         return Ok(0);
     }
-    let schema = lookup_txn(shared, sess.txn.as_ref(), table)?;
+    let schema = lookup_txn(shared, sess.txn.as_mut(), table)?;
     let col_positions: Vec<usize> = if cols.is_empty() {
         (0..schema.columns.len()).collect()
     } else {
@@ -375,7 +375,7 @@ pub async fn update(
     else {
         unreachable!("dispatch maps only Update here");
     };
-    let schema = lookup_txn(shared, sess.txn.as_ref(), &table)?;
+    let schema = lookup_txn(shared, sess.txn.as_mut(), &table)?;
     if schema.engine.is_columnar() {
         return Err(SqlError::new(
             ErrorCode::NotSupported,
@@ -389,7 +389,8 @@ pub async fn update(
         && limit.is_none()
         && returning.is_empty()
         && !or_ignore
-        && assignments.len() == 1
+        && !assignments.is_empty()
+        && assignments.len() <= 4
         && schema.ordered_native
         && schema.checks.is_empty()
         && schema.foreign_keys.is_empty()
@@ -405,7 +406,7 @@ pub async fn update(
             shared,
             sess,
             &schema,
-            &assignments[0],
+            &assignments,
             filter.as_ref(),
         )
         .await?
@@ -553,7 +554,7 @@ pub async fn delete(
     else {
         unreachable!("dispatch maps only Delete here");
     };
-    let schema = lookup_txn(shared, sess.txn.as_ref(), &table)?;
+    let schema = lookup_txn(shared, sess.txn.as_mut(), &table)?;
     if schema.engine.is_columnar() {
         return Err(SqlError::new(
             ErrorCode::NotSupported,
@@ -620,9 +621,17 @@ pub async fn delete(
     }
 }
 
-fn lookup_txn(shared: &Shared, txn: Option<&tx::Txn>, table: &str) -> SqlResult<TableSchema> {
-    crate::sql::exec::txn_ddl::lookup_effective(shared, txn, table)?
-        .ok_or_else(|| SqlError::no_such_table(table))
+fn lookup_txn(
+    shared: &Shared,
+    txn: Option<&mut tx::Txn>,
+    table: &str,
+) -> SqlResult<std::sync::Arc<TableSchema>> {
+    let schema = crate::sql::exec::txn_ddl::lookup_effective_arc(shared, txn.as_deref(), table)?
+        .ok_or_else(|| SqlError::no_such_table(table))?;
+    if let Some(t) = txn {
+        tx::session::cache_schema(t, &schema);
+    }
+    Ok(schema)
 }
 
 /// Apply SET assignments: every expression evaluates against the

@@ -183,7 +183,7 @@ pub async fn try_direct_bulk_insert_sql(
     let i = skip_ws(b, i);
     if i >= b.len() || b[i] == b'(' { return Ok(None); }
     let Some(mut i) = match_kw(b, i, b"VALUES") else { return Ok(None); };
-    let Some(schema) = crate::sql::exec::txn_ddl::lookup_effective(shared, None, table_name)? else { return Ok(None); };
+    let Some(schema) = crate::sql::exec::txn_ddl::lookup_effective_arc(shared, None, table_name)? else { return Ok(None); };
     if !eligible_schema(&schema, shared, sess) || schema.indexes.len() > 8 {
         return Ok(None);
     }
@@ -304,23 +304,34 @@ pub async fn try_direct_bulk_insert_sql(
             ];
             batch.put_bytes_owned(vkey.to_vec(), arena_bytes.slice((start + 8)..end));
         }
+        let mut order: Vec<usize> = Vec::with_capacity(nrows);
         for &(cpos, cpos_be) in &sec_cols[..n_sec] {
-            for (r_idx, &id) in pk_ids.iter().enumerate() {
-                let cell = &flat[r_idx * ncols + cpos];
-                if !matches!(cell, RawCell::Null) {
-                    let pk_be = ((id as u64) ^ (1u64 << 63)).to_be_bytes();
-                    let mut ikey = Vec::with_capacity(34);
-                    ikey.extend_from_slice(&[
-                        crate::storage_port::keyspace::NAMESPACE_SQL_IDX,
-                        crate::sql::storage::codec::KIND_SQL_INDEX,
-                        tid_be[0], tid_be[1], tid_be[2], tid_be[3],
-                        cpos_be[0], cpos_be[1], cpos_be[2], cpos_be[3],
-                    ]);
-                    col_key_append_cell(cell, &mut ikey);
-                    ikey.push(0x02);
-                    ikey.extend_from_slice(&pk_be);
-                    batch.put_empty_owned(ikey);
+            order.clear();
+            for r_idx in 0..nrows {
+                if !matches!(flat[r_idx * ncols + cpos], RawCell::Null) {
+                    order.push(r_idx);
                 }
+            }
+            order.sort_unstable_by(|&a, &b| match (&flat[a * ncols + cpos], &flat[b * ncols + cpos]) {
+                (RawCell::Int(x), RawCell::Int(y)) => x.cmp(y).then_with(|| a.cmp(&b)),
+                (RawCell::Bytes(x), RawCell::Bytes(y)) => x.cmp(y).then_with(|| a.cmp(&b)),
+                _ => a.cmp(&b),
+            });
+            for &r_idx in &order {
+                let cell = &flat[r_idx * ncols + cpos];
+                let pk_be = ((pk_ids[r_idx] as u64) ^ (1u64 << 63)).to_be_bytes();
+                let extra = match cell { RawCell::Bytes(s) => s.len() + 2, _ => 9 };
+                let mut ikey = Vec::with_capacity(19 + extra);
+                ikey.extend_from_slice(&[
+                    crate::storage_port::keyspace::NAMESPACE_SQL_IDX,
+                    crate::sql::storage::codec::KIND_SQL_INDEX,
+                    tid_be[0], tid_be[1], tid_be[2], tid_be[3],
+                    cpos_be[0], cpos_be[1], cpos_be[2], cpos_be[3],
+                ]);
+                col_key_append_cell(cell, &mut ikey);
+                ikey.push(0x02);
+                ikey.extend_from_slice(&pk_be);
+                batch.put_empty_owned(ikey);
             }
         }
         tx::floor::stamp_stripe(&mut batch, None, ts.end - 1);
@@ -372,26 +383,21 @@ pub async fn try_direct_bulk_insert_sql(
 }
 
 fn eligible_schema(schema: &TableSchema, shared: &Shared, sess: &SqlSession) -> bool {
-    if !schema.ordered_native
-        || schema.engine.is_columnar()
-        || !schema.checks.is_empty()
-        || !schema.foreign_keys.is_empty()
-        || schema.auto_increment.is_some()
+    if !schema.ordered_native || schema.engine.is_columnar() || !schema.checks.is_empty()
+        || !schema.foreign_keys.is_empty() || schema.auto_increment.is_some()
         || crate::sql::exec::trigger::has_triggers_for(
-            shared, sess, &schema.name,
-            crate::sql::storage::constraints_schema::TriggerEvent::Insert,
+            shared, sess, &schema.name, crate::sql::storage::constraints_schema::TriggerEvent::Insert,
         )
     {
         return false;
     }
     let pk_idx = schema.pk_indices();
-    if pk_idx.len() != 1 || schema.columns[pk_idx[0]].sql_type != SqlType::Int {
-        return false;
-    }
-    schema.indexes.iter().all(|ix| {
-        !ix.unique && ix.vector.is_none() && ix.predicate.is_none()
-            && !ix.force_index_id_ns && ix.columns.len() <= 1
-            && ix.columns.iter().all(|c| c.asc && c.expr_sql.is_none())
-    }) && !crate::sql::dist::routing(shared)
-        .is_some_and(|r| r.addrs.iter().any(|a| a != &r.host))
+    pk_idx.len() == 1
+        && schema.columns[pk_idx[0]].sql_type == SqlType::Int
+        && schema.indexes.iter().all(|ix| {
+            !ix.unique && ix.vector.is_none() && ix.predicate.is_none()
+                && !ix.force_index_id_ns && ix.columns.len() <= 1
+                && ix.columns.iter().all(|c| c.asc && c.expr_sql.is_none())
+        })
+        && !crate::sql::dist::routing(shared).is_some_and(|r| r.addrs.iter().any(|a| a != &r.host))
 }
