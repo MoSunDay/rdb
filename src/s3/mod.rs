@@ -26,6 +26,7 @@
 pub mod checkpoint;
 pub mod http;
 pub mod http_chunked;
+pub mod meta_cache;
 pub mod multipart;
 pub mod multipart_store;
 pub mod multipart_xml;

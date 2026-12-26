@@ -301,6 +301,52 @@ async fn put_object(
         },
         None => None,
     };
+    if let BodyFraming::Fixed(len) = framing {
+        if len <= 256 * 1024 {
+            let data = match read_body_to_vec(sock, leftover, len as usize).await {
+                Ok(b) => b,
+                Err(e) => {
+                    return error_reply(
+                        400,
+                        "IncompleteBody",
+                        &format!("request body read failed: {e}"),
+                        resource,
+                    );
+                }
+            };
+            let digest: [u8; 16] = Md5::digest(&data).into();
+            if let Some(want) = expected_md5 {
+                if want != digest {
+                    return error_reply(
+                        400,
+                        "BadDigest",
+                        "The Content-MD5 you specified did not match what we received.",
+                        resource,
+                    );
+                }
+            }
+            let etag = format!("\"{}\"", hex::encode(digest));
+            let store = ctx.store.clone();
+            let bucket = req.bucket.clone();
+            let key_s = key.to_string();
+            let etag_c = etag.clone();
+            let ct_c = content_type;
+            return match tokio::task::spawn_blocking(move || {
+                object::put_bytes_fast(&store, &bucket, &key_s, &data, &etag_c, &ct_c)
+            })
+            .await
+            {
+                Ok(Ok(_)) => Response {
+                    status: 200,
+                    content_type: "application/xml".into(),
+                    headers: vec![("ETag".into(), etag)],
+                    body: Body::Empty,
+                },
+                Ok(Err(e)) => internal(&e, resource),
+                Err(e) => error_reply(500, "InternalError", &e.to_string(), resource),
+            };
+        }
+    }
     let store = ctx.store.clone();
     let bucket = req.bucket.clone();
     let key_s = key.to_string();
@@ -324,7 +370,15 @@ async fn put_object(
                 }
             }
             let (dst_c, tmp_c, etag_c, ct_c) = (final_path, tmp.clone(), etag.clone(), content_type);
-            match tokio::task::spawn_blocking(move || object::commit(&dst_c, &tmp_c, &etag_c, &ct_c)).await {
+            let store_c = ctx.store.clone();
+            let bucket_c = req.bucket.clone();
+            let key_c = key.to_string();
+            match tokio::task::spawn_blocking(move || {
+                object::commit(&dst_c, &tmp_c, &etag_c, &ct_c)?;
+                super::meta_cache::refresh_from_dst(&store_c, &bucket_c, &key_c, &dst_c);
+                Ok::<(), std::io::Error>(())
+            })
+            .await {
                 Ok(Ok(())) => Response {
                     status: 200,
                     content_type: "application/xml".into(),
@@ -379,9 +433,37 @@ pub(super) async fn read_body_to_file(
         file.write_all(&buf[..n]).await?;
         written += n as u64;
     }
-    file.sync_all().await?;
+    drop(file);
     let digest: [u8; 16] = hasher.finalize().into();
     Ok((format!("\"{}\"", hex::encode(digest)), digest))
+}
+
+async fn read_body_to_vec(
+    sock: &mut TcpStream,
+    leftover: &mut Vec<u8>,
+    len: usize,
+) -> std::io::Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(len);
+    if !leftover.is_empty() {
+        let take = std::cmp::min(len, leftover.len());
+        out.extend_from_slice(&leftover[..take]);
+        leftover.drain(..take);
+    }
+    if out.len() < len {
+        let start = out.len();
+        out.resize(len, 0);
+        let mut filled = start;
+        while filled < len {
+            let n = tokio::time::timeout(BODY_TIMEOUT, sock.read(&mut out[filled..]))
+                .await
+                .map_err(|_| eof("body timed out"))??;
+            if n == 0 {
+                return Err(eof("peer closed mid-body"));
+            }
+            filled += n;
+        }
+    }
+    Ok(out)
 }
 
 /// GET /{bucket}/{key}: 200 full body, or 206 + Content-Range for a
@@ -431,6 +513,16 @@ fn get_object(ctx: &Ctx, req: &Req, key: &str, resource: &str) -> Response {
                 ));
                 return rep;
             }
+        }
+    }
+    if meta.size <= CHUNK as u64 {
+        if let Ok(bytes) = std::fs::read(&path) {
+            return Response {
+                status: 200,
+                content_type: meta.content_type,
+                headers,
+                body: Body::Bytes(bytes),
+            };
         }
     }
     file_reply(200, meta.content_type, headers, path, 0, meta.size)

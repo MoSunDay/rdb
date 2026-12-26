@@ -717,3 +717,80 @@ async fn content_md5_and_conditional_headers() {
         "expected Content-Range: bytes */5, got: {head}"
     );
 }
+
+#[tokio::test]
+async fn s3_http11_keep_alive_reuses_single_connection() {
+    let mut node = spawn_s3_node(&dir_for("keepalive"));
+    let http = node.http.clone();
+    wait_accepting(&mut node, &http, "s3 http").await;
+
+    let mut sock = TcpStream::connect(&http).await.expect("connect");
+    let mut buf = Vec::new();
+    async fn read_one(sock: &mut TcpStream, buf: &mut Vec<u8>, is_head: bool) -> (u16, String, Vec<u8>) {
+        let mut tmp = [0u8; 4096];
+        let head_end = loop {
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos;
+            }
+            let n = sock.read(&mut tmp).await.expect("read head");
+            assert!(n > 0, "unexpected EOF while reading keep-alive response head");
+            buf.extend_from_slice(&tmp[..n]);
+        };
+        let head = String::from_utf8_lossy(&buf[..head_end]).into_owned();
+        let status: u16 = head
+            .lines()
+            .next()
+            .and_then(|l| l.split(' ').nth(1))
+            .and_then(|s| s.parse().ok())
+            .expect("status");
+        let clen: usize = if is_head {
+            0
+        } else {
+            head.lines()
+                .find(|l| l.to_ascii_lowercase().starts_with("content-length:"))
+                .and_then(|l| l.split(':').nth(1))
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or(0)
+        };
+        buf.drain(..head_end + 4);
+        while buf.len() < clen {
+            let n = sock.read(&mut tmp).await.expect("read body");
+            assert!(n > 0, "unexpected EOF while reading keep-alive body");
+            buf.extend_from_slice(&tmp[..n]);
+        }
+        let body: Vec<u8> = buf.drain(..clen).collect();
+        (status, head, body)
+    }
+
+    let payload = b"keep-alive-payload-15-3";
+    let put_req = format!(
+        "PUT /rdb/ka.bin HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {}\r\nConnection: keep-alive\r\nContent-Length: {}\r\n\r\n",
+        fixture::TOKEN,
+        payload.len()
+    );
+    sock.write_all(put_req.as_bytes()).await.unwrap();
+    sock.write_all(payload).await.unwrap();
+    let (st, h, _) = read_one(&mut sock, &mut buf, false).await;
+    assert_eq!(st, 200, "{h}");
+    assert!(h.to_ascii_lowercase().contains("connection: keep-alive"), "{h}");
+
+    let head_req = format!(
+        "HEAD /rdb/ka.bin HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {}\r\n\r\n",
+        fixture::TOKEN
+    );
+    sock.write_all(head_req.as_bytes()).await.unwrap();
+    let (st, h, body) = read_one(&mut sock, &mut buf, true).await;
+    assert_eq!(st, 200, "{h}");
+    assert!(body.is_empty());
+    assert!(h.to_ascii_lowercase().contains("connection: keep-alive"), "{h}");
+
+    let get_req = format!(
+        "GET /rdb/ka.bin HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {}\r\nConnection: close\r\n\r\n",
+        fixture::TOKEN
+    );
+    sock.write_all(get_req.as_bytes()).await.unwrap();
+    let (st, h, body) = read_one(&mut sock, &mut buf, false).await;
+    assert_eq!(st, 200, "{h}");
+    assert_eq!(body.as_slice(), payload);
+    assert!(h.to_ascii_lowercase().contains("connection: close"), "{h}");
+}

@@ -228,6 +228,7 @@ pub async fn put_doc(
             e.trim_start_matches("ERR "),
         )
     })?;
+    let rec_for_cache = rec.clone();
     let batch = ft_index::build_add_batch(
         &shared.store,
         &prefix,
@@ -239,10 +240,18 @@ pub async fn put_doc(
         &positions,
     )
     .map_err(EsErr::from)?;
-    ops::batch_write_async(Arc::clone(&shared.store), batch)
+    crate::resp::write_group_commit::commit_resp_batch(Arc::clone(&shared.store), batch)
         .await
         .map_err(EsErr::from)?;
-    crate::search::hot_cache::invalidate(&shared.store, &prefix, key);
+    crate::search::hot_cache::patch_doc(
+        &shared.store,
+        &prefix,
+        key,
+        docid.as_bytes(),
+        old.as_ref(),
+        Some(&rec_for_cache),
+        Some(&positions),
+    );
     Ok(old.is_none())
 }
 
@@ -263,15 +272,25 @@ pub async fn del_doc(shared: &Shared, index: &str, docid: &str) -> Result<Option
         }
         IndexState::Present(meta) => meta,
     };
+    let old_doc =
+        ft_index::read_doc_raw(&shared.store, &prefix, key, docid.as_bytes()).map_err(EsErr::from)?;
     match ft_index::build_del_batch(&shared.store, &prefix, key, &meta, docid.as_bytes())
         .map_err(EsErr::from)?
     {
         None => Ok(None),
         Some(batch) => {
-            ops::batch_write_async(Arc::clone(&shared.store), batch)
+            crate::resp::write_group_commit::commit_resp_batch(Arc::clone(&shared.store), batch)
                 .await
                 .map_err(EsErr::from)?;
-            crate::search::hot_cache::invalidate(&shared.store, &prefix, key);
+            crate::search::hot_cache::patch_doc(
+                &shared.store,
+                &prefix,
+                key,
+                docid.as_bytes(),
+                old_doc.as_ref(),
+                None,
+                None,
+            );
             Ok(Some(()))
         }
     }

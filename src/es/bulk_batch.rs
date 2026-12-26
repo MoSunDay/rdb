@@ -22,7 +22,7 @@ use crate::search::index_codec::{
     NO_CENTROID,
 };
 use crate::state::Shared;
-use crate::store::{ops, Store, WriteBatch};
+use crate::store::{Store, WriteBatch};
 
 use super::bulk::{BulkOp, MAX_ID_LEN};
 use super::reply;
@@ -228,7 +228,7 @@ fn finalize_batch(st: ChunkState, prefix: &[u8], ikey: &[u8]) -> WriteBatch {
             None => batch.delete(dkey),
         }
     }
-    ft_index::put_meta(&mut batch, prefix, ikey, &st.meta);
+    ft_index::put_meta_no_evict(&mut batch, prefix, ikey, &st.meta);
     batch
 }
 
@@ -314,11 +314,51 @@ pub async fn exec_chunk(
     }
 
     if st.mutated {
+        let small_patch = st.dirty_docs.len() <= 128;
+        let patch_items: Vec<(Vec<u8>, Option<crate::search::index_codec::DocRecord>)> =
+            if small_patch {
+                st.dirty_docs
+                    .iter()
+                    .map(|(id, rec)| (id.clone(), rec.clone()))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+        let old_docs_map: HashMap<Vec<u8>, crate::search::index_codec::DocRecord> = if small_patch {
+            patch_items
+                .iter()
+                .filter_map(|(id, _)| {
+                    ft_index::read_doc_raw(&shared.store, &prefix, ikey, id)
+                        .ok()
+                        .flatten()
+                        .map(|r| (id.clone(), r))
+                })
+                .collect()
+        } else {
+            HashMap::new()
+        };
         let batch = finalize_batch(st, &prefix, ikey);
-        if let Err(e) = ops::batch_write_async(Arc::clone(&shared.store), batch).await {
+        if let Err(e) =
+            crate::resp::write_group_commit::commit_resp_batch(Arc::clone(&shared.store), batch)
+                .await
+        {
             return all_err(chunk, index, &EsErr::from(e));
         }
-        hot_cache::invalidate(&shared.store, &prefix, ikey);
+        if small_patch {
+            for (id, new_rec) in &patch_items {
+                hot_cache::patch_doc(
+                    &shared.store,
+                    &prefix,
+                    ikey,
+                    id,
+                    old_docs_map.get(id),
+                    new_rec.as_ref(),
+                    None,
+                );
+            }
+        } else {
+            hot_cache::invalidate(&shared.store, &prefix, ikey);
+        }
     }
     Some((items, errors))
 }

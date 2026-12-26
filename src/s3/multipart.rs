@@ -328,6 +328,7 @@ async fn complete_upload(
             let _ = fs::remove_file(&tmp_final);
             return Err(internal(&e, &res_s));
         }
+        super::meta_cache::refresh_from_dst(&store, &bucket_s, &key_s, &dst_final);
         let _ = fs::remove_dir_all(&udir);
         Ok(composite_etag)
     })

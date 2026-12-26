@@ -202,7 +202,7 @@ async fn send_chunked(http: &str, method: &str, path: &str, chunks: &[&[u8]]) ->
     use tokio::net::TcpStream;
     let mut sock = TcpStream::connect(http).await.expect("connect s3");
     let mut raw = format!(
-        "{method} {path} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {}\r\nTransfer-Encoding: chunked\r\n\r\n",
+        "{method} {path} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {}\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n",
         crate::fixture::TOKEN
     )
     .into_bytes();

@@ -46,6 +46,12 @@ pub(super) async fn s3(
     {
         heads.push_str(&format!("Authorization: Bearer {TOKEN}\r\n"));
     }
+    if !extra
+        .iter()
+        .any(|(n, _)| n.eq_ignore_ascii_case("connection"))
+    {
+        heads.push_str("Connection: close\r\n");
+    }
     for (n, v) in extra {
         heads.push_str(&format!("{n}: {v}\r\n"));
     }

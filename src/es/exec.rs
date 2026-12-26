@@ -12,17 +12,17 @@
 //! that fail to parse JSON become Null instead of failing the query.
 
 use std::cmp::Ordering;
+use std::collections::HashMap;
+use std::sync::Arc;
 
 use serde_json::Value;
-
-use std::collections::HashMap;
 
 use crate::search::eval_tree::scan_numvals;
 use crate::search::ft_index::{FieldType, IndexMeta};
 use crate::store::Store;
 
 use super::dsl::{Plan, SearchPlan, SortDir, SortKey};
-use super::eval::{eval, load_source, new_ctx, run_knn};
+use super::eval::{eval, eval_to_slots, eval_to_vec, load_source_arc, new_ctx, run_knn, with_source};
 use super::source::{cmp_sortval, filter_source, path_get, sortval_of, SortVal};
 
 /// One reply hit: `_id` bytes, `_score` (None when the first sort key
@@ -52,7 +52,7 @@ struct Row {
     docid: Vec<u8>,
     score: f64,
     keys: Vec<SortVal>,
-    source: Option<Value>,
+    source: Option<Arc<Value>>,
 }
 
 static DEFAULT_SORT: [SortKey; 1] = [SortKey::Score(SortDir::Desc)];
@@ -91,6 +91,102 @@ pub fn execute(
     plan: &SearchPlan,
 ) -> Result<ExecResult, String> {
     let mut ctx = new_ctx(store, prefix, index, meta);
+    let sort: &[SortKey] = if plan.sort.is_empty() {
+        &DEFAULT_SORT
+    } else {
+        &plan.sort
+    };
+    let by_field = sort.iter().any(|s| matches!(s, SortKey::Field { .. }));
+    if plan.knn.is_none() && !by_field {
+        if let Some((tbl, mut slots)) = eval_to_slots(&ctx, &plan.query)? {
+            let total = slots.len();
+            let scored_reply = matches!(sort.first(), Some(SortKey::Score(_)));
+            let max_score = if scored_reply && total > 0 {
+                Some(slots.iter().map(|&(_, s)| s).fold(f64::NEG_INFINITY, f64::max))
+            } else {
+                None
+            };
+            let aggregations = if plan.aggs.is_empty() {
+                None
+            } else if let Some(col_val) = super::aggs_eval::eval_aggs_columnar(
+                &plan.aggs,
+                &tbl,
+                &slots,
+                |docid, visit| with_source(&ctx, docid, |v| visit(v)),
+            ) {
+                Some(col_val)
+            } else if let Some(fused) = super::aggs_eval::eval_aggs_fused(
+                &plan.aggs,
+                slots.iter().map(|&(s, _)| tbl.docids[s as usize].as_slice()),
+                |docid, visit| with_source(&ctx, docid, |v| visit(v)),
+            ) {
+                Some(fused)
+            } else {
+                let loaded: Vec<Option<Arc<Value>>> = slots
+                    .iter()
+                    .map(|&(s, _)| load_source_arc(&ctx, &tbl.docids[s as usize]))
+                    .collect();
+                let null_val = Value::Null;
+                let doc_refs: Vec<&Value> = loaded
+                    .iter()
+                    .map(|s| s.as_deref().unwrap_or(&null_val))
+                    .collect();
+                Some(super::aggs_eval::eval_aggs(&plan.aggs, &doc_refs))
+            };
+            let cmp_slot = |a: &(u32, f64), b: &(u32, f64)| -> Ordering {
+                for key in sort {
+                    let o = match key {
+                        SortKey::Doc => a.0.cmp(&b.0),
+                        SortKey::Score(dir) => flip(a.1.total_cmp(&b.1), *dir),
+                        SortKey::Field { .. } => Ordering::Equal,
+                    };
+                    if o != Ordering::Equal {
+                        return o;
+                    }
+                }
+                a.0.cmp(&b.0)
+            };
+            let window_end = plan.from.saturating_add(plan.size);
+            if window_end == 0 {
+                slots.clear();
+            } else if window_end < slots.len() {
+                slots.select_nth_unstable_by(window_end - 1, cmp_slot);
+                slots.truncate(window_end);
+                slots.sort_by(cmp_slot);
+            } else {
+                slots.sort_by(cmp_slot);
+            }
+            let hl_terms = plan
+                .highlight
+                .as_ref()
+                .map(|_| super::highlight::extract_query_terms(&plan.query))
+                .unwrap_or_default();
+            let mut hits = Vec::new();
+            let null_val = Value::Null;
+            for (slot, score) in slots.into_iter().skip(plan.from).take(plan.size) {
+                let docid = tbl.docids[slot as usize].clone();
+                let loaded_arc = load_source_arc(&ctx, &docid);
+                let raw_source: &Value = loaded_arc.as_deref().unwrap_or(&null_val);
+                let highlight = plan
+                    .highlight
+                    .as_ref()
+                    .and_then(|spec| super::highlight::build_hit_highlight(spec, raw_source, &hl_terms));
+                let source = filter_source(raw_source, &plan.source);
+                hits.push(ExecHit {
+                    docid,
+                    score: if scored_reply { Some(score) } else { None },
+                    source,
+                    highlight,
+                });
+            }
+            return Ok(ExecResult {
+                total,
+                max_score,
+                hits,
+                aggregations,
+            });
+        }
+    }
     let trivial_query = matches!(plan.query, Plan::MatchAll);
     let scored: Vec<(Vec<u8>, f64)> = if let Some(knn) = &plan.knn {
         if trivial_query {
@@ -103,14 +199,8 @@ pub fn execute(
             combined.into_iter().collect()
         }
     } else {
-        eval(&mut ctx, &plan.query)?.docs.into_iter().collect()
+        eval_to_vec(&mut ctx, &plan.query)?
     };
-    let sort: &[SortKey] = if plan.sort.is_empty() {
-        &DEFAULT_SORT
-    } else {
-        &plan.sort
-    };
-    let by_field = sort.iter().any(|s| matches!(s, SortKey::Field { .. }));
     // NUMERIC sort keys use the columnar doc-values (one range scan
     // per field); other/unmapped fields fall back to `_source` JSON.
     let numcols: Vec<(String, HashMap<Vec<u8>, f64>)> = sort
@@ -129,35 +219,37 @@ pub fn execute(
             _ => None,
         })
         .collect();
-    let need_all_sources = by_field || !plan.aggs.is_empty();
     let mut rows: Vec<Row> = Vec::with_capacity(scored.len());
     for (docid, score) in scored {
-        let source = if need_all_sources {
-            load_source(&ctx, &docid)
+        let source = if by_field {
+            load_source_arc(&ctx, &docid)
         } else {
             None
         };
-        let keys = sort
-            .iter()
-            .map(|s| match s {
-                SortKey::Field { field, .. } => {
-                    if let Some(x) = numcols
-                        .iter()
-                        .find(|(f, _)| f == field)
-                        .and_then(|(_, m)| m.get(&docid))
-                    {
-                        SortVal::Num(*x)
-                    } else {
-                        source
-                            .as_ref()
-                            .and_then(|v| path_get(v, field))
-                            .map(sortval_of)
-                            .unwrap_or(SortVal::Missing)
+        let keys = if by_field {
+            sort.iter()
+                .map(|s| match s {
+                    SortKey::Field { field, .. } => {
+                        if let Some(x) = numcols
+                            .iter()
+                            .find(|(f, _)| f == field)
+                            .and_then(|(_, m)| m.get(&docid))
+                        {
+                            SortVal::Num(*x)
+                        } else {
+                            source
+                                .as_deref()
+                                .and_then(|v| path_get(v, field))
+                                .map(sortval_of)
+                                .unwrap_or(SortVal::Missing)
+                        }
                     }
-                }
-                _ => SortVal::Missing, // Doc/Score compare from the row
-            })
-            .collect();
+                    _ => SortVal::Missing,
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         rows.push(Row {
             docid,
             score,
@@ -165,10 +257,7 @@ pub fn execute(
             source,
         });
     }
-    rows.sort_by(|a, b| cmp_rows(a, b, sort));
     let total = rows.len();
-    // _score is null in the reply when the FIRST sort key is not
-    // _score (ES field-sort behavior); max_score follows the same rule.
     let scored_reply = matches!(sort.first(), Some(SortKey::Score(_)));
     let max_score = if scored_reply && total > 0 {
         Some(
@@ -181,28 +270,54 @@ pub fn execute(
     };
     let aggregations = if plan.aggs.is_empty() {
         None
+    } else if let Some(fused) = super::aggs_eval::eval_aggs_fused(
+        &plan.aggs,
+        rows.iter().map(|r| r.docid.as_slice()),
+        |docid, visit| with_source(&ctx, docid, |v| visit(v)),
+    ) {
+        Some(fused)
     } else {
-        let all_docs: Vec<Value> = rows
+        let loaded: Vec<Option<Arc<Value>>> = rows
             .iter()
-            .map(|r| r.source.clone().unwrap_or(Value::Null))
+            .map(|r| {
+                r.source
+                    .as_ref()
+                    .map(Arc::clone)
+                    .or_else(|| load_source_arc(&ctx, &r.docid))
+            })
             .collect();
-        Some(super::aggs_eval::eval_aggs(&plan.aggs, &all_docs))
+        let null_val = Value::Null;
+        let doc_refs: Vec<&Value> = loaded
+            .iter()
+            .map(|s| s.as_deref().unwrap_or(&null_val))
+            .collect();
+        Some(super::aggs_eval::eval_aggs(&plan.aggs, &doc_refs))
     };
+    let window_end = plan.from.saturating_add(plan.size);
+    if window_end == 0 {
+        rows.clear();
+    } else if window_end < rows.len() {
+        rows.select_nth_unstable_by(window_end - 1, |a, b| cmp_rows(a, b, sort));
+        rows.truncate(window_end);
+        rows.sort_by(|a, b| cmp_rows(a, b, sort));
+    } else {
+        rows.sort_by(|a, b| cmp_rows(a, b, sort));
+    }
     let hl_terms = plan
         .highlight
         .as_ref()
         .map(|_| super::highlight::extract_query_terms(&plan.query))
         .unwrap_or_default();
     let mut hits = Vec::new();
+    let null_val = Value::Null;
     for row in rows.into_iter().skip(plan.from).take(plan.size) {
-        let raw_source = row
-            .source
-            .unwrap_or_else(|| load_source(&ctx, &row.docid).unwrap_or(Value::Null));
+        let loaded_arc = row.source.or_else(|| load_source_arc(&ctx, &row.docid));
+        let raw_source: &Value = loaded_arc.as_deref().unwrap_or(&null_val);
         let highlight = plan
             .highlight
             .as_ref()
-            .and_then(|spec| super::highlight::build_hit_highlight(spec, &raw_source, &hl_terms));
-        let source = filter_source(&raw_source, &plan.source);
+            .and_then(|spec| super::highlight::build_hit_highlight(spec, raw_source, &hl_terms));
+        let source = filter_source(raw_source, &plan.source);
         hits.push(ExecHit {
             docid: row.docid,
             score: if scored_reply { Some(row.score) } else { None },

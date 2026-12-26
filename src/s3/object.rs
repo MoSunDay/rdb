@@ -18,6 +18,7 @@ pub struct ObjectStore {
 }
 
 /// Object metadata as served by `head`/`list`.
+#[derive(Clone)]
 pub struct ObjectMeta {
     pub key: String,
     pub size: u64,
@@ -115,6 +116,7 @@ pub fn bucket_exists(store: &ObjectStore, bucket: &str) -> bool {
 /// them), stray sidecars and staging files go with it -- an
 /// object-free bucket is always deletable, never a 500 ENOTEMPTY.
 pub fn delete_bucket(store: &ObjectStore, bucket: &str) -> io::Result<()> {
+    super::meta_cache::invalidate_bucket(store, bucket);
     let root = bucket_path(store, bucket).ok_or_else(|| invalid("invalid bucket name"))?;
     let mut keys = Vec::new();
     walk(&root, "", &mut keys)?;
@@ -161,24 +163,9 @@ pub fn stage_paths(store: &ObjectStore, bucket: &str, key: &str) -> io::Result<(
 }
 
 /// Sidecar path for an object path: `<obj>.s3meta.json`.
-fn sidecar_path(path: &Path) -> PathBuf {
+pub(crate) fn sidecar_path(path: &Path) -> PathBuf {
     let name = path.file_name().unwrap_or_default().to_string_lossy();
     path.with_file_name(format!("{name}.s3meta.json"))
-}
-
-/// Durable tmp+fsync+rename write of a small buffer (the
-/// `rcache/store_snapshot.rs::write_durably` recipe).
-fn write_durably(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let n = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let name = path.file_name().unwrap_or_default().to_string_lossy();
-    let tmp = path.with_file_name(format!("{name}.{n}.tmp"));
-    File::create(&tmp)?.write_all(bytes)?;
-    File::open(&tmp)?.sync_all()?;
-    fs::rename(&tmp, path)?;
-    if let Some(dir) = path.parent() {
-        File::open(dir)?.sync_all()?;
-    }
-    Ok(())
 }
 
 /// Publish a staged upload atomically: fsync the staged bytes (the
@@ -188,17 +175,102 @@ fn write_durably(path: &Path, bytes: &[u8]) -> io::Result<()> {
 /// point at a missing file -- the crash-ordering argument of
 /// `rcache/store_snapshot.rs::write_durably`, applied to (object
 /// bytes, metadata) instead of (data file, meta record).
+/// Publish staged upload atomically (`15-3`): `sync_data` on data + sidecar
+/// BEFORE either rename, rename object BEFORE sidecar (preserving strict crash
+/// ordering: sidecar never points at a missing object), then ONE directory
+/// `sync_all` instead of 4 redundant fsyncs.
 pub fn commit(dst: &Path, tmp: &Path, etag: &str, content_type: &str) -> io::Result<()> {
-    File::open(tmp)?.sync_all()?;
-    fs::rename(tmp, dst)?;
-    if let Some(dir) = dst.parent() {
-        File::open(dir)?.sync_all()?;
+    File::open(tmp)?.sync_data()?;
+    let sc = sidecar_path(dst);
+    let n = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let sc_name = sc.file_name().unwrap_or_default().to_string_lossy();
+    let sc_tmp = sc.with_file_name(format!("{sc_name}.{n}.tmp"));
+    let meta_bytes =
+        serde_json::to_vec(&serde_json::json!({"etag": etag, "content_type": content_type}))
+            .unwrap_or_default();
+    {
+        let mut f = File::create(&sc_tmp)?;
+        f.write_all(&meta_bytes)?;
+        f.sync_data()?;
     }
-    let meta = serde_json::json!({"etag": etag, "content_type": content_type});
-    write_durably(
-        &sidecar_path(dst),
-        &serde_json::to_vec(&meta).unwrap_or_default(),
-    )
+    fs::rename(tmp, dst)?;
+    if let Err(e) = fs::rename(&sc_tmp, &sc) {
+        let _ = fs::remove_file(&sc_tmp);
+        return Err(e);
+    }
+    if let Some(dir) = dst.parent() {
+        super::meta_cache::sync_dir_coalesced(dir)?;
+    }
+    Ok(())
+}
+
+/// Single-hop fast durable PUT for payloads `<= 256 KiB` (`15-3`): writes data and
+/// sidecar tmp files, calls `sync_data()` on both before renaming data then sidecar
+/// (strict crash ordering: sidecar never visible before data), coalesces parent
+/// directory `sync_all()` across concurrent writers, and populates `meta_cache`.
+pub fn put_bytes_fast(
+    store: &ObjectStore,
+    bucket: &str,
+    key: &str,
+    data: &[u8],
+    etag: &str,
+    content_type: &str,
+) -> io::Result<ObjectMeta> {
+    let dst = object_path(store, bucket, key).ok_or_else(|| invalid("invalid bucket or key"))?;
+    if let Some(parent) = dst.parent() {
+        super::meta_cache::ensure_dir_cached(parent)?;
+    }
+    let n = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let name = dst.file_name().unwrap_or_default().to_string_lossy();
+    let tmp = dst.with_file_name(format!("{name}.{n}.tmp"));
+    let sc = sidecar_path(&dst);
+    let sc_name = sc.file_name().unwrap_or_default().to_string_lossy();
+    let sc_tmp = sc.with_file_name(format!("{sc_name}.{n}.tmp"));
+    let meta_bytes =
+        serde_json::to_vec(&serde_json::json!({"etag": etag, "content_type": content_type}))
+            .unwrap_or_default();
+    let mut f = File::create(&tmp)?;
+    f.write_all(data)?;
+    let mut sf = File::create(&sc_tmp)?;
+    sf.write_all(&meta_bytes)?;
+    f.sync_data()?;
+    sf.sync_data()?;
+    drop(f);
+    drop(sf);
+    if let Err(e) = fs::rename(&tmp, &dst) {
+        let _ = fs::remove_file(&tmp);
+        let _ = fs::remove_file(&sc_tmp);
+        return Err(e);
+    }
+    if let Err(e) = fs::rename(&sc_tmp, &sc) {
+        let _ = fs::remove_file(&sc_tmp);
+        return Err(e);
+    }
+    if let Some(dir) = dst.parent() {
+        super::meta_cache::sync_dir_coalesced(dir)?;
+    }
+    let (sc_mtime_ns, mtime_ms) = match fs::symlink_metadata(&sc) {
+        Ok(m) => {
+            let ns = super::meta_cache::mtime_ns(&m);
+            let ms = m
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or_else(super::now_ms);
+            (ns, ms)
+        }
+        Err(_) => (0, super::now_ms()),
+    };
+    let meta = ObjectMeta {
+        key: key.to_string(),
+        size: data.len() as u64,
+        etag: etag.to_string(),
+        last_modified_ms: mtime_ms,
+        content_type: content_type.to_string(),
+    };
+    super::meta_cache::put(store, bucket, key, meta.clone(), sc_mtime_ns);
+    Ok(meta)
 }
 
 /// Copy `src` into `(bucket, key)` streaming through a 64 KiB buffer
@@ -235,6 +307,9 @@ pub fn put_file(
 /// Stat an object + its sidecar. A missing sidecar degrades to a
 /// `"<size>-<mtime_secs>"` etag and `application/octet-stream`.
 pub fn head(store: &ObjectStore, bucket: &str, key: &str) -> Option<ObjectMeta> {
+    if let Some(hit) = super::meta_cache::get(store, bucket, key) {
+        return Some(hit);
+    }
     let path = object_path(store, bucket, key)?;
     let md = fs::symlink_metadata(&path).ok()?;
     if !md.file_type().is_file() {
@@ -252,29 +327,45 @@ pub fn head(store: &ObjectStore, bucket: &str, key: &str) -> Option<ObjectMeta> 
             "application/octet-stream".to_string(),
         )
     };
-    let (etag, content_type) = fs::read(sidecar_path(&path))
+    let sc_path = sidecar_path(&path);
+    let sc_mtime = fs::symlink_metadata(&sc_path)
+        .ok()
+        .filter(|m| m.file_type().is_file())
+        .map(|m| super::meta_cache::mtime_ns(&m));
+    let (etag, content_type, had_sidecar) = fs::read(&sc_path)
         .ok()
         .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
         .and_then(|v| {
             Some((
                 v["etag"].as_str()?.to_string(),
                 v["content_type"].as_str()?.to_string(),
+                true,
             ))
         })
-        .unwrap_or_else(fallback);
-    Some(ObjectMeta {
+        .unwrap_or_else(|| {
+            let (e, ct) = fallback();
+            (e, ct, false)
+        });
+    let meta = ObjectMeta {
         key: key.to_string(),
         size,
         etag,
         last_modified_ms: mtime_ms,
         content_type,
-    })
+    };
+    if had_sidecar {
+        if let Some(mt) = sc_mtime {
+            super::meta_cache::put(store, bucket, key, meta.clone(), mt);
+        }
+    }
+    Some(meta)
 }
 
 /// Delete an object and its sidecar; `true` when the object existed.
 /// Directories left empty by the delete are pruned back to (but never
 /// including) the bucket root, so an emptied bucket stays deletable.
 pub fn delete(store: &ObjectStore, bucket: &str, key: &str) -> bool {
+    super::meta_cache::invalidate(store, bucket, key);
     let Some(path) = object_path(store, bucket, key) else {
         return false;
     };

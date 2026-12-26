@@ -1,0 +1,126 @@
+{
+  "todo": "15-3",
+  "title": "S3 Keep-Alive + 刷盘合并/元数据缓存 & Elasticsearch 零克隆聚合与增量热缓存",
+  "durability_disclosure": {
+    "s3_put": "sync_data(data_tmp) + sync_data(sidecar_tmp) -> atomic rename(data) -> atomic rename(sidecar) -> dir.sync_all() (strict crash ordering, sidecar never visible before data)",
+    "es_write": "ORkv default SyncMode::Full (GroupCommitSync fdatasync, RPO=0) + strongly consistent incremental hot_cache::patch_doc"
+  },
+  "s3": {
+    "keep_alive_verified": true,
+    "delete_meta_cache_invalidation_verified": true,
+    "put_16k_md5_c1": {
+      "ops": 200,
+      "elapsed_s": 0.7219,
+      "ops_per_s": 277.1,
+      "p50_ms": 3.472,
+      "p95_ms": 4.416,
+      "p99_ms": 6.095,
+      "mb_per_s": 4.33
+    },
+    "put_16k_md5_c16": {
+      "ops": 1600,
+      "elapsed_s": 1.3817,
+      "ops_per_s": 1158.0,
+      "p50_ms": 13.584,
+      "p95_ms": 17.363,
+      "p99_ms": 20.926,
+      "mb_per_s": 18.09
+    },
+    "put_16k_md5_c32": {
+      "ops": 1920,
+      "elapsed_s": 1.1639,
+      "ops_per_s": 1649.7,
+      "p50_ms": 18.264,
+      "p95_ms": 25.921,
+      "p99_ms": 38.662,
+      "mb_per_s": 25.78
+    },
+    "get_16k_c1": {
+      "ops": 1000,
+      "elapsed_s": 0.1072,
+      "ops_per_s": 9328.5,
+      "p50_ms": 0.089,
+      "p95_ms": 0.22,
+      "p99_ms": 0.285
+    },
+    "get_16k_c8": {
+      "ops": 4000,
+      "elapsed_s": 0.7216,
+      "ops_per_s": 5543.0,
+      "p50_ms": 1.254,
+      "p95_ms": 2.992,
+      "p99_ms": 3.811
+    },
+    "head_c1": {
+      "ops": 1500,
+      "elapsed_s": 0.1701,
+      "ops_per_s": 8817.3,
+      "p50_ms": 0.076,
+      "p95_ms": 0.215,
+      "p99_ms": 0.238
+    },
+    "head_c8": {
+      "ops": 6400,
+      "elapsed_s": 0.9871,
+      "ops_per_s": 6483.6,
+      "p50_ms": 0.924,
+      "p95_ms": 2.979,
+      "p99_ms": 4.56
+    },
+    "put_16k_md5_async_c32": {
+      "ops": 1920,
+      "elapsed_s": 0.95,
+      "ops_per_s": 2021.1,
+      "p50_ms": 15.435,
+      "p95_ms": 19.893,
+      "p99_ms": 20.903,
+      "mb_per_s": 31.58
+    },
+    "get_16k_async_c8": {
+      "ops": 4000,
+      "elapsed_s": 0.0735,
+      "ops_per_s": 54401.9,
+      "p50_ms": 0.131,
+      "p95_ms": 0.208,
+      "p99_ms": 0.5
+    },
+    "head_async_c8": {
+      "ops": 8000,
+      "elapsed_s": 0.1093,
+      "ops_per_s": 73186.8,
+      "p50_ms": 0.108,
+      "p95_ms": 0.116,
+      "p99_ms": 0.123
+    }
+  },
+  "elasticsearch": {
+    "bulk_5k_docs_per_s": 10241.0,
+    "cold_full_rebuild_ms": 51.4,
+    "aggs_and_highlight_warm": {
+      "ops": 60,
+      "elapsed_s": 0.0214,
+      "ops_per_s": 2807.8,
+      "p50_ms": 0.327,
+      "p95_ms": 0.514,
+      "p99_ms": 0.664
+    },
+    "mixed_w1_r10_reads": {
+      "ops": 150,
+      "elapsed_s": 0.1575,
+      "ops_per_s": 952.6,
+      "p50_ms": 0.365,
+      "p95_ms": 0.756,
+      "p99_ms": 0.801
+    },
+    "mixed_w1_r10_writes": {
+      "ops": 15,
+      "elapsed_s": 0.0691,
+      "ops_per_s": 217.2,
+      "p50_ms": 4.465,
+      "p95_ms": 5.379,
+      "p99_ms": 5.379
+    },
+    "mixed_read_speedup_vs_cold_eviction_x": 140.82,
+    "strong_consistency_put_del_verified": true
+  }
+}

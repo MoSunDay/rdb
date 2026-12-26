@@ -41,10 +41,16 @@ pub fn decode_index_meta(expire_ms: u64, payload: &[u8]) -> Result<IndexMeta, St
 /// sync (unchanged expiry re-asserts the entry, the `write_meta`
 /// pattern of the other families).
 pub fn put_meta(batch: &mut WriteBatch, prefix: &[u8], index: &[u8], meta: &IndexMeta) {
+    put_meta_no_evict(batch, prefix, index, meta);
+    super::hot_cache::invalidate_by_index(prefix, index);
+}
+
+/// Write index meta without evicting `hot_cache`; callers must invoke
+/// `hot_cache::patch_doc` or `hot_cache::invalidate` after committing (`15-3`).
+pub fn put_meta_no_evict(batch: &mut WriteBatch, prefix: &[u8], index: &[u8], meta: &IndexMeta) {
     let root = meta_key(prefix, index);
     batch.put(&root, encode_envelope(meta.expire_ms, &encode_meta(meta)));
     expire::set_ttl_entries(batch, prefix, root, meta.expire_ms, meta.expire_ms);
-    super::hot_cache::invalidate_by_index(prefix, index);
 }
 
 /// Uncached direct doc read for write-path RMW builders.
@@ -302,7 +308,7 @@ pub fn build_add_batch(
     }
     new_meta.sum_doclen =
         (new_meta.sum_doclen + rec.doclen).wrapping_sub(old.as_ref().map_or(0, |o| o.doclen));
-    put_meta(&mut batch, prefix, index, &new_meta);
+    put_meta_no_evict(&mut batch, prefix, index, &new_meta);
     batch.put(
         super::index_codec::doc_key(prefix, index, docid),
         encode_doc(&rec),

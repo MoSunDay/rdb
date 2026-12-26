@@ -1,14 +1,327 @@
-//! Pure evaluator for ES bucket & metric aggregations (04-2).
+//! Zero-clone evaluator for ES bucket & metric aggregations (`04-2` / `15-3`).
+//!
+//! Operates strictly on borrowed `&[&Value]` slices (zero `Value::clone()`),
+//! uses single-pass streaming accumulators for numeric metrics (`avg`/`sum`/
+//! `min`/`max`/`stats`), and uses a zero-copy `HashMap<&str, usize>` fast
+//! path for top-level `terms` aggregations without sub-aggregations.
 
-use std::collections::{BTreeMap, HashSet};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde_json::{json, Map, Value};
 
 use super::aggs::{AggKind, AggSpec, RangeBucketSpec};
 use super::source::path_get;
+use crate::search::slot_table::{DocSlotTable, MISSING_STR_CODE};
 
-/// Evaluate all parsed aggregations across the full matched document sources.
-pub fn eval_aggs(specs: &[AggSpec], docs: &[Value]) -> Value {
+/// Ultra-fast columnar aggregator over dense `u32` slots (`15-3`): uses
+/// cached `f64` arrays for `avg`/`sum`/`min`/`max`/`stats` and dictionary-
+/// encoded `u32` arrays (`counts[code] += 1`) for `terms(sub=[])` — zero
+/// `HashMap` lookups, zero `BTreeMap` JSON traversals, zero allocations.
+pub fn eval_aggs_columnar<F>(
+    specs: &[AggSpec],
+    tbl: &DocSlotTable,
+    slots: &[(u32, f64)],
+    mut visit_src: F,
+) -> Option<Value>
+where
+    F: FnMut(&[u8], &mut dyn FnMut(&Value)),
+{
+    for spec in specs {
+        match &spec.kind {
+            AggKind::Avg { .. }
+            | AggKind::Sum { .. }
+            | AggKind::Min { .. }
+            | AggKind::Max { .. }
+            | AggKind::Stats { .. } => {}
+            AggKind::Terms { sub, .. } if sub.is_empty() => {}
+            _ => return None,
+        }
+    }
+    let mut out = Map::with_capacity(specs.len());
+    for spec in specs {
+        let val = match &spec.kind {
+            AggKind::Avg { field } => {
+                let col = tbl.get_or_build_num_col(field, &mut visit_src);
+                let (mut c, mut sum) = (0usize, 0.0f64);
+                for &(slot, _) in slots {
+                    let x = col[slot as usize];
+                    if !x.is_nan() {
+                        c += 1;
+                        sum += x;
+                    }
+                }
+                json!({"value": (c > 0).then(|| sum / c as f64)})
+            }
+            AggKind::Sum { field } => {
+                let col = tbl.get_or_build_num_col(field, &mut visit_src);
+                let mut sum = 0.0f64;
+                for &(slot, _) in slots {
+                    let x = col[slot as usize];
+                    if !x.is_nan() {
+                        sum += x;
+                    }
+                }
+                json!({"value": sum})
+            }
+            AggKind::Min { field } => {
+                let col = tbl.get_or_build_num_col(field, &mut visit_src);
+                let (mut c, mut min) = (0usize, f64::INFINITY);
+                for &(slot, _) in slots {
+                    let x = col[slot as usize];
+                    if !x.is_nan() {
+                        c += 1;
+                        if x < min {
+                            min = x;
+                        }
+                    }
+                }
+                json!({"value": (c > 0).then_some(min)})
+            }
+            AggKind::Max { field } => {
+                let col = tbl.get_or_build_num_col(field, &mut visit_src);
+                let (mut c, mut max) = (0usize, f64::NEG_INFINITY);
+                for &(slot, _) in slots {
+                    let x = col[slot as usize];
+                    if !x.is_nan() {
+                        c += 1;
+                        if x > max {
+                            max = x;
+                        }
+                    }
+                }
+                json!({"value": (c > 0).then_some(max)})
+            }
+            AggKind::Stats { field } => {
+                let col = tbl.get_or_build_num_col(field, &mut visit_src);
+                let (mut c, mut sum, mut min, mut max) = (0usize, 0.0f64, f64::INFINITY, f64::NEG_INFINITY);
+                for &(slot, _) in slots {
+                    let x = col[slot as usize];
+                    if !x.is_nan() {
+                        c += 1;
+                        sum += x;
+                        if x < min {
+                            min = x;
+                        }
+                        if x > max {
+                            max = x;
+                        }
+                    }
+                }
+                json!({
+                    "count": c,
+                    "min": (c > 0).then_some(min),
+                    "max": (c > 0).then_some(max),
+                    "avg": (c > 0).then(|| sum / c as f64),
+                    "sum": sum,
+                })
+            }
+            AggKind::Terms { field, size, .. } => {
+                let sc = tbl.get_or_build_str_col(field, &mut visit_src);
+                let mut counts = vec![0usize; sc.dict.len()];
+                for &(slot, _) in slots {
+                    let code = sc.codes[slot as usize];
+                    if code != MISSING_STR_CODE {
+                        counts[code as usize] += 1;
+                    }
+                }
+                let mut pairs: Vec<(&str, usize)> = counts
+                    .into_iter()
+                    .enumerate()
+                    .filter(|&(_, c)| c > 0)
+                    .map(|(i, c)| (sc.dict[i].as_str(), c))
+                    .collect();
+                pairs.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+                let other_count: usize = pairs.iter().skip(*size).map(|(_, c)| *c).sum();
+                let buckets: Vec<Value> = pairs
+                    .into_iter()
+                    .take(*size)
+                    .map(|(k, c)| {
+                        let mut m = Map::new();
+                        m.insert("key".into(), Value::String(k.to_string()));
+                        m.insert("doc_count".into(), json!(c));
+                        Value::Object(m)
+                    })
+                    .collect();
+                json!({
+                    "doc_count_error_upper_bound": 0,
+                    "sum_other_doc_count": other_count,
+                    "buckets": buckets,
+                })
+            }
+            _ => return None,
+        };
+        out.insert(spec.name.clone(), val);
+    }
+    Some(Value::Object(out))
+}
+
+enum FusedAcc<'a> {
+    Avg { field: &'a str, count: usize, sum: f64 },
+    Sum { field: &'a str, sum: f64 },
+    Min { field: &'a str, count: usize, min: f64 },
+    Max { field: &'a str, count: usize, max: f64 },
+    Stats { field: &'a str, count: usize, sum: f64, min: f64, max: f64 },
+    ValueCount { field: &'a str, count: usize },
+    Terms { field: &'a str, size: usize, counts: HashMap<String, usize> },
+}
+
+/// Single-pass zero-`Arc::clone` fused aggregator (`15-3`): evaluates any
+/// combination of top-level `Avg`/`Sum`/`Min`/`Max`/`Stats`/`ValueCount`/
+/// `Terms(sub=[])` by visiting each matched document `_source` ONCE in place.
+/// Returns `None` if any spec requires multi-pass sub-aggs or histograms.
+pub fn eval_aggs_fused<'a, I, F>(specs: &[AggSpec], docids: I, mut visit_source: F) -> Option<Value>
+where
+    I: IntoIterator<Item = &'a [u8]>,
+    F: FnMut(&[u8], &mut dyn FnMut(&Value)),
+{
+    let mut accs: Vec<(&str, FusedAcc<'_>)> = Vec::with_capacity(specs.len());
+    for spec in specs {
+        let acc = match &spec.kind {
+            AggKind::Avg { field } => FusedAcc::Avg { field, count: 0, sum: 0.0 },
+            AggKind::Sum { field } => FusedAcc::Sum { field, sum: 0.0 },
+            AggKind::Min { field } => FusedAcc::Min { field, count: 0, min: f64::INFINITY },
+            AggKind::Max { field } => FusedAcc::Max { field, count: 0, max: f64::NEG_INFINITY },
+            AggKind::Stats { field } => FusedAcc::Stats {
+                field,
+                count: 0,
+                sum: 0.0,
+                min: f64::INFINITY,
+                max: f64::NEG_INFINITY,
+            },
+            AggKind::ValueCount { field } => FusedAcc::ValueCount { field, count: 0 },
+            AggKind::Terms { field, size, sub } if sub.is_empty() => FusedAcc::Terms {
+                field,
+                size: *size,
+                counts: HashMap::new(),
+            },
+            _ => return None,
+        };
+        accs.push((spec.name.as_str(), acc));
+    }
+
+    for docid in docids {
+        visit_source(docid, &mut |doc: &Value| {
+            for (_, acc) in &mut accs {
+                match acc {
+                    FusedAcc::Avg { field, count, sum } => {
+                        if let Some(x) = path_get(doc, field).and_then(Value::as_f64) {
+                            if x.is_finite() {
+                                *count += 1;
+                                *sum += x;
+                            }
+                        }
+                    }
+                    FusedAcc::Sum { field, sum } => {
+                        if let Some(x) = path_get(doc, field).and_then(Value::as_f64) {
+                            if x.is_finite() {
+                                *sum += x;
+                            }
+                        }
+                    }
+                    FusedAcc::Min { field, count, min } => {
+                        if let Some(x) = path_get(doc, field).and_then(Value::as_f64) {
+                            if x.is_finite() {
+                                *count += 1;
+                                if x < *min {
+                                    *min = x;
+                                }
+                            }
+                        }
+                    }
+                    FusedAcc::Max { field, count, max } => {
+                        if let Some(x) = path_get(doc, field).and_then(Value::as_f64) {
+                            if x.is_finite() {
+                                *count += 1;
+                                if x > *max {
+                                    *max = x;
+                                }
+                            }
+                        }
+                    }
+                    FusedAcc::Stats { field, count, sum, min, max } => {
+                        if let Some(x) = path_get(doc, field).and_then(Value::as_f64) {
+                            if x.is_finite() {
+                                *count += 1;
+                                *sum += x;
+                                if x < *min {
+                                    *min = x;
+                                }
+                                if x > *max {
+                                    *max = x;
+                                }
+                            }
+                        }
+                    }
+                    FusedAcc::ValueCount { field, count } => {
+                        if path_get(doc, field).is_some_and(|v| !v.is_null()) {
+                            *count += 1;
+                        }
+                    }
+                    FusedAcc::Terms { field, counts, .. } => {
+                        if let Some(v) = path_get(doc, field).filter(|v| !v.is_null()) {
+                            if let Some(sv) = v.as_str() {
+                                if let Some(c) = counts.get_mut(sv) {
+                                    *c += 1;
+                                } else {
+                                    counts.insert(sv.to_string(), 1);
+                                }
+                            } else {
+                                let k = v.to_string();
+                                *counts.entry(k).or_insert(0) += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    let mut out = Map::with_capacity(accs.len());
+    for (name, acc) in accs {
+        let val = match acc {
+            FusedAcc::Avg { count, sum, .. } => {
+                json!({"value": (count > 0).then(|| sum / count as f64)})
+            }
+            FusedAcc::Sum { sum, .. } => json!({"value": sum}),
+            FusedAcc::Min { count, min, .. } => json!({"value": (count > 0).then_some(min)}),
+            FusedAcc::Max { count, max, .. } => json!({"value": (count > 0).then_some(max)}),
+            FusedAcc::Stats { count, sum, min, max, .. } => json!({
+                "count": count,
+                "min": (count > 0).then_some(min),
+                "max": (count > 0).then_some(max),
+                "avg": (count > 0).then(|| sum / count as f64),
+                "sum": sum,
+            }),
+            FusedAcc::ValueCount { count, .. } => json!({"value": count}),
+            FusedAcc::Terms { size, counts, .. } => {
+                let mut pairs: Vec<(String, usize)> = counts.into_iter().collect();
+                pairs.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                let other_count: usize = pairs.iter().skip(size).map(|(_, c)| *c).sum();
+                let buckets: Vec<Value> = pairs
+                    .into_iter()
+                    .take(size)
+                    .map(|(k, c)| {
+                        let mut m = Map::new();
+                        m.insert("key".into(), Value::String(k));
+                        m.insert("doc_count".into(), json!(c));
+                        Value::Object(m)
+                    })
+                    .collect();
+                json!({
+                    "doc_count_error_upper_bound": 0,
+                    "sum_other_doc_count": other_count,
+                    "buckets": buckets,
+                })
+            }
+        };
+        out.insert(name.to_string(), val);
+    }
+    Some(Value::Object(out))
+}
+
+/// Evaluate all parsed aggregations across borrowed matched document sources.
+pub fn eval_aggs(specs: &[AggSpec], docs: &[&Value]) -> Value {
     let mut out = Map::new();
     for spec in specs {
         out.insert(spec.name.clone(), eval_one(&spec.kind, docs));
@@ -16,11 +329,27 @@ pub fn eval_aggs(specs: &[AggSpec], docs: &[Value]) -> Value {
     Value::Object(out)
 }
 
-fn nums_of(docs: &[Value], field: &str) -> Vec<f64> {
-    docs.iter()
-        .filter_map(|d| path_get(d, field).and_then(Value::as_f64))
-        .filter(|x| x.is_finite())
-        .collect()
+#[inline]
+fn stream_stats(docs: &[&Value], field: &str) -> (usize, f64, f64, f64) {
+    let mut count = 0usize;
+    let mut sum = 0.0f64;
+    let mut min = f64::INFINITY;
+    let mut max = f64::NEG_INFINITY;
+    for d in docs {
+        if let Some(x) = path_get(d, field).and_then(Value::as_f64) {
+            if x.is_finite() {
+                count += 1;
+                sum += x;
+                if x < min {
+                    min = x;
+                }
+                if x > max {
+                    max = x;
+                }
+            }
+        }
+    }
+    (count, sum, min, max)
 }
 
 fn epoch_ms_of(v: &Value) -> Option<i64> {
@@ -78,30 +407,31 @@ fn format_epoch_iso(ms: i64) -> String {
     format!("{y:04}-{m:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}.000Z")
 }
 
-fn eval_one(kind: &AggKind, docs: &[Value]) -> Value {
+fn eval_one(kind: &AggKind, docs: &[&Value]) -> Value {
     match kind {
         AggKind::Avg { field } => {
-            let ns = nums_of(docs, field);
-            let v = (!ns.is_empty()).then(|| ns.iter().sum::<f64>() / ns.len() as f64);
+            let (c, sum, _, _) = stream_stats(docs, field);
+            let v = (c > 0).then(|| sum / c as f64);
             json!({"value": v})
         }
-        AggKind::Sum { field } => json!({"value": nums_of(docs, field).iter().sum::<f64>()}),
+        AggKind::Sum { field } => {
+            let (_, sum, _, _) = stream_stats(docs, field);
+            json!({"value": sum})
+        }
         AggKind::Min { field } => {
-            let v = nums_of(docs, field).into_iter().reduce(f64::min);
-            json!({"value": v})
+            let (c, _, min, _) = stream_stats(docs, field);
+            json!({"value": (c > 0).then_some(min)})
         }
         AggKind::Max { field } => {
-            let v = nums_of(docs, field).into_iter().reduce(f64::max);
-            json!({"value": v})
+            let (c, _, _, max) = stream_stats(docs, field);
+            json!({"value": (c > 0).then_some(max)})
         }
         AggKind::Stats { field } => {
-            let ns = nums_of(docs, field);
-            let count = ns.len();
-            let sum: f64 = ns.iter().sum();
-            let min = ns.iter().copied().reduce(f64::min);
-            let max = ns.iter().copied().reduce(f64::max);
+            let (count, sum, min, max) = stream_stats(docs, field);
+            let min_v = (count > 0).then_some(min);
+            let max_v = (count > 0).then_some(max);
             let avg = (count > 0).then(|| sum / count as f64);
-            json!({"count": count, "min": min, "max": max, "avg": avg, "sum": sum})
+            json!({"count": count, "min": min_v, "max": max_v, "avg": avg, "sum": sum})
         }
         AggKind::ValueCount { field } => {
             let c = docs
@@ -111,12 +441,12 @@ fn eval_one(kind: &AggKind, docs: &[Value]) -> Value {
             json!({"value": c})
         }
         AggKind::Cardinality { field } => {
-            let set: HashSet<String> = docs
-                .iter()
-                .filter_map(|d| path_get(d, field))
-                .filter(|v| !v.is_null())
-                .map(term_key_str)
-                .collect();
+            let mut set: HashSet<Cow<'_, str>> = HashSet::new();
+            for d in docs {
+                if let Some(v) = path_get(d, field).filter(|v| !v.is_null()) {
+                    set.insert(term_key_cow(v));
+                }
+            }
             json!({"value": set.len()})
         }
         AggKind::Terms { field, size, sub } => eval_terms(field, *size, sub, docs),
@@ -135,28 +465,67 @@ fn eval_one(kind: &AggKind, docs: &[Value]) -> Value {
     }
 }
 
-fn term_key_str(v: &Value) -> String {
+#[inline]
+fn term_key_cow(v: &Value) -> Cow<'_, str> {
     match v {
-        Value::String(s) => s.clone(),
-        other => other.to_string(),
+        Value::String(s) => Cow::Borrowed(s.as_str()),
+        other => Cow::Owned(other.to_string()),
     }
 }
 
-fn attach_subs(bucket: &mut Map<String, Value>, sub: &[AggSpec], bdocs: &[Value]) {
+fn attach_subs(bucket: &mut Map<String, Value>, sub: &[AggSpec], bdocs: &[&Value]) {
     for s in sub {
         bucket.insert(s.name.clone(), eval_one(&s.kind, bdocs));
     }
 }
 
-fn eval_terms(field: &str, size: usize, sub: &[AggSpec], docs: &[Value]) -> Value {
-    let mut groups: BTreeMap<String, Vec<Value>> = BTreeMap::new();
-    for d in docs {
+fn eval_terms<'a>(field: &str, size: usize, sub: &[AggSpec], docs: &[&'a Value]) -> Value {
+    if sub.is_empty() {
+        let mut counts: HashMap<Cow<'a, str>, usize> = HashMap::new();
+        for &d in docs {
+            let Some(v) = path_get(d, field).filter(|v| !v.is_null()) else {
+                continue;
+            };
+            let key = term_key_cow(v);
+            if let Some(c) = counts.get_mut(&key) {
+                *c += 1;
+            } else {
+                counts.insert(key, 1);
+            }
+        }
+        let mut pairs: Vec<(Cow<'a, str>, usize)> = counts.into_iter().collect();
+        pairs.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let other_count: usize = pairs.iter().skip(size).map(|(_, c)| *c).sum();
+        let buckets: Vec<Value> = pairs
+            .into_iter()
+            .take(size)
+            .map(|(k, c)| {
+                let mut m = Map::new();
+                m.insert("key".into(), Value::String(k.into_owned()));
+                m.insert("doc_count".into(), json!(c));
+                Value::Object(m)
+            })
+            .collect();
+        return json!({
+            "doc_count_error_upper_bound": 0,
+            "sum_other_doc_count": other_count,
+            "buckets": buckets,
+        });
+    }
+
+    let mut groups: HashMap<Cow<'a, str>, Vec<&'a Value>> = HashMap::new();
+    for &d in docs {
         let Some(v) = path_get(d, field).filter(|v| !v.is_null()) else {
             continue;
         };
-        groups.entry(term_key_str(v)).or_default().push(d.clone());
+        let key = term_key_cow(v);
+        if let Some(bucket) = groups.get_mut(&key) {
+            bucket.push(d);
+        } else {
+            groups.insert(key, vec![d]);
+        }
     }
-    let mut pairs: Vec<(String, Vec<Value>)> = groups.into_iter().collect();
+    let mut pairs: Vec<(Cow<'a, str>, Vec<&'a Value>)> = groups.into_iter().collect();
     pairs.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then_with(|| a.0.cmp(&b.0)));
     let other_count: usize = pairs.iter().skip(size).map(|(_, v)| v.len()).sum();
     let buckets: Vec<Value> = pairs
@@ -164,7 +533,7 @@ fn eval_terms(field: &str, size: usize, sub: &[AggSpec], docs: &[Value]) -> Valu
         .take(size)
         .map(|(k, bdocs)| {
             let mut m = Map::new();
-            m.insert("key".into(), json!(k));
+            m.insert("key".into(), Value::String(k.into_owned()));
             m.insert("doc_count".into(), json!(bdocs.len()));
             attach_subs(&mut m, sub, &bdocs);
             Value::Object(m)
@@ -177,15 +546,15 @@ fn eval_terms(field: &str, size: usize, sub: &[AggSpec], docs: &[Value]) -> Valu
     })
 }
 
-fn eval_histogram(
+fn eval_histogram<'a>(
     field: &str,
     interval: f64,
     min_doc_count: usize,
     sub: &[AggSpec],
-    docs: &[Value],
+    docs: &[&'a Value],
 ) -> Value {
-    let mut groups: BTreeMap<i64, Vec<Value>> = BTreeMap::new();
-    for d in docs {
+    let mut groups: BTreeMap<i64, Vec<&'a Value>> = BTreeMap::new();
+    for &d in docs {
         let Some(x) = path_get(d, field)
             .and_then(Value::as_f64)
             .filter(|x| x.is_finite())
@@ -193,7 +562,7 @@ fn eval_histogram(
             continue;
         };
         let slot = (x / interval).floor() as i64;
-        groups.entry(slot).or_default().push(d.clone());
+        groups.entry(slot).or_default().push(d);
     }
     let mut buckets = Vec::new();
     if let (Some(&lo), Some(&hi)) = (groups.keys().next(), groups.keys().next_back()) {
@@ -212,14 +581,19 @@ fn eval_histogram(
     json!({"buckets": buckets})
 }
 
-fn eval_date_histogram(field: &str, interval_ms: i64, sub: &[AggSpec], docs: &[Value]) -> Value {
-    let mut groups: BTreeMap<i64, Vec<Value>> = BTreeMap::new();
-    for d in docs {
+fn eval_date_histogram<'a>(
+    field: &str,
+    interval_ms: i64,
+    sub: &[AggSpec],
+    docs: &[&'a Value],
+) -> Value {
+    let mut groups: BTreeMap<i64, Vec<&'a Value>> = BTreeMap::new();
+    for &d in docs {
         let Some(ms) = path_get(d, field).and_then(epoch_ms_of) else {
             continue;
         };
         let key = ms.div_euclid(interval_ms) * interval_ms;
-        groups.entry(key).or_default().push(d.clone());
+        groups.entry(key).or_default().push(d);
     }
     let buckets: Vec<Value> = groups
         .into_iter()
@@ -235,19 +609,24 @@ fn eval_date_histogram(field: &str, interval_ms: i64, sub: &[AggSpec], docs: &[V
     json!({"buckets": buckets})
 }
 
-fn eval_range(field: &str, ranges: &[RangeBucketSpec], sub: &[AggSpec], docs: &[Value]) -> Value {
+fn eval_range<'a>(
+    field: &str,
+    ranges: &[RangeBucketSpec],
+    sub: &[AggSpec],
+    docs: &[&'a Value],
+) -> Value {
     let buckets: Vec<Value> = ranges
         .iter()
         .map(|r| {
-            let bdocs: Vec<Value> = docs
+            let bdocs: Vec<&'a Value> = docs
                 .iter()
+                .copied()
                 .filter(|d| {
                     let Some(x) = path_get(d, field).and_then(Value::as_f64) else {
                         return false;
                     };
                     r.from.is_none_or(|f| x >= f) && r.to.is_none_or(|t| x < t)
                 })
-                .cloned()
                 .collect();
             let key = r.key.clone().unwrap_or_else(|| {
                 format!(

@@ -25,6 +25,8 @@ const MAX_HEAD_BYTES: usize = 64 * 1024;
 /// Request-body ceiling: 1 GiB (the S3 single-PUT class).
 pub(crate) const MAX_BODY_BYTES: u64 = 1 << 30;
 const HEAD_TIMEOUT: Duration = Duration::from_secs(10);
+const KEEP_ALIVE_IDLE: Duration = Duration::from_secs(30);
+const MAX_KEEP_ALIVE_REQS: usize = 10_000;
 pub(crate) const BODY_TIMEOUT: Duration = Duration::from_secs(60);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_S3_CONNS: usize = 4096;
@@ -214,118 +216,150 @@ fn sanitize_header_value(v: &str) -> String {
         .collect()
 }
 
-async fn handle_conn(mut sock: TcpStream, ctx: Arc<Ctx>) {
-    let (head, mut leftover) = match read_head(&mut sock).await {
-        Ok(Some(v)) => v,
-        Ok(None) => return, // peer closed before a full head
-        Err(rep) => return reply_and_close(&mut sock, rep).await,
-    };
-    // ---- auth BEFORE 100-continue / body streaming ----
-    if !authorized(&head.headers, &ctx.token) {
-        return reply_and_close(
-            &mut sock,
-            error_reply(
-                401,
-                "AccessDenied",
-                "missing or invalid bearer credentials",
-                "/",
-            ),
-        )
-        .await;
-    }
-    // ---- framing ----
-    let te = head
-        .headers
+fn wants_keep_alive(headers: &[(String, String)], is_http10: bool) -> bool {
+    let conn = headers
         .iter()
-        .find(|(n, _)| n == "transfer-encoding")
-        .map(|(_, v)| v.trim().to_ascii_lowercase());
-    let framing = match te.as_deref() {
-        Some(v) if v == "chunked" || v.ends_with(", chunked") => {
-            super::http_chunked::BodyFraming::Chunked
-        }
-        Some(_) => {
+        .find(|(n, _)| n == "connection")
+        .map(|(_, v)| v.to_ascii_lowercase());
+    match conn.as_deref() {
+        Some(v) if v.contains("close") => false,
+        Some(v) if v.contains("keep-alive") => true,
+        _ => !is_http10,
+    }
+}
+
+async fn handle_conn(mut sock: TcpStream, ctx: Arc<Ctx>) {
+    let mut leftover: Vec<u8> = Vec::with_capacity(4096);
+    for req_idx in 0..MAX_KEEP_ALIVE_REQS {
+        let timeout = if req_idx == 0 {
+            HEAD_TIMEOUT
+        } else {
+            KEEP_ALIVE_IDLE
+        };
+        let (head, is_http10) = match read_head(&mut sock, &mut leftover, timeout).await {
+            Ok(Some(v)) => v,
+            Ok(None) => return,
+            Err(rep) => return reply_and_close(&mut sock, rep).await,
+        };
+        if !authorized(&head.headers, &ctx.token) {
             return reply_and_close(
                 &mut sock,
                 error_reply(
-                    501,
-                    "NotImplemented",
-                    "only chunked transfer encoding is supported",
+                    401,
+                    "AccessDenied",
+                    "missing or invalid bearer credentials",
                     "/",
                 ),
             )
             .await;
         }
-        None => {
-            let len = if head.method == "PUT" {
-                match head.content_length {
-                    Some(n) => n,
-                    None => {
-                        return reply_and_close(
-                            &mut sock,
-                            error_reply(
-                                411,
-                                "MissingContentLength",
-                                "PUT requires a Content-Length header",
-                                "/",
-                            ),
-                        )
-                        .await
-                    }
-                }
-            } else if head.method == "POST" {
-                head.content_length.unwrap_or(0)
-            } else {
-                0
-            };
-            if len > MAX_BODY_BYTES {
+        let te = head
+            .headers
+            .iter()
+            .find(|(n, _)| n == "transfer-encoding")
+            .map(|(_, v)| v.trim().to_ascii_lowercase());
+        let framing = match te.as_deref() {
+            Some(v) if v == "chunked" || v.ends_with(", chunked") => {
+                super::http_chunked::BodyFraming::Chunked
+            }
+            Some(_) => {
                 return reply_and_close(
                     &mut sock,
                     error_reply(
-                        413,
-                        "EntityTooLarge",
-                        "request body exceeds the 1 GiB limit",
+                        501,
+                        "NotImplemented",
+                        "only chunked transfer encoding is supported",
                         "/",
                     ),
                 )
                 .await;
             }
-            super::http_chunked::BodyFraming::Fixed(len)
+            None => {
+                let len = if head.method == "PUT" {
+                    match head.content_length {
+                        Some(n) => n,
+                        None => {
+                            return reply_and_close(
+                                &mut sock,
+                                error_reply(
+                                    411,
+                                    "MissingContentLength",
+                                    "PUT requires a Content-Length header",
+                                    "/",
+                                ),
+                            )
+                            .await;
+                        }
+                    }
+                } else if head.method == "POST" {
+                    head.content_length.unwrap_or(0)
+                } else {
+                    0
+                };
+                if len > MAX_BODY_BYTES {
+                    return reply_and_close(
+                        &mut sock,
+                        error_reply(
+                            413,
+                            "EntityTooLarge",
+                            "request body exceeds the 1 GiB limit",
+                            "/",
+                        ),
+                    )
+                    .await;
+                }
+                super::http_chunked::BodyFraming::Fixed(len)
+            }
+        };
+        let expects_continue = head
+            .headers
+            .iter()
+            .any(|(n, v)| n == "expect" && v.eq_ignore_ascii_case("100-continue"));
+        let has_body = matches!(framing, super::http_chunked::BodyFraming::Chunked)
+            || matches!(framing, super::http_chunked::BodyFraming::Fixed(n) if n > 0);
+        if expects_continue && has_body {
+            let _ = tokio::time::timeout(
+                WRITE_TIMEOUT,
+                sock.write_all(b"HTTP/1.1 100 Continue\r\n\r\n"),
+            )
+            .await;
         }
-    };
-    let expects_continue = head
-        .headers
-        .iter()
-        .any(|(n, v)| n == "expect" && v.eq_ignore_ascii_case("100-continue"));
-    let has_body = matches!(framing, super::http_chunked::BodyFraming::Chunked)
-        || matches!(framing, super::http_chunked::BodyFraming::Fixed(n) if n > 0);
-    if expects_continue && has_body {
-        let _ = tokio::time::timeout(
-            WRITE_TIMEOUT,
-            sock.write_all(b"HTTP/1.1 100 Continue\r\n\r\n"),
-        )
-        .await;
+        let mut keep_alive =
+            req_idx + 1 < MAX_KEEP_ALIVE_REQS && wants_keep_alive(&head.headers, is_http10);
+        let rep = match build_req(&head) {
+            Ok(req) => super::router::route(&ctx, req, &mut sock, &mut leftover, framing).await,
+            Err(e) => {
+                keep_alive = false;
+                error_reply(400, "BadRequest", &e, "/")
+            }
+        };
+        if has_body && rep.status >= 400 {
+            keep_alive = false;
+        }
+        if write_response(&mut sock, &rep, head.method == "HEAD", keep_alive)
+            .await
+            .is_err()
+            || !keep_alive
+        {
+            let _ = sock.shutdown().await;
+            return;
+        }
     }
-    // ---- route ----
-    let rep = match build_req(&head) {
-        Ok(req) => super::router::route(&ctx, req, &mut sock, &mut leftover, framing).await,
-        Err(e) => error_reply(400, "BadRequest", &e, "/"),
-    };
-    let _ = write_response(&mut sock, &rep, head.method == "HEAD").await;
     let _ = sock.shutdown().await;
 }
 
 async fn reply_and_close(sock: &mut TcpStream, rep: Response) {
-    let _ = write_response(sock, &rep, false).await;
+    let _ = write_response(sock, &rep, false, false).await;
     let _ = sock.shutdown().await;
 }
 
-/// Serialize + send. `is_head` sends headers only (Content-Length
-/// still reflects the body GET would have carried, per RFC). Every
-/// reply carries Date/Server/x-amz-request-id and Connection: close.
+/// Serialize + send. Combines headers and small `Body::Bytes` into a single
+/// `write_all` syscall and supports HTTP/1.1 Keep-Alive (`15-3`).
 async fn write_response(
     sock: &mut TcpStream,
     rep: &Response,
     is_head: bool,
+    keep_alive: bool,
 ) -> std::io::Result<()> {
     let mut head = format!(
         "HTTP/1.1 {} {}\r\nDate: {}\r\nServer: rdb-s3\r\nx-amz-request-id: {}\r\n",
@@ -348,23 +382,36 @@ async fn write_response(
             sanitize_header_value(v)
         ));
     }
-    head.push_str("Connection: close\r\n\r\n");
-    tokio::time::timeout(WRITE_TIMEOUT, sock.write_all(head.as_bytes()))
-        .await
-        .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "write timed out"))??;
+    if keep_alive {
+        head.push_str("Connection: keep-alive\r\nKeep-Alive: timeout=30\r\n\r\n");
+    } else {
+        head.push_str("Connection: close\r\n\r\n");
+    }
     if is_head {
-        return Ok(());
+        return tokio::time::timeout(WRITE_TIMEOUT, sock.write_all(head.as_bytes()))
+            .await
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "write timed out"))?;
     }
     match &rep.body {
-        Body::Empty => {}
+        Body::Empty => {
+            tokio::time::timeout(WRITE_TIMEOUT, sock.write_all(head.as_bytes()))
+                .await
+                .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "write timed out"))??;
+        }
         Body::Bytes(b) => {
-            tokio::time::timeout(WRITE_TIMEOUT, sock.write_all(b))
+            let mut combined = Vec::with_capacity(head.len() + b.len());
+            combined.extend_from_slice(head.as_bytes());
+            combined.extend_from_slice(b);
+            tokio::time::timeout(WRITE_TIMEOUT, sock.write_all(&combined))
                 .await
                 .map_err(|_| {
                     std::io::Error::new(std::io::ErrorKind::TimedOut, "write timed out")
                 })??;
         }
         Body::File(path, offset, len) => {
+            tokio::time::timeout(WRITE_TIMEOUT, sock.write_all(head.as_bytes()))
+                .await
+                .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "write timed out"))??;
             let md = tokio::fs::symlink_metadata(path).await?;
             if !md.file_type().is_file() {
                 return Err(std::io::Error::new(
@@ -394,16 +441,19 @@ async fn write_response(
     Ok(())
 }
 
-/// Read until `\r\n\r\n`; `Ok(None)` = silent close, `Err` = reply.
-async fn read_head(sock: &mut TcpStream) -> Result<Option<(Head, Vec<u8>)>, Response> {
-    let mut buf: Vec<u8> = Vec::with_capacity(2048);
+/// Read until `\r\n\r\n` reusing `leftover` across Keep-Alive requests (`15-3`).
+async fn read_head(
+    sock: &mut TcpStream,
+    leftover: &mut Vec<u8>,
+    timeout: Duration,
+) -> Result<Option<(Head, bool)>, Response> {
     let mut chunk = [0u8; 8192];
-    let deadline = tokio::time::Instant::now() + HEAD_TIMEOUT;
+    let deadline = tokio::time::Instant::now() + timeout;
     let end = loop {
-        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+        if let Some(pos) = leftover.windows(4).position(|w| w == b"\r\n\r\n") {
             break pos;
         }
-        if buf.len() > MAX_HEAD_BYTES {
+        if leftover.len() > MAX_HEAD_BYTES {
             return Err(error_reply(
                 431,
                 "BadRequest",
@@ -416,12 +466,16 @@ async fn read_head(sock: &mut TcpStream) -> Result<Option<(Head, Vec<u8>)>, Resp
             Ok(Ok(n)) => n,
             Ok(Err(_)) | Err(_) => return Ok(None),
         };
-        buf.extend_from_slice(&chunk[..n]);
+        leftover.extend_from_slice(&chunk[..n]);
     };
-    let leftover = buf[end + 4..].to_vec();
-    parse_head(&buf[..end])
-        .map(|head| Some((head, leftover)))
-        .map_err(|e| error_reply(400, "BadRequest", &e, "/"))
+    let is_http10 = leftover[..end]
+        .split(|&b| b == b'\n')
+        .next()
+        .is_some_and(|line| line.windows(8).any(|w| w == b"HTTP/1.0"));
+    let head = parse_head(&leftover[..end])
+        .map_err(|e| error_reply(400, "BadRequest", &e, "/"))?;
+    leftover.drain(..end + 4);
+    Ok(Some((head, is_http10)))
 }
 
 /// Parsed head section (headers lowercased, content-length pre-parsed:

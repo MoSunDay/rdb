@@ -31,6 +31,7 @@ pub mod ft_query;
 pub mod ft_search;
 pub mod highlight;
 pub mod hot_cache;
+pub mod slot_table;
 pub mod index_codec;
 pub mod quant;
 pub mod query_tree;

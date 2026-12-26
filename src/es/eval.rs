@@ -14,16 +14,18 @@
 //! kernel; `bool` with only must_not matches everything else, like
 //! ES.
 
+use std::sync::Arc;
 use std::collections::{HashMap, HashSet};
 
 use serde_json::Value;
 
 use crate::search::ann;
-use crate::search::bm25::{term_score, TopK};
+use crate::search::bm25::{idf, term_score, TopK};
 use crate::search::ft_index::{
-    read_doc_arc, read_posting_arc, read_termstat, vector_field, FieldType, IndexMeta,
+    read_doc_raw, read_posting_raw, read_termstat_raw, vector_field, FieldType, IndexMeta,
 };
-use crate::search::hot_cache;
+use crate::search::hot_cache::{self, IndexHotCache};
+use crate::search::slot_table::DocSlotTable;
 use crate::search::index_codec::PostEntry;
 use crate::search::index_codec::doc_range;
 use crate::search::tokenize::tokenize;
@@ -50,7 +52,7 @@ pub(super) struct EvalCtx<'a> {
     meta: &'a IndexMeta,
     n: u64,
     avgdl: f64,
-    doclens: HashMap<Vec<u8>, u64>,
+    cache: Arc<IndexHotCache>,
 }
 
 pub(super) fn new_ctx<'a>(
@@ -60,6 +62,7 @@ pub(super) fn new_ctx<'a>(
     meta: &'a IndexMeta,
 ) -> EvalCtx<'a> {
     let n = meta.num_docs.max(1);
+    let cache = hot_cache::get_index_cache(store, prefix, index);
     EvalCtx {
         store,
         prefix,
@@ -67,7 +70,172 @@ pub(super) fn new_ctx<'a>(
         meta,
         n,
         avgdl: meta.sum_doclen as f64 / n as f64,
-        doclens: HashMap::new(),
+        cache,
+    }
+}
+
+/// Fast zero-HashMap evaluation into `Vec<(docid, score)>` for top-level
+/// `MatchAll` and `Match(Or)` queries (`15-3`); falls back to `eval()` for
+/// compound boolean trees.
+/// Load (or borrow cached) dense `DocSlotTable` for this index.
+pub(super) fn get_slot_table(ctx: &EvalCtx) -> Arc<DocSlotTable> {
+    hot_cache::get_or_load_slot_table_in(&ctx.cache, || {
+        let (lower, upper) = doc_range(ctx.prefix, ctx.index);
+        let mut pairs = Vec::new();
+        let _ = ops::for_each_from(ctx.store, &lower, false, &mut |k, v| {
+            if !upper.is_empty() && k >= upper.as_slice() {
+                return false;
+            }
+            if let Some(docid) = ann::docid_of_key(k, ctx.prefix.len()) {
+                let dl = crate::search::index_codec::decode_doc(v)
+                    .map_or(1, |r| r.doclen.max(1));
+                pairs.push((docid, dl));
+            }
+            true
+        });
+        pairs
+    })
+}
+
+#[inline]
+fn bm25_fast(tf: u64, term_idf: f64, doclen: u64, avgdl: f64, k1: f64, b: f64) -> f64 {
+    if tf == 0 {
+        return 0.0;
+    }
+    let f = tf as f64;
+    let dl = doclen as f64;
+    let denom = f + k1 * (1.0 - b + b * (dl / avgdl.max(1e-9)));
+    term_idf * (f * (k1 + 1.0)) / denom
+}
+
+#[inline]
+fn advance_slot(docids: &[Vec<u8>], cur: &mut usize, target: &[u8]) -> Option<u32> {
+    while *cur < docids.len() {
+        match docids[*cur].as_slice().cmp(target) {
+            std::cmp::Ordering::Less => *cur += 1,
+            std::cmp::Ordering::Equal => {
+                let s = *cur as u32;
+                *cur += 1;
+                return Some(s);
+            }
+            std::cmp::Ordering::Greater => return None,
+        }
+    }
+    None
+}
+
+/// Ultra-fast zero-allocation dense-slot evaluator (`15-3`) for `MatchAll` and
+/// 1/2-term `Match(Or)` queries: merges sorted postings against `DocSlotTable`
+/// in a single sequential scan (zero `HashMap`, zero `Vec<u8>` clones,
+/// precomputed IDF). Returns `None` to fall back to `eval_to_vec`.
+pub(super) type SlotEvalResult = (Arc<DocSlotTable>, Vec<(u32, f64)>);
+pub(super) fn eval_to_slots(
+    ctx: &EvalCtx,
+    plan: &Plan,
+) -> Result<Option<SlotEvalResult>, String> {
+    match plan {
+        Plan::MatchAll => {
+            let tbl = get_slot_table(ctx);
+            let out = (0..tbl.docids.len() as u32).map(|s| (s, 1.0)).collect();
+            Ok(Some((tbl, out)))
+        }
+        Plan::Match {
+            field,
+            terms,
+            operator: BoolOp::Or,
+        } => {
+            let postings = load_match_postings(ctx, field, terms, &BoolOp::Or)?;
+            if postings.is_empty() {
+                let tbl = get_slot_table(ctx);
+                return Ok(Some((tbl, Vec::new())));
+            }
+            if postings.len() > 2 {
+                return Ok(None);
+            }
+            let tbl = get_slot_table(ctx);
+            let k1 = ctx.meta.k1;
+            let b = ctx.meta.b;
+            let avgdl = ctx.avgdl;
+            let n = ctx.n;
+            let mut cur = 0usize;
+            if postings.len() == 1 {
+                let (df0, p0) = &postings[0];
+                let idf0 = idf(*df0, n);
+                let mut out = Vec::with_capacity(p0.len());
+                for e in p0.iter() {
+                    if let Some(slot) = advance_slot(&tbl.docids, &mut cur, &e.docid) {
+                        let dl = tbl.doclens[slot as usize];
+                        out.push((slot, bm25_fast(e.tf, idf0, dl, avgdl, k1, b)));
+                    }
+                }
+                return Ok(Some((tbl, out)));
+            }
+            let (df0, p0) = &postings[0];
+            let (df1, p1) = &postings[1];
+            let idf0 = idf(*df0, n);
+            let idf1 = idf(*df1, n);
+            let mut out = Vec::with_capacity(p0.len().max(p1.len()));
+            let (mut i, mut j) = (0usize, 0usize);
+            while i < p0.len() && j < p1.len() {
+                match p0[i].docid.cmp(&p1[j].docid) {
+                    std::cmp::Ordering::Equal => {
+                        if let Some(slot) = advance_slot(&tbl.docids, &mut cur, &p0[i].docid) {
+                            let dl = tbl.doclens[slot as usize];
+                            let sc = bm25_fast(p0[i].tf, idf0, dl, avgdl, k1, b)
+                                + bm25_fast(p1[j].tf, idf1, dl, avgdl, k1, b);
+                            out.push((slot, sc));
+                        }
+                        i += 1;
+                        j += 1;
+                    }
+                    std::cmp::Ordering::Less => {
+                        if let Some(slot) = advance_slot(&tbl.docids, &mut cur, &p0[i].docid) {
+                            let dl = tbl.doclens[slot as usize];
+                            out.push((slot, bm25_fast(p0[i].tf, idf0, dl, avgdl, k1, b)));
+                        }
+                        i += 1;
+                    }
+                    std::cmp::Ordering::Greater => {
+                        if let Some(slot) = advance_slot(&tbl.docids, &mut cur, &p1[j].docid) {
+                            let dl = tbl.doclens[slot as usize];
+                            out.push((slot, bm25_fast(p1[j].tf, idf1, dl, avgdl, k1, b)));
+                        }
+                        j += 1;
+                    }
+                }
+            }
+            while i < p0.len() {
+                if let Some(slot) = advance_slot(&tbl.docids, &mut cur, &p0[i].docid) {
+                    let dl = tbl.doclens[slot as usize];
+                    out.push((slot, bm25_fast(p0[i].tf, idf0, dl, avgdl, k1, b)));
+                }
+                i += 1;
+            }
+            while j < p1.len() {
+                if let Some(slot) = advance_slot(&tbl.docids, &mut cur, &p1[j].docid) {
+                    let dl = tbl.doclens[slot as usize];
+                    out.push((slot, bm25_fast(p1[j].tf, idf1, dl, avgdl, k1, b)));
+                }
+                j += 1;
+            }
+            Ok(Some((tbl, out)))
+        }
+        _ => Ok(None),
+    }
+}
+
+pub(super) fn eval_to_vec(ctx: &mut EvalCtx, plan: &Plan) -> Result<Vec<(Vec<u8>, f64)>, String> {
+    match plan {
+        Plan::MatchAll => {
+            let ids = cached_all_docids(ctx);
+            Ok(ids.iter().map(|d| (d.clone(), 1.0)).collect())
+        }
+        Plan::Match {
+            field,
+            terms,
+            operator: BoolOp::Or,
+        } => eval_match_or_vec(ctx, field, terms),
+        _ => Ok(eval(ctx, plan)?.docs.into_iter().collect()),
     }
 }
 
@@ -147,34 +315,140 @@ fn eval_tree_node(ctx: &mut EvalCtx, node: &QueryNode) -> Result<Scored, String>
     })
 }
 
+fn cached_all_docids(ctx: &EvalCtx) -> Arc<Vec<Vec<u8>>> {
+    hot_cache::get_or_load_all_docids_in(&ctx.cache, || {
+        let (lower, upper) = doc_range(ctx.prefix, ctx.index);
+        let mut ids = Vec::new();
+        let _ = ops::for_each_from(ctx.store, &lower, false, &mut |k, _| {
+            if !upper.is_empty() && k >= upper.as_slice() {
+                return false;
+            }
+            if let Some(docid) = ann::docid_of_key(k, ctx.prefix.len()) {
+                ids.push(docid);
+            }
+            true
+        });
+        ids
+    })
+}
+
 /// Every doc record in the index, score 1.0 (ES match_all constant).
 fn eval_match_all(ctx: &EvalCtx) -> Result<Scored, String> {
-    let (lower, upper) = doc_range(ctx.prefix, ctx.index);
-    let mut docs = HashMap::new();
-    let _ = ops::for_each_from(ctx.store, &lower, false, &mut |k, _| {
-        if !upper.is_empty() && k >= upper.as_slice() {
-            return false;
-        }
-        if let Some(docid) = ann::docid_of_key(k, ctx.prefix.len()) {
-            docs.insert(docid, 1.0);
-        }
-        true
-    });
+    let ids = cached_all_docids(ctx);
+    let mut docs = HashMap::with_capacity(ids.len());
+    for d in ids.iter() {
+        docs.insert(d.clone(), 1.0);
+    }
     Ok(Scored { docs })
 }
 
-/// Cached doclen (defaults 1 on a missing/short record, like
-/// `ft_search::run_query`).
-fn doclen_of(ctx: &mut EvalCtx, docid: &[u8]) -> u64 {
-    if let Some(&l) = ctx.doclens.get(docid) {
-        return l;
+/// Cached doclen via pre-fetched `IndexHotCache` (zero `Arc::clone`, zero per-doc HashMap).
+#[inline]
+fn doclen_of(ctx: &EvalCtx, docid: &[u8]) -> u64 {
+    hot_cache::doclen_in(&ctx.cache, docid, || {
+        read_doc_raw(ctx.store, ctx.prefix, ctx.index, docid)
+    })
+}
+
+type DfPosting = (u64, Arc<Vec<PostEntry>>);
+
+fn load_match_postings(
+    ctx: &EvalCtx,
+    field: &str,
+    terms: &[Vec<u8>],
+    op: &BoolOp,
+) -> Result<Vec<DfPosting>, String> {
+    if terms.is_empty() {
+        return Ok(Vec::new());
     }
-    let l = read_doc_arc(ctx.store, ctx.prefix, ctx.index, docid)
-        .ok()
-        .flatten()
-        .map_or(1, |r| r.doclen.max(1));
-    ctx.doclens.insert(docid.to_vec(), l);
-    l
+    let fb = field.as_bytes();
+    let mut postings = Vec::with_capacity(terms.len());
+    for t in terms {
+        if ctx.meta.stopwords.contains(t) {
+            continue;
+        }
+        let stat = hot_cache::get_or_load_termstat_in(&ctx.cache, fb, t, || {
+            read_termstat_raw(ctx.store, ctx.prefix, ctx.index, fb, t)
+        })?;
+        let posting = hot_cache::get_or_load_posting_in(&ctx.cache, fb, t, || {
+            read_posting_raw(ctx.store, ctx.prefix, ctx.index, fb, t)
+        })?;
+        if stat.df == 0 || posting.is_empty() {
+            if *op == BoolOp::And {
+                return Ok(Vec::new());
+            }
+            continue;
+        }
+        postings.push((stat.df, posting));
+    }
+    Ok(postings)
+}
+
+/// Sorted linear merge for 1-term and 2-term `Match(Or)` queries (zero `HashMap`,
+/// zero hashing, single sequential pass over sorted postings).
+fn eval_match_or_vec(
+    ctx: &mut EvalCtx,
+    field: &str,
+    terms: &[Vec<u8>],
+) -> Result<Vec<(Vec<u8>, f64)>, String> {
+    let postings = load_match_postings(ctx, field, terms, &BoolOp::Or)?;
+    if postings.is_empty() {
+        return Ok(Vec::new());
+    }
+    if postings.len() == 1 {
+        let (df, p) = &postings[0];
+        let mut out = Vec::with_capacity(p.len());
+        for e in p.iter() {
+            let dl = doclen_of(ctx, &e.docid);
+            let sc = term_score(e.tf, *df, dl, ctx.avgdl, ctx.n, ctx.meta.k1, ctx.meta.b);
+            out.push((e.docid.clone(), sc));
+        }
+        return Ok(out);
+    }
+    if postings.len() == 2 {
+        let (df0, p0) = &postings[0];
+        let (df1, p1) = &postings[1];
+        let mut out = Vec::with_capacity(p0.len().max(p1.len()));
+        let (mut i, mut j) = (0usize, 0usize);
+        while i < p0.len() && j < p1.len() {
+            match p0[i].docid.cmp(&p1[j].docid) {
+                std::cmp::Ordering::Equal => {
+                    let dl = doclen_of(ctx, &p0[i].docid);
+                    let sc = term_score(p0[i].tf, *df0, dl, ctx.avgdl, ctx.n, ctx.meta.k1, ctx.meta.b)
+                        + term_score(p1[j].tf, *df1, dl, ctx.avgdl, ctx.n, ctx.meta.k1, ctx.meta.b);
+                    out.push((p0[i].docid.clone(), sc));
+                    i += 1;
+                    j += 1;
+                }
+                std::cmp::Ordering::Less => {
+                    let dl = doclen_of(ctx, &p0[i].docid);
+                    let sc = term_score(p0[i].tf, *df0, dl, ctx.avgdl, ctx.n, ctx.meta.k1, ctx.meta.b);
+                    out.push((p0[i].docid.clone(), sc));
+                    i += 1;
+                }
+                std::cmp::Ordering::Greater => {
+                    let dl = doclen_of(ctx, &p1[j].docid);
+                    let sc = term_score(p1[j].tf, *df1, dl, ctx.avgdl, ctx.n, ctx.meta.k1, ctx.meta.b);
+                    out.push((p1[j].docid.clone(), sc));
+                    j += 1;
+                }
+            }
+        }
+        while i < p0.len() {
+            let dl = doclen_of(ctx, &p0[i].docid);
+            let sc = term_score(p0[i].tf, *df0, dl, ctx.avgdl, ctx.n, ctx.meta.k1, ctx.meta.b);
+            out.push((p0[i].docid.clone(), sc));
+            i += 1;
+        }
+        while j < p1.len() {
+            let dl = doclen_of(ctx, &p1[j].docid);
+            let sc = term_score(p1[j].tf, *df1, dl, ctx.avgdl, ctx.n, ctx.meta.k1, ctx.meta.b);
+            out.push((p1[j].docid.clone(), sc));
+            j += 1;
+        }
+        return Ok(out);
+    }
+    Ok(eval_match(ctx, field, terms, &BoolOp::Or)?.docs.into_iter().collect())
 }
 
 /// BM25 over one field's postings: Or unions and sums, And intersects
@@ -185,36 +459,11 @@ fn eval_match(
     terms: &[Vec<u8>],
     op: &BoolOp,
 ) -> Result<Scored, String> {
-    if terms.is_empty() {
-        return Ok(Scored::default()); // empty token list matches nothing
-    }
-    // full-text clause: query-side stopword drop (the plan-level
-    // term/terms/range queries stay unfiltered by design -- a
-    // stopword term simply has no posting)
-    let terms: Vec<&Vec<u8>> = terms
-        .iter()
-        .filter(|t| !ctx.meta.stopwords.contains(t))
-        .collect();
-    if terms.is_empty() {
-        return Ok(Scored::default());
-    }
-    let fb = field.as_bytes();
-    let mut postings: Vec<(u64, std::sync::Arc<Vec<PostEntry>>)> = Vec::with_capacity(terms.len());
-    for t in terms {
-        let stat = read_termstat(ctx.store, ctx.prefix, ctx.index, fb, t)?;
-        let posting = read_posting_arc(ctx.store, ctx.prefix, ctx.index, fb, t)?;
-        if stat.df == 0 || posting.is_empty() {
-            if *op == BoolOp::And {
-                return Ok(Scored::default());
-            }
-            continue;
-        }
-        postings.push((stat.df, posting));
-    }
+    let postings = load_match_postings(ctx, field, terms, op)?;
     if postings.is_empty() {
         return Ok(Scored::default());
     }
-    let mut docs = HashMap::new();
+    let mut docs = HashMap::with_capacity(postings[0].1.len());
     if *op == BoolOp::And {
         let per_term: Vec<(u64, HashMap<&[u8], u64>)> = postings
             .iter()
@@ -238,8 +487,12 @@ fn eval_match(
         for (df, posting) in &postings {
             for e in posting.iter() {
                 let dl = doclen_of(ctx, &e.docid);
-                *docs.entry(e.docid.clone()).or_insert(0.0) +=
-                    term_score(e.tf, *df, dl, ctx.avgdl, ctx.n, ctx.meta.k1, ctx.meta.b);
+                let sc = term_score(e.tf, *df, dl, ctx.avgdl, ctx.n, ctx.meta.k1, ctx.meta.b);
+                if let Some(v) = docs.get_mut(&e.docid) {
+                    *v += sc;
+                } else {
+                    docs.insert(e.docid.clone(), sc);
+                }
             }
         }
     }
@@ -284,7 +537,7 @@ fn eval_term(ctx: &mut EvalCtx, field: &str, value: &TermValue) -> Result<Scored
         }
         // KEYWORD: exact bytes, constant_score 1.0 (v1 deviation).
         (Some(FieldType::Keyword), TermValue::Bytes(b)) => {
-            let posting = read_posting_arc(ctx.store, ctx.prefix, ctx.index, field.as_bytes(), b)?;
+            let posting = hot_cache::get_or_load_posting_in(&ctx.cache, field.as_bytes(), b, || read_posting_raw(ctx.store, ctx.prefix, ctx.index, field.as_bytes(), b))?;
             let docs = posting.iter().map(|e| (e.docid.clone(), 1.0)).collect();
             Ok(Scored { docs })
         }
@@ -489,7 +742,7 @@ pub(super) fn run_knn(
             let candidates = eval(ctx, p)?.docs;
             let mut top = TopK::new(knn.k);
             for docid in candidates.keys() {
-                if let Ok(Some(rec)) = read_doc_arc(ctx.store, ctx.prefix, ctx.index, docid) {
+                if let Ok(Some(rec)) = hot_cache::get_or_load_doc_in(&ctx.cache, docid, || read_doc_raw(ctx.store, ctx.prefix, ctx.index, docid)) {
                     if rec.vector.len() == dim as usize {
                         let l2 = vecmath::l2(&rec.vector, &knn.vector);
                         top.push(docid, 1.0 / (1.0 + l2));
@@ -505,16 +758,34 @@ pub(super) fn run_knn(
     }
 }
 
-/// Parsed source of a doc record; invalid JSON -> None (never fails
-/// the query).
-pub(super) fn load_source(ctx: &EvalCtx, docid: &[u8]) -> Option<Value> {
-    hot_cache::get_or_load_source(ctx.store, ctx.prefix, ctx.index, docid, || {
-        let rec = read_doc_arc(ctx.store, ctx.prefix, ctx.index, docid)
-            .ok()
-            .flatten()?;
+/// Parsed source of a doc record as `Arc<Value>` via pre-fetched `IndexHotCache` (`15-3`).
+pub(super) fn load_source_arc(ctx: &EvalCtx, docid: &[u8]) -> Option<Arc<Value>> {
+    hot_cache::get_or_load_source_in(&ctx.cache, docid, || {
+        let rec = hot_cache::get_or_load_doc_in(&ctx.cache, docid, || {
+            read_doc_raw(ctx.store, ctx.prefix, ctx.index, docid)
+        })
+        .ok()
+        .flatten()?;
         serde_json::from_slice(&rec.doc).ok()
     })
-    .map(|arc| (*arc).clone())
+}
+
+/// Zero-`Arc::clone` source visitor via pre-fetched `IndexHotCache` (`15-3`).
+#[inline]
+pub(super) fn with_source<R>(ctx: &EvalCtx, docid: &[u8], f: impl FnOnce(&Value) -> R) -> R {
+    hot_cache::with_source_in(
+        &ctx.cache,
+        docid,
+        || {
+            let rec = hot_cache::get_or_load_doc_in(&ctx.cache, docid, || {
+                read_doc_raw(ctx.store, ctx.prefix, ctx.index, docid)
+            })
+            .ok()
+            .flatten()?;
+            serde_json::from_slice(&rec.doc).ok()
+        },
+        f,
+    )
 }
 
 #[cfg(test)]

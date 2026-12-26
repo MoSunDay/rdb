@@ -377,7 +377,7 @@ pub async fn s3_call(
     body: &[u8],
 ) -> (u16, String, Vec<u8>) {
     let req = format!(
-        "{method} {target} HTTP/1.1\r\nHost: s3-e2e\r\nContent-Length: {}\r\n\
+        "{method} {target} HTTP/1.1\r\nHost: s3-e2e\r\nConnection: close\r\nContent-Length: {}\r\n\
          Authorization: Bearer {S3_TOKEN}\r\n\r\n",
         body.len()
     );
