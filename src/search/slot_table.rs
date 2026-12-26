@@ -205,6 +205,108 @@ impl DocSlotTable {
             str_cols,
         }
     }
+
+    /// O(N + M) batch merge of sorted, deduplicated `(docid, new_doc, new_src)`
+    /// patches into a fresh `DocSlotTable` with a single pass per column (`17-4`).
+    pub fn patched_batch(
+        &self,
+        patches: &[(&[u8], Option<&DocRecord>, Option<&Value>)],
+    ) -> Self {
+        if patches.is_empty() {
+            return Self {
+                docids: self.docids.clone(),
+                doclens: self.doclens.clone(),
+                num_cols: self.num_cols.clone(),
+                str_cols: self.str_cols.clone(),
+            };
+        }
+        enum Op {
+            Keep(usize),
+            Put(usize),
+        }
+        let cap = self.docids.len() + patches.len();
+        let mut ops = Vec::with_capacity(cap);
+        let mut docids = Vec::with_capacity(cap);
+        let mut doclens = Vec::with_capacity(cap);
+        let (mut i, mut j) = (0usize, 0usize);
+        while i < self.docids.len() && j < patches.len() {
+            let (pid, prec, _) = patches[j];
+            match self.docids[i].as_slice().cmp(pid) {
+                std::cmp::Ordering::Less => {
+                    ops.push(Op::Keep(i));
+                    docids.push(self.docids[i].clone());
+                    doclens.push(self.doclens[i]);
+                    i += 1;
+                }
+                std::cmp::Ordering::Equal => {
+                    if let Some(rec) = prec {
+                        ops.push(Op::Put(j));
+                        docids.push(self.docids[i].clone());
+                        doclens.push(rec.doclen.max(1));
+                    }
+                    i += 1;
+                    j += 1;
+                }
+                std::cmp::Ordering::Greater => {
+                    if let Some(rec) = prec {
+                        ops.push(Op::Put(j));
+                        docids.push(pid.to_vec());
+                        doclens.push(rec.doclen.max(1));
+                    }
+                    j += 1;
+                }
+            }
+        }
+        while i < self.docids.len() {
+            ops.push(Op::Keep(i));
+            docids.push(self.docids[i].clone());
+            doclens.push(self.doclens[i]);
+            i += 1;
+        }
+        while j < patches.len() {
+            let (pid, prec, _) = patches[j];
+            if let Some(rec) = prec {
+                ops.push(Op::Put(j));
+                docids.push(pid.to_vec());
+                doclens.push(rec.doclen.max(1));
+            }
+            j += 1;
+        }
+        let num_cols = DashMap::new();
+        for entry in self.num_cols.iter() {
+            let field = entry.key();
+            let old = entry.value();
+            let mut col = Vec::with_capacity(ops.len());
+            for op in &ops {
+                match *op {
+                    Op::Keep(idx) => col.push(old[idx]),
+                    Op::Put(pidx) => col.push(extract_num(patches[pidx].2, field)),
+                }
+            }
+            num_cols.insert(field.clone(), Arc::new(col));
+        }
+        let str_cols = DashMap::new();
+        for entry in self.str_cols.iter() {
+            let field = entry.key();
+            let old = entry.value();
+            let mut sc = StrCol {
+                dict: old.dict.clone(),
+                lookup: old.lookup.clone(),
+                codes: Vec::with_capacity(ops.len()),
+            };
+            for op in &ops {
+                match *op {
+                    Op::Keep(idx) => sc.codes.push(old.codes[idx]),
+                    Op::Put(pidx) => {
+                        let code = extract_str_code(&mut sc, patches[pidx].2, field);
+                        sc.codes.push(code);
+                    }
+                }
+            }
+            str_cols.insert(field.clone(), Arc::new(sc));
+        }
+        Self { docids, doclens, num_cols, str_cols }
+    }
 }
 
 #[inline]
@@ -267,5 +369,55 @@ mod tests {
         let tbl3 = tbl2.patched(b"d1", None, None);
         assert_eq!(tbl3.docids, vec![b"d15".to_vec(), b"d2".to_vec()]);
         assert_eq!(tbl3.num_cols.get("score").unwrap().value().as_slice(), &[30.0, 20.0]);
+    }
+
+    #[test]
+    fn slot_table_patched_batch_matches_sequential_patches() {
+        let tbl = DocSlotTable::from_pairs(vec![
+            (b"d1".to_vec(), 5),
+            (b"d3".to_vec(), 10),
+            (b"d5".to_vec(), 15),
+        ]);
+        let srcs: HashMap<Vec<u8>, Value> = [
+            (b"d1".to_vec(), json!({"cat": "a", "score": 1.0})),
+            (b"d3".to_vec(), json!({"cat": "b", "score": 3.0})),
+            (b"d5".to_vec(), json!({"cat": "a", "score": 5.0})),
+        ]
+        .into_iter()
+        .collect();
+        let _ = tbl.get_or_build_num_col("score", |id, cb| cb(&srcs[id]));
+        let _ = tbl.get_or_build_str_col("cat", |id, cb| cb(&srcs[id]));
+
+        let mk = |dl: u64, cat: &str, sc: f64| {
+            let v = json!({"cat": cat, "score": sc});
+            let r = DocRecord {
+                doclen: dl,
+                terms: vec![],
+                centroid: u64::MAX,
+                vector: vec![],
+                doc: serde_json::to_vec(&v).unwrap(),
+            };
+            (r, v)
+        };
+        let (r2, v2) = mk(20, "c", 2.0);
+        let (r3, v3) = mk(30, "d", 33.0);
+        let (r6, v6) = mk(60, "a", 6.0);
+        let batch = tbl.patched_batch(&[
+            (b"d1".as_slice(), None, None),
+            (b"d2".as_slice(), Some(&r2), Some(&v2)),
+            (b"d3".as_slice(), Some(&r3), Some(&v3)),
+            (b"d6".as_slice(), Some(&r6), Some(&v6)),
+        ]);
+        let seq = tbl
+            .patched(b"d1", None, None)
+            .patched(b"d2", Some(&r2), Some(&v2))
+            .patched(b"d3", Some(&r3), Some(&v3))
+            .patched(b"d6", Some(&r6), Some(&v6));
+        assert_eq!(batch.docids, seq.docids);
+        assert_eq!(batch.doclens, seq.doclens);
+        assert_eq!(
+            batch.num_cols.get("score").unwrap().value().as_slice(),
+            seq.num_cols.get("score").unwrap().value().as_slice()
+        );
     }
 }

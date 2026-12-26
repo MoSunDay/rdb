@@ -22,7 +22,7 @@ use crate::search::ft_index::{FieldType, IndexMeta};
 use crate::store::Store;
 
 use super::dsl::{Plan, SearchPlan, SortDir, SortKey};
-use super::eval::{eval, eval_to_slots, eval_to_vec, load_source_arc, new_ctx, run_knn, with_source};
+use super::eval::{eval, eval_to_slots, eval_to_vec, eval_wand_topk, load_source_arc, new_ctx, run_knn, with_source};
 use super::source::{cmp_sortval, filter_source, path_get, sortval_of, SortVal};
 
 /// One reply hit: `_id` bytes, `_score` (None when the first sort key
@@ -37,8 +37,10 @@ pub struct ExecHit {
 }
 
 pub struct ExecResult {
-    /// Full match count BEFORE windowing.
+    /// Full match count (or lower bound when Block-Max WAND pruned non-competitive blocks).
     pub total: usize,
+    /// True when `total` is exact (`relation: "eq"`), false when lower-bound (`"gte"`).
+    pub total_exact: bool,
     pub max_score: Option<f64>,
     pub hits: Vec<ExecHit>,
     /// Optional ES `"aggregations"` response object.
@@ -97,6 +99,49 @@ pub fn execute(
         &plan.sort
     };
     let by_field = sort.iter().any(|s| matches!(s, SortKey::Field { .. }));
+    let default_score_desc = matches!(sort, [SortKey::Score(SortDir::Desc)]);
+    let window_end_early = plan.from.saturating_add(plan.size);
+    if plan.knn.is_none()
+        && plan.aggs.is_empty()
+        && !by_field
+        && default_score_desc
+        && window_end_early > 0
+    {
+        if let Some((tbl, wand_hits, total, total_exact)) =
+            eval_wand_topk(&ctx, &plan.query, window_end_early)?
+        {
+            let max_score = wand_hits.first().map(|&(_, s)| s);
+            let hl_terms = plan
+                .highlight
+                .as_ref()
+                .map(|_| super::highlight::extract_query_terms(&plan.query))
+                .unwrap_or_default();
+            let mut hits = Vec::with_capacity(plan.size.min(wand_hits.len()));
+            let null_val = Value::Null;
+            for (slot, score) in wand_hits.into_iter().skip(plan.from).take(plan.size) {
+                let docid = tbl.docids[slot as usize].clone();
+                let loaded_arc = load_source_arc(&ctx, &docid);
+                let raw_source: &Value = loaded_arc.as_deref().unwrap_or(&null_val);
+                let highlight = plan.highlight.as_ref().and_then(|spec| {
+                    super::highlight::build_hit_highlight(spec, raw_source, &hl_terms)
+                });
+                let source = filter_source(raw_source, &plan.source);
+                hits.push(ExecHit {
+                    docid,
+                    score: Some(score),
+                    source,
+                    highlight,
+                });
+            }
+            return Ok(ExecResult {
+                total,
+                total_exact,
+                max_score,
+                hits,
+                aggregations: None,
+            });
+        }
+    }
     if plan.knn.is_none() && !by_field {
         if let Some((tbl, mut slots)) = eval_to_slots(&ctx, &plan.query)? {
             let total = slots.len();
@@ -181,6 +226,7 @@ pub fn execute(
             }
             return Ok(ExecResult {
                 total,
+                total_exact: true,
                 max_score,
                 hits,
                 aggregations,
@@ -327,6 +373,7 @@ pub fn execute(
     }
     Ok(ExecResult {
         total,
+        total_exact: true,
         max_score,
         hits,
         aggregations,

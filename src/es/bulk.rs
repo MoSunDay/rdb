@@ -7,11 +7,11 @@
 //! (ES marks only real failures); ids may be omitted for
 //! index/create (server-generated).
 
-use serde_json::{json, Value};
+use serde_json::Value;
 
 use crate::state::Shared;
 
-use super::reply::{self, Reply};
+use super::reply::{self, BulkItemFast, Reply};
 use super::write;
 
 /// One parsed action line: action name, optional `_index` override
@@ -77,8 +77,56 @@ pub fn parse_ndjson(body: &[u8]) -> BulkParseResult {
     Ok(out)
 }
 
+/// Zero-`Value` fast path for standard single-line bulk actions like
+/// `{"index":{"_index":"i","_id":"1"}}` (`17-4`); returns `None` to fall back
+/// to the full `serde_json::Value` validator on unusual/malformed inputs.
+fn parse_action_line_fast(line: &str) -> Option<BulkOp> {
+    let b = line.as_bytes();
+    if b.len() < 8 || b[0] != b'{' || b[b.len() - 1] != b'}' || b.contains(&b'\\') {
+        return None;
+    }
+    let s = line[1..line.len() - 1].trim();
+    if !s.starts_with('"') { return None; }
+    let q_end = s[1..].find('"')? + 1;
+    let action = &s[1..q_end];
+    if !matches!(action, "index" | "create" | "delete" | "update") {
+        return None;
+    }
+    let rest = s[q_end + 1..].trim_start();
+    let rest = rest.strip_prefix(':')?.trim();
+    if !rest.starts_with('{') || !rest.ends_with('}') { return None; }
+    let inner = rest[1..rest.len() - 1].trim();
+    let mut index = String::new();
+    let mut id = String::new();
+    if !inner.is_empty() {
+        for part in inner.split(',') {
+            let p = part.trim();
+            let (k, v) = p.split_once(':')?;
+            let k = k.trim();
+            let v = v.trim();
+            if !(k.starts_with('"') && k.ends_with('"') && k.len() >= 2) { return None; }
+            let key = &k[1..k.len() - 1];
+            if v == "null" { continue; }
+            if !(v.starts_with('"') && v.ends_with('"') && v.len() >= 2) { return None; }
+            let val = &v[1..v.len() - 1];
+            match key {
+                "_index" => index = val.to_string(),
+                "_id" => id = val.to_string(),
+                _ => {}
+            }
+        }
+    }
+    if id.is_empty() && (action == "delete" || action == "update") {
+        return None;
+    }
+    Some(BulkOp { action: action.to_string(), index, id })
+}
+
 /// `{"<action>": {"_index"?: s, "_id"?: s}}` -> [`BulkOp`].
 fn parse_action_line(line: &str) -> Result<BulkOp, String> {
+    if let Some(op) = parse_action_line_fast(line) {
+        return Ok(op);
+    }
     let v: Value =
         serde_json::from_str(line).map_err(|_| "malformed JSON action line".to_string())?;
     let Some(obj) = v.as_object() else {
@@ -127,7 +175,7 @@ pub async fn run_bulk(shared: &Shared, default_index: &str, body: &[u8]) -> Repl
     if let Err(e) = check_cap(ops.len()) {
         return reply::error(400, "illegal_argument_exception", &e);
     }
-    let mut items = Vec::with_capacity(ops.len());
+    let mut items: Vec<BulkItemFast> = Vec::with_capacity(ops.len());
     let mut errors = false;
     let mut idx_pos = 0usize;
     while idx_pos < ops.len() {
@@ -200,53 +248,17 @@ pub async fn run_bulk(shared: &Shared, default_index: &str, body: &[u8]) -> Repl
                     continue;
                 }
                 match super::ops_ext::update_doc(shared, &index, &op.id, src).await {
-                    Ok(true) => items.push(reply::bulk_item(
-                        &op.action,
-                        &index,
-                        &op.id,
-                        201,
-                        Some("created"),
-                        None,
-                    )),
-                    Ok(false) => items.push(reply::bulk_item(
-                        &op.action,
-                        &index,
-                        &op.id,
-                        200,
-                        Some("updated"),
-                        None,
-                    )),
+                    Ok(true) => items.push(item_ok(&op.action, &index, &op.id, 201, "created")),
+                    Ok(false) => items.push(item_ok(&op.action, &index, &op.id, 200, "updated")),
                     Err(e) => {
                         errors = true;
-                        items.push(reply::bulk_item(
-                            &op.action,
-                            &index,
-                            &op.id,
-                            e.status,
-                            None,
-                            Some(json!({"type": e.es_type, "reason": e.reason})),
-                        ));
+                        items.push(item_err_status(&op.action, &index, &op.id, e.status, &e.es_type, &e.reason));
                     }
                 }
             }
             "delete" => match write::del_doc(shared, &index, &op.id).await {
-                Ok(Some(())) => items.push(reply::bulk_item(
-                    &op.action,
-                    &index,
-                    &op.id,
-                    200,
-                    Some("deleted"),
-                    None,
-                )),
-                // delete-miss: result not_found, NOT an errors:true item
-                Ok(None) => items.push(reply::bulk_item(
-                    &op.action,
-                    &index,
-                    &op.id,
-                    404,
-                    Some("not_found"),
-                    None,
-                )),
+                Ok(Some(())) => items.push(item_ok(&op.action, &index, &op.id, 200, "deleted")),
+                Ok(None) => items.push(item_ok(&op.action, &index, &op.id, 404, "not_found")),
                 Err(e) => {
                     errors = true;
                     items.push(item_err(&op.action, &index, &op.id, &e.es_type, &e.reason));
@@ -278,22 +290,8 @@ pub async fn run_bulk(shared: &Shared, default_index: &str, body: &[u8]) -> Repl
                     (op.id.clone(), act == "create")
                 };
                 match write::put_doc(shared, &index, &id, src, create_only).await {
-                    Ok(true) => items.push(reply::bulk_item(
-                        &op.action,
-                        &index,
-                        &id,
-                        201,
-                        Some("created"),
-                        None,
-                    )),
-                    Ok(false) => items.push(reply::bulk_item(
-                        &op.action,
-                        &index,
-                        &id,
-                        200,
-                        Some("updated"),
-                        None,
-                    )),
+                    Ok(true) => items.push(item_ok(&op.action, &index, &id, 201, "created")),
+                    Ok(false) => items.push(item_ok(&op.action, &index, &id, 200, "updated")),
                     Err(e) => {
                         errors = true;
                         items.push(item_err(&op.action, &index, &id, &e.es_type, &e.reason));
@@ -302,7 +300,7 @@ pub async fn run_bulk(shared: &Shared, default_index: &str, body: &[u8]) -> Repl
             }
         }
     }
-    reply::bulk(errors, items)
+    reply::bulk_fast(errors, &items)
 }
 
 /// Names are non-empty (when required), slash-free and length-capped.
@@ -322,15 +320,32 @@ fn check_cap(n: usize) -> Result<(), String> {
     }
 }
 
-fn item_err(action: &str, index: &str, id: &str, es_type: &str, reason: &str) -> Value {
-    reply::bulk_item(
-        action,
-        index,
-        id,
-        400,
-        None,
-        Some(json!({"type": es_type, "reason": reason})),
-    )
+fn item_ok(action: &str, index: &str, id: &str, status: u16, res: &'static str) -> BulkItemFast {
+    BulkItemFast {
+        action: action.to_string(),
+        index: index.to_string(),
+        id: id.to_string(),
+        status,
+        result: Some(res),
+        err_type: None,
+        err_reason: None,
+    }
+}
+
+fn item_err_status(action: &str, index: &str, id: &str, status: u16, es_type: &str, reason: &str) -> BulkItemFast {
+    BulkItemFast {
+        action: action.to_string(),
+        index: index.to_string(),
+        id: id.to_string(),
+        status,
+        result: None,
+        err_type: Some(es_type.to_string()),
+        err_reason: Some(reason.to_string()),
+    }
+}
+
+fn item_err(action: &str, index: &str, id: &str, es_type: &str, reason: &str) -> BulkItemFast {
+    item_err_status(action, index, id, 400, es_type, reason)
 }
 
 #[cfg(test)]

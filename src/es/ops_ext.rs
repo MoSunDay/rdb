@@ -255,13 +255,13 @@ pub async fn delete_by_query(
         {
             let mut ok_n = 0usize;
             for item in items {
-                if let Some(d) = item.get("delete") {
-                    if d.get("result").and_then(Value::as_str) == Some("deleted") {
+                if item.action == "delete" {
+                    if item.result == Some("deleted") {
                         ok_n += 1;
-                    } else if let Some(err) = d.get("error") {
+                    } else if let (Some(et), Some(er)) = (item.err_type, item.err_reason) {
                         failures.push(json!({
-                            "id": d.get("_id").and_then(Value::as_str).unwrap_or(""),
-                            "cause": err,
+                            "id": item.id,
+                            "cause": {"type": et, "reason": er},
                         }));
                     }
                 }
@@ -381,5 +381,89 @@ mod tests {
         hot_cache::clear_all();
         let cold_empty = exec::execute(&sh.store, &prefix, idx.as_bytes(), &meta3, &plan).unwrap();
         assert_eq!(cold_empty.total, 0);
+    }
+
+    #[tokio::test]
+    async fn bulk_500_docs_keeps_hot_cache_warm_and_wand_matches_full_scan() {
+        let sh = crate::state::testutil::shared_with(crate::conf::Config::default());
+        let mapping = br#"{"mappings":{"properties":{"title":{"type":"text"},"cat":{"type":"keyword"},"score":{"type":"double"}}}}"#;
+        assert!(crate::es::write::create_index(&sh, "b500", mapping).await.is_ok());
+        // Warm cache first via initial 20 docs + aggs query.
+        let mut init_nd = String::new();
+        let vocab = ["orkv", "storage", "vector", "simd", "wand", "cache", "distributed", "raft"];
+        for i in 0..20usize {
+            init_nd.push_str(&format!("{{\"index\":{{\"_id\":\"d{i:04}\"}}}}\n"));
+            let w1 = vocab[i % vocab.len()];
+            let w2 = vocab[(i * 3 + 1) % vocab.len()];
+            init_nd.push_str(&format!(
+                "{{\"title\":\"{w1} {w2} doc{i}\",\"cat\":\"c{}\",\"score\":{}}}\n",
+                i % 4,
+                i as f64 + 1.0
+            ));
+        }
+        let r0 = crate::es::bulk::run_bulk(&sh, "b500", init_nd.as_bytes()).await;
+        assert_eq!(r0.status, 200);
+        let prefix = crate::es::write::slot_check(&sh, "b500").ok().expect("slot");
+        let meta = match crate::search::ft_cmd::index_state(&sh.store, &prefix, b"b500") {
+            crate::search::ft_cmd::IndexState::Present(m) => m,
+            _ => panic!("index missing"),
+        };
+        let aggs_plan = crate::es::dsl::parse_search(
+            br#"{"query":{"match":{"title":"orkv"}},"aggs":{"by_cat":{"terms":{"field":"cat","size":5}},"avg_s":{"avg":{"field":"score"}}},"size":5}"#,
+        )
+        .unwrap();
+        let res0 = crate::es::exec::execute(&sh.store, &prefix, b"b500", &meta, &aggs_plan).unwrap();
+        assert!(res0.total > 0);
+        let cache_before = hot_cache::try_get_cached_index(&sh.store, &prefix, b"b500").unwrap();
+
+        // Bulk-insert 500 more docs in one request: must patch in-place (same Arc<IndexHotCache>, zero eviction).
+        let mut nd = String::new();
+        for i in 20..520usize {
+            nd.push_str(&format!("{{\"index\":{{\"_id\":\"d{i:04}\"}}}}\n"));
+            let w1 = vocab[i % vocab.len()];
+            let w2 = vocab[(i * 5 + 2) % vocab.len()];
+            let w3 = vocab[(i * 7 + 3) % vocab.len()];
+            let boost = if i % 97 == 0 { " orkv orkv storage vector" } else { "" };
+            nd.push_str(&format!(
+                "{{\"title\":\"{w1} {w2} {w3}{boost}\",\"cat\":\"c{}\",\"score\":{}}}\n",
+                i % 4,
+                i as f64 + 1.0
+            ));
+        }
+        let r1 = crate::es::bulk::run_bulk(&sh, "b500", nd.as_bytes()).await;
+        assert_eq!(r1.status, 200);
+        let cache_after = hot_cache::try_get_cached_index(&sh.store, &prefix, b"b500").unwrap();
+        assert!(
+            std::sync::Arc::ptr_eq(&cache_before, &cache_after),
+            "500-doc _bulk must incrementally patch hot_cache without evicting"
+        );
+
+        let meta2 = match crate::search::ft_cmd::index_state(&sh.store, &prefix, b"b500") {
+            crate::search::ft_cmd::IndexState::Present(m) => m,
+            _ => panic!("index missing"),
+        };
+        assert_eq!(meta2.num_docs, 520);
+
+        // Verify WAND Top-10 matches exhaustive full-scan Top-10 for multi-term match and bool should.
+        for body in [
+            &br#"{"query":{"match":{"title":"orkv storage vector simd"}},"size":10}"#[..],
+            &br#"{"query":{"bool":{"should":[{"match":{"title":"orkv"}},{"match":{"title":"storage"}},{"term":{"title":"vector"}}]}},"size":10}"#[..],
+        ] {
+            let plan = crate::es::dsl::parse_search(body).unwrap();
+            let wand_res = crate::es::exec::execute(&sh.store, &prefix, b"b500", &meta2, &plan).unwrap();
+            // Compare against full eval() sorted by (-score, docid)
+            let mut full_plan = plan;
+            full_plan.size = 520;
+            let full_res = crate::es::exec::execute(&sh.store, &prefix, b"b500", &meta2, &full_plan).unwrap();
+            assert_eq!(wand_res.hits.len(), 10);
+            for (rank, (wh, fh)) in wand_res.hits.iter().zip(full_res.hits.iter()).enumerate() {
+                assert_eq!(wh.docid, fh.docid, "rank {rank} docid mismatch");
+                assert!(
+                    (wh.score.unwrap() - fh.score.unwrap()).abs() < 1e-11,
+                    "rank {rank} score mismatch"
+                );
+            }
+        }
+        hot_cache::clear_all();
     }
 }

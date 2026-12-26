@@ -127,6 +127,28 @@ fn han_tokens(run: &str, out: &mut Vec<String>) {
 /// Tokenize `text` into ordered terms (with duplicates -- tf is the
 /// duplicate count). Same function runs at index and query time.
 pub fn tokenize(text: &str) -> Vec<String> {
+    if text.is_ascii() {
+        let mut out = Vec::new();
+        let bytes = text.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            while i < bytes.len() && !bytes[i].is_ascii_alphanumeric() {
+                i += 1;
+            }
+            let start = i;
+            while i < bytes.len() && bytes[i].is_ascii_alphanumeric() {
+                i += 1;
+            }
+            if i > start {
+                let mut s = String::with_capacity(i - start);
+                for &b in &bytes[start..i] {
+                    s.push(b.to_ascii_lowercase() as char);
+                }
+                out.push(s);
+            }
+        }
+        return out;
+    }
     let mut out = Vec::new();
     for run in runs(text) {
         match run {

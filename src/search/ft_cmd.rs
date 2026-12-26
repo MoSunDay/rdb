@@ -245,9 +245,23 @@ type DocRecordWithNumFields = Result<
 /// TEXT fields (token ordinals, 0-based per field; tf == positions
 /// count by construction). All three are written by
 /// `build_add_batch`.
+pub(crate) type DocRecordWithValue = (
+    DocRecord,
+    Vec<(Vec<u8>, f64)>,
+    Vec<(Vec<u8>, Vec<u8>, Vec<u64>)>,
+    Value,
+);
+
 pub(crate) fn doc_record_of(meta: &IndexMeta, body: &[u8]) -> DocRecordWithNumFields {
+    let (rec, numvals, positions, _) = doc_record_and_value_of(meta, body)?;
+    Ok((rec, numvals, positions))
+}
+
+/// Single-parse builder returning both `DocRecord` and parsed `serde_json::Value`
+/// so `_bulk` can feed `hot_cache::patch_docs_batch` without re-parsing JSON (`17-4`).
+pub(crate) fn doc_record_and_value_of(meta: &IndexMeta, body: &[u8]) -> Result<DocRecordWithValue, &'static str> {
     let json: Value = serde_json::from_slice(body).map_err(|_| "ERR invalid JSON document")?;
-    let Value::Object(map) = json else {
+    let Value::Object(ref map) = json else {
         return Err("ERR document must be a JSON object");
     };
     let mut rec = DocRecord {
@@ -328,7 +342,7 @@ pub(crate) fn doc_record_of(meta: &IndexMeta, body: &[u8]) -> DocRecordWithNumFi
             }
         }
     }
-    Ok((rec, numvals, positions))
+    Ok((rec, numvals, positions, json))
 }
 
 /// Fold token ordinals into the (field, term, positions) side-table;

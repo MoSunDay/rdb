@@ -195,6 +195,7 @@ pub async fn vadd(ctx: &mut Ctx<'_>) {
         count,
     );
     if commit(ctx, batch, "vadd").await {
+        crate::search::hot_cache::invalidate(&ctx.shared.store, &ctx.prefix_key, &key);
         append_int(ctx.out, i64::from(added));
     }
 }
@@ -256,6 +257,7 @@ pub async fn vrem(ctx: &mut Ctx<'_>) {
                 );
             }
             if commit(ctx, batch, "vrem").await {
+                crate::search::hot_cache::invalidate(&ctx.shared.store, &ctx.prefix_key, &key);
                 append_int(ctx.out, 1);
             }
         }

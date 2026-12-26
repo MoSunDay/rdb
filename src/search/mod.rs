@@ -37,3 +37,4 @@ pub mod quant;
 pub mod query_tree;
 pub mod tokenize;
 pub mod vecmath;
+pub mod vecmath_simd;

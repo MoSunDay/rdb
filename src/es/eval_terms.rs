@@ -301,3 +301,123 @@ pub(super) fn should_stats(should_s: &[Scored]) -> HashMap<Vec<u8>, (u32, f64)> 
     stats
 }
 
+
+/// Extract pure BM25 `(field, term)` pairs from `Match(Or)` or union-only `Bool { should }`
+/// so Block-Max WAND can skip non-competitive blocks in Top-K queries (`17-4`).
+fn extract_wand_clauses(ctx: &EvalCtx, plan: &Plan) -> Option<Vec<(String, Vec<u8>)>> {
+    match plan {
+        Plan::Match { field, terms, operator: BoolOp::Or } => {
+            let mut out = Vec::with_capacity(terms.len());
+            for t in terms {
+                if !ctx.meta.stopwords.contains(t) {
+                    out.push((field.clone(), t.clone()));
+                }
+            }
+            Some(out)
+        }
+        Plan::Term { field, value: TermValue::Bytes(b) } => {
+            let is_text = ctx
+                .meta
+                .fields
+                .iter()
+                .any(|f| f.name == field.as_bytes() && matches!(f.ftype, FieldType::Text));
+            if !is_text {
+                return None;
+            }
+            let term = text_term_bytes(b);
+            if term.is_empty() || ctx.meta.stopwords.contains(&term) {
+                Some(Vec::new())
+            } else {
+                Some(vec![(field.clone(), term)])
+            }
+        }
+        Plan::Bool { must, filter, should, must_not, msm }
+            if must.is_empty()
+                && filter.is_empty()
+                && must_not.is_empty()
+                && !should.is_empty()
+                && required_shoulds(msm.as_ref(), should.len(), true) == 1 =>
+        {
+            let mut out = Vec::new();
+            for clause in should {
+                let sub = extract_wand_clauses(ctx, clause)?;
+                out.extend(sub);
+            }
+            Some(out)
+        }
+        _ => None,
+    }
+}
+
+pub(in crate::es) type WandEvalOutput = (Arc<DocSlotTable>, Vec<(u32, f64)>, usize, bool);
+
+/// Lossless Block-Max WAND Top-K evaluator for `Match(Or)` and pure `Bool { should }` (`17-4`).
+pub(in crate::es) fn eval_wand_topk(
+    ctx: &EvalCtx,
+    plan: &Plan,
+    k: usize,
+) -> Result<Option<WandEvalOutput>, String> {
+    if k == 0 || ctx.meta.k1 < 0.0 || ctx.meta.b < 0.0 || ctx.meta.b > 1.0 {
+        return Ok(None);
+    }
+    let Some(clauses) = extract_wand_clauses(ctx, plan) else {
+        return Ok(None);
+    };
+    let tbl = get_slot_table(ctx);
+    if clauses.is_empty() || tbl.docids.is_empty() {
+        return Ok(Some((tbl, Vec::new(), 0, true)));
+    }
+    // Fold duplicate `(field, term)` clauses by summing their IDF weight (exact BM25 equivalence).
+    let mut folded: Vec<(String, Vec<u8>, u32)> = Vec::with_capacity(clauses.len());
+    for (field, term) in clauses {
+        if let Some(existing) = folded.iter_mut().find(|(f, t, _)| f == &field && t == &term) {
+            existing.2 += 1;
+        } else {
+            folded.push((field, term, 1));
+        }
+    }
+    let mut loaded: Vec<(Arc<crate::search::bm25::SlotPosting>, f64)> =
+        Vec::with_capacity(folded.len());
+    let mut max_posting_len = 0usize;
+    for (field, term, mult) in folded {
+        let fb = field.as_bytes();
+        let stat = hot_cache::get_or_load_termstat_in(&ctx.cache, fb, &term, || {
+            read_termstat_raw(ctx.store, ctx.prefix, ctx.index, fb, &term)
+        })?;
+        let posting = hot_cache::get_or_load_posting_in(&ctx.cache, fb, &term, || {
+            read_posting_raw(ctx.store, ctx.prefix, ctx.index, fb, &term)
+        })?;
+        if stat.df == 0 || posting.is_empty() {
+            continue;
+        }
+        let sp = hot_cache::get_or_load_wand_posting_in(&ctx.cache, &tbl, fb, &term, &posting, ctx.avgdl, ctx.meta.k1, ctx.meta.b);
+        if sp.slots.is_empty() {
+            continue;
+        }
+        max_posting_len = max_posting_len.max(sp.slots.len());
+        loaded.push((sp, idf(stat.df, ctx.n) * f64::from(mult)));
+    }
+    if loaded.is_empty() {
+        return Ok(Some((tbl, Vec::new(), 0, true)));
+    }
+    let wterms: Vec<crate::search::bm25::WandTerm<'_>> = loaded
+        .iter()
+        .map(|(sp, w_idf)| crate::search::bm25::WandTerm { posting: sp.as_ref(), idf: *w_idf })
+        .collect();
+    let res = crate::search::bm25::wand_topk(
+        &wterms,
+        &tbl.doclens,
+        ctx.avgdl,
+        ctx.meta.k1,
+        ctx.meta.b,
+        k,
+    );
+    let (total, total_exact) = if loaded.len() == 1 {
+        (loaded[0].0.slots.len(), true)
+    } else if !res.pruned {
+        (res.evaluated, true)
+    } else {
+        (res.evaluated.max(max_posting_len), false)
+    };
+    Ok(Some((tbl, res.hits, total, total_exact)))
+}

@@ -174,7 +174,7 @@ pub fn search(index: &str, result: &ExecResult, took_ms: u128) -> Reply {
     root.insert(
         "hits".into(),
         json!({
-            "total": {"value": result.total, "relation": "eq"},
+            "total": {"value": result.total, "relation": if result.total_exact { "eq" } else { "gte" }},
             "max_score": result.max_score.map(|f| json!(f)).unwrap_or(Value::Null),
             "hits": hits,
         }),
@@ -196,6 +196,55 @@ pub fn refresh() -> Reply {
         200,
         json!({"_shards": {"total": 1, "successful": 1, "failed": 0}}),
     )
+}
+
+
+/// Compact `_bulk` item descriptor avoiding `serde_json::Value`/`Map` heap
+/// allocation per item on hot `_bulk` chunks (`17-4`).
+pub struct BulkItemFast {
+    pub action: String,
+    pub index: String,
+    pub id: String,
+    pub status: u16,
+    pub result: Option<&'static str>,
+    pub err_type: Option<String>,
+    pub err_reason: Option<String>,
+}
+
+/// Write a `_bulk` response JSON directly into one pre-sized `Vec<u8>` buffer (`17-4`).
+pub fn bulk_fast(errors: bool, items: &[BulkItemFast]) -> Reply {
+    let mut buf = Vec::with_capacity(64 + items.len() * 112);
+    buf.extend_from_slice(b"{\"took\":0,\"errors\":");
+    buf.extend_from_slice(if errors { b"true" } else { b"false" });
+    buf.extend_from_slice(b",\"items\":[");
+    for (i, it) in items.iter().enumerate() {
+        if i > 0 {
+            buf.push(b',');
+        }
+        buf.extend_from_slice(b"{\"");
+        buf.extend_from_slice(it.action.as_bytes());
+        buf.extend_from_slice(b"\":{\"_index\":");
+        let _ = serde_json::to_writer(&mut buf, &it.index);
+        buf.extend_from_slice(b",\"_id\":");
+        let _ = serde_json::to_writer(&mut buf, &it.id);
+        buf.extend_from_slice(b",\"status\":");
+        buf.extend_from_slice(it.status.to_string().as_bytes());
+        if let Some(res) = it.result {
+            buf.extend_from_slice(b",\"_version\":1,\"result\":\"");
+            buf.extend_from_slice(res.as_bytes());
+            buf.push(b'"');
+        }
+        if let (Some(et), Some(er)) = (&it.err_type, &it.err_reason) {
+            buf.extend_from_slice(b",\"error\":{\"type\":");
+            let _ = serde_json::to_writer(&mut buf, et);
+            buf.extend_from_slice(b",\"reason\":");
+            let _ = serde_json::to_writer(&mut buf, er);
+            buf.push(b'}');
+        }
+        buf.extend_from_slice(b"}}");
+    }
+    buf.extend_from_slice(b"]}");
+    Reply { status: 200, content_type: "application/json", body: buf }
 }
 
 /// `_bulk` reply: `took` fixed at 0 (COMPAT: no per-op timing).

@@ -73,20 +73,19 @@ pub fn decode_posting(value: &[u8]) -> Option<Vec<PostEntry>> {
 /// would underflow-saturate the delta and decode differently; the
 /// writers own this invariant, decode returns what was stored.
 pub fn encode_posting2(entries: &[PostEntry]) -> Vec<u8> {
-    let mut out = encode_count(entries.len() as u64);
+    let mut out = Vec::with_capacity(entries.len() * 14 + 8);
+    super::push_count(&mut out, entries.len() as u64);
     for e in entries {
-        out.extend_from_slice(&encode_count(e.docid.len() as u64));
+        super::push_count(&mut out, e.docid.len() as u64);
         out.extend_from_slice(&e.docid);
-        out.extend_from_slice(&encode_count(e.tf));
-        out.extend_from_slice(&encode_count(e.positions.len() as u64));
+        super::push_count(&mut out, e.tf);
+        super::push_count(&mut out, e.positions.len() as u64);
         let mut prev = 0u64;
-        let mut first = true;
-        for &pos in &e.positions {
-            if first {
-                out.extend_from_slice(&encode_count(pos));
-                first = false;
+        for (idx, &pos) in e.positions.iter().enumerate() {
+            if idx == 0 {
+                super::push_count(&mut out, pos);
             } else {
-                out.extend_from_slice(&encode_count(pos.wrapping_sub(prev).wrapping_sub(1)));
+                super::push_count(&mut out, pos.wrapping_sub(prev).wrapping_sub(1));
             }
             prev = pos;
         }
@@ -168,7 +167,10 @@ pub fn remove_posting(entries: &mut Vec<PostEntry>, docid: &[u8]) -> bool {
 }
 
 pub fn encode_termstat(stat: &TermStat) -> Vec<u8> {
-    [encode_count(stat.df), encode_count(stat.total_tf)].concat()
+    let mut out = Vec::with_capacity(12);
+    super::push_count(&mut out, stat.df);
+    super::push_count(&mut out, stat.total_tf);
+    out
 }
 
 pub fn decode_termstat(value: &[u8]) -> Option<TermStat> {

@@ -1,0 +1,176 @@
+{
+  "todo": "17-4",
+  "title": "Elasticsearch _bulk O(N) patch_docs_batch + ELR, SIMD AVX2+FMA/SSE2/NEON vector kNN/VSIM & BM25 Block-Max WAND",
+  "durability_disclosure": {
+    "es_bulk": "ORkv default SyncMode::Full + Aether 2-Stage ELR strict fdatasync per commit wave (RPO=0)",
+    "sigkill_recovery": "500/500 docs recovered after SIGKILL (zero_loss=true, ready_ms=151.62)"
+  },
+  "simd_768d_10k_kernel": {
+    "backend": "avx2+fma",
+    "vectors": 10000,
+    "dim": 768,
+    "knn_l2_scalar_f64_ms": 5.188,
+    "knn_l2_simd_f32_ms": 0.891,
+    "knn_l2_speedup_x": 5.82,
+    "vsim_cos_scalar_f64_ms": 13.254,
+    "vsim_cos_simd_f32_invnorm_ms": 0.925,
+    "vsim_cos_speedup_x": 14.34,
+    "max_f32_cos_abs_err": 1.314185906799159e-08,
+    "max_f32_l2_rel_err": 6.348038194637767e-08,
+    "max_f64_dot_rel_err": 1.2212453270876722e-14
+  },
+  "bm25_wand_10k_kernel": {
+    "docs": 10000,
+    "terms": 5,
+    "k": 10,
+    "full_scan_us": 69.46,
+    "wand_topk_us": 16.71,
+    "speedup_x": 4.16,
+    "docs_evaluated": 25,
+    "exact_parity": true
+  },
+  "live_release_es_bulk": {
+    "baseline_15_3_bulk_5k_docs_per_s": 10241.0,
+    "baseline_15_3_cold_rebuild_ms": 51.4,
+    "single_conn_5k_500doc_chunks_docs_per_s": 28879.6,
+    "single_conn_speedup_vs_15_3_x": 2.82,
+    "single_conn_chunk_stats": {
+      "ops": 10,
+      "elapsed_s": 0.1731,
+      "ops_per_s": 57.8,
+      "p50_ms": 17.746,
+      "p95_ms": 21.017,
+      "p99_ms": 21.017
+    },
+    "concurrent_4w_8k_500doc_chunks_docs_per_s": 69214.6,
+    "concurrent_4w_speedup_vs_15_3_x": 6.76,
+    "warm_500_doc_bulk_ms": 20.495,
+    "first_cold_col_materialize_ms": 4.626,
+    "post_warm_500_bulk_first_aggs_hl_ms": 0.912,
+    "post_warm_500_bulk_aggs_hl_stats": {
+      "ops": 100,
+      "elapsed_s": 0.0319,
+      "ops_per_s": 3135.0,
+      "p50_ms": 0.253,
+      "p95_ms": 0.564,
+      "p99_ms": 0.912
+    },
+    "cold_rebuild_eliminated": true
+  },
+  "live_release_bm25_wand_http": {
+    "match_4term_top10": {
+      "wand": {
+        "ops": 150,
+        "elapsed_s": 0.0344,
+        "ops_per_s": 4362.2,
+        "p50_ms": 0.166,
+        "p95_ms": 0.556,
+        "p99_ms": 0.619
+      },
+      "full_scan": {
+        "ops": 150,
+        "elapsed_s": 0.2436,
+        "ops_per_s": 615.9,
+        "p50_ms": 1.588,
+        "p95_ms": 1.84,
+        "p99_ms": 2.45
+      },
+      "speedup_x": 9.57,
+      "exact_top10_parity": true
+    },
+    "bool_should_4term_top10": {
+      "wand": {
+        "ops": 150,
+        "elapsed_s": 0.0284,
+        "ops_per_s": 5277.7,
+        "p50_ms": 0.188,
+        "p95_ms": 0.201,
+        "p99_ms": 0.206
+      },
+      "full_scan": {
+        "ops": 150,
+        "elapsed_s": 0.4175,
+        "ops_per_s": 359.3,
+        "p50_ms": 2.662,
+        "p95_ms": 3.411,
+        "p99_ms": 4.632
+      },
+      "speedup_x": 14.16,
+      "exact_top10_parity": true
+    }
+  },
+  "live_release_vector_768d_10k": {
+    "es_knn_768d_10k_bulk_load_s": 2.79,
+    "es_knn_768d_10k_search": {
+      "ops": 60,
+      "elapsed_s": 0.113,
+      "ops_per_s": 531.0,
+      "p50_ms": 1.911,
+      "p95_ms": 2.089,
+      "p99_ms": 2.165
+    },
+    "resp_vsim_768d_10k_count10": {
+      "ops": 100,
+      "elapsed_s": 0.2233,
+      "ops_per_s": 447.9,
+      "p50_ms": 2.212,
+      "p95_ms": 2.693,
+      "p99_ms": 3.494
+    }
+  },
+  "deep_es_suite_regression": {
+    "docs_indexed": 5000,
+    "bulk_docs_per_s": 16758.3,
+    "bulk_chunk_1k_stats": {
+      "ops": 20,
+      "elapsed_s": 0.2984,
+      "ops_per_s": 67.0,
+      "p50_ms": 12.056,
+      "p95_ms": 14.406,
+      "p99_ms": 14.406
+    },
+    "bm25_search": {
+      "ops": 30,
+      "elapsed_s": 0.0209,
+      "ops_per_s": 1435.3,
+      "p50_ms": 0.679,
+      "p95_ms": 0.789,
+      "p99_ms": 1.024,
+      "hits_returned": 10
+    },
+    "vector_knn_search": {
+      "ops": 20,
+      "elapsed_s": 0.0176,
+      "ops_per_s": 1136.2,
+      "p50_ms": 0.734,
+      "p95_ms": 3.404,
+      "p99_ms": 3.404,
+      "hits_returned": 10
+    },
+    "hybrid_bm25_vector": {
+      "ops": 20,
+      "elapsed_s": 0.0255,
+      "ops_per_s": 782.8,
+      "p50_ms": 1.239,
+      "p95_ms": 1.606,
+      "p99_ms": 1.606,
+      "hits_returned": 10
+    },
+    "aggs_and_highlight": {
+      "ops": 20,
+      "elapsed_s": 0.0174,
+      "ops_per_s": 1151.9,
+      "p50_ms": 0.67,
+      "p95_ms": 4.509,
+      "p99_ms": 4.509,
+      "hits_returned": 5
+    },
+    "rdb_rss_mib_after_es": 1026.5
+  },
+  "sigkill_rpo0": {
+    "committed_docs": 500,
+    "recovered_docs": 500,
+    "zero_loss": true,
+    "restart_ready_ms": 151.62
+  }
+}

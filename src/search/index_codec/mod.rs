@@ -222,24 +222,37 @@ pub fn decode_meta(payload: &[u8]) -> Option<IndexMeta> {
     })
 }
 
+/// Zero-allocation LEB128 varint writer matching `ds::codec::encode_count` (`17-4`).
+#[inline]
+pub(crate) fn push_count(out: &mut Vec<u8>, mut v: u64) {
+    while v >= 0x80 {
+        out.push((v & 0x7f) as u8 | 0x80);
+        v >>= 7;
+    }
+    out.push(v as u8);
+}
+
 pub fn doc_key(prefix: &[u8], index: &[u8], docid: &[u8]) -> Vec<u8> {
-    let mut suffix = encode_count(docid.len() as u64);
+    let mut suffix = Vec::with_capacity(docid.len() + 3);
+    push_count(&mut suffix, docid.len() as u64);
     suffix.extend_from_slice(docid);
     elem_key(prefix, KIND_SEARCH_DOC, index, &suffix)
 }
 
 pub fn encode_doc(rec: &DocRecord) -> Vec<u8> {
-    let mut out = encode_count(rec.doclen);
-    out.extend_from_slice(&encode_count(rec.terms.len() as u64));
+    let est = 16 + rec.terms.len() * 16 + rec.vector.len() * 8 + rec.doc.len();
+    let mut out = Vec::with_capacity(est);
+    push_count(&mut out, rec.doclen);
+    push_count(&mut out, rec.terms.len() as u64);
     for t in &rec.terms {
-        out.extend_from_slice(&encode_count(t.field.len() as u64));
+        push_count(&mut out, t.field.len() as u64);
         out.extend_from_slice(&t.field);
-        out.extend_from_slice(&encode_count(t.term.len() as u64));
+        push_count(&mut out, t.term.len() as u64);
         out.extend_from_slice(&t.term);
-        out.extend_from_slice(&encode_count(t.tf));
+        push_count(&mut out, t.tf);
     }
     out.extend_from_slice(&rec.centroid.to_be_bytes());
-    out.extend_from_slice(&encode_count(rec.vector.len() as u64));
+    push_count(&mut out, rec.vector.len() as u64);
     for &x in &rec.vector {
         out.extend_from_slice(&x.to_le_bytes());
     }

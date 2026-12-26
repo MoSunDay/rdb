@@ -69,7 +69,10 @@ pub async fn vsetattr(ctx: &mut Ctx<'_>) {
         Some(&attr),
     );
     match ctx.commit(batch).await {
-        Ok(()) => append_int(ctx.out, 1),
+        Ok(()) => {
+            crate::search::hot_cache::invalidate(&ctx.shared.store, &ctx.prefix_key, &key);
+            append_int(ctx.out, 1)
+        }
         Err(_) => append_error(ctx.out, "ERR: vsetattr failed"),
     }
 }

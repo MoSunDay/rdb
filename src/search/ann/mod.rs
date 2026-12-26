@@ -210,7 +210,8 @@ pub fn knn(
         .collect())
 }
 
-/// Exact scan over every vector doc (no ANN index yet / tiny corpus).
+/// Exact scan over every vector doc using contiguous `f32` `VectorMatrix` +
+/// runtime-dispatched SIMD AVX2+FMA / NEON squared-L2 (`17-4`).
 fn brute_force(
     store: &Store,
     prefix: &[u8],
@@ -219,20 +220,31 @@ fn brute_force(
     query: &[f64],
     k: usize,
 ) -> Result<Vec<(Vec<u8>, f64)>, String> {
-    let docs = super::hot_cache::get_or_load_vectors(store, prefix, index, dim, || {
+    if query.iter().any(|x| !x.is_finite()) {
+        return Ok(Vec::new());
+    }
+    let mat = super::hot_cache::get_or_load_vectors(store, prefix, index, dim, || {
         Ok(scan_vec_docs(store, prefix, index, dim)?
             .into_iter()
             .map(|d| (d.docid, d.vector))
             .collect())
     })?;
+    if mat.is_empty() || k == 0 {
+        return Ok(Vec::new());
+    }
+    let q_f32: Vec<f32> = query.iter().map(|&x| x as f32).collect();
+    let mut dists = vec![0.0f32; mat.len()];
+    super::vecmath_simd::batch_l2_sq_f32(&mat.data_f32, mat.dim, &q_f32, &mut dists);
     let mut top = TopK::new(k);
-    for (docid, vector) in docs.iter() {
-        top.push(docid, -vecmath::l2(vector, query));
+    for (idx, &d2) in dists.iter().enumerate() {
+        if d2.is_finite() {
+            top.push(&mat.docids[idx], -(d2 as f64));
+        }
     }
     Ok(top
         .finish()
         .into_iter()
-        .map(|h| (h.docid, -h.score))
+        .map(|h| (h.docid, (-h.score).max(0.0).sqrt()))
         .collect())
 }
 

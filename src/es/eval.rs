@@ -317,6 +317,7 @@ fn eval_tree_node(ctx: &mut EvalCtx, node: &QueryNode) -> Result<Scored, String>
 
 #[path = "eval_terms.rs"]
 mod terms;
+pub(super) use self::terms::eval_wand_topk;
 use self::terms::{
     cached_all_docids, eval_match, eval_match_all, eval_match_or_vec, eval_range,
     eval_term, load_match_postings, required_shoulds, should_stats,
