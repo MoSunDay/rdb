@@ -229,8 +229,17 @@ pub async fn del(ctx: &mut Ctx<'_>) {
     }
     let key = std::mem::take(&mut ctx.args[0]);
     ctx.wrote = true; // write command: implicit UNWATCH outside MULTI
+    let full = codec::string_key(&ctx.prefix_key, &key);
+    let existed = matches!(
+        crate::store::ops::get_physical(&ctx.shared.store, &full),
+        Ok(Some(_))
+    );
+    if !existed {
+        append_int(ctx.out, 0);
+        return;
+    }
     let mut wb = WriteBatch::with_capacity(1);
-    wb.delete(codec::string_key(&ctx.prefix_key, &key));
+    wb.delete(full);
     let res = ctx.commit(wb).await.map(|_| true);
     append_int(ctx.out, i64::from(matches!(res, Ok(true))));
 }

@@ -21,7 +21,7 @@ use super::params::{result_fmt_for, RewrittenPgSql};
 use super::types::{command_tag, sql_error_to_sqlstate, sql_type_to_pg};
 use super::wire::{
     flush_out_buf, push_command_complete, push_data_row, push_row_description, read_cstr,
-    write_command_complete, write_empty_query, write_error, write_ready_for_query, ClientMsg,
+    write_empty_query, write_error, write_ready_for_query, ClientMsg,
     PgColDesc, PG_OUT_FLUSH_THRESHOLD,
 };
 
@@ -59,6 +59,8 @@ pub struct PgConnState {
     pub stmts: HashMap<String, PreparedStmt>,
     pub portals: HashMap<String, BoundPortal>,
     pub out_buf: BytesMut,
+    /// Single-slot pre-encoded PG `RowDescription` wire cache (`15-5`).
+    pub last_row_desc: Option<(Vec<ColMeta>, Vec<u8>)>,
 }
 
 /// RAII guard guaranteeing uncommitted MVCC snapshots and row latches are
@@ -91,6 +93,7 @@ pub fn new_conn_state(user: &str, peer_host: &str, conn_id: i64) -> PgConnState 
         stmts: HashMap::new(),
         portals: HashMap::new(),
         out_buf: BytesMut::with_capacity(8192),
+        last_row_desc: None,
     }
 }
 
@@ -169,8 +172,19 @@ async fn handle_simple_query<W: AsyncWrite + Unpin>(
     for sql in stmts {
         match run_parsed_sql(shared, state, &sql, &[]).await {
             Ok((stmt, ExecOutcome::Rows { columns, rows })) => {
-                let descs = col_metas_to_pg(&columns, &[]);
-                push_row_description(&mut state.out_buf, &descs);
+                let hit = state
+                    .last_row_desc
+                    .as_ref()
+                    .is_some_and(|(m, _)| *m == columns);
+                if !hit {
+                    let descs = col_metas_to_pg(&columns, &[]);
+                    let mut encoded = BytesMut::with_capacity(64 + columns.len() * 32);
+                    push_row_description(&mut encoded, &descs);
+                    state.last_row_desc = Some((columns, encoded.to_vec()));
+                }
+                if let Some((_, bytes)) = &state.last_row_desc {
+                    state.out_buf.extend_from_slice(bytes);
+                }
                 for row in &rows {
                     push_data_row(&mut state.out_buf, row, &[]);
                     if state.out_buf.len() >= PG_OUT_FLUSH_THRESHOLD {
@@ -179,21 +193,23 @@ async fn handle_simple_query<W: AsyncWrite + Unpin>(
                 }
                 let tag = command_tag(&stmt, rows.len() as u64);
                 push_command_complete(&mut state.out_buf, &tag);
-                flush_out_buf(w, &mut state.out_buf).await?;
             }
             Ok((stmt, ExecOutcome::Affected(n))) => {
-                write_command_complete(w, &command_tag(&stmt, n)).await?;
+                push_command_complete(&mut state.out_buf, &command_tag(&stmt, n));
             }
             Ok((stmt, ExecOutcome::Ok)) => {
-                write_command_complete(w, &command_tag(&stmt, 0)).await?;
+                push_command_complete(&mut state.out_buf, &command_tag(&stmt, 0));
             }
             Err((sqlstate, err_msg)) => {
+                flush_out_buf(w, &mut state.out_buf).await?;
                 write_error(w, "ERROR", sqlstate, &err_msg).await?;
                 break;
             }
         }
     }
-    write_ready_for_query(w, tx_status(state)).await?;
+    // Coalesce trailing ReadyForQuery ('Z') into the same single write_all (`15-5`).
+    state.out_buf.extend_from_slice(&[b'Z', 0, 0, 0, 5, tx_status(state)]);
+    flush_out_buf(w, &mut state.out_buf).await?;
     w.flush().await
 }
 

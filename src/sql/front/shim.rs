@@ -20,7 +20,7 @@ use opensrv_mysql::{
 use tokio::io::AsyncWrite;
 use tokio::sync::Mutex;
 
-use crate::sql::exec::{self, ExecOutcome, SqlSession};
+use crate::sql::exec::{self, ColMeta, ExecOutcome, SqlSession};
 use crate::sql::front::{auth, conv, conv_bin, vars};
 use crate::sql::parse::ast::Statement;
 use crate::sql::parse::error::SqlResult;
@@ -51,6 +51,8 @@ pub struct SqlShim<W> {
     salt: [u8; auth::SCRAMBLE_LEN],
     /// Per-connection id shown to the client.
     id: u32,
+    /// Single-slot column-metadata wire cache avoiding repeated Column allocs (`15-5`).
+    last_cols: Option<(Vec<ColMeta>, Vec<opensrv_mysql::Column>)>,
     _ph: PhantomData<W>,
 }
 
@@ -83,6 +85,7 @@ pub fn new_shim<W>(
         next_id: 1,
         salt: auth::salt_from_seed(seed),
         id,
+        last_cols: None,
         _ph: PhantomData,
     }
 }
@@ -211,7 +214,7 @@ where
             let insert_id = if is_insert { wire_insert_id(&sess) } else { 0 };
             (out, insert_id)
         };
-        write_outcome(results, out, insert_id, false).await
+        write_outcome(&mut self.last_cols, results, out, insert_id, false).await
     }
 
     async fn on_prepare<'a>(
@@ -304,7 +307,7 @@ where
             let insert_id = if is_insert { wire_insert_id(&sess) } else { 0 };
             (out, insert_id)
         };
-        write_outcome(results, out, insert_id, true).await
+        write_outcome(&mut self.last_cols, results, out, insert_id, true).await
     }
 
     async fn on_close(&mut self, stmt: u32) {
@@ -360,16 +363,19 @@ async fn run_statement(
     query: &str,
 ) -> (SqlResult<ExecOutcome>, bool) {
     let trimmed = query.trim().trim_end_matches(';').trim();
-    if let Some(names) = vars::parse_sysvar_query(trimmed) {
-        // Session-aware answers: the connection's persisted isolation
-        // level overrides the static default (see `vars::SessionVars`).
-        let session_vars = vars::SessionVars {
-            isolation: sess.isolation.clone(),
-        };
-        return (
-            vars::sysvar_outcome(&names, SERVER_VERSION, &session_vars),
-            false,
-        );
+    if let Some(stmt) = ast_cache::try_fast_literal_point(trimmed) {
+        return (exec::execute(shared, sess, stmt).await, false);
+    }
+    if trimmed.contains("@@") || trimmed.contains('(') {
+        if let Some(names) = vars::parse_sysvar_query(trimmed) {
+            let session_vars = vars::SessionVars {
+                isolation: sess.isolation.clone(),
+            };
+            return (
+                vars::sysvar_outcome(&names, SERVER_VERSION, &session_vars),
+                false,
+            );
+        }
     }
     match ast_cache::get_or_parse(crate::state::sql_ast_cache(shared), trimmed) {
         Ok(cached) => {
@@ -400,7 +406,10 @@ fn wire_insert_id(sess: &SqlSession) -> u64 {
 /// 1292 ERR instead of an encoder io error dropping the connection;
 /// encodable mismatches coerce compatibly (an Int bound into a
 /// VAR_STRING placeholder column ships as the text "42").
+type CachedMysqlCols = Option<(Vec<ColMeta>, Vec<opensrv_mysql::Column>)>;
+
 async fn write_outcome<W>(
+    last_cols: &mut CachedMysqlCols,
     results: QueryResultWriter<'_, W>,
     out: SqlResult<ExecOutcome>,
     insert_id: u64,
@@ -428,9 +437,14 @@ where
                 .await
         }
         Ok(ExecOutcome::Rows { columns, rows }) => {
-            let cols = conv::colmetas_to_columns(&columns);
+            let hit = last_cols.as_ref().is_some_and(|(m, _)| *m == columns);
+            if !hit {
+                let built = conv::colmetas_to_columns(&columns);
+                *last_cols = Some((columns, built));
+            }
+            let cols = &last_cols.as_ref().expect("populated above").1;
             if binary {
-                if let Err(e) = conv_bin::preflight_binary(&rows, &cols) {
+                if let Err(e) = conv_bin::preflight_binary(&rows, cols) {
                     results
                         .error(
                             ErrorKind::ER_TRUNCATED_WRONG_VALUE,
@@ -440,7 +454,7 @@ where
                     return Ok(());
                 }
             }
-            let mut w = results.start(&cols).await?;
+            let mut w = results.start(cols).await?;
             for row in rows {
                 for cell in &row {
                     conv_bin::write_value(&mut w, cell)?;

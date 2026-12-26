@@ -1,5 +1,6 @@
 """Pure-functional (0 class) rdb 5-protocol overhead benchmark helper (12-1)."""
 
+import concurrent.futures
 import ctypes
 import hashlib
 import http.client
@@ -62,9 +63,11 @@ def bench_rdb_protocols(work_dir, base_port, token, pct_stats, stop_proc):
     rdb_bin = Path("/root/rdb/target/release/rdb")
     so_path = Path("/root/rdb/target/release/librdb_sqlite_proxy.so")
     srv_dir = work_dir / "rdb_proto_srv"
+    uds_dir = work_dir / "rdb_proto_uds"
     srv_dir.mkdir(parents=True)
+    uds_dir.mkdir(parents=True)
     proc = subprocess.Popen(
-        [str(rdb_bin), "standalone", "--dir", str(srv_dir), "--host", "127.0.0.1", "--port", str(base_port), "--token", token, "--storage-backend", "orkv", "--disable-legacy-raft"],
+        [str(rdb_bin), "standalone", "--dir", str(srv_dir), "--unix-socket-dir", str(uds_dir), "--host", "127.0.0.1", "--port", str(base_port), "--token", token, "--storage-backend", "orkv", "--disable-legacy-raft"],
         stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
     )
     hrana_port, mysql_port, pg_port = base_port + 11, base_port + 5, base_port + 12
@@ -157,12 +160,52 @@ def bench_rdb_protocols(work_dir, base_port, token, pct_stats, stop_proc):
         lib.sqlite3_finalize(st)
         lib.sqlite3_close_v2(pdb)
 
+        # 5. rdb-sqlite-proxy C-ABI over UDS (`unix://`) pooled Keep-Alive + auto-pipeline (`15-5`)
+        uds_sock = uds_dir / "rdb.sock"
+        os.environ["RDB_SQLITE_SERVER"] = f"unix://{uds_sock}"
+        pdb_u = ctypes.c_void_p()
+        ufile = work_dir / "proto_cabi_uds.db"
+        assert lib.sqlite3_open_v2(str(ufile).encode(), ctypes.byref(pdb_u), 6, None) == 0
+        assert lib.sqlite3_exec(pdb_u, b"CREATE TABLE kvu (id INT PRIMARY KEY, val INT); INSERT INTO kvu VALUES (1, 10), (2, 20), (3, 30);", None, None, None) == 0
+        stu = ctypes.c_void_p()
+        assert lib.sqlite3_prepare_v2(pdb_u, b"SELECT val FROM kvu WHERE id = ?", -1, ctypes.byref(stu), None) == 0
+        ulats, t5 = [], time.perf_counter()
+        for i in range(1, 201):
+            s0 = time.perf_counter()
+            lib.sqlite3_bind_int(stu, 1, (i % 3) + 1)
+            assert lib.sqlite3_step(stu) == 100
+            lib.sqlite3_reset(stu)
+            ulats.append((time.perf_counter() - s0) * 1000.0)
+        lib.sqlite3_finalize(stu)
+        lib.sqlite3_close_v2(pdb_u)
+
+        pipe_sql = "; ".join(f"SELECT val FROM kvu WHERE id = {(j % 3) + 1}" for j in range(32)).encode()
+        def uds_pipe_worker(wid: int) -> list:
+            dbw = ctypes.c_void_p()
+            assert lib.sqlite3_open_v2(str(ufile).encode(), ctypes.byref(dbw), 6, None) == 0
+            wl = []
+            for _ in range(40):
+                s0 = time.perf_counter()
+                assert lib.sqlite3_exec(dbw, pipe_sql, None, None, None) == 0
+                wl.append((time.perf_counter() - s0) * 1000.0 / 32.0)
+            lib.sqlite3_close_v2(dbw)
+            return wl
+
+        t6 = time.perf_counter()
+        up_lats = []
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
+            for fut in [ex.submit(uds_pipe_worker, w) for w in range(8)]:
+                up_lats.extend(fut.result())
+        up_elapsed = time.perf_counter() - t6
+
         return {
             "mysql_wire_500_reads": pct_stats(mlats, time.perf_counter() - t0, 500),
             "pgwire_500_reads": pct_stats(plats, time.perf_counter() - t1, 500),
             "hrana_keepalive_500_reads": pct_stats(hlats, time.perf_counter() - t2, 500),
             "hrana_pipeline10_per_stmt": pct_stats(pl_lats, time.perf_counter() - t3, 500),
             "sqlite_proxy_cabi_200_reads": pct_stats(clats_p, time.perf_counter() - t4, 200),
+            "sqlite_proxy_cabi_uds_200_reads": pct_stats(ulats, time.perf_counter() - t5, 200),
+            "sqlite_proxy_cabi_uds_pipeline_c8": pct_stats(up_lats, up_elapsed, 8 * 40 * 32),
         }
     finally:
         stop_proc(proc)

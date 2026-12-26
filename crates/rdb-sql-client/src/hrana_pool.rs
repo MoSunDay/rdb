@@ -3,7 +3,7 @@
 //! transparent one-shot stale-socket retry (`10-4` T13).
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -21,7 +21,7 @@ use crate::types::RdbError;
 
 const MAX_IDLE_PER_KEY: usize = 32;
 const IDLE_TTL: Duration = Duration::from_secs(25);
-const MAX_REQS_PER_CONN: usize = 900;
+const MAX_REQS_PER_CONN: usize = 50_000;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum PoolKey {
@@ -29,6 +29,9 @@ enum PoolKey {
         is_tls: bool,
         connect_addr: String,
         host: String,
+    },
+    Unix {
+        path: PathBuf,
     },
 }
 
@@ -133,7 +136,6 @@ async fn exchange_on_conn(
             s.write_all(req_bytes)
                 .await
                 .map_err(|e| RdbError::Io(e.to_string()))?;
-            s.flush().await.map_err(|e| RdbError::Io(e.to_string()))?;
             read_http_response_stream(s, &mut conn.carry, IO_TIMEOUT).await
         }
         PooledStream::Tls(s) => {
@@ -147,7 +149,6 @@ async fn exchange_on_conn(
             s.write_all(req_bytes)
                 .await
                 .map_err(|e| RdbError::Io(e.to_string()))?;
-            s.flush().await.map_err(|e| RdbError::Io(e.to_string()))?;
             read_http_response_stream(s, &mut conn.carry, IO_TIMEOUT).await
         }
     }
@@ -268,7 +269,27 @@ pub(crate) async fn post_pooled_unix_path(
     database: Option<&str>,
     body: &[u8],
 ) -> Result<KeepAliveHttpResponse, RdbError> {
-    let req_bytes = build_http_request(http_path, "localhost", token, database, body, false);
+    let req_bytes = build_http_request(http_path, "localhost", token, database, body, true);
+    let key = PoolKey::Unix {
+        path: path.to_path_buf(),
+    };
+
+    if let Some(mut conn) = checkout_idle(&key) {
+        if let Ok(resp) = exchange_on_conn(&mut conn, &req_bytes).await {
+            pool().reused.fetch_add(1, Ordering::Relaxed);
+            conn.reqs += 1;
+            if resp.keep_alive {
+                checkin_idle(key, conn);
+            }
+            return Ok(resp);
+        }
+    }
+
     let mut conn = dial_unix(path).await?;
-    exchange_on_conn(&mut conn, &req_bytes).await
+    let resp = exchange_on_conn(&mut conn, &req_bytes).await?;
+    conn.reqs += 1;
+    if resp.keep_alive {
+        checkin_idle(key, conn);
+    }
+    Ok(resp)
 }

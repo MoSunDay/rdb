@@ -285,11 +285,60 @@ pub(crate) async fn apply_writes_raw(
     };
     maintain::apply_ops(&mut batch, idx);
     let batch_bytes = batch.size_in_bytes();
-    let wave_sz =
-        ops::batch_write_sql_async(Arc::clone(&shared.store), batch, sess.pragmas.synchronous)
-            .await
-            .map_err(SqlError::from)?;
-    drop(_write_guard);
+    #[cfg(feature = "backend-orkv")]
+    let can_elr = schema.ordered_native
+        && sess.pragmas.synchronous >= 2
+        && match &*shared.store {
+            #[allow(irrefutable_let_patterns)]
+            crate::store::Store::Orkv(orkv) => crate::store::orkv_store::supports_elr(orkv),
+            #[allow(unreachable_patterns)]
+            _ => false,
+        };
+    #[cfg(not(feature = "backend-orkv"))]
+    let can_elr = false;
+
+    let wave_sz = if can_elr {
+        #[cfg(feature = "backend-orkv")]
+        {
+            #[allow(irrefutable_let_patterns)]
+            let staged = if let crate::store::Store::Orkv(orkv) = &*shared.store {
+                crate::store::orkv_store::stage_batch_elr(orkv, batch).map_err(SqlError::from)?
+            } else {
+                None
+            };
+            drop(_write_guard);
+            if let Some(staged) = staged {
+                let st_arc = Arc::clone(&shared.store);
+                tokio::task::spawn_blocking(move || {
+                    #[allow(irrefutable_let_patterns)]
+                    if let crate::store::Store::Orkv(orkv) = &*st_arc {
+                        crate::store::orkv_store::wait_staged_durable(orkv, staged)
+                    } else {
+                        Ok(())
+                    }
+                })
+                .await
+                .map_err(|e| SqlError::from(e.to_string()))?
+                .map_err(SqlError::from)?;
+            }
+            1usize
+        }
+        #[cfg(not(feature = "backend-orkv"))]
+        {
+            drop(_write_guard);
+            1usize
+        }
+    } else {
+        let ws = ops::batch_write_sql_async(
+            Arc::clone(&shared.store),
+            batch,
+            sess.pragmas.synchronous,
+        )
+        .await
+        .map_err(SqlError::from)?;
+        drop(_write_guard);
+        ws
+    };
     if let Some(hg) = horizon_guard {
         hg.finish_and_await_visible().await;
     }

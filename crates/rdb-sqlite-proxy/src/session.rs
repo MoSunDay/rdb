@@ -24,7 +24,7 @@ static SHARED_RT: OnceLock<Runtime> = OnceLock::new();
 fn proxy_runtime() -> &'static Runtime {
     SHARED_RT.get_or_init(|| {
         tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
+            .worker_threads(4)
             .enable_all()
             .thread_name("rdb-sqlite-proxy")
             .build()
@@ -164,7 +164,16 @@ impl SqliteFileProxy {
         proxy_runtime().block_on(self.execute_async(sql, params))
     }
 
+    /// Blocking single-RTT multi-statement pipeline execution (`15-5`).
+    pub fn execute_pipeline_sync(
+        &self,
+        stmts: &[(&str, Vec<RdbValue>)],
+    ) -> Result<Vec<PipelineStmtResult>, RdbError> {
+        proxy_runtime().block_on(self.execute_pipeline_async(stmts))
+    }
+
     /// Blocking multi-statement script execution (`;` separated, quote-aware).
+    /// Automatically pipelines `>= 2` statements into single-RTT Hrana batches (`15-5`).
     pub fn execute_batch_sync(&self, script: &str) -> Result<Vec<ProxyQueryResult>, RdbError> {
         proxy_runtime().block_on(self.execute_batch_async(script))
     }
@@ -173,9 +182,32 @@ impl SqliteFileProxy {
         &self,
         script: &str,
     ) -> Result<Vec<ProxyQueryResult>, RdbError> {
-        let mut out = Vec::new();
-        for stmt in split_sql_statements(script) {
-            out.push(self.execute_async(&stmt, &[]).await?);
+        let stmts = split_sql_statements(script);
+        if stmts.is_empty() {
+            return Ok(Vec::new());
+        }
+        if stmts.len() == 1 {
+            return Ok(vec![self.execute_async(&stmts[0], &[]).await?]);
+        }
+        if self.read_only && stmts.iter().any(|s| is_mutating_sql(s)) {
+            return Err(RdbError::Sql(
+                "SQLITE_READONLY: attempt to write a readonly database".into(),
+            ));
+        }
+        const CHUNK: usize = 128;
+        let mut out = Vec::with_capacity(stmts.len());
+        for chunk in stmts.chunks(CHUNK) {
+            let batch: Vec<(&str, Vec<RdbValue>)> =
+                chunk.iter().map(|s| (s.as_str(), Vec::new())).collect();
+            let results = self.execute_pipeline_async(&batch).await?;
+            for r in results {
+                out.push(ProxyQueryResult {
+                    columns: r.rows.columns,
+                    rows: r.rows.rows,
+                    affected: r.affected,
+                    last_insert_rowid: r.last_insert_rowid,
+                });
+            }
         }
         Ok(out)
     }

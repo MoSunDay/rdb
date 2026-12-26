@@ -376,6 +376,50 @@ def evaluate_gap13_gates(metrics: Dict[str, Any]) -> List[str]:
     return failures
 
 
+ROUND2_20X_THRESHOLDS: Dict[str, float] = {
+    "sql_full_64c_tps": 12000.0,
+    "cg_batch_200_rows_per_s": 260000.0,
+    "cg_cascade_delete_ms": 20.0,
+    "resp_set_c64_ops_per_s": 25000.0,
+    "resp_pipe64_get_ops_per_s": 350000.0,
+    "s3_put_16k_md5_ops_per_s": 1800.0,
+    "s3_get_16k_ops_per_s": 5000.0,
+    "s3_head_ops_per_s": 8000.0,
+    "es_aggs_hl_p50_ms": 0.8,
+    "es_mixed_speedup_x": 10.0,
+    "kafka_prod_p50_ms": 4.0,
+    "kafka_prod_ops_per_s": 100000.0,
+    "kafka_fetch_p50_ms": 25.0,
+    "kafka_fetch_ops_per_s": 400000.0,
+    "proxy_uds_cabi_qps": 60000.0,
+    "mysql_point_qps": 200000.0,
+    "mysql_write_qps": 10000.0,
+}
+
+
+def evaluate_round2_20x_gates(data: Dict[str, Any]) -> List[str]:
+    failures: List[str] = []
+    checks = [
+        ("sql_full_64c_tps", ">="), ("cg_batch_200_rows_per_s", ">="),
+        ("cg_cascade_delete_ms", "<="), ("resp_set_c64_ops_per_s", ">="),
+        ("resp_pipe64_get_ops_per_s", ">="), ("s3_put_16k_md5_ops_per_s", ">="),
+        ("s3_get_16k_ops_per_s", ">="), ("s3_head_ops_per_s", ">="),
+        ("es_aggs_hl_p50_ms", "<="), ("es_mixed_speedup_x", ">="),
+        ("kafka_prod_p50_ms", "<="), ("kafka_prod_ops_per_s", ">="),
+        ("kafka_fetch_p50_ms", "<="), ("kafka_fetch_ops_per_s", ">="),
+        ("proxy_uds_cabi_qps", ">="), ("mysql_point_qps", ">="),
+        ("mysql_write_qps", ">="),
+    ]
+    for key, op in checks:
+        if key not in data:
+            failures.append(f"round2.{key} missing from metrics JSON")
+            continue
+        val, limit = float(data[key]), ROUND2_20X_THRESHOLDS[key]
+        if (op == "<=" and val > limit) or (op == ">=" and val < limit):
+            failures.append(f"round2.{key}={val} failed gate {op} {limit}")
+    return failures
+
+
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="rdb + ORkv standalone/embedded/HA perf gate")
     p.add_argument("--rdb-bin", default="target/release/rdb")
@@ -391,6 +435,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--opt10-json", default="", help="Optional Initiative-10 metrics JSON to gate")
     p.add_argument("--v5-storage-json", default="", help="Optional V5 cluster & physical storage metrics JSON to gate")
     p.add_argument("--gap13-json", default="", help="Optional Initiative-13 gap-closure metrics JSON to gate")
+    p.add_argument("--round2-json", default="", help="Optional Initiative-15 Round-2 20x metrics JSON to gate")
     p.add_argument("--out", default="", help="Optional JSON output path")
     return p.parse_args()
 
@@ -432,6 +477,9 @@ def main() -> int:
         if args.gap13_json:
             gap13_metrics = json.loads(Path(args.gap13_json).read_text(encoding="utf-8"))
             failures.extend(evaluate_gap13_gates(gap13_metrics))
+        if args.round2_json:
+            r2_metrics = json.loads(Path(args.round2_json).read_text(encoding="utf-8"))
+            failures.extend(evaluate_round2_20x_gates(r2_metrics))
         report = {
             "ok": not failures,
             "clients": args.clients,

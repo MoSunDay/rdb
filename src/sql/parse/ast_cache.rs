@@ -162,6 +162,101 @@ pub fn cache_stats(cache: &AstCache) -> (u64, u64) {
     )
 }
 
+
+fn is_simple_ident(s: &str) -> bool {
+    !s.is_empty()
+        && s.as_bytes()[0].is_ascii_alphabetic()
+        && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+/// Zero-lexer, zero-DashMap fast path for literal point lookups/updates
+/// (`SELECT * FROM t WHERE pk = N` and `UPDATE t SET c = c + K WHERE pk = N`, `15-5`).
+pub fn try_fast_literal_point(sql: &str) -> Option<Statement> {
+    use super::ast::{BinOp, Expr, IndexHint, LimitValue, Query, SelectItem, TableRef};
+    use crate::sql::storage::schema::Value;
+    let bytes = sql.as_bytes();
+    if bytes.len() < 24 || bytes.len() > 160 {
+        return None;
+    }
+    let parts: Vec<&str> = sql.split_ascii_whitespace().collect();
+    if parts.len() == 8
+        && parts[0].eq_ignore_ascii_case("SELECT")
+        && parts[1] == "*"
+        && parts[2].eq_ignore_ascii_case("FROM")
+        && parts[4].eq_ignore_ascii_case("WHERE")
+        && parts[6] == "="
+        && is_simple_ident(parts[3])
+        && is_simple_ident(parts[5])
+    {
+        let n: i64 = parts[7].parse().ok()?;
+        return Some(Statement::Select(Query {
+            items: vec![SelectItem::Wildcard],
+            from: TableRef::Table {
+                name: parts[3].to_string(),
+                alias: None,
+                index_hint: IndexHint::Auto,
+            },
+            filter: Some(Expr::BinaryOp {
+                op: BinOp::Eq,
+                left: Box::new(Expr::Col {
+                    table: None,
+                    name: parts[5].to_string(),
+                }),
+                right: Box::new(Expr::Lit(Value::Int(n))),
+            }),
+            group_by: Vec::new(),
+            having: None,
+            order_by: Vec::new(),
+            limit: None,
+            offset: LimitValue::zero(),
+            distinct: false,
+            lock: None,
+        }));
+    }
+    if parts.len() == 12
+        && parts[0].eq_ignore_ascii_case("UPDATE")
+        && parts[2].eq_ignore_ascii_case("SET")
+        && parts[4] == "="
+        && parts[6] == "+"
+        && parts[8].eq_ignore_ascii_case("WHERE")
+        && parts[10] == "="
+        && is_simple_ident(parts[1])
+        && is_simple_ident(parts[3])
+        && is_simple_ident(parts[5])
+        && is_simple_ident(parts[9])
+    {
+        let delta: i64 = parts[7].parse().ok()?;
+        let pk: i64 = parts[11].parse().ok()?;
+        return Some(Statement::Update {
+            table: parts[1].to_string(),
+            assignments: vec![(
+                parts[3].to_string(),
+                Expr::BinaryOp {
+                    op: BinOp::Add,
+                    left: Box::new(Expr::Col {
+                        table: None,
+                        name: parts[5].to_string(),
+                    }),
+                    right: Box::new(Expr::Lit(Value::Int(delta))),
+                },
+            )],
+            filter: Some(Expr::BinaryOp {
+                op: BinOp::Eq,
+                left: Box::new(Expr::Col {
+                    table: None,
+                    name: parts[9].to_string(),
+                }),
+                right: Box::new(Expr::Lit(Value::Int(pk))),
+            }),
+            order_by: Vec::new(),
+            limit: None,
+            returning: Vec::new(),
+            or_ignore: false,
+        });
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

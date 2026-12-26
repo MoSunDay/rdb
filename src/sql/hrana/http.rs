@@ -26,7 +26,7 @@ const BODY_TIMEOUT: Duration = Duration::from_secs(60);
 const QUERY_TIMEOUT: Duration = Duration::from_secs(60);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 const KEEPALIVE_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
-const MAX_KEEPALIVE_REQS: usize = 1_000;
+const MAX_KEEPALIVE_REQS: usize = 100_000;
 
 static ACTIVE_CONNS: AtomicUsize = AtomicUsize::new(0);
 
