@@ -221,9 +221,9 @@ pub async fn exec_set_run(
         for sk in &search_invalidations {
             crate::search::hot_cache::invalidate(&shared.store, prefix, sk);
         }
+        conn.watches.clear();
     }
     drop(guards);
-    conn.watches.clear();
 
     let per_cmd_ms = start.elapsed().as_secs_f64() * 1000.0 / parsed.len() as f64;
     let mode = state::mode_label(shared.mode);
@@ -338,7 +338,8 @@ async fn exec_del_run(
         }
     }
 
-    let res = if batch.is_empty() {
+    let wrote = !batch.is_empty();
+    let res = if !wrote {
         Ok(())
     } else {
         commit_resp_batch(Arc::clone(&shared.store), batch).await
@@ -350,9 +351,11 @@ async fn exec_del_run(
         for sk in &search_invs {
             crate::search::hot_cache::invalidate(&shared.store, prefix, sk);
         }
+        if wrote {
+            conn.watches.clear();
+        }
     }
     drop(guards);
-    conn.watches.clear();
 
     let per_cmd_ms = start.elapsed().as_secs_f64() * 1000.0 / run.len() as f64;
     let mode = state::mode_label(shared.mode);
@@ -393,4 +396,110 @@ pub(super) fn build_meta_probe_keys(
         }
     }
     keys
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::testutil;
+    use crate::tx::watch::value_hash;
+
+    fn cmd(parts: &[&[u8]]) -> Vec<Vec<u8>> {
+        parts.iter().map(|p| p.to_vec()).collect()
+    }
+
+    #[tokio::test]
+    async fn pipeline_writes_invalidate_cross_conn_watch_and_preserve_watches_on_noop() {
+        let mut conf = testutil::test_config();
+        conf.keyspace_layout = crate::storage_port::keyspace::KeyspaceLayout::OrderedNative;
+        let sh = testutil::shared_with(conf);
+        let prefix = crate::storage_port::keyspace::KV_SLOT_FREE_PREFIX;
+
+        // 1. Cross-connection WATCH hash must change after pipelined SET / INCR / HSET / DEL.
+        let h_before = value_hash(&sh.store, prefix, b"wk");
+        let mut conn_b = ConnState::default();
+        let mut out = Vec::new();
+        let n = try_exec_write_run(
+            &sh,
+            &[cmd(&[b"SET", b"wk", b"10"]), cmd(&[b"SET", b"wk2", b"20"])],
+            &mut conn_b,
+            &mut out,
+        )
+        .await;
+        assert_eq!(n, 2);
+        assert_eq!(out, b"+OK\r\n+OK\r\n");
+        let h_after_set = value_hash(&sh.store, prefix, b"wk");
+        assert_ne!(h_before, h_after_set, "WATCH must detect pipelined SET");
+
+        out.clear();
+        let n = try_exec_write_run(
+            &sh,
+            &[cmd(&[b"INCR", b"wk"]), cmd(&[b"INCRBY", b"wk", b"5"])],
+            &mut conn_b,
+            &mut out,
+        )
+        .await;
+        assert_eq!(n, 2);
+        assert_eq!(out, b":11\r\n:16\r\n");
+        let h_after_incr = value_hash(&sh.store, prefix, b"wk");
+        assert_ne!(h_after_set, h_after_incr, "WATCH must detect pipelined INCR");
+
+        // 2. Failing/no-op pipelined INCR on non-int must NOT spuriously clear conn.watches.
+        let mut conn_a = ConnState::default();
+        conn_a.watches.push(crate::tx::session::WatchEntry { prefix: prefix.to_vec(), key: b"wk".to_vec(), hash: h_after_incr });
+        out.clear();
+        let _ = try_exec_write_run(
+            &sh,
+            &[cmd(&[b"SET", b"nan1", b"abc"]), cmd(&[b"SET", b"nan2", b"def"])],
+            &mut conn_b,
+            &mut out,
+        )
+        .await;
+        out.clear();
+        let n = try_exec_write_run(
+            &sh,
+            &[cmd(&[b"INCR", b"nan1"]), cmd(&[b"INCR", b"nan2"])],
+            &mut conn_a,
+            &mut out,
+        )
+        .await;
+        assert_eq!(n, 2);
+        assert!(
+            conn_a.watches.iter().any(|w| w.key == b"wk"),
+            "no-op/error pipeline run must not clear connection watches"
+        );
+
+        // 3. Pipelined SET with past EXAT must be immediately expired on read.
+        out.clear();
+        let n = try_exec_write_run(
+            &sh,
+            &[
+                cmd(&[b"SET", b"past1", b"v1", b"EXAT", b"1"]),
+                cmd(&[b"SET", b"past2", b"v2", b"EXAT", b"1"]),
+            ],
+            &mut conn_b,
+            &mut out,
+        )
+        .await;
+        assert_eq!(n, 2);
+        assert_eq!(out, b"+OK\r\n+OK\r\n");
+        let mut rout = Vec::new();
+        let rn = crate::resp::pipeline_read::try_exec_read_run(
+            &sh,
+            &[cmd(&[b"GET", b"past1"]), cmd(&[b"GET", b"past2"])],
+            2,
+            &mut rout,
+        );
+        assert_eq!(rn, 2);
+        assert_eq!(rout, b"$-1\r\n$-1\r\n");
+        rout.clear();
+        let rn2 = crate::resp::pipeline_read::try_exec_read_run(
+            &sh,
+            &[cmd(&[b"EXISTS", b"past1"]), cmd(&[b"EXISTS", b"past2"])],
+            2,
+            &mut rout,
+        );
+        assert_eq!(rn2, 2);
+        assert_eq!(rout, b":0\r\n:0\r\n");
+    }
 }

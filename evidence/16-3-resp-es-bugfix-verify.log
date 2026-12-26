@@ -1,0 +1,491 @@
+=== 1. cargo clippy --workspace --all-targets -- -D warnings ===
+    Checking rdb v0.3.0 (/root/rdb)
+    Checking rdb-sql-client v0.3.0 (/root/rdb/crates/rdb-sql-client)
+    Checking rdb-bench v0.3.0 (/root/rdb/bench)
+    Checking rdb-migrate v0.3.0 (/root/rdb/crates/rdb-migrate)
+    Checking rdb-sqlite-proxy v0.3.0 (/root/rdb/crates/rdb-sqlite-proxy)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 9.03s
+warning: the following packages contain code that will be rejected by a future version of Rust: proc-macro-error2 v2.0.1
+note: to see what the problems were, use the option `--future-incompat-report`, or run `cargo report future-incompatibilities --id 1`
+=== 2. cargo test -p rdb --lib resp:: ===
+   Compiling rdb v0.3.0 (/root/rdb)
+   Compiling rdb-sql-client v0.3.0 (/root/rdb/crates/rdb-sql-client)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 15.65s
+warning: the following packages contain code that will be rejected by a future version of Rust: proc-macro-error2 v2.0.1
+note: to see what the problems were, use the option `--future-incompat-report`, or run `cargo report future-incompatibilities --id 1`
+     Running unittests src/lib.rs (target/debug/build/rdb/3863f2831e870e94/out/rdb-3863f2831e870e94)
+
+running 33 tests
+test resp::codec::codec_tests::bulk_errors ... ok
+test resp::codec::codec_tests::bulk_length_is_capped ... ok
+test resp::codec::codec_tests::byte_by_byte_is_incomplete_until_full ... ok
+test resp::codec::codec_tests::dollar_first_byte_is_invalid_message ... ok
+test resp::codec::codec_tests::huge_multibulk_header_is_incomplete_without_giant_prealloc ... ok
+test resp::codec::codec_tests::inline_basics ... ok
+test resp::codec::codec_tests::inline_empty_line_completes_with_no_args ... ok
+test resp::client::tests::auth_then_ping_roundtrip ... ok
+test resp::client::tests::auth_rejection_is_an_error ... ok
+test resp::client::tests::parses_array_bulk_integer_null ... ok
+test resp::codec::codec_tests::inline_quotes_and_escapes ... ok
+test resp::codec::codec_tests::inline_unbalanced_quotes ... ok
+test resp::codec::codec_tests::multibulk_count_is_capped ... ok
+test resp::codec::codec_tests::multibulk_errors ... ok
+test resp::codec::codec_tests::pipelined_commands ... ok
+test resp::codec::codec_tests::roundtrip_get ... ok
+test resp::codec::codec_tests::writers_append_to_existing ... ok
+test resp::codec::codec_tests::zero_arg_and_empty_bulk ... ok
+test resp::codec::codec_tests::writers_byte_exact ... ok
+test resp::conn::tests::exceeds_conn_cap_boundary ... ok
+test resp::conn::tests::ct_eq_is_exact_and_length_aware ... ok
+test resp::conn::tests::exceeds_preauth_cap_boundary ... ok
+test resp::conn::tests::may_block_covers_exactly_the_parking_commands ... ok
+test resp::conn::tests::preauth_expired_only_for_stalled_unauthenticated_reads ... ok
+test resp::codec::codec_tests::inline_unterminated_line_is_capped_at_64kb ... ok
+test resp::resp3::tests::encodes_all_resp3_primitive_and_aggregate_types ... ok
+test resp::resp3::tests::hello_reply_respects_proto_version ... ok
+test resp::codec::codec_tests::inline_line_with_newline_beyond_64kb_still_parses ... ok
+test resp::resp3::tests::translates_nulls_maps_sets_doubles_and_binary_bulks ... ok
+test resp::pipeline_read::tests::batched_get_exists_mget_preserve_ttl_wrongtype_and_resp3 ... ok
+test resp::pipeline_batch::tests::pipeline_writes_invalidate_cross_conn_watch_and_preserve_watches_on_noop ... ok
+test resp::write_group_commit::tests::concurrent_32_writers_coalesce_and_persist_rpo_zero ... ok
+test resp::tests::bind_error_text_and_serve_roundtrip ... ok
+
+test result: ok. 33 passed; 0 failed; 0 ignored; 0 measured; 1458 filtered out; finished in 0.07s
+
+=== 3. cargo test -p rdb --lib tx::watch ===
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.17s
+warning: the following packages contain code that will be rejected by a future version of Rust: proc-macro-error2 v2.0.1
+note: to see what the problems were, use the option `--future-incompat-report`, or run `cargo report future-incompatibilities --id 1`
+     Running unittests src/lib.rs (target/debug/build/rdb/3863f2831e870e94/out/rdb-3863f2831e870e94)
+
+running 2 tests
+test tx::watch::tests::hash_tracks_search_family ... ok
+test tx::watch::tests::hash_tracks_all_layouts ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 1489 filtered out; finished in 0.03s
+
+=== 4. cargo test -p rdb --lib command:: ===
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.15s
+warning: the following packages contain code that will be rejected by a future version of Rust: proc-macro-error2 v2.0.1
+note: to see what the problems were, use the option `--future-incompat-report`, or run `cargo report future-incompatibilities --id 1`
+     Running unittests src/lib.rs (target/debug/build/rdb/3863f2831e870e94/out/rdb-3863f2831e870e94)
+
+running 253 tests
+test command::bitops::tests::pos_op::bitop_arity_crossslot_and_bad_op ... ok
+test command::bitops::tests::pos_op::bitpos_documented_rules ... ok
+test command::bitops::tests::pos_op::bitop_dest_overwrites_hash_and_clears_ttl ... ok
+test command::bitops::tests::pos_op::bitop_algebra_with_different_lengths ... ok
+test command::bitops::tests::pos_op::bitpos_errors ... ok
+test command::bitops::tests::set_get_count::bitcount_full_negative_and_bit_mode ... ok
+test command::bitops::tests::set_get_count::bitcount_syntax_and_integer_errors ... ok
+test command::bitops::tests::set_get_count::setbit_getbit_errors_and_arity ... ok
+test command::bitops::tests::set_get_count::setbit_getbit_roundtrip_across_byte_boundaries ... ok
+test command::bitops::tests::set_get_count::setbit_preserves_ttl ... ok
+test command::bitops::tests::set_get_count::wrongtype_rejections ... ok
+test command::cluster::tests::gate_blocks_non_init_until_ready ... ok
+test command::cluster::tests::info_bulk_exact_after_init ... ok
+test command::cluster::tests::init_applies_instances_and_replies_done ... ok
+test command::cluster::tests::init_refused_when_not_leader ... ok
+test command::cluster::tests::init_seeds_leader_binds_into_sql_nodes ... ok
+test command::cluster::tests::nodes_three_lines_uuids_myself_and_slot_ranges ... ok
+test command::cluster::tests::slots_single_node_reports_full_zero_to_16383_range ... ok
+test command::cluster::tests::slots_structure_byte_exact ... ok
+test command::cluster::tests::test_subcommand_always_moved ... ok
+test command::cluster_slot::tests::asking_sets_single_shot_flag ... ok
+test command::cluster_slot::tests::getkeysinslot_lists_only_top_level_keys ... ok
+test command::cluster_slot::tests::keyslot_computes_hash_tag_slot ... ok
+test command::cmd_meta::tests::lookup_tests::lookup_meta_matches_case_insensitively ... ok
+test command::cmd_meta::tests::lookup_tests::no_duplicate_names_and_nonzero_arity ... ok
+test command::cmd_meta::tests::registry_sync_tests::every_meta_row_is_registered ... ok
+test command::cmd_meta::tests::registry_sync_tests::table_covers_registry_count ... ok
+test command::cmd_meta::tests::routing_consistency_tests::routing_key_position_is_also_a_queue_key ... ok
+test command::hash_scan::tests::pick_many_negative_count_bound_survives_i64_min ... ok
+test command::hash_scan::tests::pick_many_positive_and_zero_bounds ... ok
+test command::cluster_slot::tests::nodes_and_slots_attribute_migrated_slot ... ok
+test command::cluster_slot::tests::setslot_migrating_importing_stable_tables ... ok
+test command::cluster_slot::tests::setslot_node_updates_owner_map_and_raft_key ... ok
+test command::hash_tests::hash_cardinality_stays_exact_across_writes ... ok
+test command::hash_tests::hash_commands_reject_string_key ... ok
+test command::hash_tests::hgetall_hkeys_hvals_ordered ... ok
+test command::hash_tests::hincrby_and_errors ... ok
+test command::hash_tests::hincrbyfloat_roundtrip_and_errors ... ok
+test command::hash_tests::hlen_hexists_hstrlen ... ok
+test command::hash_tests::hmget_mixed_nulls_in_order ... ok
+test command::hash_tests::hmset_arity_and_wrongtype ... ok
+test command::hash_tests::hmset_writes_fields_and_replies_ok ... ok
+test command::hash_tests::hrandfield_count_semantics ... ok
+test command::hash_tests::hscan_pages_over_an_empty_field ... ok
+test command::hll::tests::hll_accuracy_and_merge ... ok
+test command::hash_tests::hscan_pages_with_count_and_match ... ok
+test command::hash_tests::hset_multi_pair_counts_and_arity ... ok
+test command::hash_tests::hsetnx_then_hdel_deletes_empty_key ... ok
+test command::json_arr_tests::arrappend_and_arrpop ... ok
+test command::json_arr_tests::arrindex_window_semantics ... ok
+test command::json_arr_tests::arrinsert_positions ... ok
+test command::json_path::tests::display_is_canonical_legacy_form ... ok
+test command::json_path::tests::get_at_walks_and_misses ... ok
+test command::json_path::tests::parse_accepts_legacy_forms ... ok
+test command::json_path::tests::parse_rejects_everything_wilder ... ok
+test command::json_path::tests::remove_at_field_index_and_misses ... ok
+test command::json_path::tests::set_at_replaces_root_autocreates_and_appends ... ok
+test command::json_arr_tests::arrtrim_inclusive_windows ... ok
+test command::json_arr_tests::objkeys_objlen_order_and_errors ... ok
+test command::json_arr_tests::ttl_interplay_lazy_purge ... ok
+test command::json_tests::del_paths_and_root ... ok
+test command::json_tests::get_roundtrip_is_byte_stable_and_multipath ... ok
+test command::json_tests::mget_multi_key_and_crossslot ... ok
+test command::json_tests::numincrby_formats ... ok
+test command::json_tests::set_root_nested_autocreate_and_conditions ... ok
+test command::json_tests::strappend_and_strlen ... ok
+test command::json_tests::type_names_integer_vs_number ... ok
+test command::keys::tests::arity_errors_for_every_handler ... ok
+test command::keys::tests::del_and_exists_crossslot_replied_error ... ok
+test command::keys::tests::expire_flag_matrix ... ok
+test command::keys::tests::expire_in_past_deletes_and_expireat_absolute ... ok
+test command::keys::tests::keys_pattern_and_randomkey ... ok
+test command::keys::tests::rename_crossslot_dst_not_created ... ok
+test command::keys::tests::rename_moves_raw_and_ttl_records ... ok
+test command::keys::tests::rename_moves_whole_typed_family ... ok
+test command::keys::tests::rename_stream_moves_offset_ledger ... ok
+test command::keys::tests::scan_pages_match_count_and_errors ... ok
+test command::keys::tests::scan_type_filter_and_syntax_errors ... ok
+test command::keys::tests::ttl_pttl_persist_flow ... ok
+test command::keys::tests::ttl_rounds_half_up_like_redis ... ok
+test command::keys::tests::type_exists_and_del_roundtrip ... ok
+test command::keys::tests_stream::exists_type_del_see_stream ... ok
+test command::keys::tests_stream::rename_stream_ordinary_name_moves_entries_and_evicts_offsets ... ok
+test command::keys::tests_stream::rename_stream_window_rules ... ok
+test command::keys_scan::tests::collect_user_keys_filters_by_type ... ok
+test command::keys_scan::tests::collect_user_keys_pages_by_count_with_resume ... ok
+test command::keys_scan::tests::user_key_of_splits_raw_meta_elements_and_index ... ok
+test command::keys_scan::tests::collect_user_keys_skips_internal_records_and_filters ... ok
+test command::keys_scan::tests::empty_results_are_ok_not_fabricated ... ok
+test command::keys_scan::tests::random_user_key_wraps_to_some_key ... ok
+test command::list_cmd::list_tests::lindex_positions ... ok
+test command::list_cmd::list_tests::list_more_tests::blmove_immediate_moves_element ... ok
+test command::list_cmd::list_tests::list_more_tests::blmove_timeout_brpoplpush_immediate ... ok
+test command::list_cmd::list_tests::list_more_tests::blmove_wrongtype_dst_precheck_keeps_src ... ok
+test command::list_cmd::list_tests::list_more_tests::blpop_crossslot ... ok
+test command::list_cmd::list_tests::list_more_tests::blpop_immediate_and_multi_key_order ... ok
+test command::list_cmd::list_tests::list_more_tests::blpop_timeout_and_bad_timeout ... ok
+test command::list_cmd::list_tests::list_more_tests::brpop_immediate_and_timeout ... ok
+test command::list_cmd::list_tests::list_more_tests::linsert_before_after_and_errors ... ok
+test command::list_cmd::list_tests::list_more_tests::parse_timeout_clamps_huge_values ... ok
+test command::list_cmd::list_tests::list_more_tests::lmove_crossslot_and_rpoplpush ... ok
+test command::list_cmd::list_tests::list_more_tests::lmove_directions_rotation_and_null ... ok
+test command::list_cmd::list_tests::list_more_tests::lpos_rank_count_maxlen ... ok
+test command::list_cmd::list_tests::lpop_count_variants_and_errors ... ok
+test command::list_cmd::list_tests::lpop_single_and_drain_deletes_key ... ok
+test command::list_cmd::list_tests::lrange_clamps_and_missing ... ok
+test command::list_cmd::list_tests::lrem_counts_directions_and_missing ... ok
+test command::list_cmd::list_tests::lset_ok_missing_and_out_of_range ... ok
+test command::list_cmd::list_tests::ltrim_keeps_window_or_deletes ... ok
+test command::list_cmd::list_tests::push_arity_and_pushx_on_missing ... ok
+test command::list_cmd::list_tests::push_order_and_llen ... ok
+test command::list_cmd::list_tests::rpop_mirrors_lpop ... ok
+test command::list_mpop::tests::lmpop_all_empty_or_missing_is_null_array ... ok
+test command::list_mpop::tests::lmpop_crossslot_and_argument_errors ... ok
+test command::list_mpop::tests::lmpop_left_first_non_empty_in_order ... ok
+test command::list_mpop::tests::lmpop_right_order_matches_rpop ... ok
+test command::migrate::task::tests::failed_task_records_json_and_releases_busy ... ok
+test command::migrate::task::tests::list_without_task_is_an_empty_bulk ... ok
+test command::migrate::task::tests::task_arity_falls_back_to_helper ... ok
+test command::migrate::task::tests::task_busy_guard_refuses_concurrent_run ... ok
+test command::migrate::task::tests::task_orchestrates_full_reshard_protocol ... ok
+test command::migrate::task::tests::task_rejects_non_numeric_and_out_of_range_slot ... ok
+test command::migrate::tests::helper_is_an_error_reply ... ok
+test command::raft_cmd::tests::get_value_containing_crlf_keeps_bulk_framing ... ok
+test command::raft_cmd::tests::help_for_empty_unknown_and_uppercase ... ok
+test command::readonly::tests::allowed_table_resolves_through_the_registry ... ok
+test command::readonly::tests::empty_and_unknown_names_are_denied ... ok
+test command::readonly::tests::json_reads_and_ft_reads_are_allowed ... ok
+test command::readonly::tests::mutating_commands_are_denied ... ok
+test command::raft_cmd::tests::set_get_roundtrip_bulk_reply ... ok
+test command::raft_cmd::tests::set_not_leader_error ... ok
+test command::raft_cmd::tests::stats_leader_nodes_replies ... ok
+test command::server_cmd::tests::command_count_and_subcommand_errors ... ok
+test command::server_cmd::tests::command_docs_flat_pairs ... ok
+test command::server_cmd::tests::command_getkeys_resolves_positions ... ok
+test command::server_cmd::tests::command_info_known_and_unknown_names ... ok
+test command::server_cmd::tests::command_top_level_framing_matches_table ... ok
+test command::server_cmd::tests::dbsize_counts_live_roots_only ... ok
+test command::server_cmd::tests::echo_and_select_replies ... ok
+test command::server_cmd::tests::flushdb_wipes_user_keys_preserves_control_plane ... ok
+test command::server_cmd::tests::info_sections_filter_and_concatenate ... ok
+test command::set_tests::sadd_srem_counts_and_key_lifetime ... ok
+test command::set_tests::set_algebra_read_variants ... ok
+test command::set_tests::set_algebra_store_variants ... ok
+test command::set_tests::set_cardinality_stays_exact_across_writes ... ok
+test command::set_tests::sintercard_card_limit_and_missing_keys ... ok
+test command::set_tests::sintercard_errors ... ok
+test command::set_tests::sismember_and_smismember ... ok
+test command::set_tests::smove_both_directions_and_crossslot ... ok
+test command::set_tests::smove_semantics_and_wrongtype ... ok
+test command::set_tests::spop_corrupt_empty_members_fails ... ok
+test command::set_tests::spop_negative_count_errors_and_keeps_set ... ok
+test command::set_tests::spop_shrinks_and_deletes_key ... ok
+test command::set_tests::srandmember_negative_repeats ... ok
+test command::set_tests::sscan_negated_class_match_over_empty_member ... ok
+test command::set_tests::sscan_pages_and_matches ... ok
+test command::set_tests::sscan_pages_over_an_empty_member ... ok
+test command::string::set_opts_tests::set_ex_px_nx_xx_keepttl_get_full_option_matrix ... ok
+test command::string::set_opts_tests::set_invalid_expire_time_zero_and_negative ... ok
+test command::string::set_opts_tests::set_keepttl_plus_ex_is_syntax_error ... ok
+test command::string::set_opts_tests::set_nx_veto_nil_and_get_returns_old_value_or_nil ... ok
+test command::string::tests::get_set_del_arity_errors ... ok
+test command::string::tests::get_wrongtype_on_non_string_key ... ok
+test command::string::tests::mget_crossslot_replies_error ... ok
+test command::string::tests::mget_empty_string_value_is_empty_bulk_not_null ... ok
+test command::string::tests::mget_null_for_missing_and_empty ... ok
+test command::string::tests::mget_wrongtype_on_non_string_key ... ok
+test command::string::tests::mset_crossslot_writes_nothing ... ok
+test command::string::tests::mset_even_success_odd_error_returned ... ok
+test command::string::tests::mset_zero_args_is_arity_error ... ok
+test command::string::tests::ping_quit_config_replies ... ok
+test command::string::tests::set_get_del_roundtrip_with_del_bug_fix ... ok
+test command::string_incr::tests::incr_family_preserves_ttl ... ok
+test command::string_incr::tests::incr_non_integer_and_overflow_errors ... ok
+test command::string_opts::tests::bad_expire_values_error ... ok
+test command::string_opts::tests::conflicts_and_duplicates_are_syntax_errors ... ok
+test command::string_opts::tests::plain_and_single_options_parse ... ok
+test command::string_opts::tests::resolve_ttl_maths ... ok
+test command::string_incr::tests::incr_wrongtype_against_hash ... ok
+test command::string_incr::tests::incrbyfloat_math_and_errors ... ok
+test command::string_incr::tests::missing_key_math_and_arity ... ok
+test command::string_rw::tests::append_extends_and_keeps_ttl ... ok
+test command::string_rw::tests::getdel_returns_old_value_and_removes_the_key ... ok
+test command::string_rw::tests::getrange_negatives_and_clamps ... ok
+test command::string_rw::tests::getset_replies_old_clears_ttl_and_setnx_vetoes ... ok
+test command::string_rw::tests::setex_psetex_validate_ttl_and_overwrite_any_kind ... ok
+test command::tests::panic_payload_strings_and_ints ... ok
+test command::string_rw::tests::setrange_pads_overwrites_and_deletes_empty_results ... ok
+test command::string_rw::tests::wrongtype_against_hash_for_every_command ... ok
+test command::tests::dispatch_survives_poisoned_routing_locks ... ok
+test command::tests::redirect_importing_gate_serves_only_asking ... ok
+test command::tx_cmd::tests::multi_open_close_cycle ... ok
+test command::tests::redirect_migrating_missing_key_asks_to_destination ... ok
+test command::tx_cmd::tests::watch_inside_multi_is_dirty ... ok
+test command::tests::redirect_owner_map_override_wins_over_band ... ok
+test command::tx_cmd::tests::watch_covers_the_stream_window ... ok
+test command::tests::redirect_survives_poisoned_routing_locks ... ok
+test command::tx_cmd::tests::watch_records_hashes_and_unwatch_clears ... ok
+test command::vectorset_tests::ttl_survives_vadd_and_expires ... ok
+test command::vectorset_tests::vadd_argument_errors ... ok
+test command::vectorset_tests::vadd_fp16_blob_and_attribute_preservation ... ok
+test command::vectorset_tests::vadd_values_creates_readd_replaces_vector ... ok
+test command::vectorset_tests::vcard_vdim_missing_key ... ok
+test command::vectorset_tests::vrem_and_last_element_family_delete ... ok
+test command::vectorset_tests::vsetattr_vgetattr_roundtrip_and_clear ... ok
+test command::vectorset_tests::vsim_attribs_and_errors ... ok
+test command::vectorset_tests::vsim_ranking_count_and_flags ... ok
+test command::zset_cmd::zset_tests::zadd_adds_and_reports_new_members ... ok
+test command::zset_cmd::zset_tests::zadd_ch_ignores_same_score_readds ... ok
+test command::zset_cmd::zset_tests::zadd_gt_lt_add_new_members ... ok
+test command::zset_cmd::zset_tests::zadd_incr_bulk_and_null_replies ... ok
+test command::zset_cmd::zset_tests::zadd_incr_negative_zero_keeps_sign ... ok
+test command::zset_cmd::zset_tests::zadd_nx_xx_gt_lt_flags ... ok
+test command::zset_cmd::zset_tests::zadd_option_conflicts_and_incr_arity ... ok
+test command::zset_cmd::zset_tests::zadd_wrongtype_on_string_and_hash_keys ... ok
+test command::zset_cmd::zset_tests::zcount_score_bounds ... ok
+test command::zset_cmd::zset_tests::zincrby_adds_updates_and_rejects_nan ... ok
+test command::zset_cmd::zset_tests::zincrby_negative_zero_on_new_member_keeps_sign ... ok
+test command::zset_cmd::zset_tests::zpopmin_zpopmax_flat_replies ... ok
+test command::zset_cmd::zset_tests::zrandmember_shapes ... ok
+test command::zset_cmd::zset_tests::zrank_zrevrank_withscore ... ok
+test command::zset_cmd::zset_tests::zrem_removes_and_deletes_empty_zset ... ok
+test command::zset_cmd::zset_tests::zscan_pages_over_an_empty_member ... ok
+test command::zset_cmd::zset_tests::zscore_and_zmscore_formats ... ok
+test command::zset_range::zset_range_tests::zrange_byscore_rev_and_limit ... ok
+test command::zset_range::zset_range_tests::zrange_family_missing_key_replies_empty_array ... ok
+test command::zset_range::zset_range_tests::zrange_option_errors ... ok
+test command::zset_range::zset_range_tests::zrange_rank_mode_negatives_rev_withscores ... ok
+test command::zset_range::zset_range_tests::zrangebylex_zrevrangebylex_zlexcount ... ok
+test command::zset_range::zset_range_tests::zrangebyscore_and_zrevrangebyscore ... ok
+test command::zset_range::zset_range_tests::zrangebyscore_exclusive_bounds_and_signed_zero ... ok
+test command::zset_range::zset_range_tests::zrevrange_rank_windows_descending ... ok
+test command::zset_range::zset_range_tests::zrevrange_withscores_and_errors ... ok
+test command::zset_read::zset_read_tests::zcount_negative_and_infinite_windows ... ok
+test command::zset_read::zset_read_tests::zcount_zero_lower_bound_counts_negative_zero ... ok
+test command::zset_read::zset_read_tests::zmscore_duplicate_and_absent_members_keep_reply_shape ... ok
+test command::zset_read::zset_read_tests::zrangebylex_family_rejects_withscores ... ok
+test command::zset_read::zset_read_tests::zrangebyscore_inclusive_zero_includes_negative_zero_members ... ok
+test command::zset_read::zset_read_tests::zrank_counts_equal_scores_by_member ... ok
+test command::zset_read::zset_read_tests::zreads_wrongtype_and_missing ... ok
+test command::zset_read::zset_read_tests::zscore_serializes_negative_zero_as_minus_zero ... ok
+test command::zset_remops::zset_ops_tests::bzpopmax_immediate_and_wrongtype ... ok
+test command::zset_remops::zset_ops_tests::bzpopmin_immediate_and_timeout ... ok
+test command::zset_remops::zset_ops_tests::zinterstore_and_zdiffstore ... ok
+test command::zset_remops::zset_ops_tests::zremrangebylex_inclusive_bounds ... ok
+test command::zset_remops::zset_ops_tests::zremrangebyrank_window_negatives_and_drain ... ok
+test command::zset_remops::zset_ops_tests::zremrangebyscore_exclusive_bounds ... ok
+test command::zset_remops::zset_ops_tests::zremrangebyscore_inclusive_zero_min_removes_negative_zero_members ... ok
+test command::zset_remops::zset_ops_tests::zscan_full_cursor_loop_and_match ... ok
+test command::zset_remops::zset_ops_tests::zscan_withscores_interleave_and_errors ... ok
+test command::zset_remops::zset_ops_tests::zunionstore_dest_overwrite_and_crossslot ... ok
+test command::zset_remops::zset_ops_tests::zunionstore_error_replies ... ok
+test command::zset_remops::zset_ops_tests::zunionstore_sum_weights_aggregate ... ok
+
+test result: ok. 253 passed; 0 failed; 0 ignored; 0 measured; 1238 filtered out; finished in 5.72s
+
+=== 5. cargo test -p rdb --lib es:: ===
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.15s
+warning: the following packages contain code that will be rejected by a future version of Rust: proc-macro-error2 v2.0.1
+note: to see what the problems were, use the option `--future-incompat-report`, or run `cargo report future-incompatibilities --id 1`
+     Running unittests src/lib.rs (target/debug/build/rdb/3863f2831e870e94/out/rdb-3863f2831e870e94)
+
+running 50 tests
+test es::bulk::tests::bulk_ops_cap_boundary ... ok
+test es::bulk::tests::missing_source_is_reported_with_action ... ok
+test es::bulk::tests::auto_id_index_without_id ... ok
+test es::bulk::tests::bad_json_and_unknown_action_carry_line_numbers ... ok
+test es::bulk::tests::pairs_blank_lines_and_crlf ... ok
+test es::dsl::dsl_tests::defaults_for_empty_bodies ... ok
+test es::dsl::dsl_tests::bool_nesting_and_arrays ... ok
+test es::dsl::dsl_tests::knn_defaults_and_bounds ... ok
+test es::dsl::dsl_tests::match_phrase_forms ... ok
+test es::dsl::dsl_tests::match_shorthand_and_operator ... ok
+test es::dsl::dsl_tests::minimum_should_match_shapes ... ok
+test es::dsl::dsl_tests::prefix_forms ... ok
+test es::dsl::dsl_tests::sort_forms ... ok
+test es::dsl::dsl_tests::source_forms ... ok
+test es::dsl::dsl_tests::term_terms_and_range ... ok
+test es::eval::eval_tests::nprobe_mapping ... ok
+test es::dsl::dsl_tests::term_value_object_form ... ok
+test es::dsl::dsl_tests::window_limit_and_unknown_query ... ok
+test es::exec::tests::default_sort_is_score_desc ... ok
+test es::eval::eval_tests::set_ops_union_and_intersect ... ok
+test es::guard::tests::cap_of_config_semantics ... ok
+test es::guard::tests::enter_release_and_refusal ... ok
+test es::http::http_tests::bodyless_method_with_body_is_rejected ... ok
+test es::http::http_tests::bulk_with_100_continue ... ok
+test es::http::tests::bearer_authorization ... ok
+test es::http::tests::body_framing_rules ... ok
+test es::http::tests::request_line_and_headers ... ok
+test es::http::tests::target_split_and_percent_decoding ... ok
+test es::http_chunked::tests::gzip_decompression_roundtrip_and_cap ... ok
+test es::http_chunked::tests::keep_alive_rules_match_http_1_1_and_1_0 ... ok
+test es::mapping::tests::dense_vector_dims_validation ... ok
+test es::mapping::tests::empty_and_absent_mappings_are_empty_schemas ... ok
+test es::mapping::tests::roundtrip_all_field_types ... ok
+test es::mapping::tests::unknown_type_and_duplicates ... ok
+test es::misc::tests::cat_table_format ... ok
+test es::http::http_tests::protocol_errors ... ok
+test es::reply::tests::bulk_item_variants ... ok
+test es::reply::tests::doc_shapes ... ok
+test es::reply::tests::error_envelope_shape ... ok
+test es::reply::tests::reason_phrases ... ok
+test es::source::tests::filter_source_include_exclude_wildcards ... ok
+test es::source::tests::path_get_walks_dotted_paths ... ok
+test es::source::tests::sortval_ordering_and_missing_last ... ok
+test rtypes::tests::lowercase_field_names_are_rejected_or_ignored ... ok
+test rtypes::tests::parse_go_produced_sample ... ok
+test rtypes::tests::round_trip_byte_for_byte ... ok
+test rtypes::tests::serialize_matches_go_encoding_json ... ok
+test es::http::http_tests::full_surface_over_raw_sockets ... ok
+test es::ops_ext::tests::delete_by_query_paginates_across_batches_and_bulk_same_doc_patch_matches_cold ... ok
+test es::dsl::dsl_tests::query_string_reuses_shared_tree ... ok
+
+test result: ok. 50 passed; 0 failed; 0 ignored; 0 measured; 1441 filtered out; finished in 0.78s
+
+=== 6. cargo test -p rdb --lib search:: ===
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.14s
+warning: the following packages contain code that will be rejected by a future version of Rust: proc-macro-error2 v2.0.1
+note: to see what the problems were, use the option `--future-incompat-report`, or run `cargo report future-incompatibilities --id 1`
+     Running unittests src/lib.rs (target/debug/build/rdb/3863f2831e870e94/out/rdb-3863f2831e870e94)
+
+running 56 tests
+test search::bm25::tests::idf_is_positive_and_decreasing_in_df ... ok
+test search::ann::partition::tests::partition_codec_roundtrip ... ok
+test search::bm25::tests::longer_docs_are_penalized ... ok
+test search::bm25::tests::term_score_matches_hand_computation ... ok
+test search::ann::kmeans::tests::kmeans_recovers_two_clusters ... ok
+test search::bm25::tests::topk_orders_and_evicts ... ok
+test search::bm25::tests::topk_zero_capacity_is_inert ... ok
+test search::eval_tree::tests::adjacency_chains ... ok
+test search::eval_tree::tests::bigram_tokens_are_adjacent_ordinals ... ok
+test search::eval_tree::tests::chain_requires_contiguous_run_not_just_membership ... ok
+test search::eval_tree::tests::single_term_chain_matches ... ok
+test search::highlight::tests::doc_case_insensitive_matches_keel_original_text ... ok
+test search::highlight::tests::doc_multiple_hits_never_nest ... ok
+test search::highlight::tests::doc_skips_non_string_values_missing_fields_and_bad_json ... ok
+test search::highlight::tests::doc_without_terms_or_hits_round_trips_bytes ... ok
+test search::ann::tests::knn_sorts_nan_distances_without_panicking ... ok
+test search::highlight::tests::doc_wraps_hits_with_default_tags ... ok
+test search::highlight::tests::doc_wraps_with_custom_tags_and_prefix_hits ... ok
+test search::eval_tree::tests::stopword_term_and_phrase_match_nothing ... ok
+test search::highlight::tests::spans_match_tokenize_on_latin_samples ... ok
+test search::eval_tree::tests::all_stopword_phrase_matches_keyword_raw_bytes ... ok
+test search::highlight::tests::terms_collect_exact_prefix_and_skip_not_stopwords_dupes ... ok
+test search::highlight::tests::terms_skip_not_subtree_and_phrases_go_exact ... ok
+test search::index_codec::numval::tests::numval_roundtrip_and_range ... ok
+test search::index_codec::posting::tests::centroids_roundtrip ... ok
+test search::index_codec::posting::tests::posting2_delta_roundtrip_edges ... ok
+test search::index_codec::posting::tests::posting2_roundtrip_empty_and_multi_positions ... ok
+test search::index_codec::posting::tests::posting2_truncated_inputs_reject ... ok
+test search::index_codec::posting::tests::posting_upsert_keeps_docid_order ... ok
+test search::index_codec::tests::doc_roundtrip ... ok
+test search::index_codec::tests::meta_roundtrip ... ok
+test search::index_codec::tests::meta_tail_roundtrip_and_pre_v2_default ... ok
+test search::quant::tests::degenerate_axis_does_not_nan ... ok
+test search::quant::tests::encode_clamps_out_of_calibration ... ok
+test search::quant::tests::l2_dequant_matches_decode_then_l2 ... ok
+test search::quant::tests::roundtrip_error_bounded_by_half_scale_per_axis ... ok
+test search::query_tree::tests::keyword_scoped_leaves_carry_raw_bytes ... ok
+test search::query_tree::tests::keywords_or_and_not ... ok
+test search::query_tree::tests::match_all_and_empty ... ok
+test search::query_tree::tests::numeric_ranges ... ok
+test search::query_tree::tests::phrases_and_prefix ... ok
+test search::highlight::tests::spans_are_byte_offsets_into_the_whole_text ... ok
+test search::query_tree::tests::query_string_dialect ... ok
+test search::query_tree::tests::unterminated_phrase_takes_rest ... ok
+test search::query_tree::tests::v1_compat_terms_and_scopes ... ok
+test search::tokenize::tests::known_words_segment_and_roundtrip_concat ... ok
+test search::slot_table::tests::slot_table_builds_columns_and_patches_insert_update_delete ... ok
+test search::tokenize::tests::latin_lowercases_and_drops_punct ... ok
+test search::tokenize::tests::lone_han_char_emits_itself ... ok
+test search::tokenize::tests::mixed_text_has_both_scripts ... ok
+test search::tokenize::tests::tf_counts_duplicates_in_order ... ok
+test search::highlight::tests::doc_wraps_cjk_word_and_bigram_spans ... ok
+test search::vecmath::tests::cosine_reference_points ... ok
+test search::vecmath::tests::l2_reference_points ... ok
+test search::highlight::tests::spans_match_tokenize_on_mixed_and_cjk_samples ... ok
+test search::tokenize::tests::unknown_han_falls_back_to_bigrams ... ok
+
+test result: ok. 56 passed; 0 failed; 0 ignored; 0 measured; 1435 filtered out; finished in 0.76s
+
+=== 7. cargo test --test es ===
+   Compiling rdb v0.3.0 (/root/rdb)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.97s
+warning: the following packages contain code that will be rejected by a future version of Rust: proc-macro-error2 v2.0.1
+note: to see what the problems were, use the option `--future-incompat-report`, or run `cargo report future-incompatibilities --id 1`
+     Running tests/es/main.rs (target/debug/build/rdb/e3033ce232fb92ad/out/es-e3033ce232fb92ad)
+
+running 14 tests
+test es_bulk_batch_cache_e2e::es_bulk_single_batch_and_hot_cache_strong_consistency ... ok
+test es_auth_e2e::bearer_gate_covers_the_whole_surface ... ok
+test es_bulk_interop_e2e::es_bulk_auto_id_items ... ok
+test es_bulk_batch_cache_e2e::es_hot_cache_respects_passive_ttl_expiry ... ok
+test es_e2e::docs_crud_and_bulk_wire ... ok
+test es_protocol_conformance_e2e::es_keepalive_chunked_gzip_bulk_update_aggs_highlight_aliases_mget_knn ... ok
+test es_e2e::es_node_keeps_resp_plane ... ok
+test es_e2e::front_meta_and_index_lifecycle ... ok
+test es_search_e2e::es_stopwords_across_fronts ... ok
+test es_search_e2e::dsl_matrix ... ok
+test es_search_e2e::dsl_v2_phrase_prefix_qs_msm ... ok
+test es_search_e2e::keyword_exact_case_both_fronts ... ok
+test es_bulk_interop_e2e::es_bulk_and_ttl_interop ... ok
+test es_search_e2e::resp_es_interop_one_kernel ... ok
+
+test result: ok. 14 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.29s
+
+=== 8. LINE COUNTS (16-3) ===
+  505 src/resp/pipeline_batch.rs
+  434 src/resp/pipeline_batch_ops.rs
+  385 src/es/ops_ext.rs
+  364 src/es/bulk_batch.rs
+  490 src/search/hot_cache.rs
+  271 src/search/slot_table.rs
+ 2449 total
+FILES_OVER_800=0
+ZERO_FORBIDDEN_DEPS
+ALL_16_3_GATES_PASSED

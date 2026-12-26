@@ -150,6 +150,8 @@ pub(super) async fn exec_incr_run(
     }
 
     let mut batch = WriteBatch::with_capacity(states.len() * 2);
+    let mut stream_reaps: Vec<Vec<u8>> = Vec::new();
+    let mut search_invs: Vec<Vec<u8>> = Vec::new();
     for (key, st) in &states {
         if let IncrKeyState::Int {
             val,
@@ -161,19 +163,36 @@ pub(super) async fn exec_incr_run(
             if let Some((kind, old_exp)) = *purge_expired {
                 let fam = codec::family_of(kind).unwrap_or(codec::STRING_FAMILY);
                 expire::family_delete_entries(&mut batch, Some(&shared.store), prefix, fam, key, old_exp);
+                if fam == codec::STREAM_FAMILY {
+                    stream_reaps.push(key.to_vec());
+                }
+                if fam == codec::SEARCH_FAMILY {
+                    search_invs.push(key.to_vec());
+                }
             }
             let txt = val.to_string();
             string::write_string_record(&mut batch, prefix, key, txt.as_bytes(), *expire_ms);
         }
     }
 
-    let res = if batch.is_empty() {
+    let wrote = !batch.is_empty();
+    let res = if !wrote {
         Ok(())
     } else {
         commit_resp_batch(Arc::clone(&shared.store), batch).await
     };
+    if res.is_ok() {
+        for sk in &stream_reaps {
+            shared.lite.stream_reaped(prefix, sk);
+        }
+        for sk in &search_invs {
+            crate::search::hot_cache::invalidate(&shared.store, prefix, sk);
+        }
+        if wrote {
+            conn.watches.clear();
+        }
+    }
     drop(guards);
-    conn.watches.clear();
 
     let per_cmd_ms = start.elapsed().as_secs_f64() * 1000.0 / parsed.len() as f64;
     let mode = state::mode_label(shared.mode);
@@ -345,6 +364,8 @@ pub(super) async fn exec_hset_run(
     }
 
     let mut batch = WriteBatch::with_capacity(unique_fields.len() + states.len() * 2);
+    let mut stream_reaps: Vec<Vec<u8>> = Vec::new();
+    let mut search_invs: Vec<Vec<u8>> = Vec::new();
     for (key, st) in &states {
         if let HashRunState::Hash {
             expire_ms,
@@ -358,6 +379,12 @@ pub(super) async fn exec_hset_run(
             if let Some((kind, old_exp)) = *purge_expired {
                 let fam = codec::family_of(kind).unwrap_or(codec::HASH_FAMILY);
                 expire::family_delete_entries(&mut batch, Some(&shared.store), prefix, fam, key, old_exp);
+                if fam == codec::STREAM_FAMILY {
+                    stream_reaps.push(key.to_vec());
+                }
+                if fam == codec::SEARCH_FAMILY {
+                    search_invs.push(key.to_vec());
+                }
             }
             for (f, v) in pending_puts {
                 batch.put(hash_ds::field_key(prefix, key, f), *v);
@@ -366,13 +393,24 @@ pub(super) async fn exec_hset_run(
         }
     }
 
-    let res = if batch.is_empty() {
+    let wrote = !batch.is_empty();
+    let res = if !wrote {
         Ok(())
     } else {
         commit_resp_batch(Arc::clone(&shared.store), batch).await
     };
+    if res.is_ok() {
+        for sk in &stream_reaps {
+            shared.lite.stream_reaped(prefix, sk);
+        }
+        for sk in &search_invs {
+            crate::search::hot_cache::invalidate(&shared.store, prefix, sk);
+        }
+        if wrote {
+            conn.watches.clear();
+        }
+    }
     drop(guards);
-    conn.watches.clear();
 
     let per_cmd_ms = start.elapsed().as_secs_f64() * 1000.0 / run.len() as f64;
     let mode = state::mode_label(shared.mode);

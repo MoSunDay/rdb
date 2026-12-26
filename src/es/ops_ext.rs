@@ -201,44 +201,185 @@ pub async fn delete_by_query(
         }
         Err(e) => return e.reply(),
     };
+    const DBQ_PAGE_SIZE: usize = 512;
+    const DBQ_MAX_BATCHES: usize = 2_000;
     let mut plan = match dsl::parse_search(body) {
         Ok(p) => p,
         Err(e) => return reply::error(e.status, &e.es_type, &e.reason),
     };
     plan.from = 0;
-    plan.size = 10_000;
+    plan.size = DBQ_PAGE_SIZE;
     let prefix = legacy_guard::key_prefix_for(shared, target.as_bytes());
-    let res = match exec::execute(&shared.store, &prefix, target.as_bytes(), &meta, &plan) {
-        Ok(r) => r,
-        Err(e) => {
-            return reply::error(
-                500,
-                "search_phase_execution_exception",
-                &format!("phase[query]: {e}"),
-            )
-        }
-    };
+    let mut total = 0usize;
     let mut deleted = 0usize;
+    let mut batches = 0usize;
     let mut failures = Vec::new();
-    for h in &res.hits {
-        let id = String::from_utf8_lossy(&h.docid).into_owned();
-        match write::del_doc(shared, &target, &id).await {
-            Ok(Some(())) => deleted += 1,
-            Ok(None) => {}
+
+    for _ in 0..DBQ_MAX_BATCHES {
+        let cur_meta = match write::index_meta(shared, &target) {
+            Ok(Some(m)) => m,
+            Ok(None) => break,
+            Err(e) => return e.reply(),
+        };
+        let res = match exec::execute(&shared.store, &prefix, target.as_bytes(), &cur_meta, &plan) {
+            Ok(r) => r,
             Err(e) => {
-                failures.push(json!({"id": id, "cause": {"type": e.es_type, "reason": e.reason}}))
+                return reply::error(
+                    500,
+                    "search_phase_execution_exception",
+                    &format!("phase[query]: {e}"),
+                )
             }
+        };
+        if res.hits.is_empty() {
+            break;
+        }
+        batches += 1;
+        total += res.hits.len();
+        let ops: Vec<(super::bulk::BulkOp, Option<Vec<u8>>)> = res
+            .hits
+            .iter()
+            .map(|h| {
+                (
+                    super::bulk::BulkOp {
+                        action: "delete".to_string(),
+                        index: target.clone(),
+                        id: String::from_utf8_lossy(&h.docid).into_owned(),
+                    },
+                    None,
+                )
+            })
+            .collect();
+        let page_deleted = if let Some((items, _)) =
+            super::bulk_batch::exec_chunk(shared, &target, &ops).await
+        {
+            let mut ok_n = 0usize;
+            for item in items {
+                if let Some(d) = item.get("delete") {
+                    if d.get("result").and_then(Value::as_str) == Some("deleted") {
+                        ok_n += 1;
+                    } else if let Some(err) = d.get("error") {
+                        failures.push(json!({
+                            "id": d.get("_id").and_then(Value::as_str).unwrap_or(""),
+                            "cause": err,
+                        }));
+                    }
+                }
+            }
+            ok_n
+        } else {
+            let mut ok_n = 0usize;
+            for (op, _) in &ops {
+                match write::del_doc(shared, &target, &op.id).await {
+                    Ok(Some(())) => ok_n += 1,
+                    Ok(None) => {}
+                    Err(e) => failures.push(
+                        json!({"id": op.id, "cause": {"type": e.es_type, "reason": e.reason}}),
+                    ),
+                }
+            }
+            ok_n
+        };
+        deleted += page_deleted;
+        if page_deleted == 0 {
+            break;
         }
     }
+    let _ = meta;
     reply::json(
         200,
         json!({
             "took": took_start.elapsed().as_millis(),
             "timed_out": false,
-            "total": res.hits.len(),
+            "total": total,
             "deleted": deleted,
-            "batches": 1,
+            "batches": batches,
             "failures": failures,
         }),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::es::{bulk, dsl, exec};
+    use crate::search::hot_cache;
+    use crate::state::testutil;
+
+    #[tokio::test]
+    async fn delete_by_query_paginates_across_batches_and_bulk_same_doc_patch_matches_cold() {
+        let mut conf = testutil::test_config();
+        conf.keyspace_layout = crate::storage_port::keyspace::KeyspaceLayout::OrderedNative;
+        let sh = testutil::shared_with(conf);
+        let idx = "es_r3_16_3";
+        let mapping_body = br#"{"mappings":{"properties":{"cat":{"type":"keyword"},"title":{"type":"text"},"price":{"type":"float"}}}}"#;
+        assert!(write::create_index(&sh, idx, mapping_body).await.is_ok());
+
+        // 1. Seed 600 docs (> 512 single-page DBQ_PAGE_SIZE) via _bulk.
+        let mut ndjson = String::new();
+        for i in 0..600usize {
+            let cat = if i % 2 == 0 { "even" } else { "odd" };
+            let act = json!({"index": {"_id": format!("d{i}")}});
+            let doc = json!({
+                "cat": cat,
+                "title": format!("rust engine doc {i}"),
+                "price": (i % 50) as f64 + 1.0,
+            });
+            ndjson.push_str(&act.to_string());
+            ndjson.push('\n');
+            ndjson.push_str(&doc.to_string());
+            ndjson.push('\n');
+        }
+        let rep = bulk::run_bulk(&sh, idx, ndjson.as_bytes()).await;
+        assert_eq!(rep.status, 200);
+
+        // Warm hot_cache + DocSlotTable with an aggs+highlight search.
+        let prefix = legacy_guard::key_prefix_for(&sh, idx.as_bytes());
+        let q_json = br#"{"query":{"match":{"title":"rust"}},"size":5,"aggs":{"cats":{"terms":{"field":"cat","size":10}},"avg_p":{"avg":{"field":"price"}}},"highlight":{"fields":{"title":{}}}}"#;
+        let plan = dsl::parse_search(q_json).unwrap();
+        let meta = write::index_meta(&sh, idx).ok().flatten().unwrap();
+        let warm0 = exec::execute(&sh.store, &prefix, idx.as_bytes(), &meta, &plan).unwrap();
+        assert_eq!(warm0.total, 600);
+
+        // 2. Same-batch repeated overwrite + create-then-delete + update-then-delete in ONE _bulk!
+        let mixed_bulk = r#"{"index":{"_id":"d0"}}
+{"cat":"special","title":"rust alpha alpha","price":100.0}
+{"index":{"_id":"d0"}}
+{"cat":"special","title":"rust beta","price":200.0}
+{"index":{"_id":"temp_new"}}
+{"cat":"temp","title":"rust ephemeral","price":999.0}
+{"delete":{"_id":"temp_new"}}
+{"delete":{"_id":"d1"}}
+"#;
+        let rep2 = bulk::run_bulk(&sh, idx, mixed_bulk.as_bytes()).await;
+        assert_eq!(rep2.status, 200);
+
+        let meta2 = write::index_meta(&sh, idx).ok().flatten().unwrap();
+        let warm1 = exec::execute(&sh.store, &prefix, idx.as_bytes(), &meta2, &plan).unwrap();
+        hot_cache::clear_all();
+        let cold1 = exec::execute(&sh.store, &prefix, idx.as_bytes(), &meta2, &plan).unwrap();
+        assert_eq!(warm1.total, cold1.total);
+        assert_eq!(warm1.total, 599);
+        assert_eq!(
+            warm1.aggregations, cold1.aggregations,
+            "warm patched aggs must equal cold rebuild"
+        );
+
+        // 3. _delete_by_query matching all 599 docs must paginate across 2 atomic batches!
+        let dbq = delete_by_query(&sh, idx, br#"{"query":{"match_all":{}}}"#, Instant::now()).await;
+        assert_eq!(dbq.status, 200);
+        let v: Value = serde_json::from_slice(&dbq.body).unwrap();
+        assert_eq!(v["deleted"].as_u64(), Some(599));
+        assert_eq!(v["total"].as_u64(), Some(599));
+        assert_eq!(v["batches"].as_u64(), Some(2));
+        assert_eq!(v["failures"].as_array().unwrap().len(), 0);
+
+        // Verify 0 docs remain in BOTH warm cache and cold reload!
+        let meta3 = write::index_meta(&sh, idx).ok().flatten().unwrap();
+        let warm_empty = exec::execute(&sh.store, &prefix, idx.as_bytes(), &meta3, &plan).unwrap();
+        assert_eq!(warm_empty.total, 0);
+        hot_cache::clear_all();
+        let cold_empty = exec::execute(&sh.store, &prefix, idx.as_bytes(), &meta3, &plan).unwrap();
+        assert_eq!(cold_empty.total, 0);
+    }
 }
