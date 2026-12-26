@@ -114,35 +114,37 @@ pub fn decode_pg_param(raw: Option<&[u8]>, fmt: i16, oid: i32) -> Result<Value, 
 }
 
 fn decode_pg_binary_param(bytes: &[u8], oid: i32) -> Result<Value, String> {
+    let bad = || format!("invalid binary parameter length {} for oid={oid}", bytes.len());
     match oid {
         OID_BOOL if bytes.len() == 1 => Ok(Value::Bool(bytes[0] != 0)),
         OID_INT2 if bytes.len() == 2 => Ok(Value::Int(i64::from(i16::from_be_bytes(
-            bytes.try_into().unwrap(),
+            bytes.try_into().map_err(|_| bad())?,
         )))),
         OID_INT4 if bytes.len() == 4 => Ok(Value::Int(i64::from(i32::from_be_bytes(
-            bytes.try_into().unwrap(),
+            bytes.try_into().map_err(|_| bad())?,
         )))),
         OID_INT8 if bytes.len() == 8 => {
-            Ok(Value::Int(i64::from_be_bytes(bytes.try_into().unwrap())))
+            Ok(Value::Int(i64::from_be_bytes(bytes.try_into().map_err(|_| bad())?)))
         }
         OID_FLOAT4 if bytes.len() == 4 => {
-            let f = f64::from(f32::from_be_bytes(bytes.try_into().unwrap()));
+            let f = f64::from(f32::from_be_bytes(bytes.try_into().map_err(|_| bad())?));
             f.is_finite()
                 .then_some(Value::Double(f))
                 .ok_or_else(|| "non-finite float4 parameter".to_string())
         }
         OID_FLOAT8 if bytes.len() == 8 => {
-            let f = f64::from_be_bytes(bytes.try_into().unwrap());
+            let f = f64::from_be_bytes(bytes.try_into().map_err(|_| bad())?);
             f.is_finite()
                 .then_some(Value::Double(f))
                 .ok_or_else(|| "non-finite float8 parameter".to_string())
         }
         OID_DATE if bytes.len() == 4 => {
-            let days = i64::from(i32::from_be_bytes(bytes.try_into().unwrap())) + PG_EPOCH_DAYS;
+            let days = i64::from(i32::from_be_bytes(bytes.try_into().map_err(|_| bad())?))
+                + PG_EPOCH_DAYS;
             Ok(Value::Date(days))
         }
         OID_TIMESTAMP if bytes.len() == 8 => {
-            let us = i64::from_be_bytes(bytes.try_into().unwrap()) + PG_EPOCH_MICROS;
+            let us = i64::from_be_bytes(bytes.try_into().map_err(|_| bad())?) + PG_EPOCH_MICROS;
             Ok(Value::DateTime(us))
         }
         OID_BYTEA => Ok(Value::Bytes(bytes.to_vec())),

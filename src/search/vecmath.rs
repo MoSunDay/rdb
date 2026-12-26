@@ -155,15 +155,27 @@ fn ensure_pool_started() -> &'static SimdPool {
                     let mut seen_gen = 0u64;
                     loop {
                         let task = {
-                            let mut g = p.lock.lock().unwrap();
+                            let mut g = p
+                                .lock
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
                             while g.gen == seen_gen {
-                                g = p.cv_work.wait(g).unwrap();
+                                g = p
+                                    .cv_work
+                                    .wait(g)
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                             }
                             seen_gen = g.gen;
-                            g.task.unwrap()
+                            let Some(t) = g.task else {
+                                continue;
+                            };
+                            t
                         };
                         exec_worker_slice(task, wid, p.n_workers + 1);
-                        let mut g = p.lock.lock().unwrap();
+                        let mut g = p
+                            .lock
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
                         g.remaining -= 1;
                         if g.remaining == 0 {
                             p.cv_done.notify_one();
@@ -203,7 +215,10 @@ fn dispatch_par(task: SimdTask) {
         return;
     }
     {
-        let mut g = p.lock.lock().unwrap();
+        let mut g = p
+            .lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         g.task = Some(task);
         g.remaining = p.n_workers;
         g.gen = g.gen.wrapping_add(1);
@@ -212,9 +227,15 @@ fn dispatch_par(task: SimdTask) {
     // Caller thread computes the last slice itself while workers run.
     exec_worker_slice(task, p.n_workers, p.n_workers + 1);
     {
-        let mut g = p.lock.lock().unwrap();
+        let mut g = p
+            .lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         while g.remaining > 0 {
-            g = p.cv_done.wait(g).unwrap();
+            g = p
+                .cv_done
+                .wait(g)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
         }
     }
     p.busy.store(0, Ordering::Release);

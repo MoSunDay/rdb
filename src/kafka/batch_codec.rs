@@ -165,7 +165,7 @@ pub fn try_prepare_fast_kblk(raw: &[u8], expected_ts: i64) -> Result<Option<Fast
     if raw.len() < 61 {
         return Ok(None);
     }
-    let batch_len = i32::from_be_bytes(raw[8..12].try_into().unwrap());
+    let batch_len = i32::from_be_bytes(raw[8..12].try_into().map_err(|_| "truncated batch_len".to_string())?);
     if batch_len < 49 {
         return Ok(None);
     }
@@ -177,15 +177,15 @@ pub fn try_prepare_fast_kblk(raw: &[u8], expected_ts: i64) -> Result<Option<Fast
     if magic != 2 {
         return Err(format!("unsupported magic {magic} (v2 only)"));
     }
-    let attributes = i16::from_be_bytes(raw[21..23].try_into().unwrap());
+    let attributes = i16::from_be_bytes(raw[21..23].try_into().map_err(|_| "truncated attributes".to_string())?);
     if compression_of(attributes) != 0 {
         return Ok(None);
     }
-    let count = i32::from_be_bytes(raw[57..61].try_into().unwrap());
+    let count = i32::from_be_bytes(raw[57..61].try_into().map_err(|_| "truncated count".to_string())?);
     if count < KBLK_MIN_RECORDS as i32 || inline_chunk_count(total) > u16::MAX as usize {
         return Ok(None);
     }
-    let stored_crc = u32::from_be_bytes(raw[17..21].try_into().unwrap());
+    let stored_crc = u32::from_be_bytes(raw[17..21].try_into().map_err(|_| "truncated crc".to_string())?);
     let computed = crc32c(&raw[21..total]);
     if computed != stored_crc {
         return Err(format!("crc mismatch: stored {stored_crc:08x} computed {computed:08x}"));
@@ -216,9 +216,9 @@ pub fn try_prepare_fast_kblk(raw: &[u8], expected_ts: i64) -> Result<Option<Fast
     if !all_zero_ts {
         return Ok(None);
     }
-    let producer_id = i64::from_be_bytes(raw[43..51].try_into().unwrap());
-    let producer_epoch = i16::from_be_bytes(raw[51..53].try_into().unwrap());
-    let base_sequence = i32::from_be_bytes(raw[53..57].try_into().unwrap());
+    let producer_id = i64::from_be_bytes(raw[43..51].try_into().map_err(|_| "truncated producer_id".to_string())?);
+    let producer_epoch = i16::from_be_bytes(raw[51..53].try_into().map_err(|_| "truncated producer_epoch".to_string())?);
+    let base_sequence = i32::from_be_bytes(raw[53..57].try_into().map_err(|_| "truncated base_sequence".to_string())?);
     let Some(wire_buf) = prepare_hot_batch_template(&raw[..total], expected_ts) else {
         return Ok(None);
     };

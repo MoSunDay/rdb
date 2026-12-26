@@ -101,18 +101,30 @@ pub fn decode_stored_message(raw: &[u8]) -> Result<StoredMessage, String> {
     let priority = (flags & FLAG_HAS_PRIORITY != 0)
         .then(|| take(&mut pos, 1).map(|b| b[0]))
         .transpose()?;
-    let enqueued_ms = u64::from_le_bytes(take(&mut pos, 8)?.try_into().unwrap());
+    let take_u16 = |pos: &mut usize| -> Result<u16, String> {
+        let b: [u8; 2] = take(pos, 2)?.try_into().map_err(|_| "amq1 u16 truncated")?;
+        Ok(u16::from_le_bytes(b))
+    };
+    let take_u32 = |pos: &mut usize| -> Result<u32, String> {
+        let b: [u8; 4] = take(pos, 4)?.try_into().map_err(|_| "amq1 u32 truncated")?;
+        Ok(u32::from_le_bytes(b))
+    };
+    let take_u64 = |pos: &mut usize| -> Result<u64, String> {
+        let b: [u8; 8] = take(pos, 8)?.try_into().map_err(|_| "amq1 u64 truncated")?;
+        Ok(u64::from_le_bytes(b))
+    };
+    let enqueued_ms = take_u64(&mut pos)?;
     let expires_ms = (flags & FLAG_HAS_EXPIRES != 0)
-        .then(|| take(&mut pos, 8).map(|b| u64::from_le_bytes(b.try_into().unwrap())))
+        .then(|| take_u64(&mut pos))
         .transpose()?;
-    let ex_len = u16::from_le_bytes(take(&mut pos, 2)?.try_into().unwrap()) as usize;
+    let ex_len = take_u16(&mut pos)? as usize;
     let exchange = String::from_utf8_lossy(take(&mut pos, ex_len)?).into_owned();
-    let rk_len = u16::from_le_bytes(take(&mut pos, 2)?.try_into().unwrap()) as usize;
+    let rk_len = take_u16(&mut pos)? as usize;
     let routing_key = String::from_utf8_lossy(take(&mut pos, rk_len)?).into_owned();
-    let body_len = u32::from_le_bytes(take(&mut pos, 4)?.try_into().unwrap()) as usize;
+    let body_len = take_u32(&mut pos)? as usize;
     let body = take(&mut pos, body_len)?.to_vec();
     let props = if flags & FLAG_HAS_EXTRA_PROPS != 0 {
-        let jlen = u32::from_le_bytes(take(&mut pos, 4)?.try_into().unwrap()) as usize;
+        let jlen = take_u32(&mut pos)? as usize;
         serde_json::from_slice::<BasicProperties>(take(&mut pos, jlen)?)
             .map_err(|e| e.to_string())?
     } else {
@@ -177,5 +189,28 @@ mod tests {
 
         let legacy_json = serde_json::to_vec(&fast_msg).unwrap();
         assert_eq!(decode_stored_message(&legacy_json).unwrap(), fast_msg);
+    }
+
+    #[test]
+    fn truncated_amq1_frames_return_err_never_panic() {
+        let msg = StoredMessage {
+            log_offset: None,
+            exchange: "ex".into(),
+            routing_key: "rk".into(),
+            props: BasicProperties {
+                delivery_mode: Some(2),
+                priority: Some(3),
+                content_type: Some("text/plain".into()),
+                ..Default::default()
+            },
+            body: b"hello".to_vec(),
+            redelivered: true,
+            enqueued_ms: 1234,
+            expires_ms: Some(9999),
+        };
+        let encoded = encode_stored_message(&msg).unwrap();
+        for len in 0..encoded.len() {
+            assert!(decode_stored_message(&encoded[..len]).is_err(), "len={len} must err");
+        }
     }
 }

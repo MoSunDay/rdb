@@ -82,6 +82,11 @@ pub fn encode_typed(value: &Value) -> Vec<u8> {
 }
 
 /// Decode a [`encode_typed`] payload.
+#[inline]
+fn bytes_array<const N: usize>(raw: &[u8], msg: &str) -> Result<[u8; N], String> {
+    raw.try_into().map_err(|_| msg.to_string())
+}
+
 pub fn decode_typed(bytes: &[u8]) -> Result<(Value, &[u8]), String> {
     let (tag, rest) = bytes.split_first().ok_or("empty typed value")?;
     match *tag {
@@ -96,7 +101,7 @@ pub fn decode_typed(bytes: &[u8]) -> Result<(Value, &[u8]), String> {
             }
             let (raw, rest) = rest.split_at(8);
             Ok((
-                Value::Int(i64::from_be_bytes(raw.try_into().unwrap())),
+                Value::Int(i64::from_be_bytes(bytes_array::<8>(raw, "int payload truncated")?)),
                 rest,
             ))
         }
@@ -106,7 +111,7 @@ pub fn decode_typed(bytes: &[u8]) -> Result<(Value, &[u8]), String> {
             }
             let (raw, rest) = rest.split_at(8);
             Ok((
-                Value::Double(f64::from_bits(u64::from_be_bytes(raw.try_into().unwrap()))),
+                Value::Double(f64::from_bits(u64::from_be_bytes(bytes_array::<8>(raw, "double payload truncated")?))),
                 rest,
             ))
         }
@@ -114,7 +119,7 @@ pub fn decode_typed(bytes: &[u8]) -> Result<(Value, &[u8]), String> {
         0x06 => {
             let (raw, rest) = rest.split_at_checked(8).ok_or("date payload truncated")?;
             Ok((
-                Value::Date(i64::from_be_bytes(raw.try_into().unwrap())),
+                Value::Date(i64::from_be_bytes(bytes_array::<8>(raw, "date payload truncated")?)),
                 rest,
             ))
         }
@@ -128,7 +133,7 @@ pub fn decode_typed(bytes: &[u8]) -> Result<(Value, &[u8]), String> {
                 .split_at_checked(16)
                 .ok_or("decimal payload truncated")?;
             Ok((
-                Value::Decimal(i128::from_be_bytes(raw.try_into().unwrap()), *scale),
+                Value::Decimal(i128::from_be_bytes(bytes_array::<16>(raw, "decimal payload truncated")?), *scale),
                 rest,
             ))
         }
@@ -137,7 +142,7 @@ pub fn decode_typed(bytes: &[u8]) -> Result<(Value, &[u8]), String> {
                 .split_at_checked(8)
                 .ok_or("datetime payload truncated")?;
             Ok((
-                Value::DateTime(i64::from_be_bytes(raw.try_into().unwrap())),
+                Value::DateTime(i64::from_be_bytes(bytes_array::<8>(raw, "datetime payload truncated")?)),
                 rest,
             ))
         }
@@ -146,7 +151,7 @@ pub fn decode_typed(bytes: &[u8]) -> Result<(Value, &[u8]), String> {
                 return Err("varlen payload truncated".into());
             }
             let (len_raw, rest) = rest.split_at(4);
-            let len = u32::from_be_bytes(len_raw.try_into().unwrap()) as usize;
+            let len = u32::from_be_bytes(bytes_array::<4>(len_raw, "varlen payload truncated")?) as usize;
             if rest.len() < len {
                 return Err("varlen payload shorter than length".into());
             }
@@ -269,7 +274,7 @@ pub fn decode_key(bytes: &[u8], ty: SqlType) -> Result<(Value, &[u8]), String> {
         (0x02, SqlType::Int) => {
             let (raw, r) = rest.split_at_checked(8).ok_or("int key truncated")?;
             (
-                Value::Int(i64::from_be_bytes(raw.try_into().unwrap()) ^ i64::MIN),
+                Value::Int(i64::from_be_bytes(bytes_array::<8>(raw, "int key truncated")?) ^ i64::MIN),
                 r,
             )
         }
@@ -282,7 +287,7 @@ pub fn decode_key(bytes: &[u8], ty: SqlType) -> Result<(Value, &[u8]), String> {
             let (raw, r) = rest.split_at_checked(16).ok_or("decimal key truncated")?;
             (
                 Value::Decimal(
-                    i128::from_be_bytes(raw.try_into().unwrap()) ^ i128::MIN,
+                    i128::from_be_bytes(bytes_array::<16>(raw, "decimal key truncated")?) ^ i128::MIN,
                     scale,
                 ),
                 r,
@@ -291,20 +296,20 @@ pub fn decode_key(bytes: &[u8], ty: SqlType) -> Result<(Value, &[u8]), String> {
         (0x06, SqlType::Date) => {
             let (raw, r) = rest.split_at_checked(8).ok_or("date key truncated")?;
             (
-                Value::Date(i64::from_be_bytes(raw.try_into().unwrap()) ^ i64::MIN),
+                Value::Date(i64::from_be_bytes(bytes_array::<8>(raw, "date key truncated")?) ^ i64::MIN),
                 r,
             )
         }
         (0x07, SqlType::DateTime) => {
             let (raw, r) = rest.split_at_checked(8).ok_or("datetime key truncated")?;
             (
-                Value::DateTime(i64::from_be_bytes(raw.try_into().unwrap()) ^ i64::MIN),
+                Value::DateTime(i64::from_be_bytes(bytes_array::<8>(raw, "datetime key truncated")?) ^ i64::MIN),
                 r,
             )
         }
         (0x03, SqlType::Double) => {
             let (raw, r) = rest.split_at_checked(8).ok_or("double key truncated")?;
-            let ordered = u64::from_be_bytes(raw.try_into().unwrap());
+            let ordered = u64::from_be_bytes(bytes_array::<8>(raw, "double key truncated")?);
             let bits = if ordered & 0x8000_0000_0000_0000 != 0 {
                 ordered & 0x7fff_ffff_ffff_ffff
             } else {

@@ -229,13 +229,15 @@ fn replay_one_segment(path: &Path, seg_id: u64, index: &BlobPackIndex) -> io::Re
             break;
         }
         let op = hdr[5];
-        let want_crc = u32::from_le_bytes(hdr[8..12].try_into().unwrap());
-        let mtime_ms = i64::from_le_bytes(hdr[12..20].try_into().unwrap());
-        let b_len = u16::from_le_bytes(hdr[20..22].try_into().unwrap()) as usize;
-        let k_len = u16::from_le_bytes(hdr[22..24].try_into().unwrap()) as usize;
-        let e_len = u16::from_le_bytes(hdr[24..26].try_into().unwrap()) as usize;
-        let c_len = u16::from_le_bytes(hdr[26..28].try_into().unwrap()) as usize;
-        let d_len = u32::from_le_bytes(hdr[28..32].try_into().unwrap()) as usize;
+        let want_crc = u32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]);
+        let mtime_ms = i64::from_le_bytes([
+            hdr[12], hdr[13], hdr[14], hdr[15], hdr[16], hdr[17], hdr[18], hdr[19],
+        ]);
+        let b_len = u16::from_le_bytes([hdr[20], hdr[21]]) as usize;
+        let k_len = u16::from_le_bytes([hdr[22], hdr[23]]) as usize;
+        let e_len = u16::from_le_bytes([hdr[24], hdr[25]]) as usize;
+        let c_len = u16::from_le_bytes([hdr[26], hdr[27]]) as usize;
+        let d_len = u32::from_le_bytes([hdr[28], hdr[29], hdr[30], hdr[31]]) as usize;
         let body_len = b_len + k_len + e_len + c_len + d_len;
         let frame_len = (HEADER_LEN + body_len) as u64;
         if off + frame_len > file_len {
