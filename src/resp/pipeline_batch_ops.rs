@@ -6,7 +6,7 @@ use std::sync::Arc;
 use crate::command::{hash_cmd, keys_core, string};
 use crate::ds::{codec, expire, hash_ds, latch};
 use crate::resp::codec::{append_error, append_int};
-use crate::resp::write_group_commit::commit_resp_batch;
+use crate::resp::write_group_commit::commit_resp_batch_elr;
 use crate::state::{self, Shared};
 use crate::store::{self, WriteBatch};
 use crate::tx::session::ConnState;
@@ -98,7 +98,7 @@ pub(super) async fn exec_incr_run(
             .values()
             .map(|key| codec::string_key(prefix, key))
             .collect();
-        let Ok(existing) = store::multi_get_physical_bytes(&shared.store, &probe_keys) else {
+        let Ok(existing) = store::multi_get_physical_published_bytes(&shared.store, &probe_keys) else {
             drop(guards);
             for _ in &parsed {
                 append_error(out, "ERR: incr failed");
@@ -119,7 +119,7 @@ pub(super) async fn exec_incr_run(
         let meta_kinds = codec::meta_kinds();
         let stride = 1 + meta_kinds.len();
         let probe_keys = build_meta_probe_keys(prefix, &unique_lkeys, 0);
-        let Ok(existing) = store::multi_get_physical_bytes(&shared.store, &probe_keys) else {
+        let Ok(existing) = store::multi_get_physical_published_bytes(&shared.store, &probe_keys) else {
             drop(guards);
             for _ in &parsed {
                 append_error(out, "ERR: incr failed");
@@ -203,9 +203,10 @@ pub(super) async fn exec_incr_run(
 
     let wrote = !batch.is_empty();
     let res = if !wrote {
+        drop(guards);
         Ok(())
     } else {
-        commit_resp_batch(Arc::clone(&shared.store), batch).await
+        commit_resp_batch_elr(Arc::clone(&shared.store), batch, guards).await
     };
     if res.is_ok() {
         for sk in &stream_reaps {
@@ -218,7 +219,6 @@ pub(super) async fn exec_incr_run(
             conn.watches.clear();
         }
     }
-    drop(guards);
 
     let per_cmd_ms = start.elapsed().as_secs_f64() * 1000.0 / parsed.len() as f64;
     let mode = state::mode_label(shared.mode);
@@ -245,9 +245,10 @@ pub(super) async fn exec_incr_run(
 // ---------------------------------------------------------------------------
 
 fn is_hset_cmd(args: &[Vec<u8>]) -> bool {
-    args.len() >= 4
+    (args.len() >= 4
         && args.len().is_multiple_of(2)
-        && args[0].eq_ignore_ascii_case(b"hset")
+        && (args[0].eq_ignore_ascii_case(b"hset") || args[0].eq_ignore_ascii_case(b"hmset")))
+        || (args.len() >= 3 && args[0].eq_ignore_ascii_case(b"hdel"))
 }
 
 pub(super) fn eligible_hset_run_len(cmds: &[Vec<Vec<u8>>]) -> usize {
@@ -267,6 +268,7 @@ enum HashRunState<'a> {
         purge_expired: Option<(u8, u64)>,
         known_fields: HashSet<&'a [u8]>,
         pending_puts: HashMap<&'a [u8], &'a [u8]>,
+        pending_dels: HashSet<&'a [u8]>,
     },
     WrongType,
 }
@@ -289,10 +291,19 @@ pub(super) async fn exec_hset_run(
         unique_lkeys
             .entry(keys_core::latch_key(prefix, k))
             .or_insert(k);
-        for pair in cmd[2..].as_chunks::<2>().0 {
-            let kf = (k, pair[0].as_slice());
-            if seen_fields.insert(kf) {
-                unique_fields.push(kf);
+        if cmd[0].eq_ignore_ascii_case(b"hdel") {
+            for f in &cmd[2..] {
+                let kf = (k, f.as_slice());
+                if seen_fields.insert(kf) {
+                    unique_fields.push(kf);
+                }
+            }
+        } else {
+            for pair in cmd[2..].as_chunks::<2>().0 {
+                let kf = (k, pair[0].as_slice());
+                if seen_fields.insert(kf) {
+                    unique_fields.push(kf);
+                }
             }
         }
     }
@@ -308,7 +319,7 @@ pub(super) async fn exec_hset_run(
     for &(k, f) in &unique_fields {
         probe_keys.push(hash_ds::field_key(prefix, k, f));
     }
-    let Ok(existing) = store::multi_get_physical_bytes(&shared.store, &probe_keys) else {
+    let Ok(existing) = store::multi_get_physical_published_bytes(&shared.store, &probe_keys) else {
         drop(guards);
         for _ in run {
             append_error(out, "ERR: hset failed");
@@ -324,9 +335,9 @@ pub(super) async fn exec_hset_run(
             if let Some(val) = opt_val {
                 let (expire_ms, payload) = codec::decode_envelope(val);
                 if expire::is_expired(expire_ms, now) {
-                    resolved = Some(HashRunState::Hash { expire_ms: 0, count: 0, dirty: false, purge_expired: Some((kind, expire_ms)), known_fields: HashSet::new(), pending_puts: HashMap::new() });
+                    resolved = Some(HashRunState::Hash { expire_ms: 0, count: 0, dirty: false, purge_expired: Some((kind, expire_ms)), known_fields: HashSet::new(), pending_puts: HashMap::new(), pending_dels: HashSet::new() });
                 } else if kind == codec::KIND_HASH_META {
-                    resolved = Some(HashRunState::Hash { expire_ms, count: codec::decode_count(payload), dirty: false, purge_expired: None, known_fields: HashSet::new(), pending_puts: HashMap::new() });
+                    resolved = Some(HashRunState::Hash { expire_ms, count: codec::decode_count(payload), dirty: false, purge_expired: None, known_fields: HashSet::new(), pending_puts: HashMap::new(), pending_dels: HashSet::new() });
                 } else {
                     resolved = Some(HashRunState::WrongType);
                 }
@@ -339,7 +350,7 @@ pub(super) async fn exec_hset_run(
                 if slot_slice[0].is_some() {
                     HashRunState::WrongType
                 } else {
-                    HashRunState::Hash { expire_ms: 0, count: 0, dirty: false, purge_expired: None, known_fields: HashSet::new(), pending_puts: HashMap::new() }
+                    HashRunState::Hash { expire_ms: 0, count: 0, dirty: false, purge_expired: None, known_fields: HashSet::new(), pending_puts: HashMap::new(), pending_dels: HashSet::new() }
                 }
             }
         };
@@ -370,20 +381,37 @@ pub(super) async fn exec_hset_run(
                 dirty,
                 known_fields,
                 pending_puts,
+                pending_dels,
                 ..
             } => {
-                let mut added = 0i64;
-                for pair in cmd[2..].as_chunks::<2>().0 {
-                    let f = pair[0].as_slice();
-                    let v = pair[1].as_slice();
-                    if known_fields.insert(f) {
-                        *count += 1;
-                        added += 1;
+                if cmd[0].eq_ignore_ascii_case(b"hdel") {
+                    let mut removed = 0i64;
+                    for f in &cmd[2..] {
+                        let fs = f.as_slice();
+                        if known_fields.remove(fs) {
+                            *count = count.saturating_sub(1);
+                            removed += 1;
+                            pending_puts.remove(fs);
+                            pending_dels.insert(fs);
+                            *dirty = true;
+                        }
                     }
-                    pending_puts.insert(f, v);
-                    *dirty = true;
+                    replies.push(Ok(removed));
+                } else {
+                    let mut added = 0i64;
+                    for pair in cmd[2..].as_chunks::<2>().0 {
+                        let f = pair[0].as_slice();
+                        let v = pair[1].as_slice();
+                        if known_fields.insert(f) {
+                            *count += 1;
+                            added += 1;
+                        }
+                        pending_dels.remove(f);
+                        pending_puts.insert(f, v);
+                        *dirty = true;
+                    }
+                    replies.push(Ok(added));
                 }
-                replies.push(Ok(added));
             }
         }
     }
@@ -398,6 +426,7 @@ pub(super) async fn exec_hset_run(
             dirty: true,
             purge_expired,
             pending_puts,
+            pending_dels,
             ..
         } = st
         {
@@ -411,18 +440,26 @@ pub(super) async fn exec_hset_run(
                     search_invs.push(key.to_vec());
                 }
             }
+            for f in pending_dels {
+                batch.delete(hash_ds::field_key(prefix, key, f));
+            }
             for (f, v) in pending_puts {
                 batch.put(hash_ds::field_key(prefix, key, f), *v);
             }
-            hash_ds::write_meta(&mut batch, prefix, key, *expire_ms, *count);
+            if *count == 0 {
+                hash_ds::delete_family(&mut batch, prefix, key, *expire_ms);
+            } else {
+                hash_ds::write_meta(&mut batch, prefix, key, *expire_ms, *count);
+            }
         }
     }
 
     let wrote = !batch.is_empty();
     let res = if !wrote {
+        drop(guards);
         Ok(())
     } else {
-        commit_resp_batch(Arc::clone(&shared.store), batch).await
+        commit_resp_batch_elr(Arc::clone(&shared.store), batch, guards).await
     };
     if res.is_ok() {
         for sk in &stream_reaps {
@@ -435,19 +472,24 @@ pub(super) async fn exec_hset_run(
             conn.watches.clear();
         }
     }
-    drop(guards);
 
     let per_cmd_ms = start.elapsed().as_secs_f64() * 1000.0 / run.len() as f64;
     let mode = state::mode_label(shared.mode);
     match res {
         Ok(()) => {
-            for r in replies {
+            for (cmd, r) in run.iter().zip(replies) {
                 match r {
-                    Ok(n) => append_int(out, n),
+                    Ok(n) => {
+                        if cmd[0].eq_ignore_ascii_case(b"hmset") {
+                            crate::resp::codec::append_string(out, "OK");
+                        } else {
+                            append_int(out, n);
+                        }
+                    }
                     Err(e) => append_error(out, e),
                 }
-                crate::monitor::observe_latency(&shared.monitor, mode, "hset", false, per_cmd_ms);
             }
+            crate::monitor::observe_latency_batch(&shared.monitor, mode, "hset", false, per_cmd_ms, run.len());
         }
         Err(_) => {
             for _ in run {

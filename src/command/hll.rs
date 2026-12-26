@@ -22,17 +22,47 @@ const HLL_DENSE_BYTES: usize = (HLL_REGISTERS * 6) / 8; // 12288
 const HLL_TOTAL_BYTES: usize = HLL_HEADER_LEN + HLL_DENSE_BYTES;
 const HLL_MAGIC: &[u8; 4] = b"HYLL";
 const HLL_DENSE_ENC: u8 = 0;
+const HLL_SPARSE_ENC: u8 = 1;
+const HLL_SPARSE_MAX_ENTRIES: usize = 1000; // 16 + 3000 = 3016 B (< 4 KiB inline WAL/MemTable)
 const ERR_CORRUPT_HLL: &str = "WRONGTYPE Key is not a valid HyperLogLog string value.";
 
-fn new_hll_buf() -> Vec<u8> {
+pub(crate) fn new_hll_buf() -> Vec<u8> {
+    let mut v = vec![0u8; HLL_HEADER_LEN];
+    v[0..4].copy_from_slice(HLL_MAGIC);
+    v[4] = HLL_SPARSE_ENC;
+    v
+}
+
+fn new_dense_hll_buf() -> Vec<u8> {
     let mut v = vec![0u8; HLL_TOTAL_BYTES];
     v[0..4].copy_from_slice(HLL_MAGIC);
     v[4] = HLL_DENSE_ENC;
     v
 }
 
-fn is_valid_hll(data: &[u8]) -> bool {
-    data.len() == HLL_TOTAL_BYTES && &data[0..4] == HLL_MAGIC && data[4] == HLL_DENSE_ENC
+pub(crate) fn is_valid_hll(data: &[u8]) -> bool {
+    if data.len() < HLL_HEADER_LEN || &data[0..4] != HLL_MAGIC {
+        return false;
+    }
+    match data[4] {
+        HLL_DENSE_ENC => data.len() == HLL_TOTAL_BYTES,
+        HLL_SPARSE_ENC => (data.len() - HLL_HEADER_LEN).is_multiple_of(3),
+        _ => false,
+    }
+}
+
+fn promote_to_dense(buf: &mut Vec<u8>) {
+    if buf.get(4) == Some(&HLL_DENSE_ENC) {
+        return;
+    }
+    let mut dense = new_dense_hll_buf();
+    for chunk in buf[HLL_HEADER_LEN..].as_chunks::<3>().0 {
+        let idx = usize::from(u16::from_le_bytes([chunk[0], chunk[1]]));
+        if idx < HLL_REGISTERS {
+            set_reg(&mut dense, idx, chunk[2]);
+        }
+    }
+    *buf = dense;
 }
 
 /// Redis-exact MurmurHash64A with seed `0xadc83b19`.
@@ -86,12 +116,40 @@ fn set_reg(buf: &mut [u8], idx: usize, val: u8) {
     }
 }
 
-fn add_elem(buf: &mut [u8], elem: &[u8]) -> bool {
+pub(crate) fn add_elem(buf: &mut Vec<u8>, elem: &[u8]) -> bool {
     let hash = murmur64a(elem);
     let index = (hash & ((HLL_REGISTERS as u64) - 1)) as usize;
     let mut bits = hash >> HLL_P;
     bits |= 1u64 << (64 - HLL_P);
     let rank = (bits.trailing_zeros() + 1).min(63) as u8;
+    if buf[4] == HLL_SPARSE_ENC {
+        let target = index as u16;
+        let entries = (buf.len() - HLL_HEADER_LEN) / 3;
+        let (mut lo, mut hi) = (0usize, entries);
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let off = HLL_HEADER_LEN + mid * 3;
+            let cur = u16::from_le_bytes([buf[off], buf[off + 1]]);
+            match cur.cmp(&target) {
+                std::cmp::Ordering::Less => lo = mid + 1,
+                std::cmp::Ordering::Greater => hi = mid,
+                std::cmp::Ordering::Equal => {
+                    if rank > buf[off + 2] {
+                        buf[off + 2] = rank;
+                        return true;
+                    }
+                    return false;
+                }
+            }
+        }
+        if entries < HLL_SPARSE_MAX_ENTRIES {
+            let off = HLL_HEADER_LEN + lo * 3;
+            let idx_b = target.to_le_bytes();
+            buf.splice(off..off, [idx_b[0], idx_b[1], rank]);
+            return true;
+        }
+        promote_to_dense(buf);
+    }
     let old = get_reg(buf, index);
     if rank > old {
         set_reg(buf, index, rank);
@@ -101,7 +159,17 @@ fn add_elem(buf: &mut [u8], elem: &[u8]) -> bool {
     }
 }
 
-fn merge_into(dst: &mut [u8], src: &[u8]) {
+fn merge_into(dst: &mut Vec<u8>, src: &[u8]) {
+    promote_to_dense(dst);
+    if src[4] == HLL_SPARSE_ENC {
+        for chunk in src[HLL_HEADER_LEN..].as_chunks::<3>().0 {
+            let i = usize::from(u16::from_le_bytes([chunk[0], chunk[1]]));
+            if i < HLL_REGISTERS && chunk[2] > get_reg(dst, i) {
+                set_reg(dst, i, chunk[2]);
+            }
+        }
+        return;
+    }
     for i in 0..HLL_REGISTERS {
         let s = get_reg(src, i);
         if s > get_reg(dst, i) {
@@ -113,15 +181,26 @@ fn merge_into(dst: &mut [u8], src: &[u8]) {
 fn estimate(buf: &[u8]) -> u64 {
     let m = HLL_REGISTERS as f64;
     let alpha = 0.7213 / (1.0 + 1.079 / m);
-    let mut sum = 0.0f64;
-    let mut zeros = 0usize;
-    for i in 0..HLL_REGISTERS {
-        let r = get_reg(buf, i);
-        if r == 0 {
-            zeros += 1;
+    let (sum, zeros) = if buf[4] == HLL_SPARSE_ENC {
+        let entries = (buf.len() - HLL_HEADER_LEN) / 3;
+        let zeros = HLL_REGISTERS.saturating_sub(entries);
+        let mut s = zeros as f64;
+        for chunk in buf[HLL_HEADER_LEN..].as_chunks::<3>().0 {
+            s += 2.0f64.powi(-(i32::from(chunk[2])));
         }
-        sum += 2.0f64.powi(-(i32::from(r)));
-    }
+        (s, zeros)
+    } else {
+        let mut s = 0.0f64;
+        let mut z = 0usize;
+        for i in 0..HLL_REGISTERS {
+            let r = get_reg(buf, i);
+            if r == 0 {
+                z += 1;
+            }
+            s += 2.0f64.powi(-(i32::from(r)));
+        }
+        (s, z)
+    };
     let raw = alpha * m * m / sum;
     if raw <= 2.5 * m && zeros > 0 {
         (m * (m / (zeros as f64)).ln()).round() as u64
@@ -130,15 +209,15 @@ fn estimate(buf: &[u8]) -> u64 {
     }
 }
 
-enum HllRead {
+pub(crate) enum HllRead {
     Missing,
     WrongType,
     Corrupt,
     Present { expire_ms: u64, data: Vec<u8> },
 }
 
-fn read_hll(ctx: &Ctx<'_>, key: &[u8], now: u64) -> HllRead {
-    match keys_core::resolve(&ctx.shared.store, &ctx.prefix_key, key, now) {
+pub(crate) fn read_hll_in(store: &crate::store::Store, prefix: &[u8], key: &[u8], now: u64) -> HllRead {
+    match keys_core::resolve_published(store, prefix, key, now) {
         KeyState::Missing => HllRead::Missing,
         KeyState::RawString { value } => {
             if is_valid_hll(&value) {
@@ -168,21 +247,26 @@ fn read_hll(ctx: &Ctx<'_>, key: &[u8], now: u64) -> HllRead {
     }
 }
 
-async fn write_hll(ctx: &mut Ctx<'_>, key: &[u8], expire_ms: u64, data: &[u8], cmd: &str) -> bool {
-    let mut batch = WriteBatch::default();
+fn read_hll(ctx: &Ctx<'_>, key: &[u8], now: u64) -> HllRead {
+    read_hll_in(&ctx.shared.store, &ctx.prefix_key, key, now)
+}
+
+pub(crate) fn stage_hll_batch(batch: &mut WriteBatch, prefix: &[u8], key: &[u8], expire_ms: u64, data: &[u8]) {
     if expire_ms == 0 {
-        let mut raw_key = Vec::with_capacity(ctx.prefix_key.len() + key.len());
-        raw_key.extend_from_slice(&ctx.prefix_key);
+        let mut raw_key = Vec::with_capacity(prefix.len() + key.len());
+        raw_key.extend_from_slice(prefix);
         raw_key.extend_from_slice(key);
         batch.put(&raw_key, data);
     } else {
-        let dk = codec::data_key(&ctx.prefix_key, KIND_STRING_TTL, key);
+        let dk = codec::data_key(prefix, KIND_STRING_TTL, key);
         batch.put(&dk, codec::encode_envelope(expire_ms, data));
-        batch.put(
-            codec::expire_index_key(&ctx.prefix_key, expire_ms, &dk),
-            b"",
-        );
+        batch.put(codec::expire_index_key(prefix, expire_ms, &dk), b"");
     }
+}
+
+async fn write_hll(ctx: &mut Ctx<'_>, key: &[u8], expire_ms: u64, data: &[u8], cmd: &str) -> bool {
+    let mut batch = WriteBatch::default();
+    stage_hll_batch(&mut batch, &ctx.prefix_key, key, expire_ms, data);
     ctx.commit(batch).await.map(|_| true).unwrap_or_else(|_| {
         append_error(ctx.out, &format!("ERR: {cmd} failed"));
         false
@@ -196,7 +280,7 @@ pub async fn pfadd(ctx: &mut Ctx<'_>) {
         return;
     }
     let key = ctx.args[0].clone();
-    let _g = latch::lock(
+    let guard = latch::lock(
         &ctx.shared.latch,
         &keys_core::latch_key(&ctx.prefix_key, &key),
     )
@@ -214,8 +298,13 @@ pub async fn pfadd(ctx: &mut Ctx<'_>) {
             changed = true;
         }
     }
-    if changed && !write_hll(ctx, &key, expire_ms, &buf, "pfadd").await {
-        return;
+    if changed {
+        let mut batch = WriteBatch::default();
+        stage_hll_batch(&mut batch, &ctx.prefix_key, &key, expire_ms, &buf);
+        if ctx.commit_releasing(batch, guard).await.is_err() {
+            append_error(ctx.out, "ERR: pfadd failed");
+            return;
+        }
     }
     append_int(ctx.out, i64::from(changed));
 }

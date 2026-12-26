@@ -43,7 +43,16 @@ pub(crate) enum HashState {
 /// Resolve via keys_core (raw strings and foreign kinds -> WrongType);
 /// an expired hash purges and reads as Missing.
 pub(crate) fn hash_state(ctx: &Ctx<'_>, key: &[u8]) -> HashState {
-    match keys_core::resolve(&ctx.shared.store, &ctx.prefix_key, key, expire::now_ms()) {
+    hash_state_inner(ctx, key, false)
+}
+
+fn hash_state_inner(ctx: &Ctx<'_>, key: &[u8], published: bool) -> HashState {
+    let ks = if published {
+        keys_core::resolve_published(&ctx.shared.store, &ctx.prefix_key, key, expire::now_ms())
+    } else {
+        keys_core::resolve(&ctx.shared.store, &ctx.prefix_key, key, expire::now_ms())
+    };
+    match ks {
         keys_core::KeyState::Missing => HashState::Missing,
         keys_core::KeyState::RawString { .. } => HashState::WrongType,
         keys_core::KeyState::Enveloped { kind, .. } if kind != KIND_HASH_META => {
@@ -61,7 +70,7 @@ pub(crate) fn hash_state(ctx: &Ctx<'_>, key: &[u8]) -> HashState {
 /// Meta for a write path: `(expire_ms, count)`, replying WRONGTYPE and
 /// answering `None` when the key holds another type.
 pub(crate) fn write_meta_of(ctx: &mut Ctx<'_>, key: &[u8]) -> Option<(u64, u64)> {
-    match hash_state(ctx, key) {
+    match hash_state_inner(ctx, key, true) {
         HashState::Hash { expire_ms, count } => Some((expire_ms, count)),
         HashState::Missing => Some((0, 0)),
         HashState::WrongType => {
@@ -74,7 +83,11 @@ pub(crate) fn write_meta_of(ctx: &mut Ctx<'_>, key: &[u8]) -> Option<(u64, u64)>
 /// Field presence; `Err` propagates the storage read failure so write
 /// paths can abort instead of mistaking it for "field absent".
 pub(crate) fn field_exists(ctx: &Ctx<'_>, key: &[u8], field: &[u8]) -> Result<bool, String> {
-    hash_ds::read_field(&ctx.shared.store, &ctx.prefix_key, key, field).map(|v| v.is_some())
+    crate::store::ops::get_physical_published(
+        &ctx.shared.store,
+        &hash_ds::field_key(&ctx.prefix_key, key, field),
+    )
+    .map(|v| v.is_some())
 }
 
 /// Commit one mutation: field puts/deletes plus the meta record (or a
@@ -107,6 +120,34 @@ pub(crate) async fn commit(
         .map_err(|_| append_error(ctx.out, &format!("ERR: {cmd} failed")))
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn commit_elr<G>(
+    ctx: &mut Ctx<'_>,
+    key: &[u8],
+    expire_ms: u64,
+    count: u64,
+    puts: &[(Vec<u8>, Vec<u8>)],
+    deletes: &[Vec<u8>],
+    cmd: &str,
+    guard: G,
+) -> Result<(), ()> {
+    let mut batch = WriteBatch::default();
+    for (f, v) in puts {
+        batch.put(hash_ds::field_key(&ctx.prefix_key, key, f), v);
+    }
+    for f in deletes {
+        batch.delete(hash_ds::field_key(&ctx.prefix_key, key, f));
+    }
+    if count == 0 {
+        hash_ds::delete_family(&mut batch, &ctx.prefix_key, key, expire_ms);
+    } else {
+        hash_ds::write_meta(&mut batch, &ctx.prefix_key, key, expire_ms, count);
+    }
+    ctx.commit_releasing(batch, guard)
+        .await
+        .map_err(|_| append_error(ctx.out, &format!("ERR: {cmd} failed")))
+}
+
 /// Shared write core of HSET/HMSET: latch, resolve the meta, put every
 /// field/value pair and commit ONE fsync. `Ok(n)` = `n` fields were
 /// newly created by THIS call; `Err(())` = the error reply is written
@@ -118,7 +159,7 @@ async fn set_fields(ctx: &mut Ctx<'_>, cmd: &str) -> Result<usize, ()> {
         .chunks(2)
         .map(|c| (c[0].clone(), c[1].clone()))
         .collect();
-    let _guard = latch::lock(
+    let guard = latch::lock(
         &ctx.shared.latch,
         &keys_core::latch_key(&ctx.prefix_key, &key),
     )
@@ -140,7 +181,7 @@ async fn set_fields(ctx: &mut Ctx<'_>, cmd: &str) -> Result<usize, ()> {
         }
     }
     let count = base + fresh.len() as u64;
-    commit(ctx, &key, expire_ms, count, &puts, &[], cmd)
+    commit_elr(ctx, &key, expire_ms, count, &puts, &[], cmd, guard)
         .await
         .map(|_| fresh.len())
 }
@@ -261,7 +302,7 @@ pub async fn hdel(ctx: &mut Ctx<'_>) {
         return;
     }
     let key = ctx.args[0].clone();
-    let _guard = latch::lock(
+    let guard = latch::lock(
         &ctx.shared.latch,
         &keys_core::latch_key(&ctx.prefix_key, &key),
     )
@@ -287,7 +328,7 @@ pub async fn hdel(ctx: &mut Ctx<'_>) {
         }
     }
     let remaining = base.saturating_sub(gone.len() as u64);
-    if commit(ctx, &key, expire_ms, remaining, &[], &gone, "hdel")
+    if commit_elr(ctx, &key, expire_ms, remaining, &[], &gone, "hdel", guard)
         .await
         .is_ok()
     {

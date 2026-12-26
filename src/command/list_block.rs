@@ -20,7 +20,7 @@ use crate::store::WriteBatch;
 
 use crate::command::hash_cmd::{arity, parse_f64, WRONGTYPE};
 use crate::command::list_cmd::{
-    blank_meta, commit_list, list_state, lock_sorted, pop_one, ListState,
+    blank_meta, commit_list, list_state_published, lock_sorted, pop_one, ListState,
 };
 use crate::command::list_move::parse_dirs;
 use crate::command::{keys_core, Ctx};
@@ -96,7 +96,7 @@ async fn block_pop(
                 &keys_core::latch_key(&ctx.prefix_key, key),
             )
             .await;
-            match list_state(&ctx.shared.store, &ctx.prefix_key, key, expire::now_ms()) {
+            match list_state_published(&ctx.shared.store, &ctx.prefix_key, key, expire::now_ms()) {
                 ListState::WrongType => {
                     for root in &roots {
                         wait::unregister(&ctx.shared.wait_hub, root, &waiter);
@@ -220,7 +220,7 @@ pub async fn brpop(ctx: &mut Ctx<'_>) {
 /// What a push onto `key` starts from: `(expire_ms, meta)`, or `None`
 /// when the key holds a non-list value (the caller replies WRONGTYPE).
 fn push_target(ctx: &Ctx<'_>, key: &[u8]) -> Option<(u64, list_ds::ListMeta)> {
-    match list_state(&ctx.shared.store, &ctx.prefix_key, key, expire::now_ms()) {
+    match list_state_published(&ctx.shared.store, &ctx.prefix_key, key, expire::now_ms()) {
         ListState::List { expire_ms, meta } => Some((expire_ms, meta)),
         ListState::Missing => Some((0, blank_meta())),
         ListState::WrongType => None,
@@ -236,7 +236,7 @@ fn push_target(ctx: &Ctx<'_>, key: &[u8]) -> Option<(u64, list_ds::ListMeta)> {
 /// restore keeps the store-failure reply `commit_list` already wrote.
 async fn restore_popped(ctx: &mut Ctx<'_>, key: &[u8], elem: &[u8], left: bool) {
     let (expire_ms, mut after) =
-        match list_state(&ctx.shared.store, &ctx.prefix_key, key, expire::now_ms()) {
+        match list_state_published(&ctx.shared.store, &ctx.prefix_key, key, expire::now_ms()) {
             ListState::List { expire_ms, meta } => (expire_ms, meta),
             ListState::Missing => (0, blank_meta()),
             // src itself changed type mid-move: no list to restore onto.

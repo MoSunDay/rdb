@@ -211,6 +211,14 @@ pub fn get_r(store: &Store, prefix: &[u8], key: &[u8], r: u64) -> Result<Option<
     ops::get_physical(store, &r_key(prefix, key, r))
 }
 
+pub fn get_l_published(store: &Store, prefix: &[u8], key: &[u8], l: u64) -> Result<Option<Vec<u8>>, String> {
+    ops::get_physical_published(store, &l_key(prefix, key, l))
+}
+
+pub fn get_r_published(store: &Store, prefix: &[u8], key: &[u8], r: u64) -> Result<Option<Vec<u8>>, String> {
+    ops::get_physical_published(store, &r_key(prefix, key, r))
+}
+
 /// Decode the trailing 8-byte big-endian index of an entry key; `None`
 /// when the key is too short to carry one (defensive against strays).
 fn suffix_index(k: &[u8]) -> Option<u64> {

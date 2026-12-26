@@ -90,7 +90,14 @@ pub fn latch_key(prefix: &[u8], key: &[u8]) -> Vec<u8> {
 /// ds-layer resolve helpers): the purge commits with an inline synced
 /// write.
 pub fn resolve(store: &Store, prefix: &[u8], key: &[u8], now: u64) -> KeyState {
-    resolve_with(store, prefix, key, now, &|p, family, k, n| {
+    resolve_with(store, prefix, key, now, false, &|p, family, k, n| {
+        expire::purge_if_expired(store, p, family, k, n)
+    })
+}
+
+/// Published-seq key resolution for latched ELR writers (`19-3`).
+pub fn resolve_published(store: &Store, prefix: &[u8], key: &[u8], now: u64) -> KeyState {
+    resolve_with(store, prefix, key, now, true, &|p, family, k, n| {
         expire::purge_if_expired(store, p, family, k, n)
     })
 }
@@ -99,7 +106,7 @@ pub fn resolve(store: &Store, prefix: &[u8], key: &[u8], now: u64) -> KeyState {
 /// read paths on tokio workers): a due envelope purges via a DETACHED
 /// off-worker write, so the resolver never fsyncs inline.
 pub fn resolve_arc(store: &Arc<Store>, prefix: &[u8], key: &[u8], now: u64) -> KeyState {
-    resolve_with(store, prefix, key, now, &|p, family, k, n| {
+    resolve_with(store, prefix, key, now, false, &|p, family, k, n| {
         expire::purge_if_expired_arc(store, p, family, k, n)
     })
 }
@@ -117,7 +124,7 @@ pub fn resolve_located<'a>(
     key: &[u8],
     now: u64,
 ) -> (Cow<'a, [u8]>, KeyState) {
-    resolve_located_with(&shared.store, prefix, key, now, &|p, family, k, n| {
+    resolve_located_with(&shared.store, prefix, key, now, false, &|p, family, k, n| {
         expire::purge_if_expired_arc(&shared.store, p, family, k, n)
     })
 }
@@ -154,9 +161,10 @@ fn resolve_with(
     prefix: &[u8],
     key: &[u8],
     now: u64,
+    published: bool,
     purge: PurgeFn<'_>,
 ) -> KeyState {
-    resolve_located_with(store, prefix, key, now, purge).1
+    resolve_located_with(store, prefix, key, now, published, purge).1
 }
 
 fn resolve_located_with<'a>(
@@ -164,15 +172,16 @@ fn resolve_located_with<'a>(
     prefix: &'a [u8],
     key: &[u8],
     now: u64,
+    published: bool,
     purge: PurgeFn<'_>,
 ) -> (Cow<'a, [u8]>, KeyState) {
-    let state = resolve_at(store, prefix, key, now, purge);
+    let state = resolve_at(store, prefix, key, now, published, purge);
     if state.is_present() {
         return (Cow::Borrowed(prefix), state);
     }
     match crate::lite::model::stream_key_target(key) {
         Some(stream) => {
-            let state = resolve_at(store, &stream, key, now, purge);
+            let state = resolve_at(store, &stream, key, now, published, purge);
             (Cow::Owned(stream), state)
         }
         None => (Cow::Borrowed(prefix), state),
@@ -180,14 +189,24 @@ fn resolve_located_with<'a>(
 }
 
 /// One window: both storage shapes under `prefix`, lazily purging.
-fn resolve_at(store: &Store, prefix: &[u8], key: &[u8], now: u64, purge: PurgeFn<'_>) -> KeyState {
+fn resolve_at(
+    store: &Store,
+    prefix: &[u8],
+    key: &[u8],
+    now: u64,
+    published: bool,
+    purge: PurgeFn<'_>,
+) -> KeyState {
+    let get = |k: &[u8]| {
+        if published { ops::get_physical_published(store, k) } else { ops::get_physical(store, k) }
+    };
     let raw = codec::string_key(prefix, key);
-    if let Ok(Some(value)) = ops::get_physical(store, &raw) {
+    if let Ok(Some(value)) = get(&raw) {
         return KeyState::RawString { value };
     }
     for kind in codec::meta_kinds() {
         let root = codec::data_key(prefix, *kind, key);
-        let Ok(Some(value)) = ops::get_physical(store, &root) else {
+        let Ok(Some(value)) = get(&root) else {
             continue;
         };
         let (expire_ms, payload) = codec::decode_envelope(&value);

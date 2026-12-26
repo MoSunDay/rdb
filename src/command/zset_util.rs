@@ -23,7 +23,20 @@ pub(crate) enum ZSetState {
 /// Resolve via keys_core: raw strings and foreign kinds -> WrongType; an
 /// expired zset purges and reads as Missing.
 pub(crate) fn zset_state(store: &Store, prefix: &[u8], key: &[u8], now: u64) -> ZSetState {
-    match keys_core::resolve(store, prefix, key, now) {
+    zset_state_inner(store, prefix, key, now, false)
+}
+
+pub(crate) fn zset_state_published(store: &Store, prefix: &[u8], key: &[u8], now: u64) -> ZSetState {
+    zset_state_inner(store, prefix, key, now, true)
+}
+
+fn zset_state_inner(store: &Store, prefix: &[u8], key: &[u8], now: u64, published: bool) -> ZSetState {
+    let ks = if published {
+        keys_core::resolve_published(store, prefix, key, now)
+    } else {
+        keys_core::resolve(store, prefix, key, now)
+    };
+    match ks {
         keys_core::KeyState::Missing => ZSetState::Missing,
         keys_core::KeyState::RawString { .. } => ZSetState::WrongType,
         keys_core::KeyState::Enveloped { kind, .. } if kind != KIND_ZSET_META => {
@@ -41,7 +54,7 @@ pub(crate) fn zset_state(store: &Store, prefix: &[u8], key: &[u8], now: u64) -> 
 /// Meta for a write path: `(expire_ms, count)`, replying WRONGTYPE and
 /// answering `None` when the key holds another type.
 pub(crate) fn write_meta_of(ctx: &mut Ctx<'_>, key: &[u8]) -> Option<(u64, u64)> {
-    match zset_state(&ctx.shared.store, &ctx.prefix_key, key, expire::now_ms()) {
+    match zset_state_published(&ctx.shared.store, &ctx.prefix_key, key, expire::now_ms()) {
         ZSetState::ZSet { expire_ms, count } => Some((expire_ms, count)),
         ZSetState::Missing => Some((0, 0)),
         ZSetState::WrongType => {
@@ -161,6 +174,34 @@ pub(crate) async fn commit_zset(
         append_error(ctx.out, &format!("ERR: {cmd} failed"));
         false
     })
+}
+
+pub(crate) async fn commit_zset_releasing<G>(
+    ctx: &mut Ctx<'_>,
+    key: &[u8],
+    expire_ms: u64,
+    count: u64,
+    mut batch: WriteBatch,
+    cmd: &str,
+    guard: G,
+) -> bool {
+    if count == 0 {
+        zset_ds::delete_family(&mut batch, &ctx.prefix_key, key, expire_ms);
+    } else {
+        zset_ds::write_meta(
+            &mut batch,
+            &ctx.prefix_key,
+            key,
+            &zset_ds::ZSetMeta { expire_ms, count },
+        );
+    }
+    ctx.commit_releasing(batch, guard)
+        .await
+        .map(|_| true)
+        .unwrap_or_else(|_| {
+            append_error(ctx.out, &format!("ERR: {cmd} failed"));
+            false
+        })
 }
 
 /// Collect every member with its score in ascending order (the whole

@@ -2,29 +2,37 @@
 
 use crate::command::Ctx;
 use crate::resp::codec::{append_array, append_bulk, append_error, append_int};
-use crate::resp::pubsub::{PubSubHub, PubSubPush};
+use std::sync::atomic::Ordering;
 
-/// Publish `payload` to all exact channel & matching pattern subscribers; return delivered count.
+use crate::resp::pubsub::{encode_message_frame, encode_pmessage_frame, PubSubHub};
+
+/// Zero-copy broadcast of `payload` to exact channel & matching pattern subscribers (`19-3`).
 pub fn publish_message(hub: &PubSubHub, channel: &[u8], payload: &[u8]) -> i64 {
     let mut delivered = 0i64;
-    if let Some(mut list) = hub.channels.get_mut(channel) {
-        list.retain(|e| {
-            let ok = e
-                .tx
-                .send(PubSubPush::Message {
-                    channel: channel.to_vec(),
-                    payload: payload.to_vec(),
-                })
-                .is_ok();
-            if ok {
-                delivered += 1;
+    let mut any_dead = false;
+    if let Some(list) = hub.channels.get(channel) {
+        if !list.is_empty() {
+            let frame = encode_message_frame(channel, payload);
+            for e in list.iter() {
+                if e.tx.send(frame.clone()).is_ok() {
+                    delivered += 1;
+                } else {
+                    any_dead = true;
+                }
             }
-            ok
-        });
-        if list.is_empty() {
-            drop(list);
-            hub.channels.remove_if(channel, |_, v| v.is_empty());
         }
+    }
+    if any_dead {
+        if let Some(mut list) = hub.channels.get_mut(channel) {
+            list.retain(|e| !e.tx.is_closed());
+            if list.is_empty() {
+                drop(list);
+                hub.channels.remove_if(channel, |_, v| v.is_empty());
+            }
+        }
+    }
+    if hub.pattern_subs.load(Ordering::Acquire) == 0 {
+        return delivered;
     }
     let mut empty_pats = Vec::new();
     for mut entry in hub.patterns.iter_mut() {
@@ -32,15 +40,13 @@ pub fn publish_message(hub: &PubSubHub, channel: &[u8], payload: &[u8]) -> i64 {
         if !glob_match(&pat, channel) {
             continue;
         }
+        if entry.value().is_empty() {
+            empty_pats.push(pat);
+            continue;
+        }
+        let frame = encode_pmessage_frame(&pat, channel, payload);
         entry.value_mut().retain(|e| {
-            let ok = e
-                .tx
-                .send(PubSubPush::PMessage {
-                    pattern: pat.clone(),
-                    channel: channel.to_vec(),
-                    payload: payload.to_vec(),
-                })
-                .is_ok();
+            let ok = e.tx.send(frame.clone()).is_ok();
             if ok {
                 delivered += 1;
             }

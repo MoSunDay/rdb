@@ -1,0 +1,37 @@
+{
+  "todo": "19-3",
+  "sync_mode": "SyncMode::Full (fdatasync RPO=0)",
+  "pipe64_c16_ops_per_s": {
+    "hset": 399595.1,
+    "zadd": 417391.3,
+    "lpush": 494391.3,
+    "xadd": 333884.6,
+    "pfadd": 51484.3
+  },
+  "single_c64_ops_per_s": {
+    "hset": 29814.5,
+    "zadd": 38037.6,
+    "lpush": 46196.6,
+    "xadd": 33709.9,
+    "pfadd": 49742.6
+  },
+  "pubsub": {
+    "subscribers": 4,
+    "publishers": 8,
+    "published_msgs": 40960,
+    "delivered_msgs": 163840,
+    "received_bytes": 7775360,
+    "publish_ops_per_s": 1021696.8,
+    "broadcast_msg_per_s": 4086787.2
+  },
+  "sigkill_rpo_zero": {
+    "expected_each": 500,
+    "recovered": {
+      "hash": 500,
+      "zset": 500,
+      "list": 500,
+      "stream": 500
+    },
+    "zero_loss": true
+  }
+}

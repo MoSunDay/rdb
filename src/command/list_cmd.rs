@@ -42,7 +42,20 @@ pub(crate) enum ListState {
 /// Resolve via keys_core (raw strings and foreign kinds -> WrongType);
 /// an expired list purges and reads as Missing.
 pub(crate) fn list_state(store: &Store, prefix: &[u8], key: &[u8], now: u64) -> ListState {
-    match keys_core::resolve(store, prefix, key, now) {
+    list_state_inner(store, prefix, key, now, false)
+}
+
+pub(crate) fn list_state_published(store: &Store, prefix: &[u8], key: &[u8], now: u64) -> ListState {
+    list_state_inner(store, prefix, key, now, true)
+}
+
+fn list_state_inner(store: &Store, prefix: &[u8], key: &[u8], now: u64, published: bool) -> ListState {
+    let ks = if published {
+        keys_core::resolve_published(store, prefix, key, now)
+    } else {
+        keys_core::resolve(store, prefix, key, now)
+    };
+    match ks {
         keys_core::KeyState::Missing => ListState::Missing,
         keys_core::KeyState::RawString { .. } => ListState::WrongType,
         keys_core::KeyState::Enveloped { kind, .. } if kind != KIND_LIST_META => {
@@ -120,9 +133,9 @@ pub(crate) fn pop_one(
         list_ds::pop_right_target(meta)
     };
     let elem = if is_left {
-        list_ds::get_l(store, prefix, key, idx)?
+        list_ds::get_l_published(store, prefix, key, idx)?
     } else {
-        list_ds::get_r(store, prefix, key, idx)?
+        list_ds::get_r_published(store, prefix, key, idx)?
     }
     .unwrap_or_default();
     let mut after = *meta;
@@ -152,12 +165,12 @@ async fn push_variant(ctx: &mut Ctx<'_>, left: bool, create: bool, cmd: &str) {
         return;
     }
     let key = ctx.args[0].clone();
-    let _guard = latch::lock(
+    let guard = latch::lock(
         &ctx.shared.latch,
         &keys_core::latch_key(&ctx.prefix_key, &key),
     )
     .await;
-    let mut meta = match list_state(&ctx.shared.store, &ctx.prefix_key, &key, expire::now_ms()) {
+    let mut meta = match list_state_published(&ctx.shared.store, &ctx.prefix_key, &key, expire::now_ms()) {
         ListState::List { meta, .. } => meta,
         ListState::Missing if create => blank_meta(),
         ListState::Missing => {
@@ -198,7 +211,14 @@ async fn push_variant(ctx: &mut Ctx<'_>, left: bool, create: bool, cmd: &str) {
         meta.r_count += n;
     }
     let len = meta.len();
-    if commit_list(ctx, &key, meta.expire_ms, Some(&meta), batch, cmd).await {
+    let root = list_ds::meta_key(&ctx.prefix_key, &key);
+    expire::set_ttl_entries(&mut batch, &ctx.prefix_key, root, meta.expire_ms, meta.expire_ms);
+    list_ds::write_meta(&mut batch, &ctx.prefix_key, &key, &meta);
+    let ok = ctx.commit_releasing(batch, guard).await.map(|_| true).unwrap_or_else(|_| {
+        append_error(ctx.out, &format!("ERR: {cmd} failed"));
+        false
+    });
+    if ok {
         wait::notify_n(
             &ctx.shared.wait_hub,
             &list_ds::meta_key(&ctx.prefix_key, &key),

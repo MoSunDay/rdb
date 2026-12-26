@@ -99,6 +99,21 @@ impl<'a> Ctx<'a> {
         )
         .await
     }
+
+    /// 2-stage ELR commit releasing `guard` immediately after WAL+MemTable Stage A (`19-3`).
+    pub async fn commit_releasing<G>(
+        &mut self,
+        batch: crate::store::WriteBatch,
+        guard: G,
+    ) -> Result<(), String> {
+        self.wrote = true;
+        crate::resp::write_group_commit::commit_resp_batch_elr(
+            std::sync::Arc::clone(&self.shared.store),
+            batch,
+            guard,
+        )
+        .await
+    }
 }
 
 /// Boxed handler future: handlers are async because write commands await

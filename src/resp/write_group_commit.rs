@@ -34,8 +34,14 @@ fn mono_us() -> u64 {
     START.get_or_init(Instant::now).elapsed().as_micros() as u64
 }
 
+enum PendingWork {
+    Batch(WriteBatch),
+    #[cfg(feature = "backend-orkv")]
+    Staged(orkv_lsm::write::StagedWrite),
+}
+
 struct PendingRespWrite {
-    batch: WriteBatch,
+    work: PendingWork,
     tx: oneshot::Sender<Result<(), String>>,
 }
 
@@ -117,9 +123,48 @@ pub async fn commit_resp_batch(store: Arc<Store>, batch: WriteBatch) -> Result<(
         }
         _ => return ops::batch_write_async(store, batch).await,
     };
-
-    let (tx, rx) = oneshot::channel();
     let batch_bytes = batch.size_in_bytes();
+    enqueue_work(store, committer, PendingWork::Batch(batch), batch_bytes).await
+}
+
+/// 2-Stage Aether ELR commit (`19-3`): executes Stage A (WAL pwrite + MemTable apply, ~5µs)
+/// while holding `guard`, drops `guard` IMMEDIATELY, and awaits strict `fdatasync` (`RPO=0`)
+/// in the shared Leader-Follower wave so concurrent same-key writers share ONE `fdatasync`.
+pub async fn commit_resp_batch_elr<G>(
+    store: Arc<Store>,
+    batch: WriteBatch,
+    guard: G,
+) -> Result<(), String> {
+    if batch.is_empty() {
+        drop(guard);
+        return Ok(());
+    }
+    #[cfg(feature = "backend-orkv")]
+    #[allow(irrefutable_let_patterns)]
+    if let Store::Orkv(orkv) = &*store {
+        if crate::store::orkv_store::supports_elr(orkv) {
+            let batch_bytes = batch.size_in_bytes();
+            let staged = crate::store::orkv_store::stage_batch_elr(orkv, batch)?;
+            drop(guard);
+            let Some(sw) = staged else {
+                return Ok(());
+            };
+            let committer = crate::store::orkv_store::resp_group_committer(orkv);
+            return enqueue_work(store, committer, PendingWork::Staged(sw), batch_bytes).await;
+        }
+    }
+    let res = commit_resp_batch(store, batch).await;
+    drop(guard);
+    res
+}
+
+async fn enqueue_work(
+    store: Arc<Store>,
+    committer: Arc<RespGroupCommitter>,
+    work: PendingWork,
+    batch_bytes: usize,
+) -> Result<(), String> {
+    let (tx, rx) = oneshot::channel();
     let active_now = committer.inflight_writers.fetch_add(1, Ordering::AcqRel) + 1;
     let target = active_now
         .max(committer.last_wave_len.load(Ordering::Acquire))
@@ -130,7 +175,7 @@ pub async fn commit_resp_batch(store: Arc<Store>, batch: WriteBatch) -> Result<(
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         st.pending_bytes += batch_bytes;
-        st.pending.push(PendingRespWrite { batch, tx });
+        st.pending.push(PendingRespWrite { work, tx });
         let cur_len = st.pending.len();
         let cur_bytes = st.pending_bytes;
         if !st.flushing {
@@ -196,17 +241,43 @@ impl Drop for FlushGuard {
     }
 }
 
-fn flush_one_wave(store: &Store, merged: WriteBatch) -> Result<(), String> {
-    #[cfg(feature = "backend-orkv")]
+#[cfg(feature = "backend-orkv")]
+fn flush_mixed_wave(
+    store: &Store,
+    merged: Option<WriteBatch>,
+    mut staged: Option<orkv_lsm::write::StagedWrite>,
+) -> Result<(), String> {
     #[allow(irrefutable_let_patterns)]
     if let Store::Orkv(orkv) = store {
         if crate::store::orkv_store::supports_elr(orkv) {
-            return match crate::store::orkv_store::stage_batch_elr(orkv, merged)? {
-                Some(staged) => crate::store::orkv_store::wait_staged_durable(orkv, staged),
+            if let Some(wb) = merged {
+                if let Some(sw) = crate::store::orkv_store::stage_batch_elr(orkv, wb)? {
+                    staged = Some(match staged {
+                        None => sw,
+                        Some(mut m) => {
+                            if sw.base_seq < m.base_seq { m.base_seq = sw.base_seq; }
+                            if sw.commit_seq > m.commit_seq { m.commit_seq = sw.commit_seq; }
+                            if sw.wal_lsn > m.wal_lsn { m.wal_lsn = sw.wal_lsn; }
+                            m.need_flush |= sw.need_flush;
+                            m
+                        }
+                    });
+                }
+            }
+            return match staged {
+                Some(sw) => crate::store::orkv_store::wait_staged_durable(orkv, sw),
                 None => Ok(()),
             };
         }
     }
+    match merged {
+        Some(wb) => ops::batch_write(store, wb),
+        None => Ok(()),
+    }
+}
+
+#[cfg(not(feature = "backend-orkv"))]
+fn flush_one_wave(store: &Store, merged: WriteBatch) -> Result<(), String> {
     ops::batch_write(store, merged)
 }
 
@@ -278,27 +349,54 @@ fn run_flush_loop_blocking(store_weak: Weak<Store>, committer: Arc<RespGroupComm
         };
 
         let wave_len = wave.len();
-        let total_ops: usize = wave.iter().map(|i| i.batch.len()).sum();
         let mut waiters = Vec::with_capacity(wave_len);
-        let merged = if wave_len == 1 {
-            let item = wave.into_iter().next().expect("wave_len == 1");
+        let mut batches: Vec<WriteBatch> = Vec::new();
+        #[cfg(feature = "backend-orkv")]
+        let mut staged_merged: Option<orkv_lsm::write::StagedWrite> = None;
+        for item in wave {
             waiters.push(item.tx);
-            item.batch
-        } else {
-            let mut m = WriteBatch::with_capacity(total_ops);
-            for item in wave {
-                m.extend_batch(item.batch);
-                waiters.push(item.tx);
+            match item.work {
+                PendingWork::Batch(wb) => batches.push(wb),
+                #[cfg(feature = "backend-orkv")]
+                PendingWork::Staged(sw) => {
+                    staged_merged = Some(match staged_merged {
+                        None => sw,
+                        Some(mut m) => {
+                            if sw.base_seq < m.base_seq { m.base_seq = sw.base_seq; }
+                            if sw.commit_seq > m.commit_seq { m.commit_seq = sw.commit_seq; }
+                            if sw.wal_lsn > m.wal_lsn { m.wal_lsn = sw.wal_lsn; }
+                            m.need_flush |= sw.need_flush;
+                            m
+                        }
+                    });
+                }
             }
-            m
-        };
+        }
 
         let Some(store) = store_weak.upgrade() else {
             reply_all(waiters, Err("store closed".to_string()));
             continue;
         };
 
-        let res = flush_one_wave(&store, merged);
+        let merged_batch = if batches.is_empty() {
+            None
+        } else if batches.len() == 1 {
+            batches.pop()
+        } else {
+            let total_ops: usize = batches.iter().map(WriteBatch::len).sum();
+            let mut m = WriteBatch::with_capacity(total_ops);
+            for b in batches {
+                m.extend_batch(b);
+            }
+            Some(m)
+        };
+        #[cfg(feature = "backend-orkv")]
+        let res = flush_mixed_wave(&store, merged_batch, staged_merged);
+        #[cfg(not(feature = "backend-orkv"))]
+        let res = match merged_batch {
+            Some(m) => flush_one_wave(&store, m),
+            None => Ok(()),
+        };
         // Drop Arc<Store> BEFORE waking waiters so immediate drop+reopen never sees LOCK held.
         drop(store);
 

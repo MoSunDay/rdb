@@ -368,6 +368,26 @@ pub fn multi_get_physical_bytes(
     }
 }
 
+/// Published-seq multi-get for latched Aether ELR RMW writers (`19-3`): sees Stage-A writes
+/// before Stage-B `fdatasync` finishes so same-key concurrent writers linearize safely.
+pub fn multi_get_physical_published_bytes(
+    store: &OrkvStore,
+    keys: &[Vec<u8>],
+) -> Result<Vec<Option<Bytes>>, String> {
+    let refs: Vec<&[u8]> = keys.iter().map(Vec::as_slice).collect();
+    match &store.inner {
+        OrkvInner::ReadWrite(s) => {
+            let db = compat::inner_db(s);
+            let seq = lsm_published_seq(&db.lsm);
+            lsm_mget_at(&db.lsm, CF_KV, &refs, seq).map_err(|e| e.to_string())
+        }
+        OrkvInner::ReadOnly(lock) => {
+            let lsm = ro_lsm(lock);
+            lsm_mget_at(&lsm, CF_KV, &refs, u64::MAX).map_err(|e| e.to_string())
+        }
+    }
+}
+
 pub fn multi_get_physical(
     store: &OrkvStore,
     keys: &[Vec<u8>],

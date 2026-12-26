@@ -152,7 +152,7 @@ pub fn member_score(
     key: &[u8],
     member: &[u8],
 ) -> Result<Option<f64>, String> {
-    let val = ops::get_physical(store, &member_key(prefix, key, member))?;
+    let val = ops::get_physical_published(store, &member_key(prefix, key, member))?;
     Ok(val
         .as_deref()
         .and_then(|v| v.get(..8))

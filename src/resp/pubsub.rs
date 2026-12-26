@@ -3,8 +3,10 @@
 //! and `PUBSUB CHANNELS | NUMSUB | NUMPAT` backed by sharded `DashMap`s.
 
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
+use bytes::Bytes;
 use dashmap::DashMap;
 use tokio::sync::mpsc;
 
@@ -13,18 +15,28 @@ use crate::resp::codec::{
 };
 use crate::resp::resp3;
 
-/// One outbound message delivered to a subscribed connection.
+/// Pre-encoded zero-copy outbound Pub/Sub frame (`19-3`: RESP2 `*3`/`*4` bytes;
+/// RESP3 swaps only the leading `*` byte to `>` on write).
 #[derive(Debug, Clone)]
-pub enum PubSubPush {
-    Message {
-        channel: Vec<u8>,
-        payload: Vec<u8>,
-    },
-    PMessage {
-        pattern: Vec<u8>,
-        channel: Vec<u8>,
-        payload: Vec<u8>,
-    },
+pub struct PubSubPush(pub Bytes);
+
+/// Pre-encode a `message` frame ONCE into a shared [`Bytes`] for zero-copy fan-out.
+pub fn encode_message_frame(channel: &[u8], payload: &[u8]) -> PubSubPush {
+    let mut buf = Vec::with_capacity(32 + channel.len() + payload.len());
+    buf.extend_from_slice(b"*3\r\n$7\r\nmessage\r\n");
+    append_bulk(&mut buf, channel);
+    append_bulk(&mut buf, payload);
+    PubSubPush(Bytes::from(buf))
+}
+
+/// Pre-encode a `pmessage` frame ONCE into a shared [`Bytes`] for zero-copy fan-out.
+pub fn encode_pmessage_frame(pattern: &[u8], channel: &[u8], payload: &[u8]) -> PubSubPush {
+    let mut buf = Vec::with_capacity(40 + pattern.len() + channel.len() + payload.len());
+    buf.extend_from_slice(b"*4\r\n$8\r\npmessage\r\n");
+    append_bulk(&mut buf, pattern);
+    append_bulk(&mut buf, channel);
+    append_bulk(&mut buf, payload);
+    PubSubPush(Bytes::from(buf))
 }
 
 pub(crate) struct SubEntry {
@@ -37,6 +49,7 @@ pub(crate) struct SubEntry {
 pub struct PubSubHub {
     pub(crate) channels: DashMap<Vec<u8>, Vec<SubEntry>>,
     pub(crate) patterns: DashMap<Vec<u8>, Vec<SubEntry>>,
+    pub(crate) pattern_subs: AtomicUsize,
 }
 
 /// Construct a fresh [`PubSubHub`].
@@ -99,6 +112,7 @@ fn clear_all_subs(s: &mut PubSubSession) {
     }
     for pat in s.patterns.drain() {
         remove_entry(&s.hub.patterns, &pat, cid);
+        s.hub.pattern_subs.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -128,26 +142,15 @@ fn add_entry(
     }
 }
 
-/// Encode a push message (`message` or `pmessage`) in RESP2 (`*`) or RESP3 (`>`).
+/// Append a pre-encoded push frame in RESP2 (`*`) or RESP3 (`>`) via single memcpy (`19-3`).
+#[inline]
 pub fn append_push_msg(out: &mut Vec<u8>, msg: &PubSubPush, proto: u8) {
-    match msg {
-        PubSubPush::Message { channel, payload } => {
-            resp3::append_push_header(out, 3, proto);
-            append_bulk(out, b"message");
-            append_bulk(out, channel);
-            append_bulk(out, payload);
-        }
-        PubSubPush::PMessage {
-            pattern,
-            channel,
-            payload,
-        } => {
-            resp3::append_push_header(out, 4, proto);
-            append_bulk(out, b"pmessage");
-            append_bulk(out, pattern);
-            append_bulk(out, channel);
-            append_bulk(out, payload);
-        }
+    let raw = msg.0.as_ref();
+    if proto >= 3 && !raw.is_empty() {
+        out.push(b'>');
+        out.extend_from_slice(&raw[1..]);
+    } else {
+        out.extend_from_slice(raw);
     }
 }
 
@@ -215,6 +218,7 @@ pub fn try_handle_conn_cmd(
             for pat in &args[1..] {
                 if s.patterns.insert(pat.clone()) {
                     add_entry(&s.hub.patterns, pat.clone(), s.client_id, &s.tx);
+                    s.hub.pattern_subs.fetch_add(1, Ordering::AcqRel);
                 }
                 append_sub_ack(out, b"psubscribe", Some(pat), sub_count(s), proto);
             }
@@ -232,6 +236,7 @@ pub fn try_handle_conn_cmd(
                 for pat in targets {
                     if s.patterns.remove(&pat) {
                         remove_entry(&s.hub.patterns, &pat, s.client_id);
+                        s.hub.pattern_subs.fetch_sub(1, Ordering::AcqRel);
                     }
                     append_sub_ack(out, b"punsubscribe", Some(&pat), sub_count(s), proto);
                 }

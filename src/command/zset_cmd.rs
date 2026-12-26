@@ -119,7 +119,7 @@ pub async fn zadd(ctx: &mut Ctx<'_>) {
         pairs.push((score, pair[1].clone()));
     }
     let key = ctx.args[0].clone();
-    let _guard = latch::lock(
+    let guard = latch::lock(
         &ctx.shared.latch,
         &keys_core::latch_key(&ctx.prefix_key, &key),
     )
@@ -128,6 +128,7 @@ pub async fn zadd(ctx: &mut Ctx<'_>) {
         return;
     };
     if incr {
+        let _keep = guard;
         zadd_incr(ctx, &key, expire_ms, base, pairs[0].clone(), &flags).await;
         return;
     }
@@ -186,7 +187,7 @@ pub async fn zadd(ctx: &mut Ctx<'_>) {
         append_int(ctx.out, 0); // nothing applied: a missing key stays missing
         return;
     }
-    if commit_zset(ctx, &key, expire_ms, count, batch, "zadd").await {
+    if crate::command::zset_util::commit_zset_releasing(ctx, &key, expire_ms, count, batch, "zadd", guard).await {
         if added > 0 {
             wait::notify_n(
                 &ctx.shared.wait_hub,

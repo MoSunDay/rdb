@@ -9,12 +9,14 @@ use std::sync::Arc;
 
 #[path = "pipeline_batch_ops.rs"]
 mod ops;
+#[path = "pipeline_batch_struct.rs"]
+mod struct_ops;
 
 use crate::command::{keys_core, string, string_opts};
 use crate::ds::{codec, expire, latch};
 use crate::resp::codec::{append_error, append_int, append_string};
 use crate::resp::typed_key_filter;
-use crate::resp::write_group_commit::commit_resp_batch;
+use crate::resp::write_group_commit::commit_resp_batch_elr;
 use crate::state::{self, Shared};
 use crate::store::{self, WriteBatch};
 use crate::tx::session::ConnState;
@@ -42,7 +44,22 @@ pub async fn try_exec_write_run(
     conn: &mut ConnState,
     out: &mut Vec<u8>,
 ) -> usize {
-    if cmds.is_empty() || !can_fast_write_standalone(shared) {
+    if cmds.is_empty() {
+        return 0;
+    }
+    // Zero-copy PubSub PUBLISH fast path (single or pipelined burst).
+    if cmds[0].len() == 3 && cmds[0][0].eq_ignore_ascii_case(b"publish") {
+        let mut n = 0usize;
+        let lim = cmds.len().min(MAX_WRITE_RUN);
+        let hub = &shared.wait_hub.pubsub;
+        while n < lim && cmds[n].len() == 3 && cmds[n][0].eq_ignore_ascii_case(b"publish") {
+            let delivered = crate::resp::pubsub_cmd::publish_message(hub, &cmds[n][1], &cmds[n][2]);
+            append_int(out, delivered);
+            n += 1;
+        }
+        return n;
+    }
+    if !can_fast_write_standalone(shared) {
         return 0;
     }
     if cmds.len() >= 2 {
@@ -65,6 +82,26 @@ pub async fn try_exec_write_run(
         if hset_n >= 2 {
             ops::exec_hset_run(shared, &cmds[..hset_n], conn, out).await;
             return hset_n;
+        }
+        let zset_n = struct_ops::eligible_zset_run_len(cmds);
+        if zset_n >= 2 {
+            struct_ops::exec_zset_run(shared, &cmds[..zset_n], conn, out).await;
+            return zset_n;
+        }
+        let list_n = struct_ops::eligible_list_run_len(cmds);
+        if list_n >= 2 {
+            struct_ops::exec_list_run(shared, &cmds[..list_n], conn, out).await;
+            return list_n;
+        }
+        let xadd_n = struct_ops::eligible_xadd_run_len(cmds);
+        if xadd_n >= 2 {
+            struct_ops::exec_xadd_run(shared, &cmds[..xadd_n], conn, out).await;
+            return xadd_n;
+        }
+        let pfadd_n = struct_ops::eligible_pfadd_run_len(cmds);
+        if pfadd_n >= 2 {
+            struct_ops::exec_pfadd_run(shared, &cmds[..pfadd_n], conn, out).await;
+            return pfadd_n;
         }
     }
     // Single plain `SET key val` fast path (`17-2`: skips dispatch/lowercase/9-probe overhead).
@@ -92,14 +129,13 @@ async fn exec_single_plain_set(
     let start = std::time::Instant::now();
     let prefix = crate::storage_port::keyspace::KV_SLOT_FREE_PREFIX;
     let phys = codec::string_key(prefix, key);
-    let _guard = latch::lock(&shared.latch, &phys).await;
+    let guard = latch::lock(&shared.latch, &phys).await;
     let mut batch = WriteBatch::with_capacity(1);
     batch.put_bytes_owned(phys, bytes::Bytes::copy_from_slice(val));
-    let res = commit_resp_batch(Arc::clone(&shared.store), batch).await;
+    let res = commit_resp_batch_elr(Arc::clone(&shared.store), batch, guard).await;
     if res.is_ok() {
         conn.watches.clear();
     }
-    drop(_guard);
     let ms = start.elapsed().as_secs_f64() * 1000.0;
     let mode = state::mode_label(shared.mode);
     match res {
@@ -227,7 +263,7 @@ pub async fn exec_set_run(
                 probe_keys.push(codec::data_key(prefix, kind, key));
             }
         }
-        let existing = match store::multi_get_physical_bytes(&shared.store, &probe_keys) {
+        let existing = match store::multi_get_physical_published_bytes(&shared.store, &probe_keys) {
             Ok(v) if v.len() == probe_keys.len() => v,
             _ => {
                 drop(guards);
@@ -286,14 +322,13 @@ pub async fn exec_set_run(
         }
     }
 
-    let res = commit_resp_batch(Arc::clone(&shared.store), batch).await;
+    let res = commit_resp_batch_elr(Arc::clone(&shared.store), batch, guards).await;
     if res.is_ok() {
         for sk in &search_invalidations {
             crate::search::hot_cache::invalidate(&shared.store, prefix, sk);
         }
         conn.watches.clear();
     }
-    drop(guards);
 
     let per_cmd_ms = start.elapsed().as_secs_f64() * 1000.0 / parsed.len() as f64;
     let mode = state::mode_label(shared.mode);
@@ -374,7 +409,7 @@ async fn exec_del_run(
             .values()
             .map(|key| codec::string_key(prefix, key))
             .collect();
-        let Ok(existing) = store::multi_get_physical_bytes(&shared.store, &probe_keys) else {
+        let Ok(existing) = store::multi_get_physical_published_bytes(&shared.store, &probe_keys) else {
             drop(guards);
             for _ in run {
                 append_error(out, "ERR: delete failed");
@@ -397,7 +432,7 @@ async fn exec_del_run(
                 probe_keys.push(codec::data_key(prefix, kind, key));
             }
         }
-        let Ok(existing) = store::multi_get_physical_bytes(&shared.store, &probe_keys) else {
+        let Ok(existing) = store::multi_get_physical_published_bytes(&shared.store, &probe_keys) else {
             drop(guards);
             for _ in run {
                 append_error(out, "ERR: delete failed");
@@ -439,9 +474,10 @@ async fn exec_del_run(
 
     let wrote = !batch.is_empty();
     let res = if !wrote {
+        drop(guards);
         Ok(())
     } else {
-        commit_resp_batch(Arc::clone(&shared.store), batch).await
+        commit_resp_batch_elr(Arc::clone(&shared.store), batch, guards).await
     };
     if res.is_ok() {
         for sk in &stream_reaps {
@@ -454,7 +490,6 @@ async fn exec_del_run(
             conn.watches.clear();
         }
     }
-    drop(guards);
 
     let per_cmd_ms = start.elapsed().as_secs_f64() * 1000.0 / run.len() as f64;
     let mode = state::mode_label(shared.mode);
@@ -599,5 +634,85 @@ mod tests {
         );
         assert_eq!(rn2, 2);
         assert_eq!(rout, b":0\r\n:0\r\n");
+    }
+
+    #[tokio::test]
+    async fn pipeline_struct_zset_list_xadd_pfadd_wrongtype_watch_and_pubsub() {
+        let mut conf = crate::state::testutil::test_config();
+        conf.keyspace_layout = crate::storage_port::keyspace::KeyspaceLayout::OrderedNative;
+        let shared = crate::state::testutil::shared_with(conf);
+        let mut conn = ConnState::default();
+        let mut out = Vec::new();
+
+        let cmds_seed = vec![
+            vec![b"SET".to_vec(), b"strk".to_vec(), b"hello".to_vec()],
+            vec![b"SET".to_vec(), b"strk2".to_vec(), b"world".to_vec()],
+        ];
+        assert_eq!(try_exec_write_run(&shared, &cmds_seed, &mut conn, &mut out).await, 2);
+
+        out.clear();
+        let zcmds = vec![
+            vec![b"ZADD".to_vec(), b"zk".to_vec(), b"1.5".to_vec(), b"a".to_vec(), b"2.5".to_vec(), b"b".to_vec()],
+            vec![b"ZADD".to_vec(), b"strk".to_vec(), b"1".to_vec(), b"x".to_vec()],
+            vec![b"ZREM".to_vec(), b"zk".to_vec(), b"a".to_vec()],
+        ];
+        assert_eq!(try_exec_write_run(&shared, &zcmds, &mut conn, &mut out).await, 3);
+        let s = String::from_utf8_lossy(&out);
+        assert!(s.contains(":2\r\n") && s.contains("WRONGTYPE") && s.contains(":1\r\n"), "got {s:?}");
+
+        out.clear();
+        let lcmds = vec![
+            vec![b"LPUSH".to_vec(), b"lk".to_vec(), b"v1".to_vec(), b"v2".to_vec()],
+            vec![b"LPOP".to_vec(), b"lk".to_vec()],
+            vec![b"LPUSH".to_vec(), b"strk".to_vec(), b"v3".to_vec()],
+        ];
+        assert_eq!(try_exec_write_run(&shared, &lcmds, &mut conn, &mut out).await, 3);
+        let s = String::from_utf8_lossy(&out);
+        assert!(s.contains(":2\r\n") && s.contains("$2\r\nv2\r\n") && s.contains("WRONGTYPE"), "got {s:?}");
+
+        out.clear();
+        let xcmds = vec![
+            vec![b"XADD".to_vec(), b"s/0".to_vec(), b"*".to_vec(), b"k".to_vec(), b"1".to_vec()],
+            vec![b"XADD".to_vec(), b"s/0".to_vec(), b"*".to_vec(), b"k".to_vec(), b"2".to_vec()],
+        ];
+        assert_eq!(try_exec_write_run(&shared, &xcmds, &mut conn, &mut out).await, 2);
+        assert!(out.starts_with(b"$"), "expected bulk ID replies, got {:?}", String::from_utf8_lossy(&out));
+
+        let prefix = crate::storage_port::keyspace::KV_SLOT_FREE_PREFIX;
+        conn.watches.push(crate::tx::session::WatchEntry { prefix: prefix.to_vec(), key: b"hk".to_vec(), hash: 1 });
+        out.clear();
+        let pcmds = vec![
+            vec![b"PFADD".to_vec(), b"hk".to_vec(), b"a".to_vec(), b"b".to_vec()],
+            vec![b"PFADD".to_vec(), b"hk".to_vec(), b"a".to_vec()],
+        ];
+        assert_eq!(try_exec_write_run(&shared, &pcmds, &mut conn, &mut out).await, 2);
+        assert_eq!(out, b":1\r\n:0\r\n");
+        assert!(conn.watches.is_empty(), "PFADD mutation must clear conn.watches");
+
+        let mut sub = crate::resp::pubsub::new_session(99, Arc::clone(&shared.wait_hub.pubsub));
+        let mut sub_out = Vec::new();
+        let mut close = false;
+        assert!(crate::resp::pubsub::try_handle_conn_cmd(
+            &mut sub,
+            &[b"SUBSCRIBE".to_vec(), b"ch1".to_vec()],
+            2,
+            &mut sub_out,
+            &mut close,
+        ));
+        out.clear();
+        let pub_cmds = vec![
+            vec![b"PUBLISH".to_vec(), b"ch1".to_vec(), b"m1".to_vec()],
+            vec![b"PUBLISH".to_vec(), b"ch1".to_vec(), b"m2".to_vec()],
+        ];
+        assert_eq!(try_exec_write_run(&shared, &pub_cmds, &mut conn, &mut out).await, 2);
+        assert_eq!(out, b":1\r\n:1\r\n");
+        let p1 = crate::resp::pubsub::try_recv_push(&mut sub).expect("push 1");
+        let p2 = crate::resp::pubsub::try_recv_push(&mut sub).expect("push 2");
+        let mut wire2 = Vec::new();
+        let mut wire3 = Vec::new();
+        crate::resp::pubsub::append_push_msg(&mut wire2, &p1, 2);
+        crate::resp::pubsub::append_push_msg(&mut wire3, &p2, 3);
+        assert_eq!(wire2, b"*3\r\n$7\r\nmessage\r\n$3\r\nch1\r\n$2\r\nm1\r\n");
+        assert_eq!(wire3, b">3\r\n$7\r\nmessage\r\n$3\r\nch1\r\n$2\r\nm2\r\n");
     }
 }

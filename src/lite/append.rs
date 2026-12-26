@@ -53,7 +53,7 @@ pub async fn xadd(ctx: &mut Ctx<'_>) {
     stream.push(b'/');
     stream.extend_from_slice(&child);
     let prefix = model::parent_prefix_for(ctx.shared.conf.keyspace_layout, &parent);
-    let _guard = latch::lock(&ctx.shared.latch, &model::meta_key(&prefix, &stream)).await;
+    let guard = latch::lock(&ctx.shared.latch, &model::meta_key(&prefix, &stream)).await;
     // An XADD-borne trim is a trim: the kafka committed-offset ledger
     // guard applies exactly as it does to XTRIM/XDEL.
     if head.opts.trim.is_some() && ledger_guarded(ctx, &prefix, &stream) {
@@ -61,7 +61,7 @@ pub async fn xadd(ctx: &mut Ctx<'_>) {
     }
 
     let now = expire::now_ms();
-    let read = model::read_meta(
+    let read = model::read_meta_published(
         &ctx.shared.store,
         &prefix,
         &stream,
@@ -189,7 +189,7 @@ pub async fn xadd(ctx: &mut Ctx<'_>) {
     }
     expire::set_ttl_entries(&mut batch, &prefix, mkey.clone(), old_expire, new_expire);
 
-    if let Err(e) = ctx.commit(batch).await {
+    if let Err(e) = ctx.commit_releasing(batch, guard).await {
         return resp::append_error(ctx.out, &format!("ERR: xadd failed: {e}"));
     }
     if fresh {
@@ -346,7 +346,7 @@ pub async fn xtrim(ctx: &mut Ctx<'_>) {
     if ledger_guarded(ctx, &prefix, &stream) {
         return;
     }
-    let Some(meta) = model::read_meta(
+    let Some(meta) = model::read_meta_published(
         &ctx.shared.store,
         &prefix,
         &stream,
@@ -401,7 +401,7 @@ pub async fn xdel(ctx: &mut Ctx<'_>) {
     if ledger_guarded(ctx, &prefix, &stream) {
         return;
     }
-    let Some(meta) = model::read_meta(
+    let Some(meta) = model::read_meta_published(
         &ctx.shared.store,
         &prefix,
         &stream,
@@ -457,7 +457,7 @@ pub async fn xidle(ctx: &mut Ctx<'_>) {
     if ctx.args.len() == 1 {
         // Report the CONFIGURED idle seconds from the meta payload: the meta
         // envelope carries no expire (TTLs live in the expire index).
-        let secs = match model::read_meta(
+        let secs = match model::read_meta_published(
             &ctx.shared.store,
             &prefix,
             &stream,
@@ -482,7 +482,7 @@ pub async fn xidle(ctx: &mut Ctx<'_>) {
         return resp::append_error(ctx.out, "ERR invalid idle seconds");
     };
     let _guard = latch::lock(&ctx.shared.latch, &mkey).await;
-    let read = model::read_meta(
+    let read = model::read_meta_published(
         &ctx.shared.store,
         &prefix,
         &stream,
