@@ -303,14 +303,16 @@ pub(super) async fn delete_objects(
             return Err(404u16);
         }
         let mut deleted = Vec::new();
-        let mut errors = Vec::new();
+        let mut errors: Vec<(String, &'static str, String)> = Vec::new();
         for key in keys {
             if !object::valid_key(&key) {
-                errors.push((key, "InvalidArgument", "invalid object key"));
+                errors.push((key, "InvalidArgument", "invalid object key".to_string()));
                 continue;
             }
-            let _ = object::delete(&store, &bucket, &key);
-            deleted.push(key);
+            match object::delete_checked(&store, &bucket, &key) {
+                Ok(_) => deleted.push(key),
+                Err(e) => errors.push((key, "InternalError", e.to_string())),
+            }
         }
         Ok((deleted, errors))
     })
@@ -326,8 +328,9 @@ pub(super) async fn delete_objects(
             }
             for (k, code, msg) in errors {
                 out.push_str(&format!(
-                    "<Error><Key>{}</Key><Code>{code}</Code><Message>{msg}</Message></Error>",
-                    xml::escape(&k)
+                    "<Error><Key>{}</Key><Code>{code}</Code><Message>{}</Message></Error>",
+                    xml::escape(&k),
+                    xml::escape(&msg)
                 ));
             }
             out.push_str("</DeleteResult>");
@@ -401,5 +404,17 @@ mod tests {
         assert!(quiet);
         assert_eq!(keys, vec!["a&b.txt".to_string(), "c.txt".to_string()]);
         assert!(parse_delete_objects_xml("<Delete></Delete>").is_none());
+    }
+
+    #[test]
+    fn delete_checked_propagates_io_error_and_ignores_not_found() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::s3::object::open(dir.path()).unwrap();
+        crate::s3::object::create_bucket(&store, "bkt").unwrap();
+        // Missing object is Ok(false), never an error
+        assert!(!crate::s3::object::delete_checked(&store, "bkt", "absent.txt").unwrap());
+        // Directory placed at object path triggers real OS IsADirectory/EPERM error from remove_file
+        std::fs::create_dir_all(dir.path().join("bkt/stuck_dir")).unwrap();
+        assert!(crate::s3::object::delete_checked(&store, "bkt", "stuck_dir").is_err());
     }
 }

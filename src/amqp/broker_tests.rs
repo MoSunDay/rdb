@@ -376,3 +376,57 @@ fn persistent_dlx_ttl_out_of_order_ack_tx_and_crash_restart_zero_loss_no_dup() {
     assert!(dlx_bodies.contains(&(b"m3-nack-dlx".to_vec(), Some(str_val("rejected")))));
     assert!(dlx_bodies.contains(&(b"m4-ttl-dlx".to_vec(), Some(str_val("expired")))));
 }
+
+#[test]
+fn tx_commit_is_atomic_on_invalid_settle_tag_and_missing_exchange() {
+    let sh = shared_with(test_config());
+    let rt = broker::new_runtime(crate::state::storage_port(&sh));
+    broker::open_channel(&rt, 1, 1, "/", 131_072);
+    broker::declare_queue(&rt, "/", "q.tx", false, true, false, false, 1, &FieldTable::new()).unwrap();
+    super::broker_ops::tx_select(&rt, 1, 1).unwrap();
+    broker_deliver::publish_message(
+        &rt, 1, 1,
+        PublishInput { exchange: "".into(), routing_key: "q.tx".into(), mandatory: false, props: BasicProperties::default(), body: b"must-not-leak".to_vec() },
+    ).unwrap();
+    broker_settle::basic_ack(&rt, 1, 1, 999, false).unwrap();
+    let err = broker_settle::tx_commit(&rt, 1, 1).unwrap_err();
+    assert_eq!(err.code, REPLY_PRECONDITION_FAILED);
+    assert!(broker_settle::basic_get(&rt, 1, 1, "/", "q.tx", true).unwrap().is_none(), "tx publish leaked on failed commit");
+
+    broker_settle::tx_rollback(&rt, 1, 1).unwrap();
+    broker_deliver::publish_message(
+        &rt, 1, 1,
+        PublishInput { exchange: "".into(), routing_key: "q.tx".into(), mandatory: false, props: BasicProperties::default(), body: b"must-not-leak-2".to_vec() },
+    ).unwrap();
+    broker_deliver::publish_message(
+        &rt, 1, 1,
+        PublishInput { exchange: "no.such.ex".into(), routing_key: "q.tx".into(), mandatory: false, props: BasicProperties::default(), body: b"bad".to_vec() },
+    ).unwrap();
+    let err2 = broker_settle::tx_commit(&rt, 1, 1).unwrap_err();
+    assert_eq!(err2.code, REPLY_NOT_FOUND);
+    assert!(broker_settle::basic_get(&rt, 1, 1, "/", "q.tx", true).unwrap().is_none());
+}
+
+#[test]
+fn basic_nack_multiple_requeue_preserves_fifo_order() {
+    let sh = shared_with(test_config());
+    let rt = broker::new_runtime(crate::state::storage_port(&sh));
+    broker::open_channel(&rt, 1, 1, "/", 131_072);
+    broker::declare_queue(&rt, "/", "q.fifo", false, true, false, false, 1, &FieldTable::new()).unwrap();
+    for b in [b"m1", b"m2", b"m3", b"m4"] {
+        broker_deliver::publish_message(
+            &rt, 1, 1,
+            PublishInput { exchange: "".into(), routing_key: "q.fifo".into(), mandatory: false, props: BasicProperties::default(), body: b.to_vec() },
+        ).unwrap();
+    }
+    let g1 = broker_settle::basic_get(&rt, 1, 1, "/", "q.fifo", false).unwrap().unwrap();
+    let g2 = broker_settle::basic_get(&rt, 1, 1, "/", "q.fifo", false).unwrap().unwrap();
+    let g3 = broker_settle::basic_get(&rt, 1, 1, "/", "q.fifo", false).unwrap().unwrap();
+    assert_eq!((g1.msg.body.as_slice(), g2.msg.body.as_slice(), g3.msg.body.as_slice()), (&b"m1"[..], &b"m2"[..], &b"m3"[..]));
+    broker_settle::basic_nack_or_reject(&rt, 1, 1, g3.delivery_tag, true, true, 120).unwrap();
+    let mut got = Vec::new();
+    while let Some(g) = broker_settle::basic_get(&rt, 1, 1, "/", "q.fifo", true).unwrap() {
+        got.push(g.msg.body);
+    }
+    assert_eq!(got, vec![b"m1".to_vec(), b"m2".to_vec(), b"m3".to_vec(), b"m4".to_vec()]);
+}

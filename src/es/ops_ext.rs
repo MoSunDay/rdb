@@ -106,81 +106,7 @@ pub async fn update_doc(
     }
 }
 
-/// `POST /_mget` and `POST /{index}/_mget`.
-pub fn mget_endpoint(shared: &Shared, default_index: Option<&str>, body: &[u8]) -> Reply {
-    let val: Value = match serde_json::from_slice(body) {
-        Ok(v) => v,
-        Err(_) => return reply::error(400, "x_content_parse_exception", "malformed JSON body"),
-    };
-    let mut requests: Vec<(String, String)> = Vec::new();
-    if let Some(docs) = val.get("docs").and_then(Value::as_array) {
-        for item in docs {
-            let Some(o) = item.as_object() else {
-                return reply::error(400, "parsing_exception", "[docs] entry must be an object");
-            };
-            let idx = o
-                .get("_index")
-                .and_then(Value::as_str)
-                .or(default_index)
-                .unwrap_or("");
-            let Some(id) = o.get("_id").and_then(Value::as_str) else {
-                return reply::error(400, "action_request_validation_exception", "missing [_id]");
-            };
-            if idx.is_empty() {
-                return reply::error(
-                    400,
-                    "action_request_validation_exception",
-                    "missing [_index]",
-                );
-            }
-            requests.push((idx.to_string(), id.to_string()));
-        }
-    } else if let Some(ids) = val.get("ids").and_then(Value::as_array) {
-        let Some(idx) = default_index else {
-            return reply::error(
-                400,
-                "action_request_validation_exception",
-                "[_mget] with [ids] requires an index in the URL",
-            );
-        };
-        for id in ids {
-            let Some(s) = id.as_str() else {
-                return reply::error(400, "parsing_exception", "[ids] entries must be strings");
-            };
-            requests.push((idx.to_string(), s.to_string()));
-        }
-    } else {
-        return reply::error(
-            400,
-            "action_request_validation_exception",
-            "[_mget] requires [docs] or [ids]",
-        );
-    }
-
-    let mut out = Vec::with_capacity(requests.len());
-    for (req_idx, id) in requests {
-        let target = aliases::resolve_one(shared, &req_idx);
-        match write::get_doc(shared, &target, &id) {
-            Ok(Some((_, rec))) => {
-                let src: Value = serde_json::from_slice(&rec.doc).unwrap_or(Value::Null);
-                out.push(json!({
-                    "_index": target,
-                    "_id": id,
-                    "_version": 1,
-                    "found": true,
-                    "_source": src,
-                }));
-            }
-            Ok(None) => out.push(json!({"_index": target, "_id": id, "found": false})),
-            Err(e) => out.push(json!({
-                "_index": target,
-                "_id": id,
-                "error": {"type": e.es_type, "reason": e.reason},
-            })),
-        }
-    }
-    reply::json(200, json!({"docs": out}))
-}
+pub use super::mget_fast::mget_endpoint;
 
 /// `POST /{index}/_delete_by_query`.
 pub async fn delete_by_query(
@@ -465,5 +391,30 @@ mod tests {
             }
         }
         hot_cache::clear_all();
+    }
+
+    #[tokio::test]
+    async fn mget_enforces_cap_name_validation_and_source_filtering() {
+        let sh = testutil::shared_with(crate::conf::Config::default());
+        assert!(write::create_index(&sh, "mget_t", br#"{"mappings":{"properties":{"a":{"type":"text"},"b":{"type":"keyword"},"secret":{"type":"keyword"}}}}"#).await.is_ok());
+        assert!(write::put_doc(&sh, "mget_t", "1", br#"{"a":"hi","b":"ok","secret":"hide"}"#, false).await.is_ok());
+
+        // 1. Cap enforcement (> MAX_MGET_DOCS -> 400)
+        let too_many: Vec<String> = (0..=super::super::mget_fast::MAX_MGET_DOCS).map(|i| i.to_string()).collect();
+        let cap_body = serde_json::to_vec(&json!({"ids": too_many})).unwrap();
+        assert_eq!(mget_endpoint(&sh, Some("mget_t"), &cap_body).status, 400);
+
+        // 2. Invalid index & doc id rejected (400)
+        assert_eq!(mget_endpoint(&sh, None, br#"{"docs":[{"_index":"_sys","_id":"1"}]}"#).status, 400);
+        assert_eq!(mget_endpoint(&sh, Some("mget_t"), br#"{"ids":["bad/id"]}"#).status, 400);
+
+        // 3. _source: false, _source_includes, and per-doc _source_excludes override
+        let body = br#"{"_source_excludes":["secret"],"docs":[{"_index":"mget_t","_id":"1"},{"_index":"mget_t","_id":"1","_source":false},{"_index":"mget_t","_id":"1","_source_includes":["a"]}]}"#;
+        let rep = mget_endpoint(&sh, None, body);
+        assert_eq!(rep.status, 200);
+        let j: Value = serde_json::from_slice(&rep.body).unwrap();
+        assert_eq!(j["docs"][0]["_source"], json!({"a": "hi", "b": "ok"}));
+        assert!(j["docs"][1].get("_source").is_none() && j["docs"][1]["found"] == true);
+        assert_eq!(j["docs"][2]["_source"], json!({"a": "hi"}));
     }
 }

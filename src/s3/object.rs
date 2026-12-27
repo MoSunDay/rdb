@@ -393,19 +393,22 @@ pub fn head(store: &ObjectStore, bucket: &str, key: &str) -> Option<ObjectMeta> 
 /// Delete an object and its sidecar; `true` when the object existed.
 /// Directories left empty by the delete are pruned back to (but never
 /// including) the bucket root, so an emptied bucket stays deletable.
-pub fn delete(store: &ObjectStore, bucket: &str, key: &str) -> bool {
+pub fn delete_checked(store: &ObjectStore, bucket: &str, key: &str) -> io::Result<bool> {
     super::meta_cache::invalidate(store, bucket, key);
     super::prefix_index::on_delete(store, bucket, key);
     let packed = super::blob_pack::delete_sync(store, bucket, key);
-    let Some(path) = object_path(store, bucket, key) else {
-        return packed;
+    let Some(path) = object_path(store, bucket, key) else { return Ok(packed); };
+    let existed = match fs::remove_file(&path) {
+        Ok(()) => true,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+        Err(e) => return Err(e),
     };
-    let existed = fs::remove_file(&path).is_ok();
-    let _ = fs::remove_file(sidecar_path(&path)); // best-effort
-    if existed {
-        prune_empty_dirs(&store.root.join(bucket), &path);
-    }
-    packed || existed
+    let _ = fs::remove_file(sidecar_path(&path));
+    if existed { prune_empty_dirs(&store.root.join(bucket), &path); }
+    Ok(packed || existed)
+}
+pub fn delete(store: &ObjectStore, bucket: &str, key: &str) -> bool {
+    delete_checked(store, bucket, key).unwrap_or(false)
 }
 
 /// Remove `file`'s now-empty ancestor directories up to `root`

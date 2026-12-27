@@ -247,6 +247,62 @@ pub fn basic_recover(rt: &AmqpRuntime, conn_id: u64, channel: u16) {
     requeue_items(rt, items);
 }
 
+fn validate_tx_commit(
+    rt: &AmqpRuntime,
+    ch: &crate::amqp::broker::ChannelRuntime,
+) -> Result<(), AmqpError> {
+    if !ch.tx_publishes.is_empty() {
+        let routing = rt
+            .routing
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for p in &ch.tx_publishes {
+            if !p.exchange.is_empty()
+                && !routing.exchanges.contains_key(&(ch.vhost.clone(), p.exchange.clone()))
+            {
+                return Err(chan_err(
+                    REPLY_NOT_FOUND,
+                    format!("no exchange '{}' in vhost '{}'", p.exchange, ch.vhost),
+                    90,
+                    20,
+                ));
+            }
+        }
+    }
+    if !ch.tx_settles.is_empty() {
+        let mut sim: BTreeSet<u64> = ch.unacked.keys().copied().collect();
+        for s in &ch.tx_settles {
+            let (tag, multiple) = match *s {
+                SettleOp::Ack { tag, multiple } | SettleOp::Nack { tag, multiple, .. } => {
+                    (tag, multiple)
+                }
+            };
+            if multiple {
+                if tag == 0 {
+                    sim.clear();
+                } else if !sim.contains(&tag) {
+                    return Err(chan_err(
+                        REPLY_PRECONDITION_FAILED,
+                        format!("unknown delivery tag {tag}"),
+                        90,
+                        20,
+                    ));
+                } else {
+                    sim.retain(|&t| t > tag);
+                }
+            } else if !sim.remove(&tag) {
+                return Err(chan_err(
+                    REPLY_PRECONDITION_FAILED,
+                    format!("unknown delivery tag {tag}"),
+                    90,
+                    20,
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn tx_commit(rt: &AmqpRuntime, conn_id: u64, channel: u16) -> Result<(), AmqpError> {
     let ch_arc = rt
         .channels
@@ -265,6 +321,7 @@ pub fn tx_commit(rt: &AmqpRuntime, conn_id: u64, channel: u16) -> Result<(), Amq
                 20,
             ));
         }
+        validate_tx_commit(rt, &ch)?;
         (
             ch.vhost.clone(),
             std::mem::take(&mut ch.tx_publishes),
@@ -368,13 +425,10 @@ fn apply_settle(
             .collect()
     };
     let mut touched = BTreeSet::new();
-    for item in settled {
-        touched.insert((item.vhost.clone(), item.queue.clone()));
-        if is_ack {
-            if let Some(off) = item.msg.log_offset {
-                rt.fast_store.mark_acked(&rt.port, &item.vhost, &item.queue, off);
-            }
-        } else if requeue {
+    if !is_ack && requeue {
+        // Push back in reverse delivery-tag order so original FIFO order is preserved at queue head.
+        for item in settled.into_iter().rev() {
+            touched.insert((item.vhost.clone(), item.queue.clone()));
             let mut m = item.msg;
             m.redelivered = true;
             let bucket = queue_bucket(rt, &item.vhost, &item.queue);
@@ -382,6 +436,14 @@ fn apply_settle(
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             qb.msgs.push_front(m);
+        }
+    } else {
+    for item in settled {
+        touched.insert((item.vhost.clone(), item.queue.clone()));
+        if is_ack {
+            if let Some(off) = item.msg.log_offset {
+                rt.fast_store.mark_acked(&rt.port, &item.vhost, &item.queue, off);
+            }
         } else {
             let off = item.msg.log_offset;
             let qmeta = rt
@@ -401,6 +463,7 @@ fn apply_settle(
                 }
             }
         }
+    }
     }
     for (vh, qn) in touched {
         dispatch_queue(rt, &vh, &qn);
