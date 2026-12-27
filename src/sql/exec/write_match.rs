@@ -20,17 +20,20 @@ pub(crate) async fn matched_rows(
     filter: Option<&Expr>,
     order_by: &[OrderKey],
     limit: Option<&LimitValue>,
-    txn: Option<&crate::sql::tx::Txn>,
+    sess: &mut crate::sql::exec::SqlSession,
 ) -> SqlResult<Vec<Vec<Value>>> {
-    let mut rows = candidate_rows(shared, schema, filter, txn).await?;
+    let mut rows = candidate_rows(shared, schema, filter, sess).await?;
     let bound_filter = match filter {
         Some(f) if crate::sql::exec::correlated::expr_has_subquery(f) => {
-            let read_ts = read_ts_for(shared, txn);
+            if sess.pending_elr.is_some() {
+                crate::sql::tx::pipeline_elr::flush_deferred_elr(shared, sess).await?;
+            }
+            let read_ts = read_ts_for(shared, sess);
             let ctes = crate::sql::exec::relation::CteScope::default();
             let subq = crate::sql::exec::subquery::SubqCtx {
                 shared,
                 read_ts,
-                txn,
+                txn: sess.txn.as_ref(),
                 ctes: &ctes,
                 outer: Some(crate::sql::exec::subquery::OuterRows { scope, rows: &rows }),
             };
@@ -53,17 +56,19 @@ async fn candidate_rows(
     shared: &Shared,
     schema: &TableSchema,
     filter: Option<&Expr>,
-    txn: Option<&crate::sql::tx::Txn>,
+    sess: &mut crate::sql::exec::SqlSession,
 ) -> SqlResult<Vec<Vec<Value>>> {
     if let Some(bs) = dist::gather::gatherable_by_name(shared) {
-        let read_ts = read_ts_for(shared, txn);
+        if sess.pending_elr.is_some() {
+            crate::sql::tx::pipeline_elr::flush_deferred_elr(shared, sess).await?;
+        }
+        let read_ts = read_ts_for(shared, sess);
         let mut rows = dist::gather::gather_rows(shared, &bs, schema, read_ts).await?;
-        if let Some(t) = txn {
+        if let Some(t) = sess.txn.as_ref() {
             rows = crate::sql::tx::merge_rows(schema, rows, t)?;
         }
         return Ok(rows);
     }
-    let read_ts = read_ts_for(shared, txn);
     let dummy_q = crate::sql::parse::ast::Query {
         from: crate::sql::parse::ast::TableRef::Table {
             name: schema.name.clone(),
@@ -91,10 +96,11 @@ async fn candidate_rows(
     .unwrap_or(plan::Path::SeqScan);
     match path {
         plan::Path::PkLookup { pks } => {
+            let read_ts = read_ts_for(shared, sess);
             crate::monitor_sql::inc_scan_path(&shared.monitor.sql_storage, "pk_lookup");
             let mut rows = Vec::with_capacity(pks.len());
             for pk in &pks {
-                if let Some(t) = txn {
+                if let Some(t) = sess.txn.as_ref() {
                     if let Some(staged) = t.writes.get(&(schema.id, pk.clone())) {
                         if let crate::sql::tx::TxnWrite::Row(vals) = staged {
                             rows.push(vals.clone());
@@ -112,17 +118,25 @@ async fn candidate_rows(
             Ok(rows)
         }
         plan::Path::IndexLookup { pks, .. } => {
+            if sess.pending_elr.is_some() {
+                crate::sql::tx::pipeline_elr::flush_deferred_elr(shared, sess).await?;
+            }
+            let read_ts = read_ts_for(shared, sess);
             crate::monitor_sql::inc_scan_path(&shared.monitor.sql_storage, "index_lookup");
             let rows = scan::rows_by_pks(&shared.store, schema, &pks, read_ts)?;
-            match txn {
+            match sess.txn.as_ref() {
                 Some(t) => crate::sql::tx::merge_rows(schema, rows, t),
                 None => Ok(rows),
             }
         }
         plan::Path::SeqScan | plan::Path::PkRange { .. } | plan::Path::CoveringIndexScan { .. } => {
+            if sess.pending_elr.is_some() {
+                crate::sql::tx::pipeline_elr::flush_deferred_elr(shared, sess).await?;
+            }
+            let read_ts = read_ts_for(shared, sess);
             crate::monitor_sql::inc_scan_path(&shared.monitor.sql_storage, "seq_scan");
             let rows = scan::visible_rows(&shared.store, schema, read_ts)?;
-            match txn {
+            match sess.txn.as_ref() {
                 Some(t) => crate::sql::tx::merge_rows(schema, rows, t),
                 None => Ok(rows),
             }
@@ -134,22 +148,25 @@ async fn candidate_rows(
 pub(crate) async fn visible_live_rows(
     shared: &Shared,
     schema: &TableSchema,
-    txn: Option<&crate::sql::tx::Txn>,
+    sess: &mut crate::sql::exec::SqlSession,
 ) -> SqlResult<Vec<Vec<Value>>> {
-    let read_ts = read_ts_for(shared, txn);
+    if sess.pending_elr.is_some() {
+        crate::sql::tx::pipeline_elr::flush_deferred_elr(shared, sess).await?;
+    }
+    let read_ts = read_ts_for(shared, sess);
     let mut rows = match dist::gather::gatherable_by_name(shared) {
         Some(bs) => dist::gather::gather_rows(shared, &bs, schema, read_ts).await?,
         None => scan::visible_rows(&shared.store, schema, read_ts)?,
     };
-    if let Some(t) = txn {
+    if let Some(t) = sess.txn.as_ref() {
         rows = crate::sql::tx::merge_rows(schema, rows, t)?;
     }
     Ok(rows)
 }
 
-fn read_ts_for(shared: &Shared, txn: Option<&crate::sql::tx::Txn>) -> u64 {
-    txn.map(|t| t.read_ts).unwrap_or_else(|| {
+fn read_ts_for(shared: &Shared, sess: &crate::sql::exec::SqlSession) -> u64 {
+    sess.txn.as_ref().map(|t| t.read_ts).unwrap_or_else(|| {
         shared.sql_ts.sync_cursor_frontier();
-        shared.sql_ts.now()
+        crate::sql::tx::pipeline_elr::session_read_ts(shared, sess)
     })
 }

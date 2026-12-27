@@ -61,38 +61,29 @@ pub async fn run_pipeline_in_db(
     };
     let mut closed = false;
     let mut results = Vec::with_capacity(req.requests.len());
-
+    if let Some(s) = guard.session.as_mut() {
+        s.sql_sess.defer_elr_sync = should_defer_elr(&req.requests);
+    }
     for item in req.requests {
         if closed {
-            results.push(StreamResult::Error {
-                error: hrana_err("STREAM_CLOSED", "stream has already been closed"),
-            });
+            results.push(StreamResult::Error { error: hrana_err("STREAM_CLOSED", "stream has already been closed") });
             continue;
         }
         let Some(sess) = guard.session.as_mut() else {
-            results.push(StreamResult::Error {
-                error: hrana_err("INTERNAL", "in-flight session missing"),
-            });
+            results.push(StreamResult::Error { error: hrana_err("INTERNAL", "in-flight session missing") });
             break;
         };
-        let res = run_stream_req(shared, sess, item, &mut closed).await;
-        results.push(res);
+        results.push(run_stream_req(shared, sess, item, &mut closed).await);
     }
-
+    if let Some(s) = guard.session.as_mut() {
+        finish_pipeline_elr(shared, &mut s.sql_sess, &mut results).await;
+    }
     let Some(mut sess) = guard.session.take() else {
-        return PipelineOutcome::Ok(PipelineResp {
-            baton: None,
-            base_url: None,
-            results,
-        });
+        return PipelineOutcome::Ok(PipelineResp { baton: None, base_url: None, results });
     };
     if closed {
         rollback_session(&shared.sql_ts, &mut sess.sql_sess);
-        return PipelineOutcome::Ok(PipelineResp {
-            baton: None,
-            base_url: None,
-            results,
-        });
+        return PipelineOutcome::Ok(PipelineResp { baton: None, base_url: None, results });
     }
 
     match checkin_session(&shared.sql_ts, rt, sess) {
@@ -160,10 +151,13 @@ async fn run_stream_req(
             },
         },
         StreamReq::Close => {
+            let flush_res =
+                crate::sql::tx::pipeline_elr::flush_deferred_elr(shared, &mut sess.sql_sess).await;
             rollback_session(&shared.sql_ts, &mut sess.sql_sess);
             *closed = true;
-            StreamResult::Ok {
-                response: StreamResp::Close,
+            match flush_res {
+                Ok(()) => StreamResult::Ok { response: StreamResp::Close },
+                Err(e) => StreamResult::Error { error: sql_error_to_hrana(&e) },
             }
         }
     }
@@ -440,33 +434,40 @@ pub async fn run_pipeline_pinned(
 ) -> (bool, Vec<StreamResult>) {
     let mut closed = false;
     let mut results = Vec::with_capacity(req.requests.len());
+    sess.sql_sess.defer_elr_sync = should_defer_elr(&req.requests);
     for item in req.requests {
         if closed {
-            results.push(StreamResult::Error {
-                error: hrana_err("STREAM_CLOSED", "stream has already been closed"),
-            });
+            results.push(StreamResult::Error { error: hrana_err("STREAM_CLOSED", "stream has already been closed") });
             continue;
         }
         let res = match item {
-            StreamReq::Execute { stmt } => {
-                match exec_stmt_cached(shared, sess, stmt, stmt_cache).await {
-                    Ok(result) => StreamResult::Ok {
-                        response: StreamResp::Execute { result },
-                    },
-                    Err(error) => StreamResult::Error { error },
-                }
-            }
-            other => {
-                *stmt_cache = None;
-                run_stream_req(shared, sess, other, &mut closed).await
-            }
+            StreamReq::Execute { stmt } => match exec_stmt_cached(shared, sess, stmt, stmt_cache).await {
+                Ok(result) => StreamResult::Ok { response: StreamResp::Execute { result } },
+                Err(error) => StreamResult::Error { error },
+            },
+            other => { *stmt_cache = None; run_stream_req(shared, sess, other, &mut closed).await }
         };
         results.push(res);
     }
-    if closed {
-        rollback_session(&shared.sql_ts, &mut sess.sql_sess);
-    }
+    finish_pipeline_elr(shared, &mut sess.sql_sess, &mut results).await;
+    if closed { rollback_session(&shared.sql_ts, &mut sess.sql_sess); }
     (closed, results)
+}
+
+fn should_defer_elr(reqs: &[StreamReq]) -> bool {
+    reqs.len() > 1 || matches!(reqs.first(), Some(StreamReq::Batch { .. } | StreamReq::Sequence { .. }))
+}
+
+async fn finish_pipeline_elr(shared: &Shared, sess: &mut exec::SqlSession, results: &mut [StreamResult]) {
+    sess.defer_elr_sync = false;
+    if let Err(e) = crate::sql::tx::pipeline_elr::flush_deferred_elr(shared, sess).await {
+        let err = sql_error_to_hrana(&e);
+        for r in results.iter_mut() {
+            if matches!(r, StreamResult::Ok { .. }) {
+                *r = StreamResult::Error { error: err.clone() };
+            }
+        }
+    }
 }
 
 async fn exec_stmt_cached(

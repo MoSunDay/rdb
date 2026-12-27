@@ -262,7 +262,7 @@ async fn plain_insert(
     {
         return Ok(fast_out);
     }
-    let read_ts = shared.sql_ts.now();
+    let read_ts = crate::sql::tx::pipeline_elr::session_read_ts(shared, sess);
     if strict {
         crate::sql::exec::returning::check_strict_pk_insert(
             shared, schema, None, &full_rows, read_ts,

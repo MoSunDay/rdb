@@ -70,7 +70,7 @@ pub(crate) async fn handle_parse_buffered<W: AsyncWrite + Unpin>(
         }),
     );
     push_parse_complete(&mut state.out_buf);
-    maybe_flush_out_buf(w, &mut state.out_buf).await.map_err(io_err)
+    maybe_flush_if_durable(w, state).await
 }
 
 /// Direct `Parse ('P')` entry (flushes `out_buf` immediately for direct unit callers).
@@ -140,7 +140,7 @@ pub(crate) async fn handle_bind_buffered<W: AsyncWrite + Unpin>(
         BoundPortal { stmt, bound_values, result_fmts, cached_rows: None, fast_pk_val },
     );
     push_bind_complete(&mut state.out_buf);
-    maybe_flush_out_buf(w, &mut state.out_buf).await.map_err(io_err)
+    maybe_flush_if_durable(w, state).await
 }
 
 /// Direct `Bind ('B')` entry.
@@ -179,7 +179,7 @@ pub(crate) async fn handle_describe_buffered<W: AsyncWrite + Unpin>(
             } else {
                 push_no_data(&mut state.out_buf);
             }
-            maybe_flush_out_buf(w, &mut state.out_buf).await.map_err(io_err)
+            maybe_flush_if_durable(w, state).await
         }
         b'P' => {
             let portal = state
@@ -189,7 +189,7 @@ pub(crate) async fn handle_describe_buffered<W: AsyncWrite + Unpin>(
                 .ok_or_else(|| ("34000", format!("portal \"{name}\" does not exist")))?;
             if !stmt_returns_rows(&portal.stmt.parsed_template) {
                 push_no_data(&mut state.out_buf);
-                return maybe_flush_out_buf(w, &mut state.out_buf).await.map_err(io_err);
+                return maybe_flush_if_durable(w, state).await;
             }
             if matches!(
                 portal.stmt.parsed_template.as_ref(),
@@ -204,12 +204,12 @@ pub(crate) async fn handle_describe_buffered<W: AsyncWrite + Unpin>(
                         p.cached_rows = Some(PortalRows { cols: columns, rows, cursor: 0, tag });
                     }
                     push_row_description(&mut state.out_buf, &descs);
-                    return maybe_flush_out_buf(w, &mut state.out_buf).await.map_err(io_err);
+                    return maybe_flush_if_durable(w, state).await;
                 }
             }
             let cols = infer_describe_cols(shared, &portal.stmt.parsed_template, &portal.result_fmts);
             push_row_description(&mut state.out_buf, &cols);
-            maybe_flush_out_buf(w, &mut state.out_buf).await.map_err(io_err)
+            maybe_flush_if_durable(w, state).await
         }
         _ => Err(("08P01", format!("invalid Describe target 0x{kind:02x}"))),
     }
@@ -247,6 +247,7 @@ pub(crate) async fn handle_execute_buffered<W: AsyncWrite + Unpin>(
     if max_rows <= 0
         && !state.in_failed_txn
         && state.sql_sess.txn.is_none()
+        && state.sql_sess.pending_elr.is_none()
         && state.sql_sess.trigger_depth == 0
         && (state.sql_sess.db.is_empty() || state.sql_sess.db.eq_ignore_ascii_case("rdb"))
     {
@@ -267,7 +268,7 @@ pub(crate) async fn handle_execute_buffered<W: AsyncWrite + Unpin>(
                     &mut state.out_buf,
                 ) {
                     state.sql_sess.last_row_count = -1;
-                    return maybe_flush_out_buf(w, &mut state.out_buf).await.map_err(io_err);
+                    return maybe_flush_if_durable(w, state).await;
                 }
             }
         }
@@ -289,11 +290,18 @@ pub(crate) async fn handle_execute_buffered<W: AsyncWrite + Unpin>(
             },
             (stmt, ExecOutcome::Affected(n)) => {
                 push_command_complete(&mut state.out_buf, &command_tag(&stmt, n));
-                return maybe_flush_out_buf(w, &mut state.out_buf).await.map_err(io_err);
+                if state.out_buf.len() >= super::wire::PG_OUT_FLUSH_THRESHOLD
+                    && state.sql_sess.pending_elr.is_some()
+                {
+                    crate::sql::tx::pipeline_elr::flush_deferred_elr(shared, &mut state.sql_sess)
+                        .await
+                        .map_err(|e| ("58030", e.msg))?;
+                }
+                return maybe_flush_if_durable(w, state).await;
             }
             (stmt, ExecOutcome::Ok) => {
                 push_command_complete(&mut state.out_buf, &command_tag(&stmt, 0));
-                return maybe_flush_out_buf(w, &mut state.out_buf).await.map_err(io_err);
+                return maybe_flush_if_durable(w, state).await;
             }
         }
     };
@@ -301,7 +309,7 @@ pub(crate) async fn handle_execute_buffered<W: AsyncWrite + Unpin>(
     let end = cached.rows.len().min(cached.cursor.saturating_add(limit));
     for row in &cached.rows[cached.cursor..end] {
         push_data_row(&mut state.out_buf, row, &portal.result_fmts);
-        maybe_flush_out_buf(w, &mut state.out_buf).await.map_err(io_err)?;
+        maybe_flush_if_durable(w, state).await?;
     }
     if end < cached.rows.len() {
         if let Some(p) = state.portals.get_mut(name) {
@@ -314,7 +322,7 @@ pub(crate) async fn handle_execute_buffered<W: AsyncWrite + Unpin>(
         }
         push_command_complete(&mut state.out_buf, &cached.tag);
     }
-    maybe_flush_out_buf(w, &mut state.out_buf).await.map_err(io_err)
+    maybe_flush_if_durable(w, state).await
 }
 
 /// Direct `Execute ('E')` entry.
@@ -342,7 +350,7 @@ pub(crate) async fn handle_close_buffered<W: AsyncWrite + Unpin>(
         _ => return Err(("08P01", format!("invalid Close target 0x{kind:02x}"))),
     }
     push_close_complete(&mut state.out_buf);
-    maybe_flush_out_buf(w, &mut state.out_buf).await.map_err(io_err)
+    maybe_flush_if_durable(w, state).await
 }
 
 /// Direct `Close ('C')` entry.
@@ -392,6 +400,17 @@ fn read_i16_vec(buf: &[u8], pos: usize) -> Result<(Vec<i16>, usize), (&'static s
         cur += 2;
     }
     Ok((out, cur))
+}
+
+
+async fn maybe_flush_if_durable<W: AsyncWrite + Unpin>(
+    w: &mut W,
+    state: &mut PgConnState,
+) -> Result<(), (&'static str, String)> {
+    if state.sql_sess.pending_elr.is_none() {
+        maybe_flush_out_buf(w, &mut state.out_buf).await.map_err(io_err)?;
+    }
+    Ok(())
 }
 
 fn io_err(e: io::Error) -> (&'static str, String) {

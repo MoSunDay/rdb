@@ -46,7 +46,6 @@ use crate::sql::index::dup_entry;
 use crate::sql::parse::ast::Expr;
 use crate::sql::parse::error::{ErrorCode, SqlError, SqlResult};
 use crate::sql::storage::schema::{TableSchema, Value};
-use crate::sql::tx::Txn;
 use crate::state::Shared;
 
 /// Conflict snapshot of one table: live rows by pk plus, per unique
@@ -80,14 +79,15 @@ pub(crate) fn unique_indexes(
 pub(crate) fn conflict_view(
     shared: &Shared,
     schema: &TableSchema,
-    txn: Option<&Txn>,
+    sess: &SqlSession,
     incoming: &[Vec<Value>],
 ) -> SqlResult<ConflictView> {
+    let txn = sess.txn.as_ref();
     let read_ts = match txn {
         Some(t) => t.read_ts,
         None => {
             shared.sql_ts.sync_cursor_frontier();
-            shared.sql_ts.now()
+            crate::sql::tx::pipeline_elr::session_read_ts(shared, sess)
         }
     };
     let uqs = unique_indexes(schema);
@@ -303,7 +303,7 @@ pub(crate) async fn run_odku(
         schema.column_index(col).ok_or_else(|| bad_field(col))?;
     }
     let scope = single_table_scope(schema);
-    let mut view = conflict_view(shared, schema, sess.txn.as_ref(), &incoming)?;
+    let mut view = conflict_view(shared, schema, sess, &incoming)?;
     let read_ts = view.read_ts;
     let mut writes: Vec<RowWrite> = Vec::with_capacity(incoming.len());
     let mut affected = 0u64;
@@ -407,7 +407,7 @@ pub(crate) async fn run_replace(
     returning: &[crate::sql::parse::ast::SelectItem],
 ) -> SqlResult<ExecOutcome> {
     crate::sql::exec::returning::validate_returning(schema, returning)?;
-    let mut view = conflict_view(shared, schema, sess.txn.as_ref(), &incoming)?;
+    let mut view = conflict_view(shared, schema, sess, &incoming)?;
     let read_ts = view.read_ts;
     let mut writes: Vec<RowWrite> = Vec::with_capacity(incoming.len());
     let mut affected = 0u64;

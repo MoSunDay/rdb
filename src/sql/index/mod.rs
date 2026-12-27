@@ -175,7 +175,7 @@ pub fn unique_owner_for_row(
     };
     let ns_id = composite::index_ns_id_ref(schema, index)?;
     let key = keys::unique_key_for(schema, ns_id, &ck);
-    Ok(ops::get_physical(store, &key)?.filter(|v| !v.is_empty()))
+    Ok(ops::get_physical_published(store, &key)?.filter(|v| !v.is_empty()))
 }
 
 pub fn unique_owner(
@@ -195,7 +195,7 @@ pub fn unique_owner(
         keys::col_key_of(value)?
     };
     let key = keys::unique_key_for(schema, ns_id, &ck);
-    Ok(ops::get_physical(store, &key)?.filter(|v| !v.is_empty()))
+    Ok(ops::get_physical_published(store, &key)?.filter(|v| !v.is_empty()))
 }
 
 /// All pks whose indexed value equals `value` (one point get for unique

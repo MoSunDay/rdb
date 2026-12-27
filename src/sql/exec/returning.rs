@@ -135,7 +135,7 @@ pub(crate) async fn rewrite_dml_filter(
     };
     let read_ts = sess.txn.as_ref().map(|t| t.read_ts).unwrap_or_else(|| {
         shared.sql_ts.sync_cursor_frontier();
-        shared.sql_ts.now()
+        crate::sql::tx::pipeline_elr::session_read_ts(shared, sess)
     });
     let ctes = crate::sql::exec::relation::CteScope::default();
     let subq = crate::sql::exec::subquery::SubqCtx {
@@ -160,7 +160,7 @@ pub(crate) async fn rewrite_dml_assignments(
 ) -> SqlResult<Vec<(String, Expr)>> {
     let read_ts = sess.txn.as_ref().map(|t| t.read_ts).unwrap_or_else(|| {
         shared.sql_ts.sync_cursor_frontier();
-        shared.sql_ts.now()
+        crate::sql::tx::pipeline_elr::session_read_ts(shared, sess)
     });
     let ctes = crate::sql::exec::relation::CteScope::default();
     let subq = crate::sql::exec::subquery::SubqCtx {

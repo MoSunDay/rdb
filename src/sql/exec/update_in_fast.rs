@@ -203,7 +203,7 @@ pub(crate) async fn try_fast_pk_in_update(
 
     let read_ts = sess.txn.as_ref().map(|t| t.read_ts).unwrap_or_else(|| {
         shared.sql_ts.sync_cursor_frontier();
-        shared.sql_ts.now()
+        crate::sql::tx::pipeline_elr::session_read_ts(shared, sess)
     });
     let mut matched: Vec<(Vec<u8>, Vec<Value>)> = Vec::with_capacity(pk_keys.len());
     if let Some(txn) = sess.txn.as_ref() {
@@ -225,7 +225,7 @@ pub(crate) async fn try_fast_pk_in_update(
         let shadow_keys: Vec<Vec<u8>> =
             chunk.iter().map(|pk| latest::latest_key(schema.id, pk)).collect();
         let fetched =
-            store::multi_get_physical_bytes(&shared.store, &shadow_keys).map_err(SqlError::from)?;
+            store::multi_get_physical_published_bytes(&shared.store, &shadow_keys).map_err(SqlError::from)?;
         for (pk, raw_opt) in chunk.iter().zip(fetched) {
             let row_opt = match raw_opt {
                 Some(raw) => match latest::decode_shadow(&raw) {

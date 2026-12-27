@@ -97,7 +97,7 @@ pub async fn try_execute_param_fast(
             }
             try_param_insert(shared, sess, table, columns, &rows[0], params).await
         }
-        Statement::Select(q) => try_param_point_select(shared, sess, q, params),
+        Statement::Select(q) if sess.pending_elr.is_none() => try_param_point_select(shared, sess, q, params),
         _ => Ok(None),
     }
 }
@@ -228,7 +228,7 @@ async fn try_param_insert(
     }
     let Value::Int(pk_id) = vals[pk_indices[0]] else { return Ok(None); };
     let pk = encode_int_pk(pk_id);
-    let read_ts = sess.txn.as_ref().map_or_else(|| shared.sql_ts.now(), |t| t.read_ts);
+    let read_ts = sess.txn.as_ref().map_or_else(|| crate::sql::tx::pipeline_elr::session_read_ts(shared, sess), |t| t.read_ts);
     if let Some(txn) = sess.txn.as_mut() {
         let existing = if let Some(staged) = txn.writes.get(&(schema.id, pk.clone())) {
             matches!(staged, tx::TxnWrite::Row(_))
@@ -335,7 +335,7 @@ fn try_param_point_select(
     if sess.txn.is_some() {
         sess.txn_had_read = true;
     }
-    let read_ts = sess.txn.as_ref().map_or_else(|| shared.sql_ts.now(), |t| t.read_ts);
+    let read_ts = sess.txn.as_ref().map_or_else(|| crate::sql::tx::pipeline_elr::session_read_ts(shared, sess), |t| t.read_ts);
     let pk = encode_int_pk(pk_id);
     let row_opt = if let Some(txn) = sess.txn.as_ref() {
         if let Some(staged) = txn.writes.get(&(schema.id, pk.clone())) {

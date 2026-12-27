@@ -9,18 +9,17 @@ use super::*;
 /// intermediate `RowWrite`/`Sides`/`Transition`/`IndexOps` allocations.
 pub(crate) async fn try_fast_autocommit_insert(
     shared: &crate::state::Shared,
-    sess: &crate::sql::exec::SqlSession,
+    sess: &mut crate::sql::exec::SqlSession,
     schema: &TableSchema,
     full_rows: &[Vec<Value>],
     strict_pk: bool,
 ) -> SqlResult<Option<crate::sql::exec::ExecOutcome>> {
     use std::collections::HashSet;
-    use std::sync::Arc;
     use crate::sql::exec::write::pk_key_of;
     use crate::sql::index::{self, keys, IndexRef};
     use crate::sql::storage::{latest, row, row_project};
     use crate::sql::tx;
-    use crate::store::{self, ops, WriteBatch};
+    use crate::store::{self, WriteBatch};
 
     if sess.txn.is_some()
         || !schema.ordered_native
@@ -35,7 +34,7 @@ pub(crate) async fn try_fast_autocommit_insert(
     }
 
     let n = full_rows.len() as u64;
-    let read_ts = shared.sql_ts.now();
+    let read_ts = crate::sql::tx::pipeline_elr::session_read_ts(shared, sess);
     let single_int_pk_col = if schema.pk.len() == 1 {
         schema.column_index(&schema.pk[0]).filter(|&i| {
             schema.columns[i].sql_type == crate::sql::storage::schema::SqlType::Int
@@ -140,15 +139,17 @@ pub(crate) async fn try_fast_autocommit_insert(
                     }
                 }
                 tx::floor::stamp_stripe(&mut batch, None, ts.end - 1);
-                let _ = ops::batch_write_sql_async(
-                    Arc::clone(&shared.store),
+                let _ = tx::pipeline_elr::commit_or_defer_sql_batch(
+                    shared,
+                    sess,
+                    schema.ordered_native,
                     batch,
-                    sess.pragmas.synchronous,
+                    _write_guard,
+                    horizon_guard,
+                    ts.start,
+                    ts.end - 1,
                 )
-                .await
-                .map_err(SqlError::from)?;
-                drop(_write_guard);
-                horizon_guard.finish_and_await_visible().await;
+                .await?;
                 crate::sql::exec::select_htap::invalidate_table(&shared.store, schema.id);
                 return Ok(Some(crate::sql::exec::ExecOutcome::Affected(n)));
             }
@@ -190,7 +191,7 @@ pub(crate) async fn try_fast_autocommit_insert(
                     .map(|pk| latest::latest_key(schema.id, pk))
                     .collect();
                 let fetched =
-                    store::multi_get_physical(&shared.store, &lkeys).map_err(SqlError::from)?;
+                    store::multi_get_physical_published_bytes(&shared.store, &lkeys).map_err(SqlError::from)?;
                 for (offset, (pk, raw_opt)) in chunk.iter().zip(fetched).enumerate() {
                     let live = match raw_opt {
                         Some(raw) => match latest::decode_shadow(&raw) {
@@ -299,11 +300,17 @@ pub(crate) async fn try_fast_autocommit_insert(
     // in-memory inside `build_and_allocate` and does NOT populate `sqlite_sequence`, so
     // skip the per-batch Raft write lock + 2 extra catalog KV writes (`15-1`).
     tx::floor::stamp_stripe(&mut batch, stripes.first().copied(), ts.end - 1);
-    let _ = ops::batch_write_sql_async(Arc::clone(&shared.store), batch, sess.pragmas.synchronous)
-        .await
-        .map_err(SqlError::from)?;
-    drop(_write_guard);
-    horizon_guard.finish_and_await_visible().await;
+    let _ = tx::pipeline_elr::commit_or_defer_sql_batch(
+        shared,
+        sess,
+        schema.ordered_native,
+        batch,
+        _write_guard,
+        horizon_guard,
+        ts.start,
+        ts.end - 1,
+    )
+    .await?;
     crate::sql::exec::select_htap::invalidate_table(&shared.store, schema.id);
     Ok(Some(crate::sql::exec::ExecOutcome::Affected(n)))
 }

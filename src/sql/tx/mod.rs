@@ -10,6 +10,7 @@ pub mod group_commit_elr;
 mod group_commit_tests;
 pub mod latch;
 pub mod nodes;
+pub mod pipeline_elr;
 pub mod row_intent;
 pub mod session;
 pub mod ts;

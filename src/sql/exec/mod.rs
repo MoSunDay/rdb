@@ -168,6 +168,10 @@ pub struct SqlSession {
     pub strict_pk: bool,
     /// True once a SELECT/SetOp has observed the active txn's snapshot (`15-1`).
     pub txn_had_read: bool,
+    /// Scoped pipeline flag: defer Stage-B ELR `fdatasync` until pipeline/Sync barrier (`33-3`).
+    pub defer_elr_sync: bool,
+    /// Pending Stage-A ELR batch awaiting single `fdatasync` barrier before replying (`33-3`).
+    pub pending_elr: Option<crate::sql::tx::pipeline_elr::DeferredElrBatch>,
     /// Pinned turso-engine connection of the session's current turso
     /// database (None while the session sits on a host-engine db; see
     /// `sql::turso`). One connection per (session, database), held
@@ -175,6 +179,13 @@ pub struct SqlSession {
     /// connection. Feature-gated: absent builds never see it.
     #[cfg(feature = "turso-engine")]
     pub turso: Option<std::sync::Arc<tokio::sync::Mutex<crate::sql::turso::ConnHandle>>>,
+}
+
+impl SqlSession {
+    #[inline]
+    pub fn staged_visible_ts(&self) -> u64 {
+        self.pending_elr.as_ref().map_or(0, |b| b.max_end_ts)
+    }
 }
 
 /// Connection identity for the session scalar functions. A snapshot of
@@ -290,6 +301,9 @@ pub async fn execute_ref(
     };
     if !can_borrow {
         return execute(shared, sess, stmt.clone()).await;
+    }
+    if sess.pending_elr.is_some() {
+        tx::pipeline_elr::flush_deferred_elr(shared, sess).await?;
     }
     #[cfg(feature = "turso-engine")]
     if let Some(out) = crate::sql::turso::route(shared, sess, stmt).await? {

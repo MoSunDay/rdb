@@ -139,6 +139,7 @@ pub fn checkout_pinned_session<'a>(
 /// Roll back any open MVCC transaction on `sess`, unregistering its snapshot
 /// from `oracle` and releasing every held row latch.
 pub fn rollback_session(oracle: &Oracle, sess: &mut SqlSession) {
+    crate::sql::tx::pipeline_elr::abort_deferred_horizons(oracle, sess);
     if let Some(txn) = sess.txn.take() {
         tx::rollback(oracle, txn);
     }

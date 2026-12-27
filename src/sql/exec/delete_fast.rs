@@ -9,7 +9,6 @@
 //!    ONE `WriteBatch` (or deferred `txn.bulk_deletes` inside explicit transactions).
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
 
 use crate::sql::exec::expr::coerce;
 use crate::sql::exec::update_in_fast::extract_pk_in_keys;
@@ -82,14 +81,14 @@ pub(crate) async fn try_fast_indexed_delete(
     let col_key = keys::col_key_of(&target_val).map_err(SqlError::from)?;
     let read_ts = sess.txn.as_ref().map(|t| t.read_ts).unwrap_or_else(|| {
         shared.sql_ts.sync_cursor_frontier();
-        shared.sql_ts.now()
+        crate::sql::tx::pipeline_elr::session_read_ts(shared, sess)
     });
 
     let mut disk_pks: Vec<Vec<u8>> = Vec::new();
     let mut sec_bulk_prefix: Option<Vec<u8>> = None;
     if idx_def.unique {
         let uk = keys::unique_key_for(schema, col_idx as u32, &col_key);
-        if let Some(pk) = ops::get_physical(&shared.store, &uk).map_err(SqlError::from)? {
+        if let Some(pk) = ops::get_physical_published(&shared.store, &uk).map_err(SqlError::from)? {
             disk_pks.push(pk);
         }
     } else {
@@ -189,7 +188,7 @@ async fn run_fast_pk_in_delete(
     }
     let read_ts = sess.txn.as_ref().map(|t| t.read_ts).unwrap_or_else(|| {
         shared.sql_ts.sync_cursor_frontier();
-        shared.sql_ts.now()
+        crate::sql::tx::pipeline_elr::session_read_ts(shared, sess)
     });
     let mut staged_matches: Vec<(Vec<u8>, Vec<Value>)> = Vec::new();
     if let Some(txn) = sess.txn.as_ref() {
@@ -225,7 +224,7 @@ fn fetch_projected_rows(
         let shadow_keys: Vec<Vec<u8>> =
             chunk.iter().map(|pk| latest::latest_key(schema.id, pk)).collect();
         let fetched =
-            store::multi_get_physical_bytes(&shared.store, &shadow_keys).map_err(SqlError::from)?;
+            store::multi_get_physical_published_bytes(&shared.store, &shadow_keys).map_err(SqlError::from)?;
         for (pk, raw_opt) in chunk.iter().zip(fetched) {
             let row_opt = match raw_opt {
                 Some(raw) => match latest::decode_shadow(&raw) {
@@ -306,11 +305,17 @@ async fn commit_fast_delete_matched(
         }
     }
     tx::floor::stamp_stripe(&mut batch, stripes.first().copied(), ts.end - 1);
-    let _ = ops::batch_write_sql_async(Arc::clone(&shared.store), batch, sess.pragmas.synchronous)
-        .await
-        .map_err(SqlError::from)?;
-    drop(_write_guard);
-    horizon_guard.finish_and_await_visible().await;
+    let _ = tx::pipeline_elr::commit_or_defer_sql_batch(
+        shared,
+        sess,
+        schema.ordered_native,
+        batch,
+        _write_guard,
+        horizon_guard,
+        ts.start,
+        ts.end - 1,
+    )
+    .await?;
     crate::sql::exec::select_htap::invalidate_table(&shared.store, schema.id);
     Ok(Some(ExecOutcome::Affected(n)))
 }

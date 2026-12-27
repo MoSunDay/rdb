@@ -39,7 +39,7 @@ pub(crate) async fn run_ignore(
     returning: &[SelectItem],
 ) -> SqlResult<ExecOutcome> {
     validate_returning(schema, returning)?;
-    let mut view = conflict_view(shared, schema, sess.txn.as_ref(), &incoming)?;
+    let mut view = conflict_view(shared, schema, sess, &incoming)?;
     let read_ts = view.read_ts;
     let mut writes: Vec<RowWrite> = Vec::new();
     let mut returned: Vec<Vec<Value>> = Vec::new();
@@ -95,7 +95,7 @@ pub(crate) async fn run_on_conflict(
         }
     }
 
-    let mut view = conflict_view(shared, schema, sess.txn.as_ref(), &incoming)?;
+    let mut view = conflict_view(shared, schema, sess, &incoming)?;
     let read_ts = view.read_ts;
     let mut writes: Vec<RowWrite> = Vec::new();
     let mut returned: Vec<Vec<Value>> = Vec::new();

@@ -261,7 +261,7 @@ pub async fn try_direct_bulk_insert_sql(
         let (tid_be, bitmap_len, versioned) =
             (schema.id.to_be_bytes(), ncols.div_ceil(8), schema.base_column_count.is_some());
         let (mut arena, mut spans) = (Vec::with_capacity(nrows * 64), Vec::with_capacity(nrows));
-        let (ts, mut horizon_guard) = shared.sql_ts.begin_commit(1, shared.sql_ts.now());
+        let (ts, mut horizon_guard) = shared.sql_ts.begin_commit(1, tx::pipeline_elr::session_read_ts(shared, sess));
         let (ts_be, inv_be) = (ts.start.to_be_bytes(), (!ts.start).to_be_bytes());
         for r_idx in 0..nrows {
             let cells = &flat[r_idx * ncols..(r_idx + 1) * ncols];
@@ -362,10 +362,14 @@ pub async fn try_direct_bulk_insert_sql(
             #[cfg(feature = "backend-orkv")]
             Some(Ok(staged)) => {
                 std::mem::forget(horizon_guard);
-                crate::sql::tx::group_commit_elr::wait_elr_durable_with_horizon(
-                    Arc::clone(&shared.store), staged, Arc::clone(&shared.sql_ts), start_ts,
-                ).await.map_err(SqlError::from)?;
-                shared.sql_ts.await_visible(end_ts).await;
+                if sess.defer_elr_sync {
+                    tx::pipeline_elr::defer_staged_write(sess, staged, Some(start_ts), end_ts, 0);
+                } else {
+                    crate::sql::tx::group_commit_elr::wait_elr_durable_with_horizon(
+                        Arc::clone(&shared.store), staged, Arc::clone(&shared.sql_ts), start_ts,
+                    ).await.map_err(SqlError::from)?;
+                    shared.sql_ts.await_visible(end_ts).await;
+                }
             }
             Some(Err(batch)) => {
                 let _ = (start_ts, end_ts);

@@ -107,7 +107,7 @@ pub async fn update(
         filter.as_ref(),
         &order_by,
         limit.as_ref(),
-        sess.txn.as_ref(),
+        sess,
     )
     .await?;
     let assignments =
@@ -153,12 +153,12 @@ pub async fn update(
         for w in writes {
             let one = vec![w];
             if any_moved {
-                let live = visible_live_rows(shared, &schema, sess.txn.as_ref()).await?;
+                let live = visible_live_rows(shared, &schema, sess).await?;
                 if crate::sql::exec::returning::check_moved_pks(&schema, &live, &one).is_err() {
                     continue;
                 }
             }
-            match apply_writes(shared, sess, &schema, one, shared.sql_ts.now(), 1).await {
+            match apply_writes(shared, sess, &schema, one, crate::sql::tx::pipeline_elr::session_read_ts(shared, sess), 1).await {
                 Ok(_) => applied += 1,
                 Err(e)
                     if matches!(
@@ -182,7 +182,7 @@ pub async fn update(
         };
     }
     if any_moved {
-        let live = visible_live_rows(shared, &schema, sess.txn.as_ref()).await?;
+        let live = visible_live_rows(shared, &schema, sess).await?;
         crate::sql::exec::returning::check_moved_pks(&schema, &live, &writes)?;
     }
     let affected = if sess.strict_pk {
@@ -190,7 +190,7 @@ pub async fn update(
     } else {
         writes.len()
     } as u64;
-    let out = apply_writes(shared, sess, &schema, writes, shared.sql_ts.now(), affected).await?;
+    let out = apply_writes(shared, sess, &schema, writes, crate::sql::tx::pipeline_elr::session_read_ts(shared, sess), affected).await?;
     if !returning.is_empty() {
         crate::sql::exec::returning::project_returning(&schema, &returning, &returned)
     } else {
@@ -249,7 +249,7 @@ pub async fn delete(
         filter.as_ref(),
         &order_by,
         limit.as_ref(),
-        sess.txn.as_ref(),
+        sess,
     )
     .await?;
     let n = matched.len() as u64;
@@ -272,7 +272,7 @@ pub async fn delete(
             put: None,
         });
     }
-    let out = apply_writes(shared, sess, &schema, writes, shared.sql_ts.now(), n).await?;
+    let out = apply_writes(shared, sess, &schema, writes, crate::sql::tx::pipeline_elr::session_read_ts(shared, sess), n).await?;
     if !returning.is_empty() {
         crate::sql::exec::returning::project_returning(&schema, &returning, &returned)
     } else {

@@ -310,7 +310,17 @@ pub(crate) async fn apply_writes_raw(
             };
             drop(_write_guard);
             if let Some(staged) = staged {
-                if let Some((hg, start_ts, end_ts)) = horizon_guard.take() {
+                if sess.defer_elr_sync {
+                    let (start_opt, end_ts) = match horizon_guard.take() {
+                        Some((hg, s, e)) => {
+                            std::mem::forget(hg);
+                            (Some(s), e)
+                        }
+                        None => (None, 0),
+                    };
+                    tx::pipeline_elr::defer_staged_write(sess, staged, start_opt, end_ts, batch_bytes);
+                    1usize
+                } else if let Some((hg, start_ts, end_ts)) = horizon_guard.take() {
                     std::mem::forget(hg);
                     let ws = crate::sql::tx::group_commit_elr::wait_elr_durable_with_horizon(
                         Arc::clone(&shared.store),
@@ -409,7 +419,7 @@ pub(crate) async fn apply_fast_point_int_updates(
     let read_ts = sess
         .txn
         .as_ref()
-        .map_or_else(|| shared.sql_ts.now(), |t| t.read_ts);
+        .map_or_else(|| tx::pipeline_elr::session_read_ts(shared, sess), |t| t.read_ts);
     let old_opt = if let Some(txn) = sess.txn.as_ref() {
         if let Some(staged) = txn.writes.get(&(schema.id, pk.clone())) {
             match staged {

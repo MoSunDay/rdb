@@ -67,6 +67,18 @@ pub fn head(store: &ObjectStore, bucket: &str, key: &str) -> Option<ObjectMeta> 
     Some(meta)
 }
 
+/// Store a small object directly into standalone `BlobPack` with `SyncMode::Full` `fdatasync`.
+pub fn put_packed(
+    store: &ObjectStore,
+    bucket: &str,
+    key: &str,
+    data: &[u8],
+    etag: &str,
+    content_type: &str,
+) -> io::Result<ObjectMeta> {
+    blob_pack::put_sync(store, bucket, key, data, etag, content_type)
+}
+
 /// Delete an object and its sidecar; `true` when the object existed.
 /// Directories left empty by the delete are pruned back to (but never
 /// including) the bucket root, so an emptied bucket stays deletable.
@@ -84,6 +96,58 @@ pub fn delete_checked(store: &ObjectStore, bucket: &str, key: &str) -> io::Resul
     if existed { prune_empty_dirs(&store.root.join(bucket), &path); }
     Ok(packed || existed)
 }
+/// Batch-delete valid keys in one `BlobPack` `fdatasync` wave, unlinking only legacy flat files (`33-3`).
+pub fn delete_batch_checked(
+    store: &ObjectStore,
+    bucket: &str,
+    keys: &[String],
+) -> Vec<io::Result<bool>> {
+    if keys.is_empty() {
+        return Vec::new();
+    }
+    for key in keys {
+        meta_cache::invalidate(store, bucket, key);
+        prefix_index::on_delete(store, bucket, key);
+    }
+    let (packed_hits, clean_bucket) = match blob_pack::delete_batch_sync(store, bucket, keys) {
+        Ok(res) => res,
+        Err(e) => {
+            let msg = e.to_string();
+            let kind = e.kind();
+            return keys
+                .iter()
+                .map(|_| Err(io::Error::new(kind, msg.clone())))
+                .collect();
+        }
+    };
+    let mut out = Vec::with_capacity(keys.len());
+    let bucket_root = store.root.join(bucket);
+    for (key, packed) in keys.iter().zip(packed_hits) {
+        if clean_bucket {
+            out.push(Ok(packed));
+            continue;
+        }
+        let Some(path) = object_path(store, bucket, key) else {
+            out.push(Ok(packed));
+            continue;
+        };
+        let existed = match fs::remove_file(&path) {
+            Ok(()) => true,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+            Err(e) => {
+                out.push(Err(e));
+                continue;
+            }
+        };
+        let _ = fs::remove_file(sidecar_path(&path));
+        if existed {
+            prune_empty_dirs(&bucket_root, &path);
+        }
+        out.push(Ok(packed || existed));
+    }
+    out
+}
+
 pub fn delete(store: &ObjectStore, bucket: &str, key: &str) -> bool {
     delete_checked(store, bucket, key).unwrap_or(false)
 }

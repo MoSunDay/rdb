@@ -300,6 +300,39 @@ pub(crate) fn read_all(store: &ObjectStore, bucket: &str, key: &str) -> io::Resu
     read_entry(&bp, &entry, 0, entry.data_len as u64)
 }
 
+/// Append durable `DEL` tombstones for a batch of packed keys in ONE `flush_wave_sync` (`1x fdatasync`, `RPO=0`).
+/// Returns `(per_key_packed_hit, bucket_has_no_legacy_flat_files)`.
+pub(crate) fn delete_batch_sync(
+    store: &ObjectStore,
+    bucket: &str,
+    keys: &[String],
+) -> io::Result<(Vec<bool>, bool)> {
+    let mut hits = vec![false; keys.len()];
+    let Some(bp) = try_get_loaded(store) else {
+        return Ok((hits, false));
+    };
+    let clean = bucket_is_clean(store, &bp, bucket);
+    let now = super::now_ms();
+    let mut wave: Vec<PendingItem> = Vec::new();
+    for (idx, key) in keys.iter().enumerate() {
+        if bp.index.get(bucket, key).is_none() {
+            continue;
+        }
+        let (frame, _) = encode_frame(OP_DEL, now, bucket, key, "", "", &[])?;
+        let (tx, _rx) = oneshot::channel();
+        wave.push(PendingItem {
+            op: PendingOp::Del { bucket: bucket.to_string(), key: key.clone() },
+            frame,
+            tx,
+        });
+        hits[idx] = true;
+    }
+    if !wave.is_empty() {
+        flush_wave_sync(&bp, wave)?;
+    }
+    Ok((hits, clean))
+}
+
 /// Append a durable `DEL` tombstone if `(bucket, key)` is packed; returns true if existed.
 pub(crate) fn delete_sync(store: &ObjectStore, bucket: &str, key: &str) -> bool {
     let Some(bp) = try_get_loaded(store) else {

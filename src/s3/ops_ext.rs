@@ -304,12 +304,17 @@ pub(super) async fn delete_objects(
         }
         let mut deleted = Vec::new();
         let mut errors: Vec<(String, &'static str, String)> = Vec::new();
+        let mut valid_keys = Vec::with_capacity(keys.len());
         for key in keys {
             if !object::valid_key(&key) {
                 errors.push((key, "InvalidArgument", "invalid object key".to_string()));
-                continue;
+            } else {
+                valid_keys.push(key);
             }
-            match object::delete_checked(&store, &bucket, &key) {
+        }
+        let outcomes = object::delete_batch_checked(&store, &bucket, &valid_keys);
+        for (key, res) in valid_keys.into_iter().zip(outcomes) {
+            match res {
                 Ok(_) => deleted.push(key),
                 Err(e) => errors.push((key, "InternalError", e.to_string())),
             }
@@ -416,5 +421,31 @@ mod tests {
         // Directory placed at object path triggers real OS IsADirectory/EPERM error from remove_file
         std::fs::create_dir_all(dir.path().join("bkt/stuck_dir")).unwrap();
         assert!(crate::s3::object::delete_checked(&store, "bkt", "stuck_dir").is_err());
+    }
+
+    #[test]
+    fn delete_batch_checked_1000_packed_keys_survives_cold_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::s3::object::open(dir.path()).unwrap();
+        crate::s3::object::create_bucket(&store, "packb").unwrap();
+        let mut keys = Vec::with_capacity(1000);
+        for i in 0..1000usize {
+            let k = format!("obj/k{i:04}.bin");
+            crate::s3::object::put_packed(&store, "packb", &k, b"payload", "\"e\"", "application/octet-stream")
+                .unwrap();
+            keys.push(k);
+        }
+        let mut req = keys.clone();
+        req.push("obj/missing.bin".to_string());
+        let res = crate::s3::object::delete_batch_checked(&store, "packb", &req);
+        assert_eq!(res.len(), 1001);
+        assert!(res[..1000].iter().all(|r| matches!(r, Ok(true))));
+        assert!(matches!(res[1000], Ok(false)));
+        crate::s3::blob_pack::evict_registry_for_test(&store);
+        drop(store);
+        let reopened = crate::s3::object::open(dir.path()).unwrap();
+        for k in &keys {
+            assert!(crate::s3::object::head(&reopened, "packb", k).is_none());
+        }
     }
 }

@@ -16,6 +16,14 @@ pub(super) async fn dispatch(
     // live on the pinned engine connection), so turso DDL executes
     // natively inside the open SQLite transaction while rocks DDL is
     // rejected.
+    if sess.pending_elr.is_some()
+        && !matches!(
+            &stmt,
+            Statement::Insert { .. } | Statement::Update { .. } | Statement::Delete { .. }
+        )
+    {
+        tx::pipeline_elr::flush_deferred_elr(shared, sess).await?;
+    }
     let mut stmt = stmt;
     if sess.strict_pk {
         if let Statement::CreateTable {

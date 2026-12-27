@@ -87,6 +87,7 @@ pub struct PgSessionGuard<'a> {
 
 impl Drop for PgSessionGuard<'_> {
     fn drop(&mut self) {
+        tx::pipeline_elr::abort_deferred_horizons(self.oracle, &mut self.state.sql_sess);
         if let Some(txn) = self.state.sql_sess.txn.take() {
             tx::rollback(self.oracle, txn);
         }
@@ -145,9 +146,15 @@ pub async fn dispatch_msg_slice<W: AsyncWrite + Unpin>(
     w: &mut W,
 ) -> io::Result<bool> {
     if tag == b'X' {
+        state.sql_sess.defer_elr_sync = false;
+        let _ = tx::pipeline_elr::flush_deferred_elr(shared, &mut state.sql_sess).await;
         return Ok(false);
     }
     if tag == b'S' {
+        state.sql_sess.defer_elr_sync = false;
+        if let Err(e) = tx::pipeline_elr::flush_deferred_elr(shared, &mut state.sql_sess).await {
+            push_error(&mut state.out_buf, "ERROR", "58030", &e.msg);
+        }
         state.skip_until_sync = false;
         let st = tx_status(state);
         push_ready_for_query(&mut state.out_buf, st);
@@ -156,6 +163,10 @@ pub async fn dispatch_msg_slice<W: AsyncWrite + Unpin>(
         return Ok(true);
     }
     if tag == b'Q' {
+        state.sql_sess.defer_elr_sync = false;
+        if let Err(e) = tx::pipeline_elr::flush_deferred_elr(shared, &mut state.sql_sess).await {
+            push_error(&mut state.out_buf, "ERROR", "58030", &e.msg);
+        }
         state.skip_until_sync = false;
         flush_out_buf(w, &mut state.out_buf).await?;
         handle_simple_query(shared, state, payload, w).await?;
@@ -168,12 +179,22 @@ pub async fn dispatch_msg_slice<W: AsyncWrite + Unpin>(
         b'P' => handle_parse_buffered(shared, state, payload, w).await,
         b'B' => handle_bind_buffered(state, payload, w).await,
         b'D' => handle_describe_buffered(shared, state, payload, w).await,
-        b'E' => handle_execute_buffered(shared, state, payload, w).await,
+        b'E' => {
+            state.sql_sess.defer_elr_sync = state.sql_sess.txn.is_none();
+            let r = handle_execute_buffered(shared, state, payload, w).await;
+            state.sql_sess.defer_elr_sync = false;
+            r
+        }
         b'C' => handle_close_buffered(state, payload, w).await,
         b'H' => {
-            flush_out_buf(w, &mut state.out_buf).await?;
-            w.flush().await?;
-            Ok(())
+            state.sql_sess.defer_elr_sync = false;
+            if let Err(e) = tx::pipeline_elr::flush_deferred_elr(shared, &mut state.sql_sess).await {
+                Err(("58030", e.msg))
+            } else {
+                flush_out_buf(w, &mut state.out_buf).await?;
+                w.flush().await?;
+                Ok(())
+            }
         }
         other => Err((
             "08P01",
@@ -181,6 +202,8 @@ pub async fn dispatch_msg_slice<W: AsyncWrite + Unpin>(
         )),
     };
     if let Err((sqlstate, err_msg)) = res {
+        state.sql_sess.defer_elr_sync = false;
+        let _ = tx::pipeline_elr::flush_deferred_elr(shared, &mut state.sql_sess).await;
         state.skip_until_sync = true;
         push_error(&mut state.out_buf, "ERROR", sqlstate, &err_msg);
         maybe_flush_out_buf(w, &mut state.out_buf).await?;
