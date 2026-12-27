@@ -16,6 +16,7 @@ use crate::extent::gc::{drain_orphan_gc_queue, GcReclaimStats};
 use crate::amqp::broker_store::QueueCursor;
 use crate::amqp::fast_store::to_extent_cursor_meta;
 use crate::extent::log_bridge::{
+    seal_active_segment_for_purge,
     append_batch, fence_and_promote_leader, fetch_range, log_bounds_snapshot, open_segmented_log,
     truncate_before, ExtentSegmentedLog, WaveAppendItem,
 };
@@ -334,6 +335,7 @@ pub async fn amqp_extent_sync_cursor(
 
 /// Purge all Extent segments up to current HWM and reset cursor (`26-2`).
 pub async fn amqp_extent_purge_all(q: &AmqpExtentQueue) -> ExtentResult<()> {
+    let _ = seal_active_segment_for_purge(&q.log).await;
     let (_, hwm, epoch, _) = log_bounds_snapshot(&q.log);
     {
         let mut st = q.ack.lock().unwrap_or_else(std::sync::PoisonError::into_inner);

@@ -7,3 +7,4 @@ mod amqp_durability_wire_e2e;
 mod amqp_protocol_conformance_e2e;
 mod amqp_reliability_e2e;
 mod fixture;
+mod amqp_tx_batch_dlx_sigkill_e2e;

@@ -446,3 +446,29 @@ where
     }
     Ok(out)
 }
+
+/// Seal the active unsealed tail segment (if any) so `Queue.Purge` / `Queue.Delete` can
+/// immediately reclaim its `.ext` files via `truncate_before` + `drain_orphan_gc_queue` (`34-2`).
+pub async fn seal_active_segment_for_purge(log: &ExtentSegmentedLog) -> ExtentResult<bool> {
+    let active_opt = {
+        let st = log.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        st.segments
+            .last()
+            .filter(|s| !s.meta.sealed)
+            .map(|s| (st.epoch, s.meta.clone()))
+    };
+    let Some((epoch, seal_meta)) = active_opt else {
+        return Ok(false);
+    };
+    let st_seal = replicated_seal(&log.cluster, seal_meta.extent_id, epoch, &seal_meta.replicas).await?;
+    if let Some(mut em) = get_extent_meta(&log.meta, seal_meta.extent_id)? {
+        em.state = ExtentState::Sealed;
+        em.size = st_seal.len;
+        put_extent_meta(&log.meta, &em)?;
+    }
+    let mut st = log.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(last) = st.segments.last_mut().filter(|s| s.meta.extent_id == seal_meta.extent_id) {
+        last.meta.sealed = true;
+    }
+    Ok(true)
+}
