@@ -136,6 +136,45 @@ fn apply_chunk_ref_deltas(
     Ok(())
 }
 
+/// Account `dead_bytes` on chunks whose owning upload was aborted or rejected (`BadDigest`),
+/// without decrementing `refcount` (since uncommitted chunks never incremented it).
+pub fn mark_orphan_chunks_dead(
+    mp: &ExtentMetaPlane,
+    chunks: &[super::meta_schema::ChunkRef],
+) -> ExtentResult<()> {
+    if chunks.is_empty() {
+        return Ok(());
+    }
+    let _g = mp.cas_mu.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut dead_by_ext: HashMap<ExtentId, u64> = HashMap::new();
+    for c in chunks {
+        *dead_by_ext.entry(c.extent_id).or_insert(0) += u64::from(c.len);
+    }
+    let mut wb = new_batch();
+    for (eid, dead_add) in dead_by_ext {
+        let ek = extent_ledger_key(eid);
+        let Some(raw) = storage_port::kv_get(&mp.port, META_CF, &ek).map_err(map_port)? else {
+            continue;
+        };
+        let mut em: ExtentMeta = dec(&raw)?;
+        em.dead_bytes = em.dead_bytes.saturating_add(dead_add);
+        em.size = em.size.max(em.live_bytes + em.dead_bytes);
+        if em.refcount == 0 && em.state == ExtentState::Sealed {
+            em.state = ExtentState::Deleting;
+            let gc = GcQueueEntry {
+                extent_id: eid,
+                epoch: em.epoch,
+                replicas: em.replicas.clone(),
+                enqueued_ms: now_ms(),
+                reason: "aborted_upload_reclaim".to_string(),
+            };
+            batch_put(&mut wb, META_CF, gc_queue_key(eid), enc(&gc)?);
+        }
+        batch_put(&mut wb, META_CF, ek, enc(&em)?);
+    }
+    storage_port::kv_write_batch(&mp.port, wb).map_err(map_port)
+}
+
 /// Atomically write/overwrite an S3 [`ObjectManifest`] with optional CAS `expected_version_id`.
 /// Enforces `<= 16 KiB` inline cap and updates referenced Extent `refcount`/`live_bytes`/`dead_bytes`.
 pub fn put_object_cas(

@@ -14,6 +14,7 @@ use crate::extent::repl_client::ReplicatedExtentCluster;
 use super::cluster_backend::{current_epoch, map_ext_err, S3ClusterBackend};
 use super::http::{error_reply, xml_reply, Body, Req, Response};
 use super::object::ObjectMeta;
+use super::router::etag_matches;
 use super::{http_date, parse_range, xml, Range};
 
 fn manifest_to_obj_meta(m: &ObjectManifest) -> ObjectMeta {
@@ -85,6 +86,24 @@ pub(crate) fn get_object_cluster(
         }
         Err(e) => return map_ext_err(&e, resource),
     };
+    if let Some(im) = req.header("if-match") {
+        if !etag_matches(im, &manifest.etag) {
+            return error_reply(412, "PreconditionFailed", "If-Match did not hold", resource);
+        }
+    }
+    if let Some(inm) = req.header("if-none-match") {
+        if etag_matches(inm, &manifest.etag) {
+            return Response {
+                status: 304,
+                content_type: String::new(),
+                headers: vec![
+                    ("ETag".into(), manifest.etag),
+                    ("Last-Modified".into(), http_date(manifest.last_modified_ms as i64)),
+                ],
+                body: Body::Empty,
+            };
+        }
+    }
     let mut headers = vec![
         ("ETag".into(), manifest.etag.clone()),
         ("Last-Modified".into(), http_date(manifest.last_modified_ms as i64)),

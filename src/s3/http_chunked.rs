@@ -45,7 +45,7 @@ async fn fill_until(
     Ok(())
 }
 
-async fn read_crlf_line(sock: &mut TcpStream, buf: &mut Vec<u8>) -> io::Result<Vec<u8>> {
+pub(crate) async fn read_crlf_line(sock: &mut TcpStream, buf: &mut Vec<u8>) -> io::Result<Vec<u8>> {
     const MAX_LINE: usize = 8192;
     let mut tmp = [0u8; 4096];
     loop {
@@ -67,7 +67,7 @@ async fn read_crlf_line(sock: &mut TcpStream, buf: &mut Vec<u8>) -> io::Result<V
     }
 }
 
-fn parse_chunk_size(line: &[u8]) -> io::Result<u64> {
+pub(crate) fn parse_chunk_size(line: &[u8]) -> io::Result<u64> {
     let text = std::str::from_utf8(line).map_err(|_| bad_chunk("non-UTF8 chunk size"))?;
     let hex_part = text.split(';').next().unwrap_or("").trim();
     if hex_part.is_empty() || hex_part.len() > 16 {
@@ -76,7 +76,7 @@ fn parse_chunk_size(line: &[u8]) -> io::Result<u64> {
     u64::from_str_radix(hex_part, 16).map_err(|_| bad_chunk("invalid hex chunk size"))
 }
 
-async fn consume_crlf(sock: &mut TcpStream, buf: &mut Vec<u8>) -> io::Result<()> {
+pub(crate) async fn consume_crlf(sock: &mut TcpStream, buf: &mut Vec<u8>) -> io::Result<()> {
     fill_until(sock, buf, 2).await?;
     if &buf[..2] != b"\r\n" {
         return Err(bad_chunk("missing CRLF after chunk payload"));
@@ -85,7 +85,7 @@ async fn consume_crlf(sock: &mut TcpStream, buf: &mut Vec<u8>) -> io::Result<()>
     Ok(())
 }
 
-async fn drain_trailers(sock: &mut TcpStream, buf: &mut Vec<u8>) -> io::Result<()> {
+pub(crate) async fn drain_trailers(sock: &mut TcpStream, buf: &mut Vec<u8>) -> io::Result<()> {
     for _ in 0..64 {
         let line = read_crlf_line(sock, buf).await?;
         if line.is_empty() {

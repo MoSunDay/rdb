@@ -15,8 +15,8 @@ use md5::{Digest, Md5};
 use tokio::net::TcpStream;
 
 use crate::extent::meta_plane::{
-    delete_mp_session, get_bucket, get_mp_session, list_mp_parts, put_mp_part, put_mp_session,
-    put_object_cas,
+    delete_mp_session, get_bucket, get_mp_session, list_mp_parts, mark_orphan_chunks_dead,
+    put_mp_part, put_mp_session, put_object_cas,
 };
 use crate::extent::meta_schema::{
     ChunkRef, MultipartPartMeta, MultipartSessionMeta, ObjectManifest,
@@ -25,8 +25,11 @@ use crate::extent::meta_schema::{
 use super::cluster_backend::{
     current_epoch, read_exact_bounded, stream_body_to_extents, S3ClusterBackend,
 };
-use super::http::{error_reply, xml_reply, Body, Req, Response, BODY_TIMEOUT};
-use super::http_chunked::BodyFraming;
+use super::http::{error_reply, xml_reply, Body, Req, Response, BODY_TIMEOUT, MAX_BODY_BYTES};
+use super::cluster_ops_ext::{
+    parse_content_md5_header, stream_chunked_to_cluster, verify_content_md5,
+};
+use super::http_chunked::{read_chunked_bytes, BodyFraming};
 use super::multipart_xml;
 
 static MP_ID_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -82,15 +85,33 @@ pub(crate) async fn upload_part(
         Ok(_) => return error_reply(404, "NoSuchUpload", "multipart upload not found", resource),
         Err(e) => return error_reply(500, "InternalError", &e.to_string(), resource),
     }
-    let BodyFraming::Fixed(len) = framing else {
-        return error_reply(411, "MissingContentLength", "fixed Content-Length required", resource);
-    };
-    let deadline = tokio::time::Instant::now() + BODY_TIMEOUT;
-    let tag = format!("s3mp:{}:{}", req.bucket, upload_id);
-    let (chunks, digest) = match stream_body_to_extents(be, &tag, sock, leftover, len, deadline).await {
+    let expected_md5 = match parse_content_md5_header(req, resource) {
         Ok(v) => v,
-        Err(e) => return error_reply(500, "InternalError", &e, resource),
+        Err(resp) => return resp,
     };
+    let tag = format!("s3mp:{}:{}", req.bucket, upload_id);
+    let (chunks, digest, len) = match framing {
+        BodyFraming::Fixed(len) => {
+            if len == 0 || len > MAX_BODY_BYTES {
+                return error_reply(400, "EntityTooLarge", "invalid part size", resource);
+            }
+            let deadline = tokio::time::Instant::now() + BODY_TIMEOUT;
+            match stream_body_to_extents(be, &tag, sock, leftover, len, deadline).await {
+                Ok((c, d)) => (c, d, len),
+                Err(e) => return error_reply(500, "InternalError", &e, resource),
+            }
+        }
+        BodyFraming::Chunked => {
+            match stream_chunked_to_cluster(be, &tag, sock, leftover, MAX_BODY_BYTES, false).await {
+                Ok((_, c, d, total)) if total > 0 => (c, d, total),
+                Ok(_) => return error_reply(400, "EntityTooSmall", "empty multipart part", resource),
+                Err((st, code, msg)) => return error_reply(st, code, &msg, resource),
+            }
+        }
+    };
+    if let Err(resp) = verify_content_md5(be, expected_md5, digest, &chunks, resource) {
+        return resp;
+    }
     let Some((first, rest)) = chunks.split_first() else {
         return error_reply(400, "EntityTooSmall", "empty multipart part", resource);
     };
@@ -130,16 +151,21 @@ pub(crate) async fn complete_multipart(
         Ok(_) => return error_reply(404, "NoSuchUpload", "multipart upload not found", resource),
         Err(e) => return error_reply(500, "InternalError", &e.to_string(), resource),
     };
-    let BodyFraming::Fixed(len) = framing else {
-        return error_reply(411, "MissingContentLength", "fixed Content-Length required", resource);
-    };
-    if len > 4 * 1024 * 1024 {
-        return error_reply(400, "MalformedXML", "complete XML too large", resource);
-    }
-    let deadline = tokio::time::Instant::now() + BODY_TIMEOUT;
-    let body = match read_exact_bounded(sock, leftover, len as usize, deadline).await {
-        Ok(b) => b,
-        Err(e) => return error_reply(400, "IncompleteBody", &e.to_string(), resource),
+    let body = match framing {
+        BodyFraming::Fixed(len) => {
+            if len > 4 * 1024 * 1024 {
+                return error_reply(400, "MalformedXML", "complete XML too large", resource);
+            }
+            let deadline = tokio::time::Instant::now() + BODY_TIMEOUT;
+            match read_exact_bounded(sock, leftover, len as usize, deadline).await {
+                Ok(b) => b,
+                Err(e) => return error_reply(400, "IncompleteBody", &e.to_string(), resource),
+            }
+        }
+        BodyFraming::Chunked => match read_chunked_bytes(sock, leftover, 4 * 1024 * 1024).await {
+            Ok(b) => b,
+            Err(e) => return error_reply(400, "IncompleteBody", &e.to_string(), resource),
+        },
     };
     let req_parts = match multipart_xml::parse_complete_xml(&body) {
         Ok(p) if !p.is_empty() => p,
@@ -210,6 +236,14 @@ pub(crate) fn abort_multipart(
     };
     match get_mp_session(&be.meta, &req.bucket, upload_id) {
         Ok(Some(s)) if s.key == key => {
+            if let Ok(parts) = list_mp_parts(&be.meta, &req.bucket, upload_id) {
+                let mut dead = Vec::new();
+                for p in parts {
+                    dead.push(p.chunk);
+                    dead.extend(p.extra_chunks);
+                }
+                let _ = mark_orphan_chunks_dead(&be.meta, &dead);
+            }
             let _ = delete_mp_session(&be.meta, &req.bucket, upload_id);
             Response { status: 204, content_type: String::new(), headers: Vec::new(), body: Body::Empty }
         }

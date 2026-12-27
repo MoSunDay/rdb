@@ -14,8 +14,8 @@ use tokio::io::AsyncReadExt;
 use tokio::net::TcpStream;
 
 use crate::extent::meta_plane::{
-    delete_bucket, delete_object_cas, get_bucket, list_buckets, list_objects_ordered, put_bucket,
-    put_object_cas, ExtentMetaPlane,
+    delete_bucket, delete_object_cas, get_bucket, get_object, list_buckets, list_objects_ordered,
+    put_bucket, put_object_cas, ExtentMetaPlane,
 };
 use crate::extent::meta_schema::{ChunkRef, ObjectManifest, INLINE_MAX_BYTES};
 use crate::extent::placement::{route_or_allocate_open_extent, PlacementRegistry};
@@ -26,7 +26,12 @@ use super::http::{
     error_reply, method_not_allowed, xml_reply, Body, Req, Response, BODY_TIMEOUT, MAX_BODY_BYTES,
 };
 use super::http_chunked::BodyFraming;
-use super::{object, cluster_read, xml};
+use super::cluster_ops_ext::{
+    copy_object_cluster, delete_objects_cluster, manifest_to_meta, parse_content_md5_header,
+    stream_chunked_to_cluster, verify_content_md5,
+};
+use super::ops_ext::check_write_preconditions;
+use super::{cluster_read, object, xml};
 
 /// Shared handle attaching ORkv Meta Plane + Multi-Node Extent Store to the S3 HTTP front.
 pub struct S3ClusterBackend {
@@ -85,12 +90,18 @@ pub(crate) async fn route_cluster(
     framing: BodyFraming,
 ) -> Response {
     match req.key.as_deref() {
-        None | Some("") => bucket_route_cluster(be, &req).await,
+        None | Some("") => bucket_route_cluster(be, &req, sock, leftover, framing).await,
         Some(key) => object_route_cluster(be, &req, key, sock, leftover, framing).await,
     }
 }
 
-async fn bucket_route_cluster(be: &Arc<S3ClusterBackend>, req: &Req) -> Response {
+async fn bucket_route_cluster(
+    be: &Arc<S3ClusterBackend>,
+    req: &Req,
+    sock: &mut TcpStream,
+    leftover: &mut Vec<u8>,
+    framing: BodyFraming,
+) -> Response {
     let resource = format!("/{}", req.bucket);
     if req.bucket.is_empty() {
         if req.method == "GET" {
@@ -109,6 +120,9 @@ async fn bucket_route_cluster(be: &Arc<S3ClusterBackend>, req: &Req) -> Response
     }
     match req.method.as_str() {
         "GET" => cluster_read::list_objects_cluster(be, req, &resource),
+        "POST" if req.q("delete").is_some() => {
+            delete_objects_cluster(be, req, sock, leftover, framing, &resource).await
+        }
         "PUT" => match get_bucket(&be.meta, &req.bucket) {
             Ok(Some(_)) => error_reply(409, "BucketAlreadyOwnedByYou", "bucket already exists", &resource),
             Ok(None) => match put_bucket(&be.meta, &req.bucket) {
@@ -170,6 +184,10 @@ async fn object_route_cluster(
         }
         "GET" => cluster_read::get_object_cluster(be, req, key, false, &resource),
         "HEAD" => cluster_read::get_object_cluster(be, req, key, true, &resource),
+        "PUT" if req.header("x-amz-copy-source").is_some() => {
+            let src = req.header("x-amz-copy-source").unwrap_or_default();
+            copy_object_cluster(be, req, key, src, &resource)
+        }
         "PUT" => put_object_cluster(be, req, key, sock, leftover, framing, &resource).await,
         "DELETE" => {
             be.meta_cache.remove(&(req.bucket.clone(), key.to_string()));
@@ -265,28 +283,46 @@ async fn put_object_cluster(
         Ok(None) => return error_reply(404, "NoSuchBucket", "bucket does not exist", resource),
         Err(e) => return map_ext_err(&e, resource),
     }
-    let BodyFraming::Fixed(len) = framing else {
-        return error_reply(411, "MissingContentLength", "fixed Content-Length required", resource);
+    let expected_md5 = match parse_content_md5_header(req, resource) {
+        Ok(v) => v,
+        Err(resp) => return resp,
     };
-    if len > MAX_BODY_BYTES {
-        return error_reply(400, "EntityTooLarge", "object exceeds max body cap", resource);
+    let existing = get_object(&be.meta, &req.bucket, key).ok().flatten().map(|m| manifest_to_meta(&m));
+    if let Some(cond) = check_write_preconditions(req, existing.as_ref(), resource) {
+        return cond;
     }
     let ct = req.header("content-type").unwrap_or("application/octet-stream").to_string();
-    let deadline = tokio::time::Instant::now() + BODY_TIMEOUT;
-    let (inline_data, chunks, digest) = if len <= INLINE_MAX_BYTES as u64 {
-        let data = match read_exact_bounded(sock, leftover, len as usize, deadline).await {
-            Ok(d) => d,
-            Err(e) => return error_reply(400, "IncompleteBody", &e.to_string(), resource),
-        };
-        let d: [u8; 16] = Md5::digest(&data).into();
-        (Some(data), Vec::new(), d)
-    } else {
-        let tag = format!("s3:{}", req.bucket);
-        match stream_body_to_extents(be, &tag, sock, leftover, len, deadline).await {
-            Ok((chs, d)) => (None, chs, d),
-            Err(e) => return error_reply(500, "InternalError", &e, resource),
+    let tag = format!("s3:{}", req.bucket);
+    let (inline_data, chunks, digest, len) = match framing {
+        BodyFraming::Fixed(len) => {
+            if len > MAX_BODY_BYTES {
+                return error_reply(400, "EntityTooLarge", "object exceeds max body cap", resource);
+            }
+            let deadline = tokio::time::Instant::now() + BODY_TIMEOUT;
+            if len <= INLINE_MAX_BYTES as u64 {
+                let data = match read_exact_bounded(sock, leftover, len as usize, deadline).await {
+                    Ok(d) => d,
+                    Err(e) => return error_reply(400, "IncompleteBody", &e.to_string(), resource),
+                };
+                let d: [u8; 16] = Md5::digest(&data).into();
+                (Some(data), Vec::new(), d, len)
+            } else {
+                match stream_body_to_extents(be, &tag, sock, leftover, len, deadline).await {
+                    Ok((chs, d)) => (None, chs, d, len),
+                    Err(e) => return error_reply(500, "InternalError", &e, resource),
+                }
+            }
+        }
+        BodyFraming::Chunked => {
+            match stream_chunked_to_cluster(be, &tag, sock, leftover, MAX_BODY_BYTES, true).await {
+                Ok(v) => v,
+                Err((st, code, msg)) => return error_reply(st, code, &msg, resource),
+            }
         }
     };
+    if let Err(resp) = verify_content_md5(be, expected_md5, digest, &chunks, resource) {
+        return resp;
+    }
     let etag = format!("\"{}\"", hex::encode(digest));
     let manifest = ObjectManifest {
         key: key.to_string(), size: len, etag: etag.clone(), content_type: ct,

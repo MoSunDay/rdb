@@ -32,6 +32,9 @@ mod blob_pack_tests;
 pub mod checkpoint;
 pub mod cluster_backend;
 pub(crate) mod cluster_multipart;
+pub(crate) mod cluster_ops_ext;
+#[cfg(test)]
+mod cluster_parity_tests;
 #[cfg(test)]
 mod cluster_tests;
 pub mod http;

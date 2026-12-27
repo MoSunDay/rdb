@@ -18,7 +18,7 @@ const NS: &str = "http://s3.amazonaws.com/doc/2006-03-01/";
 const XML_DECL: &str = r#"<?xml version="1.0" encoding="UTF-8"?>"#;
 
 /// Enforce S3 conditional write headers (`If-Match` / `If-None-Match`) on `PUT`.
-pub(super) fn check_write_preconditions(
+pub(crate) fn check_write_preconditions(
     req: &Req,
     existing: Option<&ObjectMeta>,
     resource: &str,
