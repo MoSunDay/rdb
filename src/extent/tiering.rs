@@ -18,9 +18,9 @@ use super::erasure::{rs_encode_stripe, rs_reconstruct_stripe_into_slice, EcSchem
 use super::local_store::{local_append_batch_at, local_seal};
 use super::log_codec::stat_extent_any_replica;
 use super::meta_plane::{
-    alloc_extent_id, get_extent_meta, list_extent_metas, put_extent_meta, ExtentMetaPlane,
+    alloc_extent_id, enqueue_gc, get_extent_meta, list_extent_metas, now_ms, put_extent_meta, ExtentMetaPlane,
 };
-use super::meta_schema::{EcStripeRef, ExtentMeta};
+use super::meta_schema::{EcStripeRef, ExtentMeta, GcQueueEntry};
 use super::placement::{list_storage_nodes, select_replicas, PlacementRegistry};
 use super::repl_client::{
     extent_rpc, replicated_read_range, replicated_read_stream, replicated_unlink,
@@ -171,6 +171,37 @@ fn select_ec_targets(registry: &PlacementRegistry, total_shards: usize, seed: u6
     Ok((0..total_shards).map(|i| base[i % base.len()].clone()).collect())
 }
 
+
+/// Best-effort parallel unlink + GC queue fallback for partially written EC shards on abort (`26-1`).
+async fn cleanup_failed_ec_shards(
+    cluster: &ReplicatedExtentCluster,
+    meta: &ExtentMetaPlane,
+    epoch: u64,
+    shard_extents: &[(ExtentId, ReplicaTarget)],
+) {
+    let futs: Vec<_> = shard_extents
+        .iter()
+        .map(|(sh_eid, target)| async move {
+            let res = replicated_unlink(cluster, *sh_eid, epoch, std::slice::from_ref(target)).await;
+            (*sh_eid, target.clone(), res)
+        })
+        .collect();
+    for (sh_eid, target, res) in join_all(futs).await {
+        if !matches!(res, Ok(n) if n > 0) {
+            let _ = enqueue_gc(
+                meta,
+                &GcQueueEntry {
+                    extent_id: sh_eid,
+                    epoch,
+                    replicas: vec![target],
+                    enqueued_ms: now_ms(),
+                    reason: "ec_transcode_abort_orphan".into(),
+                },
+            );
+        }
+    }
+}
+
 /// Transcode one `Sealed` 3-replica extent into an EC-striped extent with full-parallel
 /// `join_all` shard persistence & `seal` (`24-3`, strict `RPO=0` crash atomicity).
 pub async fn transcode_sealed_extent_to_ec(
@@ -233,10 +264,13 @@ pub async fn transcode_sealed_extent_to_ec(
             }
         })
         .collect();
-    let per_shard_offsets: Vec<Vec<u64>> = join_all(write_futs)
-        .await
-        .into_iter()
-        .collect::<ExtentResult<Vec<_>>>()?;
+    let per_shard_offsets: Vec<Vec<u64>> = match join_all(write_futs).await.into_iter().collect::<ExtentResult<Vec<_>>>() {
+        Ok(v) => v,
+        Err(e) => {
+            cleanup_failed_ec_shards(cluster, meta, em.epoch, &shard_extents).await;
+            return Err(e);
+        }
+    };
 
     // 2. Full-parallel fan-out: seal ALL k+m shard extents concurrently (`fdatasync` barrier).
     let seal_futs: Vec<_> = shard_extents
@@ -244,10 +278,14 @@ pub async fn transcode_sealed_extent_to_ec(
         .map(|(sh_eid, target)| seal_single_target(cluster, *sh_eid, em.epoch, target))
         .collect();
     for r in join_all(seal_futs).await {
-        r?;
+        if let Err(e) = r {
+            cleanup_failed_ec_shards(cluster, meta, em.epoch, &shard_extents).await;
+            return Err(e);
+        }
     }
 
     if abort_before_meta_switch {
+        cleanup_failed_ec_shards(cluster, meta, em.epoch, &shard_extents).await;
         return Err(ExtentError::Io("injected crash before atomic EC meta switch".into()));
     }
 
@@ -260,7 +298,8 @@ pub async fn transcode_sealed_extent_to_ec(
         }
     }
 
-    let old_replicas = em.replicas.clone();
+    let old_replicas = std::mem::take(&mut em.replicas);
+    let shard_backup = shard_extents.clone();
     em.ec_stripe = Some(EcStripeRef {
         data_shards: k,
         parity_shards: m,
@@ -271,7 +310,10 @@ pub async fn transcode_sealed_extent_to_ec(
         shard_offsets,
         shard_crcs,
     });
-    put_extent_meta(meta, &em)?;
+    if let Err(e) = put_extent_meta(meta, &em) {
+        cleanup_failed_ec_shards(cluster, meta, em.epoch, &shard_backup).await;
+        return Err(e);
+    }
 
     let unlinked = replicated_unlink(cluster, extent_id, em.epoch, &old_replicas).await?;
     Ok((em, unlinked))

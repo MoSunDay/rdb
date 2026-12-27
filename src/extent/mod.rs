@@ -12,6 +12,7 @@
 //!   exact-offset `AppendAt`, `EpochFence`, and automatic failover Range Read.
 
 pub mod erasure;
+pub(crate) mod erasure_simd;
 pub mod gc;
 pub mod local_store;
 pub mod log_bridge;
@@ -23,6 +24,7 @@ pub mod placement;
 pub mod read_router;
 pub(crate) mod segment_codec;
 pub mod repl_client;
+pub(crate) mod repl_pool;
 pub mod repl_proto;
 pub mod repl_server;
 pub mod runtime;
@@ -35,6 +37,8 @@ pub mod write_coalesce;
 mod ec_perf_tests;
 #[cfg(test)]
 mod erasure_tests;
+#[cfg(test)]
+mod gc_tiering_fix_tests;
 #[cfg(test)]
 mod meta_tests;
 #[cfg(test)]

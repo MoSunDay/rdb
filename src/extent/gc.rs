@@ -4,7 +4,7 @@ use std::collections::HashSet;
 
 use super::meta_plane::{
     complete_gc_entry, enqueue_gc, get_extent_meta, list_extent_metas, list_gc_queue,
-    list_objects_ordered, now_ms, put_extent_meta, put_object_cas, ExtentMetaPlane,
+    list_objects_ordered, mark_orphan_chunks_dead, now_ms, put_extent_meta, put_object_cas, ExtentMetaPlane,
 };
 use super::meta_schema::{ChunkRef, GcQueueEntry, ObjectManifest};
 use super::placement::{allocate_open_extent, PlacementRegistry};
@@ -77,6 +77,14 @@ pub async fn drain_orphan_gc_queue(
 ///    concurrent overwrites are cleanly skipped without clobbering newer versions.
 /// 3. Seal the new compacted extent; when the old extent's `refcount` reaches `0`,
 ///    enqueue `gc/` and drain O(1) `replicated_unlink` across all replicas.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CompactOpts<'a> {
+    pub bucket: &'a str,
+    pub dead_ratio_threshold: f64,
+    pub rf: usize,
+    pub epoch: u64,
+}
+
 pub async fn compact_dead_s3_extents(
     mp: &ExtentMetaPlane,
     cluster: &ReplicatedExtentCluster,
@@ -86,6 +94,22 @@ pub async fn compact_dead_s3_extents(
     rf: usize,
     epoch: u64,
 ) -> ExtentResult<GcCompactStats> {
+    let opts = CompactOpts { bucket, dead_ratio_threshold, rf, epoch };
+    compact_dead_s3_extents_with_hook(mp, cluster, placement, opts, |_| {}).await
+}
+
+/// Internal hookable compaction entry point allowing deterministic CAS-race testing (`26-1`).
+pub(crate) async fn compact_dead_s3_extents_with_hook<F>(
+    mp: &ExtentMetaPlane,
+    cluster: &ReplicatedExtentCluster,
+    placement: &PlacementRegistry,
+    opts: CompactOpts<'_>,
+    mut on_before_cas: F,
+) -> ExtentResult<GcCompactStats>
+where
+    F: FnMut(&str),
+{
+    let CompactOpts { bucket, dead_ratio_threshold, rf, epoch } = opts;
     let all_extents = list_extent_metas(mp)?;
     let dead_set: HashSet<ExtentId> = all_extents
         .iter()
@@ -123,13 +147,16 @@ pub async fn compact_dead_s3_extents(
         after = next;
     }
 
+    let mut created_targets: Vec<ExtentId> = Vec::new();
     if !live_targets.is_empty() {
         let mut target_ext =
             allocate_open_extent(mp, placement, rf, cluster.local_node_id, epoch)?;
+        created_targets.push(target_ext.extent_id);
         let mut target_written = 32u64;
         let max_seg = cluster.cfg.segment_max_bytes;
         for old_obj in live_targets {
             let mut new_chunks = Vec::with_capacity(old_obj.chunks.len());
+            let mut written_chunks = Vec::with_capacity(old_obj.chunks.len());
             let mut copied_bytes = 0u64;
             for ch in &old_obj.chunks {
                 if !dead_set.contains(&ch.extent_id) {
@@ -158,6 +185,7 @@ pub async fn compact_dead_s3_extents(
                     }
                     target_ext =
                         allocate_open_extent(mp, placement, rf, cluster.local_node_id, epoch)?;
+                    created_targets.push(target_ext.extent_id);
                 }
                 let required_acks = (target_ext.replicas.len() / 2) + 1;
                 let sl = replicated_append(
@@ -171,14 +199,17 @@ pub async fn compact_dead_s3_extents(
                 .await?;
                 target_written = sl.offset + u64::from(sl.len) + 4;
                 copied_bytes += data.len() as u64;
-                new_chunks.push(ChunkRef {
+                let cref = ChunkRef {
                     extent_id: sl.extent_id,
                     offset: sl.offset,
                     len: sl.len,
                     crc32c: sl.crc32c,
                     replicas: target_ext.replicas.clone(),
-                });
+                };
+                written_chunks.push(cref.clone());
+                new_chunks.push(cref);
             }
+            on_before_cas(&old_obj.key);
             let updated = ObjectManifest {
                 chunks: new_chunks,
                 ..old_obj.clone()
@@ -190,6 +221,7 @@ pub async fn compact_dead_s3_extents(
                 }
                 Err(_) => {
                     stats.objects_cas_skipped += 1;
+                    mark_orphan_chunks_dead(mp, &written_chunks)?;
                 }
             }
         }
@@ -198,6 +230,26 @@ pub async fn compact_dead_s3_extents(
             em.state = ExtentState::Sealed;
             em.size = st.len;
             put_extent_meta(mp, &em)?;
+        }
+    }
+
+    // Reclaim any newly-created compaction target whose objects were all CAS-skipped (refcount == 0).
+    for tid in created_targets {
+        if let Some(mut em) = get_extent_meta(mp, tid)? {
+            if em.refcount == 0 {
+                em.state = ExtentState::Deleting;
+                put_extent_meta(mp, &em)?;
+                enqueue_gc(
+                    mp,
+                    &GcQueueEntry {
+                        extent_id: tid,
+                        epoch: em.epoch,
+                        replicas: em.replicas.clone(),
+                        enqueued_ms: now_ms(),
+                        reason: "s3_compaction_cas_orphan".into(),
+                    },
+                )?;
+            }
         }
     }
 
