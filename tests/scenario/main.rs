@@ -200,4 +200,5 @@ mod scenario_waitlist_lpos_lmpop_dispatch_e2e;
 mod scenario_warehouse_schema_migration_e2e;
 mod scenario_warehouse_wave_pick_e2e;
 mod scenario_warranty_ttl_fences_e2e;
+mod full_ops_interop_e2e;
 mod scenario_watch_json_crossfront_e2e;
