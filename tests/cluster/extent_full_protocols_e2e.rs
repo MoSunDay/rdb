@@ -21,10 +21,10 @@ use rdb::storage_port::{self, keyspace::CF_KV, open_orkv_port};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
-struct ExtentProc { child: Child, dir: PathBuf, stderr_path: PathBuf, port: u16, extent_port: u16, node_id: u64, peers_arg: String }
+pub(crate) struct ExtentProc { pub(crate) child: Child, pub(crate) dir: PathBuf, pub(crate) stderr_path: PathBuf, pub(crate) port: u16, pub(crate) extent_port: u16, pub(crate) node_id: u64, pub(crate) peers_arg: String }
 impl Drop for ExtentProc { fn drop(&mut self) { let _ = self.child.kill(); let _ = self.child.wait(); } }
 
-fn p_addr(p: &ExtentProc, off: u16) -> String { format!("127.0.0.1:{}", p.port + off) }
+pub(crate) fn p_addr(p: &ExtentProc, off: u16) -> String { format!("127.0.0.1:{}", p.port + off) }
 fn p_tok(p: &ExtentProc) -> String { std::fs::read_to_string(p.dir.join("standalone_token")).unwrap_or_default().trim().into() }
 fn p_stderr(p: &ExtentProc) -> String {
     let Ok(mut f) = std::fs::File::open(&p.stderr_path) else { return "<no stderr>".into(); };
@@ -55,9 +55,9 @@ fn spawn_proc(dir: &Path, port: u16, eport: u16, nid: u64, peers: &str) -> Exten
     ExtentProc { child, dir: dir.to_path_buf(), stderr_path, port, extent_port: eport, node_id: nid, peers_arg: peers.into() }
 }
 
-fn respawn_sigkill(p: &mut ExtentProc) { let _ = p.child.kill(); let _ = p.child.wait(); *p = spawn_proc(&p.dir, p.port, p.extent_port, p.node_id, &p.peers_arg); }
+pub(crate) fn respawn_sigkill(p: &mut ExtentProc) { let _ = p.child.kill(); let _ = p.child.wait(); *p = spawn_proc(&p.dir, p.port, p.extent_port, p.node_id, &p.peers_arg); }
 
-async fn stop_sigterm(p: &mut ExtentProc) {
+pub(crate) async fn stop_sigterm(p: &mut ExtentProc) {
     assert!(Command::new("kill").args(["-TERM", &p.child.id().to_string()]).status().expect("term").success());
     let dl = Instant::now() + Duration::from_secs(10);
     loop {
@@ -67,7 +67,7 @@ async fn stop_sigterm(p: &mut ExtentProc) {
     }
 }
 
-async fn http_req(addr: &str, method: &str, path: &str, tok: Option<&str>, extra: &str, body: &[u8]) -> (u16, String, Vec<u8>) {
+pub(crate) async fn http_req(addr: &str, method: &str, path: &str, tok: Option<&str>, extra: &str, body: &[u8]) -> (u16, String, Vec<u8>) {
     let Ok(mut s) = TcpStream::connect(addr).await else { return (0, String::new(), Vec::new()); };
     let _ = s.set_nodelay(true);
     let auth = tok.map(|t| format!("Authorization: Bearer {t}\r\n")).unwrap_or_default();
@@ -87,7 +87,7 @@ fn header_val(htxt: &str, name: &str) -> String {
     htxt.lines().skip(1).find_map(|l| l.split_once(':').and_then(|(k, v)| k.trim().eq_ignore_ascii_case(name).then(|| v.trim().into()))).unwrap_or_default()
 }
 
-async fn wait_ready(p: &mut ExtentProc) -> String {
+pub(crate) async fn wait_ready(p: &mut ExtentProc) -> String {
     let dl = Instant::now() + Duration::from_secs(20);
     loop {
         if let Ok(Some(ex)) = p.child.try_wait() { panic!("node {} exited ({ex})\n{}", p.node_id, p_stderr(p)); }
@@ -106,7 +106,7 @@ async fn wait_ready(p: &mut ExtentProc) -> String {
     }
 }
 
-async fn boot_3node(root: &Path) -> ([ExtentProc; 3], [String; 3]) {
+pub(crate) async fn boot_3node(root: &Path) -> ([ExtentProc; 3], [String; 3]) {
     let (ps, eps) = ([reserve_block(), reserve_block(), reserve_block()], [reserve_one(), reserve_one(), reserve_one()]);
     let peers = format!("1=127.0.0.1:{}@r1,2=127.0.0.1:{}@r2,3=127.0.0.1:{}@r3", eps[0], eps[1], eps[2]);
     let mut ns = [spawn_proc(&root.join("n1"), ps[0], eps[0], 1, &peers), spawn_proc(&root.join("n2"), ps[1], eps[1], 2, &peers), spawn_proc(&root.join("n3"), ps[2], eps[2], 3, &peers)];
@@ -114,7 +114,7 @@ async fn boot_3node(root: &Path) -> ([ExtentProc; 3], [String; 3]) {
     (ns, toks)
 }
 
-fn ext_bytes_total(dir: &Path) -> (usize, u64) {
+pub(crate) fn ext_bytes_total(dir: &Path) -> (usize, u64) {
     std::fs::read_dir(dir.join("extents")).into_iter().flatten().flatten()
         .filter(|e| e.path().extension().is_some_and(|x| x == "ext"))
         .fold((0, 0), |(c, b), e| (c + 1, b + e.metadata().map(|m| m.len()).unwrap_or(0)))

@@ -44,4 +44,6 @@ mod routing_newcmds_e2e;
 mod security_hardening_e2e;
 mod extent_full_protocols_e2e;
 mod extent_process_chaos_e2e;
+#[cfg(feature = "backend-orkv")]
+mod ha_extent_multimodel_deep_e2e;
 mod standalone_e2e;
