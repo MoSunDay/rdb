@@ -16,9 +16,9 @@ pub use super::log_codec::{stat_extent_any_replica, SparseIndexEntry};
 use super::meta_plane::{get_extent_meta, put_extent_meta, ExtentMetaPlane};
 use super::meta_schema::LogSegmentMeta;
 use super::placement::{allocate_open_extent, PlacementRegistry};
+use super::read_router::smart_read_range;
 use super::repl_client::{
-    replicated_append, replicated_fence_epoch, replicated_read_range, replicated_seal,
-    ReplicatedExtentCluster,
+    replicated_append, replicated_fence_epoch, replicated_seal, ReplicatedExtentCluster,
 };
 use super::segment_codec::{CHUNK_HEADER_LEN, CHUNK_TRAILER_LEN, FILE_HEADER_LEN};
 use super::types::{
@@ -155,10 +155,11 @@ where
 
     let mut rolled_segment = false;
     if let Some(mut seal_meta) = old_active {
-        let _ = replicated_seal(&log.cluster, seal_meta.extent_id, epoch, &seal_meta.replicas).await?;
+        let st_seal = replicated_seal(&log.cluster, seal_meta.extent_id, epoch, &seal_meta.replicas).await?;
         seal_meta.sealed = true;
         if let Some(mut em) = get_extent_meta(&log.meta, seal_meta.extent_id)? {
             em.state = ExtentState::Sealed;
+            em.size = st_seal.len;
             put_extent_meta(&log.meta, &em)?;
         }
         persist_seg_meta(&seal_meta)?;
@@ -251,7 +252,7 @@ pub async fn fetch_range(
     };
     for (idx, meta, hydrated) in &candidates {
         if !*hydrated {
-            let (sz, entries) = hydrate_segment_index(&log.cluster, meta).await?;
+            let (sz, entries) = hydrate_segment_index(&log.cluster, &log.meta, meta).await?;
             let mut st = log.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Some(seg) = st.segments.get_mut(*idx).filter(|s| s.meta.extent_id == meta.extent_id) {
                 seg.bytes_written = sz;
@@ -287,8 +288,8 @@ pub async fn fetch_range(
     };
     let mut batches = Vec::with_capacity(reads.len());
     for (eid, reps, e) in reads {
-        let raw = replicated_read_range(
-            &log.cluster, eid, e.data_offset, e.frame_len as usize, Some(e.crc32c), &reps,
+        let raw = smart_read_range(
+            &log.cluster, &log.meta, eid, e.data_offset, e.frame_len as usize, Some(e.crc32c), &reps,
         )
         .await?;
         let (_, _, _, _, pl_len) = parse_loge_header(&raw)?;
@@ -356,7 +357,7 @@ pub async fn fence_and_promote_leader(
     let mut hydrated = Vec::with_capacity(reloaded_segments.len());
     for mut seg in reloaded_segments {
         seg.epoch = new_epoch;
-        let (sz, entries) = hydrate_segment_index(&log.cluster, &seg).await?;
+        let (sz, entries) = hydrate_segment_index(&log.cluster, &log.meta, &seg).await?;
         hydrated.push(LiveSegment { meta: seg, bytes_written: sz, hydrated: true, entries });
     }
     let mut st = log.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);

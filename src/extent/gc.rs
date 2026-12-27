@@ -8,9 +8,9 @@ use super::meta_plane::{
 };
 use super::meta_schema::{ChunkRef, GcQueueEntry, ObjectManifest};
 use super::placement::{allocate_open_extent, PlacementRegistry};
+use super::read_router::smart_read_range;
 use super::repl_client::{
-    replicated_append, replicated_read_range, replicated_seal, replicated_unlink,
-    ReplicatedExtentCluster,
+    replicated_append, replicated_seal, replicated_unlink, ReplicatedExtentCluster,
 };
 use super::types::{ExtentId, ExtentResult, ExtentState};
 
@@ -41,13 +41,26 @@ pub async fn drain_orphan_gc_queue(
     let entries = list_gc_queue(mp)?;
     let mut stats = GcReclaimStats::default();
     for entry in entries {
-        if let Some(em) = get_extent_meta(mp, entry.extent_id)? {
+        let em_opt = get_extent_meta(mp, entry.extent_id)?;
+        if let Some(ref em) = em_opt {
             if em.refcount > 0 {
                 stats.skipped_nonzero_ref += 1;
                 continue;
             }
         }
-        let unlinked =
+        let mut unlinked = 0usize;
+        if let Some(ec) = em_opt.as_ref().and_then(|em| em.ec_stripe.as_ref()) {
+            for (sh_eid, target) in &ec.shard_extents {
+                unlinked += replicated_unlink(
+                    cluster,
+                    *sh_eid,
+                    entry.epoch,
+                    std::slice::from_ref(target),
+                )
+                .await?;
+            }
+        }
+        unlinked +=
             replicated_unlink(cluster, entry.extent_id, entry.epoch, &entry.replicas).await?;
         complete_gc_entry(mp, entry.extent_id)?;
         stats.extents_reclaimed += 1;
@@ -77,9 +90,10 @@ pub async fn compact_dead_s3_extents(
     let dead_set: HashSet<ExtentId> = all_extents
         .iter()
         .filter(|em| {
+            let denom = (em.live_bytes + em.dead_bytes).max(em.size);
             em.state == ExtentState::Sealed
-                && em.size > 0
-                && (em.dead_bytes as f64 / em.size as f64) >= dead_ratio_threshold
+                && denom > 0
+                && (em.dead_bytes as f64 / denom as f64) >= dead_ratio_threshold
         })
         .map(|em| em.extent_id)
         .collect();
@@ -112,7 +126,8 @@ pub async fn compact_dead_s3_extents(
     if !live_targets.is_empty() {
         let mut target_ext =
             allocate_open_extent(mp, placement, rf, cluster.local_node_id, epoch)?;
-        let required_acks = (target_ext.replicas.len() / 2) + 1;
+        let mut target_written = 32u64;
+        let max_seg = cluster.cfg.segment_max_bytes;
         for old_obj in live_targets {
             let mut new_chunks = Vec::with_capacity(old_obj.chunks.len());
             let mut copied_bytes = 0u64;
@@ -121,8 +136,9 @@ pub async fn compact_dead_s3_extents(
                     new_chunks.push(ch.clone());
                     continue;
                 }
-                let data = replicated_read_range(
+                let data = smart_read_range(
                     cluster,
+                    mp,
                     ch.extent_id,
                     ch.offset,
                     ch.len as usize,
@@ -130,6 +146,20 @@ pub async fn compact_dead_s3_extents(
                     &ch.replicas,
                 )
                 .await?;
+                let frame_est = data.len() as u64 + 28;
+                if target_written > 32 && target_written + frame_est > max_seg {
+                    let st =
+                        replicated_seal(cluster, target_ext.extent_id, epoch, &target_ext.replicas)
+                            .await?;
+                    if let Some(mut em) = get_extent_meta(mp, target_ext.extent_id)? {
+                        em.state = ExtentState::Sealed;
+                        em.size = st.len;
+                        put_extent_meta(mp, &em)?;
+                    }
+                    target_ext =
+                        allocate_open_extent(mp, placement, rf, cluster.local_node_id, epoch)?;
+                }
+                let required_acks = (target_ext.replicas.len() / 2) + 1;
                 let sl = replicated_append(
                     cluster,
                     target_ext.extent_id,
@@ -139,6 +169,7 @@ pub async fn compact_dead_s3_extents(
                     required_acks,
                 )
                 .await?;
+                target_written = sl.offset + u64::from(sl.len) + 4;
                 copied_bytes += data.len() as u64;
                 new_chunks.push(ChunkRef {
                     extent_id: sl.extent_id,
@@ -158,7 +189,6 @@ pub async fn compact_dead_s3_extents(
                     stats.bytes_relocated += copied_bytes;
                 }
                 Err(_) => {
-                    // Concurrent overwrite/delete won the CAS race — never clobber!
                     stats.objects_cas_skipped += 1;
                 }
             }
@@ -169,8 +199,6 @@ pub async fn compact_dead_s3_extents(
             em.size = st.len;
             put_extent_meta(mp, &em)?;
         }
-        target_ext.state = ExtentState::Sealed;
-        let _ = target_ext;
     }
 
     // Enqueue any candidate extent whose refcount is now 0, then drain O(1) unlink across replicas.

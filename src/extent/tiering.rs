@@ -17,6 +17,7 @@ use super::placement::{list_storage_nodes, select_replicas, PlacementRegistry};
 use std::sync::Arc;
 
 use super::local_store::{local_append, local_seal};
+use super::log_codec::stat_extent_any_replica;
 use super::repl_client::{
     extent_rpc, replicated_read_range, replicated_read_stream, replicated_unlink,
     ReplicatedExtentCluster,
@@ -152,8 +153,11 @@ pub async fn transcode_sealed_extent_to_ec(
         return Ok((em, 0));
     }
 
-    let mut full_bytes = Vec::with_capacity(em.size as usize);
-    replicated_read_stream(cluster, extent_id, 0, em.size, &em.replicas, |chunk| {
+    let stat = stat_extent_any_replica(cluster, extent_id, &em.replicas).await?;
+    let phys_len = stat.len;
+    em.size = phys_len;
+    let mut full_bytes = Vec::with_capacity(phys_len as usize);
+    replicated_read_stream(cluster, extent_id, 0, phys_len, &em.replicas, |chunk| {
         full_bytes.extend_from_slice(chunk);
         Ok(())
     })
@@ -239,9 +243,9 @@ pub async fn tier_cold_sealed_extents(
             continue;
         }
         let old_copies = em.replicas.len().max(1) as u64;
-        let logical = em.size;
         let (updated, unlinked) =
             transcode_sealed_extent_to_ec(cluster, meta, registry, em.extent_id, policy, false).await?;
+        let logical = updated.size;
         let ec_phys = updated.ec_stripe.as_ref().map_or(logical * old_copies, |ec| {
             ec.stripe_orig_lens
                 .iter()

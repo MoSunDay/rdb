@@ -4,7 +4,9 @@ use std::sync::Arc;
 
 use super::local_store::local_stat;
 use super::meta_schema::LogSegmentMeta;
-use super::repl_client::{extent_rpc, replicated_read_range, ReplicatedExtentCluster};
+use super::meta_plane::ExtentMetaPlane;
+use super::read_router::{smart_extent_len, smart_read_range};
+use super::repl_client::{extent_rpc, ReplicatedExtentCluster};
 use super::repl_proto::{response_err_to_extent_error, ExtentRequest, ExtentResponse};
 use super::segment_codec::{CHUNK_HEADER_LEN, CHUNK_MAGIC, CHUNK_TRAILER_LEN, FILE_HEADER_LEN};
 use super::types::{ExtentError, ExtentId, ExtentResult, ExtentStat, ReplicaTarget};
@@ -91,14 +93,15 @@ pub async fn stat_extent_any_replica(
 /// Cold-start / failover sparse index hydration directly from Extent replicas (zero KV payload read).
 pub(crate) async fn hydrate_segment_index(
     cluster: &ReplicatedExtentCluster,
+    meta: &ExtentMetaPlane,
     seg: &LogSegmentMeta,
 ) -> ExtentResult<(u64, Vec<SparseIndexEntry>)> {
-    let stat = stat_extent_any_replica(cluster, seg.extent_id, &seg.replicas).await?;
+    let seg_len = smart_extent_len(cluster, meta, seg.extent_id, &seg.replicas).await?;
     let mut pos = FILE_HEADER_LEN;
     let mut entries = Vec::new();
     let probe_len = CHUNK_HEADER_LEN + LOGE_HDR_LEN;
-    while pos + (probe_len as u64) <= stat.len {
-        let hdr = replicated_read_range(cluster, seg.extent_id, pos, probe_len, None, &seg.replicas).await?;
+    while pos + (probe_len as u64) <= seg_len {
+        let hdr = smart_read_range(cluster, meta, seg.extent_id, pos, probe_len, None, &seg.replicas).await?;
         if hdr[0..4] != CHUNK_MAGIC {
             return Err(ExtentError::Protocol("corrupt XCHK frame in log extent".into()));
         }
@@ -123,5 +126,5 @@ pub(crate) async fn hydrate_segment_index(
             .saturating_add(u64::from(frame_len))
             .saturating_add(CHUNK_TRAILER_LEN as u64);
     }
-    Ok((stat.len, entries))
+    Ok((seg_len, entries))
 }

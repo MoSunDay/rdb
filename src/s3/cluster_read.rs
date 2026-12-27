@@ -6,9 +6,10 @@ use std::time::{Duration, Instant};
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
 
-use crate::extent::meta_plane::{get_bucket, get_object, list_objects_ordered};
+use crate::extent::meta_plane::{get_bucket, get_object, list_objects_ordered, ExtentMetaPlane};
 use crate::extent::meta_schema::{ChunkRef, ObjectManifest};
-use crate::extent::repl_client::{replicated_read_stream, ReplicatedExtentCluster};
+use crate::extent::read_router::smart_read_stream;
+use crate::extent::repl_client::ReplicatedExtentCluster;
 
 use super::cluster_backend::{current_epoch, map_ext_err, S3ClusterBackend};
 use super::http::{error_reply, xml_reply, Body, Req, Response};
@@ -73,16 +74,16 @@ pub(crate) fn get_object_cluster(
     resource: &str,
 ) -> Response {
     let ep = current_epoch(be);
-    let manifest = match be.meta_cache.get(&(req.bucket.clone(), key.to_string())) {
-        Some(e) if e.value().0 == ep => e.value().1.clone(),
-        _ => match get_object(&be.meta, &req.bucket, key) {
-            Ok(Some(m)) => {
-                be.meta_cache.insert((req.bucket.clone(), key.to_string()), (ep, m.clone()));
-                m
-            }
-            Ok(None) => return error_reply(404, "NoSuchKey", "key does not exist", resource),
-            Err(e) => return map_ext_err(&e, resource),
-        },
+    let manifest = match get_object(&be.meta, &req.bucket, key) {
+        Ok(Some(m)) => {
+            be.meta_cache.insert((req.bucket.clone(), key.to_string()), (ep, m.clone()));
+            m
+        }
+        Ok(None) => {
+            be.meta_cache.remove(&(req.bucket.clone(), key.to_string()));
+            return error_reply(404, "NoSuchKey", "key does not exist", resource);
+        }
+        Err(e) => return map_ext_err(&e, resource),
     };
     let mut headers = vec![
         ("ETag".into(), manifest.etag.clone()),
@@ -118,6 +119,7 @@ pub(crate) fn get_object_cluster(
     } else {
         Body::ExtentStream {
             cluster: Arc::clone(&be.extent),
+            meta: Arc::clone(&be.meta),
             chunks: manifest.chunks,
             start_offset: start,
             total_len: span,
@@ -127,10 +129,12 @@ pub(crate) fn get_object_cluster(
 }
 
 /// Stream `[start_offset..start_offset+total_len)` across ordered `ChunkRef`s in `256 KiB` chunks.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn stream_extent_body_to_sock(
     sock: &mut TcpStream,
     head: &[u8],
     cluster: &ReplicatedExtentCluster,
+    meta: &ExtentMetaPlane,
     chunks: &[ChunkRef],
     start_offset: u64,
     total_len: u64,
@@ -157,8 +161,9 @@ pub(crate) async fn stream_extent_body_to_sock(
         let sub_end = req_end.min(ch_end) - logical_pos;
         let sub_len = sub_end - sub_start;
         let mut buf_chunks: Vec<Vec<u8>> = Vec::new();
-        replicated_read_stream(
+        smart_read_stream(
             cluster,
+            meta,
             ch.extent_id,
             ch.offset + sub_start,
             sub_len,

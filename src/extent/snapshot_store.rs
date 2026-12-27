@@ -16,9 +16,8 @@ use super::meta_plane::{
 };
 use super::meta_schema::{ChunkRef, GcQueueEntry, SnapshotManifest};
 use super::placement::{allocate_open_extent, PlacementRegistry};
-use super::repl_client::{
-    replicated_append, replicated_read_range, replicated_seal, ReplicatedExtentCluster,
-};
+use super::read_router::smart_read_range;
+use super::repl_client::{replicated_append, replicated_seal, ReplicatedExtentCluster};
 use super::types::{
     extent_crc32c, ExtentError, ExtentResult, ExtentState, DEFAULT_STREAM_CHUNK_BYTES,
 };
@@ -158,8 +157,9 @@ pub async fn load_snapshot(
     }
     let mut out = Vec::with_capacity(manifest.total_bytes as usize);
     for c in &manifest.chunks {
-        let part = replicated_read_range(
+        let part = smart_read_range(
             &store.cluster,
+            &store.meta,
             c.extent_id,
             c.offset,
             c.len as usize,

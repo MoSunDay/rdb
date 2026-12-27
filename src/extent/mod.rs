@@ -19,6 +19,7 @@ mod log_codec;
 pub mod meta_plane;
 pub mod meta_schema;
 pub mod placement;
+pub mod read_router;
 mod segment_codec;
 pub mod repl_client;
 pub mod repl_proto;
@@ -31,6 +32,8 @@ pub mod types;
 mod erasure_tests;
 #[cfg(test)]
 mod meta_tests;
+#[cfg(test)]
+mod read_router_tests;
 #[cfg(test)]
 mod stream_bridge_tests;
 #[cfg(test)]

@@ -144,6 +144,7 @@ pub(crate) enum Body {
     File(PathBuf, u64, u64),
     ExtentStream {
         cluster: Arc<crate::extent::ReplicatedExtentCluster>,
+        meta: Arc<crate::extent::meta_plane::ExtentMetaPlane>,
         chunks: Vec<crate::extent::meta_schema::ChunkRef>,
         start_offset: u64,
         total_len: u64,
@@ -459,11 +460,12 @@ async fn write_response(
             )
             .await?;
         }
-        Body::ExtentStream { cluster, chunks, start_offset, total_len } => {
+        Body::ExtentStream { cluster, meta, chunks, start_offset, total_len } => {
             super::cluster_read::stream_extent_body_to_sock(
                 sock,
                 head.as_bytes(),
                 cluster,
+                meta,
                 chunks,
                 *start_offset,
                 *total_len,
