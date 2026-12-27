@@ -18,7 +18,7 @@ use crate::sqlite_proxy_cabi_chaos_e2e::{
     locate_proxy_cdylib, spawn_standalone, stderr_tail, wait_uds_ready, ChildGuard,
 };
 
-fn locate_proxy_assert_zero_sqlite3() -> PathBuf {
+pub(crate) fn locate_proxy_assert_zero_sqlite3() -> PathBuf {
     let so = locate_proxy_cdylib();
     if cfg!(target_os = "linux") {
         let out = Command::new("ldd").arg(&so).output().expect("run ldd");
@@ -28,7 +28,7 @@ fn locate_proxy_assert_zero_sqlite3() -> PathBuf {
     so
 }
 
-async fn hrana_post(addr: &str, path: &str, token: &str, db_id: &str, body: Json) -> (u16, Json) {
+pub(crate) async fn hrana_post(addr: &str, path: &str, token: &str, db_id: &str, body: Json) -> (u16, Json) {
     let bytes = serde_json::to_vec(&body).unwrap();
     let head = format!(
         "POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {token}\r\nX-Rdb-Database: {db_id}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -91,7 +91,7 @@ def query_i64(h, sql):
     return v
 "#;
 
-fn run_py_cabi(so: &Path, uds_url: &str, tok: &str, body: &str, extra_args: &[&str]) -> String {
+pub(crate) fn run_py_cabi(so: &Path, uds_url: &str, tok: &str, body: &str, extra_args: &[&str]) -> String {
     let script = format!("{PY_CABI_PRELUDE}\n{body}");
     let mut cmd = Command::new("python3");
     cmd.args(["-c", &script]).arg(so);
@@ -106,7 +106,7 @@ fn run_py_cabi(so: &Path, uds_url: &str, tok: &str, body: &str, extra_args: &[&s
     String::from_utf8_lossy(&out.stdout).into_owned()
 }
 
-fn setup_dirs(tag: &str, port: u16) -> (PathBuf, PathBuf, PathBuf, PathBuf) {
+pub(crate) fn setup_dirs(tag: &str, port: u16) -> (PathBuf, PathBuf, PathBuf, PathBuf) {
     let root = std::env::temp_dir().join(format!("rdb-31-1-{tag}-{}-{port}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     let (data_dir, uds_dir, work_dir) = (root.join("data"), root.join("uds"), root.join("work"));

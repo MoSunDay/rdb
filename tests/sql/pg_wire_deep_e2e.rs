@@ -14,13 +14,13 @@ use tokio::net::TcpStream;
 
 use crate::common;
 
-async fn pg_send(s: &mut TcpStream, tag: u8, payload: &[u8]) {
+pub(crate) async fn pg_send(s: &mut TcpStream, tag: u8, payload: &[u8]) {
     let mut buf = Vec::with_capacity(5 + payload.len());
     buf.push(tag); buf.extend_from_slice(&((4 + payload.len()) as u32).to_be_bytes()); buf.extend_from_slice(payload);
     s.write_all(&buf).await.expect("pg write");
 }
 
-async fn pg_recv(s: &mut TcpStream) -> (u8, Vec<u8>) {
+pub(crate) async fn pg_recv(s: &mut TcpStream) -> (u8, Vec<u8>) {
     let mut head = [0u8; 5];
     tokio::time::timeout(Duration::from_secs(10), s.read_exact(&mut head)).await.expect("hd to").expect("hd");
     let len = u32::from_be_bytes([head[1], head[2], head[3], head[4]]) as usize;
@@ -31,7 +31,7 @@ async fn pg_recv(s: &mut TcpStream) -> (u8, Vec<u8>) {
     (head[0], body)
 }
 
-async fn pg_until_ready(s: &mut TcpStream) -> (Vec<(u8, Vec<u8>)>, u8) {
+pub(crate) async fn pg_until_ready(s: &mut TcpStream) -> (Vec<(u8, Vec<u8>)>, u8) {
     let mut out = Vec::new();
     loop {
         let (tag, body) = pg_recv(s).await;
@@ -40,7 +40,7 @@ async fn pg_until_ready(s: &mut TcpStream) -> (Vec<(u8, Vec<u8>)>, u8) {
     }
 }
 
-fn pg_sqlstate(body: &[u8]) -> String {
+pub(crate) fn pg_sqlstate(body: &[u8]) -> String {
     let mut pos = 0;
     while pos < body.len() && body[pos] != 0 {
         let code = body[pos];
@@ -56,7 +56,7 @@ fn pg_param_desc_oids(body: &[u8]) -> Vec<i32> {
     (0..n).map(|i| i32::from_be_bytes(body[2 + i * 4..6 + i * 4].try_into().unwrap())).collect()
 }
 
-fn pg_data_row(body: &[u8]) -> Vec<Option<Vec<u8>>> {
+pub(crate) fn pg_data_row(body: &[u8]) -> Vec<Option<Vec<u8>>> {
     let n = i16::from_be_bytes([body[0], body[1]]) as usize;
     let (mut out, mut pos) = (Vec::with_capacity(n), 2);
     for _ in 0..n {
@@ -86,11 +86,11 @@ async fn pg_connect(addr: &str, user: &str, pw: &str) -> TcpStream {
     s
 }
 
-async fn pg_simple(s: &mut TcpStream, sql: &str) -> (Vec<(u8, Vec<u8>)>, u8) {
+pub(crate) async fn pg_simple(s: &mut TcpStream, sql: &str) -> (Vec<(u8, Vec<u8>)>, u8) {
     let mut p = sql.as_bytes().to_vec(); p.push(0); pg_send(s, b'Q', &p).await; pg_until_ready(s).await
 }
 
-fn build_parse(name: &str, sql: &str, oids: &[i32]) -> Vec<u8> {
+pub(crate) fn build_parse(name: &str, sql: &str, oids: &[i32]) -> Vec<u8> {
     let mut p = Vec::new();
     p.extend_from_slice(name.as_bytes()); p.push(0); p.extend_from_slice(sql.as_bytes()); p.push(0);
     p.extend_from_slice(&(oids.len() as i16).to_be_bytes());
@@ -98,7 +98,7 @@ fn build_parse(name: &str, sql: &str, oids: &[i32]) -> Vec<u8> {
     p
 }
 
-fn build_bind(portal: &str, stmt: &str, pfmts: &[i16], pvals: &[Option<&[u8]>], rfmts: &[i16]) -> Vec<u8> {
+pub(crate) fn build_bind(portal: &str, stmt: &str, pfmts: &[i16], pvals: &[Option<&[u8]>], rfmts: &[i16]) -> Vec<u8> {
     let mut p = Vec::new();
     p.extend_from_slice(portal.as_bytes()); p.push(0); p.extend_from_slice(stmt.as_bytes()); p.push(0);
     p.extend_from_slice(&(pfmts.len() as i16).to_be_bytes());
@@ -115,7 +115,7 @@ fn build_bind(portal: &str, stmt: &str, pfmts: &[i16], pvals: &[Option<&[u8]>], 
     p
 }
 
-fn build_exec(portal: &str, max_rows: i32) -> Vec<u8> {
+pub(crate) fn build_exec(portal: &str, max_rows: i32) -> Vec<u8> {
     let mut p = portal.as_bytes().to_vec(); p.push(0); p.extend_from_slice(&max_rows.to_be_bytes()); p
 }
 

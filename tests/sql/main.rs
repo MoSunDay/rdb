@@ -12,6 +12,7 @@ mod embedded_e2e;
 mod hrana_e2e;
 mod mysql_compat_e2e;
 mod pg_wire_deep_e2e;
+mod pg_mysql_prepared_pipeline_e2e;
 mod pg_wire_e2e;
 #[cfg(feature = "legacy-raft")]
 mod sql_2pc_e2e;
