@@ -1,7 +1,6 @@
 //! Shared node bootstrap & HTAP AnalyticalLearner verification helpers (`11-3`).
 
 use std::collections::HashMap;
-use std::net::TcpListener;
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, RwLock};
@@ -37,11 +36,7 @@ pub struct NodeCtx {
 }
 
 pub fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+    crate::common::free_port()
 }
 
 #[allow(clippy::too_many_arguments)]

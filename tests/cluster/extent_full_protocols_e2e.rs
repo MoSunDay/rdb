@@ -5,7 +5,6 @@
 //! 3. AMQP (`lapin` v4) <-> ExtentRuntime: basic_qos(1), basic_nack->DLX, TTL, Tx commit/rollback & SIGKILL redelivery
 
 use std::io::{Read as StdRead, Seek, SeekFrom};
-use std::net::TcpListener as StdTcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -34,25 +33,11 @@ fn p_stderr(p: &ExtentProc) -> String {
 }
 
 fn reserve_block() -> u16 {
-    for _ in 0..64 {
-        let l = StdTcpListener::bind("127.0.0.1:0").expect("probe");
-        let base = l.local_addr().expect("addr").port(); drop(l);
-        let blk: Vec<u16> = (0u16..=13).filter_map(|o| base.checked_add(o)).collect();
-        if blk.len() != 14 { continue; }
-        let held: Vec<_> = blk.iter().filter_map(|p| StdTcpListener::bind(("127.0.0.1", *p)).ok()).collect();
-        if held.len() != 14 { continue; }
-        drop(held);
-        if blk.iter().all(|p| common::reserve_port(*p)) { return base; }
-    }
-    panic!("no free 14-port block");
+    common::reserve_port_block(14)
 }
 
 fn reserve_one() -> u16 {
-    for _ in 0..64 {
-        let p = StdTcpListener::bind("127.0.0.1:0").expect("probe").local_addr().expect("addr").port();
-        if common::reserve_port(p) { return p; }
-    }
-    panic!("no free port");
+    common::free_port()
 }
 
 fn spawn_proc(dir: &Path, port: u16, eport: u16, nid: u64, peers: &str) -> ExtentProc {

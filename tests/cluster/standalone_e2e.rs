@@ -7,7 +7,6 @@
 use crate::common;
 
 use std::io::{Read as StdRead, Seek, SeekFrom};
-use std::net::TcpListener;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -127,28 +126,7 @@ fn spawn_standalone(dir: &Path, host: &str, port: u16, turso_dir: Option<&Path>)
 /// RESP, monitor, raft http, raft tcp, +4 gap, mysql, sql_rpc, kafka, rocksmq,
 /// es, s3, hrana, pgwire, amqp) and never handed out before in this process.
 fn free_port_block() -> u16 {
-    for _ in 0..32 {
-        let probe = TcpListener::bind("127.0.0.1:0").expect("probe bind");
-        let port = probe.local_addr().expect("addr").port();
-        drop(probe);
-        let block: Vec<u16> = (0u16..=13).filter_map(|o| port.checked_add(o)).collect();
-        let held: Vec<_> = block
-            .iter()
-            .filter_map(|p| TcpListener::bind(("127.0.0.1", *p)).ok())
-            .collect();
-        if held.len() != 14 || block.len() != 14 {
-            continue;
-        }
-        drop(held);
-        let mut fresh = true;
-        for p in &block {
-            fresh &= common::reserve_port(*p);
-        }
-        if fresh {
-            return port;
-        }
-    }
-    panic!("no free 14-port block on 127.0.0.1");
+    common::reserve_port_block(14)
 }
 
 /// Poll until the token file exists and RESP answers PING after AUTH.

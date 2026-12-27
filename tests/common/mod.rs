@@ -71,6 +71,53 @@ pub fn reserve_port(port: u16) -> bool {
         .insert(port)
 }
 
+/// Reserve a single free loopback port registered in process-wide [`handed_out`].
+#[allow(dead_code)]
+pub fn free_port() -> u16 {
+    loop {
+        let l = TcpListener::bind("127.0.0.1:0").expect("bind 127.0.0.1:0");
+        let port = l.local_addr().expect("local_addr").port();
+        drop(l);
+        if reserve_port(port) {
+            return port;
+        }
+    }
+}
+
+/// Atomically reserve a contiguous `len`-port loopback block outside Linux's ephemeral
+/// `32768..60999` range so parallel multi-port `rdb standalone` tests never collide (`29-4`).
+#[allow(dead_code)]
+pub fn reserve_port_block(len: u16) -> u16 {
+    use std::sync::atomic::{AtomicU16, Ordering};
+    static NEXT_BASE: AtomicU16 = AtomicU16::new(20_000);
+    let stride = len.max(1).saturating_add(2);
+    for _ in 0..512 {
+        let base = NEXT_BASE.fetch_add(stride, Ordering::Relaxed);
+        if !(18_000..=31_800u16.saturating_sub(len)).contains(&base) {
+            NEXT_BASE.store(20_000, Ordering::Relaxed);
+            continue;
+        }
+        let ports: Vec<u16> = (0..len).map(|o| base + o).collect();
+        let mut set = handed_out().lock().unwrap_or_else(|e| e.into_inner());
+        if ports.iter().any(|p| set.contains(p)) {
+            continue;
+        }
+        let held: Vec<_> = ports
+            .iter()
+            .filter_map(|p| TcpListener::bind(("127.0.0.1", *p)).ok())
+            .collect();
+        if held.len() != usize::from(len) {
+            continue;
+        }
+        for p in &ports {
+            set.insert(*p);
+        }
+        drop(held);
+        return base;
+    }
+    panic!("no free {len}-port block in non-ephemeral range on 127.0.0.1");
+}
+
 /// Reserve one free loopback port: bind :0, read the port, drop the
 /// listener; redraw while the port was already handed out (see
 /// [`handed_out`]). Also the primitive behind the front-specific fixtures

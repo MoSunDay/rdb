@@ -3,7 +3,6 @@
 use crate::common;
 
 use std::io::{Read as StdRead, Seek, SeekFrom, Write as StdWrite};
-use std::net::TcpListener as StdTcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -66,28 +65,11 @@ async fn proc_sigterm_wait_zero(p: &mut ExtentProc) -> i32 {
 }
 
 fn reserve_port_block() -> u16 {
-    for _ in 0..64 {
-        let l = StdTcpListener::bind("127.0.0.1:0").expect("probe");
-        let base = l.local_addr().expect("addr").port();
-        drop(l);
-        let blk: Vec<u16> = (0u16..=13).filter_map(|o| base.checked_add(o)).collect();
-        if blk.len() != 14 { continue; }
-        let held: Vec<_> = blk.iter().filter_map(|p| StdTcpListener::bind(("127.0.0.1", *p)).ok()).collect();
-        if held.len() != 14 { continue; }
-        drop(held);
-        if blk.iter().all(|p| common::reserve_port(*p)) { return base; }
-    }
-    panic!("failed reserving 14-port block");
+    common::reserve_port_block(14)
 }
 
 fn reserve_single_port() -> u16 {
-    for _ in 0..64 {
-        let l = StdTcpListener::bind("127.0.0.1:0").expect("probe");
-        let p = l.local_addr().expect("addr").port();
-        drop(l);
-        if common::reserve_port(p) { return p; }
-    }
-    panic!("failed reserving extent port");
+    common::free_port()
 }
 
 fn spawn_extent_proc(dir: &Path, port: u16, extent_port: u16, node_id: u64, peers_arg: &str) -> ExtentProc {

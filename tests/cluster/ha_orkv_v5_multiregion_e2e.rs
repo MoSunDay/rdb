@@ -6,7 +6,6 @@
 //!   `transfer_leader`, HTTP admin routes, Prometheus V5 metrics, and Standalone zero-overhead.
 
 use std::collections::{BTreeSet, HashMap};
-use std::net::TcpListener;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -27,8 +26,7 @@ use rdb::cluster_port::{
 use rdb::storage_port::types::PortError;
 
 fn free_port() -> u16 {
-    let l = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
-    l.local_addr().expect("local_addr").port()
+    crate::common::free_port()
 }
 
 fn boot_3node_v5(
