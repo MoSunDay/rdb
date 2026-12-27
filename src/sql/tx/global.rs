@@ -220,12 +220,12 @@ impl ClusterTs {
     /// behavior (and mirrors local grants into `global_hi` so the later
     /// switch can never reuse a pre-cluster timestamp).
     pub fn active(&self) -> bool {
-        self.deps.topo.read().unwrap().cluster_ready
+        self.deps.topo.read().unwrap_or_else(std::sync::PoisonError::into_inner).cluster_ready
     }
 
     /// Allocate `n` timestamps; sync, never blocks on raft/HTTP.
     pub fn alloc_n(&self, n: u64) -> Range<u64> {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         match carve(&mut st, n) {
             Some(r) => r,
             None => {
@@ -248,7 +248,7 @@ impl ClusterTs {
     /// snapshot-isolated write must stamp versions newer than everything
     /// it read). The next fetch re-anchors the cursor above the bump.
     pub fn alloc_above(&self, n: u64, floor: u64) -> Range<u64> {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(r) = carve_above_floor(&mut st, n, floor.saturating_add(1)) {
             return r;
         }
@@ -259,7 +259,7 @@ impl ClusterTs {
 
     /// Local knowledge of the newest granted timestamp (`global_hi`).
     pub fn now(&self) -> u64 {
-        let st = self.state.lock().unwrap();
+        let st = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         st.global_hi.max(st.last_cursor.saturating_sub(1))
     }
 
@@ -273,7 +273,7 @@ impl ClusterTs {
         if cursor == 0 {
             return;
         }
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         st.last_cursor = st.last_cursor.max(cursor);
     }
 
@@ -283,18 +283,18 @@ impl ClusterTs {
     /// point AND poison any reserved tail sitting below it, so later
     /// allocations can never stamp versions under what this node read.
     pub fn observe_floor(&self, hi: u64) {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         st.global_hi = st.global_hi.max(hi);
         st.observed_floor = st.observed_floor.max(hi);
     }
 
     /// True once a fetched block has room (tests + refill polls).
     pub fn has_block(&self) -> bool {
-        remaining(&self.state.lock().unwrap()) > 0
+        remaining(&self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner)) > 0
     }
 
     pub fn degraded(&self) -> bool {
-        self.state.lock().unwrap().degraded
+        self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).degraded
     }
 
     /// Fold the raft-replicated `sql_ts_cursor` (exclusive end of every
@@ -319,7 +319,7 @@ impl ClusterTs {
             .unwrap_or(0);
         drop(r);
         if cursor > 0 {
-            let mut st = self.state.lock().unwrap();
+            let mut st = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             st.last_cursor = st.last_cursor.max(cursor);
         }
     }
@@ -331,18 +331,18 @@ impl ClusterTs {
         }
         self.sync_cursor_frontier();
         let (need, floor) = {
-            let st = self.state.lock().unwrap();
+            let st = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             (remaining(&st) < REFILL_LOW_WATER, st.global_hi + 1)
         };
         if !need {
-            let mut st = self.state.lock().unwrap();
+            let mut st = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             if st.degraded && remaining(&st) >= REFILL_LOW_WATER {
                 st.degraded = false;
             }
             return Ok(());
         }
         let (lo, hi) = self.fetch_serialized(TS_BLOCK, floor).await?;
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if !install_block(&mut st, lo, hi) {
             return Err(format!(
                 "rejected block {lo}..{hi} at global_hi {}",
@@ -383,30 +383,30 @@ impl ClusterTs {
         }
         self.sync_cursor_frontier();
         let (min_ts, fetch_floor) = {
-            let st = self.state.lock().unwrap();
+            let st = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             let min_ts = floor
                 .saturating_add(1)
                 .max(st.observed_floor.saturating_add(1));
             let fetch_floor = min_ts.max(st.global_hi.saturating_add(1));
             (min_ts, fetch_floor)
         };
-        if !tail_covers(&self.state.lock().unwrap(), min_ts, want) {
+        if !tail_covers(&self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner), min_ts, want) {
             // Discard the stale or short tail (block_lo == block_hi
             // empties it); the fetch below re-leases above the frontier.
             {
-                let mut st = self.state.lock().unwrap();
+                let mut st = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 if !tail_covers(&st, min_ts, want) {
                     st.block_lo = st.block_hi;
                 }
             }
             if let Ok((lo, hi)) = self.fetch_serialized(want.max(TS_BLOCK), fetch_floor).await {
-                let mut st = self.state.lock().unwrap();
+                let mut st = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 if install_block(&mut st, lo, hi) {
                     st.degraded = false;
                 }
             }
         }
-        if strict && !tail_covers(&self.state.lock().unwrap(), min_ts, want) {
+        if strict && !tail_covers(&self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner), min_ts, want) {
             return Err(TS_AUTHORITY_UNREACHABLE.to_string());
         }
         Ok(())
@@ -418,16 +418,16 @@ impl ClusterTs {
     pub async fn carve_remote(&self, n: u64, floor: u64) -> Result<Range<u64>, String> {
         // Never serve or fetch below commits THIS leader already observed:
         // the requester's floor only covers its own (possibly older) view.
-        let floor = floor.max(self.state.lock().unwrap().observed_floor + 1);
+        let floor = floor.max(self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).observed_floor + 1);
         let fits = {
-            let mut st = self.state.lock().unwrap(); // dropped at block end
+            let mut st = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner); // dropped at block end
             carve_above_floor(&mut st, n, floor)
         };
         if let Some(r) = fits {
             return Ok(r);
         }
         let (lo, hi) = self.fetch_serialized(n.max(TS_BLOCK), floor).await?;
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if !install_block(&mut st, lo, hi) {
             return Err(format!(
                 "rejected block {lo}..{hi} at global_hi {}",
@@ -446,7 +446,7 @@ impl ClusterTs {
     /// fetch, a proven leader-wide deadlock.
     async fn fetch_serialized(&self, want: u64, floor: u64) -> Result<(u64, u64), String> {
         let _fetch = self.fetch_mux.lock().await;
-        let is_leader = self.deps.raft.read().unwrap().is_leader;
+        let is_leader = self.deps.raft.read().unwrap_or_else(std::sync::PoisonError::into_inner).is_leader;
         if is_leader {
             leader_fetch(&self.deps, want, floor).await
         } else {
@@ -464,7 +464,7 @@ pub async fn leader_fetch(
     floor: u64,
 ) -> Result<(u64, u64), String> {
     let cursor = {
-        let r = deps.raft.read().unwrap();
+        let r = deps.raft.read().unwrap_or_else(std::sync::PoisonError::into_inner);
         state::raft_get(&r, TS_CURSOR_KEY)
             .parse::<u64>()
             .unwrap_or(0)
@@ -479,7 +479,7 @@ pub async fn leader_fetch(
         value: end.to_string(),
     };
     let ticket = {
-        let mut r = deps.raft.write().unwrap();
+        let mut r = deps.raft.write().unwrap_or_else(std::sync::PoisonError::into_inner);
         state::raft_apply_start(&mut r, &entry)?
     };
     state::raft_apply_await(ticket).await?;
@@ -522,7 +522,7 @@ pub async fn route_sql_ts(
     ) {
         return ("401 Unauthorized", "unauthorized\n".to_string());
     }
-    if !ts.deps.raft.read().unwrap().is_leader {
+    if !ts.deps.raft.read().unwrap_or_else(std::sync::PoisonError::into_inner).is_leader {
         return ("404 Not Found", "not leader\n".to_string());
     }
     let n = param_u64(params, "n")

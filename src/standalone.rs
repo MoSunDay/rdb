@@ -451,7 +451,7 @@ pub(crate) fn sql_nodes_seed(
 pub(crate) fn refuse_multi_node_store(kv: &rdb::rpc_util::KvMap, own_bind: &str) {
     let current = kv
         .read()
-        .unwrap()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .get(TOPOLOGY_KEY)
         .cloned()
         .unwrap_or_default();
@@ -467,7 +467,7 @@ pub(crate) fn refuse_multi_node_store(kv: &rdb::rpc_util::KvMap, own_bind: &str)
 #[cfg(feature = "legacy-raft")]
 pub(crate) fn spawn_ensure_topology(raft_state: Arc<RwLock<state::RaftState>>, c: conf::Config) {
     tokio::spawn(async move {
-        let read_key = |k: &str| state::raft_get(&raft_state.read().unwrap(), k);
+        let read_key = |k: &str| state::raft_get(&raft_state.read().unwrap_or_else(std::sync::PoisonError::into_inner), k);
         let deadline = tokio::time::Instant::now() + LEADER_WAIT;
         loop {
             match topology_plan(&read_key(TOPOLOGY_KEY), &c.bind) {
@@ -478,12 +478,12 @@ pub(crate) fn spawn_ensure_topology(raft_state: Arc<RwLock<state::RaftState>>, c
                 }
                 TopologyPlan::Seed => {}
             }
-            if raft_state.read().unwrap().is_leader {
+            if raft_state.read().unwrap_or_else(std::sync::PoisonError::into_inner).is_leader {
                 let entry = rtypes::RaftLogEntryData {
                     key: TOPOLOGY_KEY.to_string(),
                     value: c.bind.clone(),
                 };
-                let started = state::raft_apply_start(&mut raft_state.write().unwrap(), &entry);
+                let started = state::raft_apply_start(&mut raft_state.write().unwrap_or_else(std::sync::PoisonError::into_inner), &entry);
                 let applied = match started {
                     Ok(ticket) => state::raft_apply_await(ticket).await,
                     Err(e) => Err(e),
@@ -491,7 +491,7 @@ pub(crate) fn spawn_ensure_topology(raft_state: Arc<RwLock<state::RaftState>>, c
                 if applied.is_ok() {
                     if let Some(seed) = sql_nodes_seed(&c, &read_key(sql::tx::nodes::SQL_NODES_KEY))
                     {
-                        let s2 = state::raft_apply_start(&mut raft_state.write().unwrap(), &seed);
+                        let s2 = state::raft_apply_start(&mut raft_state.write().unwrap_or_else(std::sync::PoisonError::into_inner), &seed);
                         if let Ok(t) = s2 {
                             let _ = state::raft_apply_await(t).await;
                         }

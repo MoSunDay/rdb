@@ -140,7 +140,13 @@ fn main() {
             }
         }
     }
-    let runtime = builder.build().expect("build tokio runtime");
+    let runtime = match builder.build() {
+        Ok(rt) => rt,
+        Err(e) => {
+            eprintln!("build tokio runtime failed: {e}");
+            std::process::exit(1);
+        }
+    };
     #[cfg(tokio_unstable)]
     eprintln!("tokio LIFO slot: disabled (tokio_unstable cfg set)");
     #[cfg(not(tokio_unstable))]
@@ -320,10 +326,10 @@ async fn run_legacy_raft_main(
     }));
     let topo = Arc::new(RwLock::new(topology::empty()));
     {
-        let r = raft_state.read().unwrap();
+        let r = raft_state.read().unwrap_or_else(std::sync::PoisonError::into_inner);
         let val = state::raft_get(&r, boot::TOPOLOGY_KEY);
         let owners = state::raft_get(&r, topology::OWNER_MAP_KEY);
-        *topo.write().unwrap() = topology::refresh_with_owners(&val, &owners);
+        *topo.write().unwrap_or_else(std::sync::PoisonError::into_inner) = topology::refresh_with_owners(&val, &owners);
     }
 
     if standalone_opts.is_some() {
@@ -428,7 +434,7 @@ async fn run_legacy_raft_main(
         importing: Arc::new(RwLock::new(std::collections::HashMap::new())),
         migrate_busy: Arc::new(std::sync::atomic::AtomicBool::new(false)),
     });
-    *http_store_slot.write().unwrap() = Some(Arc::clone(&store));
+    *http_store_slot.write().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::clone(&store));
     monitor::attach_store(&shared.monitor, Arc::clone(&store));
     shared.sql_ts.enable_cluster(cluster_ts);
     boot::recover_sql_floor(&shared);

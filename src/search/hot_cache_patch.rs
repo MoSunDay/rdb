@@ -1,6 +1,7 @@
 //! Incremental single-doc and O(N+M) batch patchers for `search::hot_cache` (`18-4` split).
 
 use super::*;
+use crate::search::index_codec::posting::{remove_posting, upsert_posting};
 
 /// Incrementally patch an already-warm index cache after a single-document PUT/DELETE.
 #[allow(clippy::too_many_arguments)]
