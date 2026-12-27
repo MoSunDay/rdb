@@ -15,8 +15,9 @@ use crate::amqp::fast_store_cursor::AckRangeSet;
 use crate::extent::gc::{drain_orphan_gc_queue, GcReclaimStats};
 use crate::extent::log_bridge::{
     append_batch, fence_and_promote_leader, fetch_range, log_bounds_snapshot, open_segmented_log,
-    truncate_before, ExtentSegmentedLog,
+    truncate_before, ExtentSegmentedLog, WaveAppendItem,
 };
+use crate::extent::write_coalesce::ExtentLogCoalescer;
 use crate::extent::meta_plane::{
     delete_amqp_queue_seg_and_enqueue_gc, get_amqp_cursor, list_amqp_queue_segs, now_ms,
     put_amqp_cursor, put_amqp_queue_seg, ExtentMetaPlane,
@@ -45,6 +46,7 @@ pub struct AmqpExtentQueue {
     pub vhost: String,
     pub queue: String,
     pub log: ExtentSegmentedLog,
+    pub coalescer: Arc<ExtentLogCoalescer>,
     ack: Mutex<QueueAckState>,
 }
 
@@ -123,6 +125,7 @@ pub async fn open_amqp_extent_queue(
         vhost,
         queue,
         log,
+        coalescer: Arc::new(ExtentLogCoalescer::new()),
         ack: Mutex::new(QueueAckState { head_offset, acked }),
     }))
 }
@@ -226,4 +229,30 @@ pub fn amqp_extent_cursor_snapshot(q: &AmqpExtentQueue) -> (u64, usize, usize) {
     let st = q.ack.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let (_, _, _, segs) = log_bounds_snapshot(&q.log);
     (st.head_offset, st.acked.interval_count(), segs)
+}
+
+/// High-throughput wave-coalesced persistent publish (`24-1`, `RPO=0` publisher confirm).
+pub async fn amqp_extent_publish_coalesced(
+    q: &AmqpExtentQueue,
+    msg: &StoredMessage,
+) -> ExtentResult<u64> {
+    let encoded = encode_stored_message(msg).map_err(ExtentError::Protocol)?;
+    let ts = msg.enqueued_ms as i64;
+    let item = WaveAppendItem { record_count: 1, ts_min: ts, ts_max: ts, payload: encoded };
+    let vhost = q.vhost.clone();
+    let queue = q.queue.clone();
+    let meta_c = Arc::clone(&q.log.meta);
+    let res = q
+        .coalescer
+        .submit(
+            &q.log,
+            item,
+            |_, _, _| {},
+            move |seg| {
+                let am = amqp_meta_from_seg(seg);
+                put_amqp_queue_seg(&meta_c, &vhost, &queue, seg.base_offset, &am)
+            },
+        )
+        .await?;
+    Ok(res.base_offset)
 }

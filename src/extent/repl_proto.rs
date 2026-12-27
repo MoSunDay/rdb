@@ -13,6 +13,7 @@ use super::types::{
 pub(crate) const WIRE_MAGIC: [u8; 7] = *b"RDBEXT1";
 pub(crate) const WIRE_HEADER_LEN: usize = 24;
 pub(crate) const FLAG_LZ4: u8 = 0x01;
+pub(crate) const FLAG_FRAME_CRC_COVERED: u8 = 0x02;
 const LZ4_MIN_BYTES: usize = 512;
 
 pub(crate) const OP_APPEND: u8 = 1;
@@ -22,6 +23,7 @@ pub(crate) const OP_READ_RANGE: u8 = 4;
 pub(crate) const OP_UNLINK: u8 = 5;
 pub(crate) const OP_STAT: u8 = 6;
 pub(crate) const OP_FENCE: u8 = 7;
+pub(crate) const OP_APPEND_BATCH_AT: u8 = 8;
 
 pub(crate) const RESP_OK_SLICE: u8 = 0x81;
 pub(crate) const RESP_OK_BYTES: u8 = 0x82;
@@ -38,6 +40,7 @@ pub enum ExtentRequest {
     Unlink { extent_id: ExtentId, epoch: u64 },
     Stat { extent_id: ExtentId },
     FenceEpoch { extent_id: ExtentId, epoch: u64 },
+    AppendBatchAt { extent_id: ExtentId, epoch: u64, base_frame_off: u64, chunk_count: u32, raw_frames: Vec<u8> },
 }
 
 #[derive(Debug, Clone)]
@@ -88,19 +91,64 @@ fn wrap_frame(op: u8, req_id: u64, raw_body: &[u8], lz4: bool) -> ExtentResult<V
     Ok(out)
 }
 
-pub(crate) fn unwrap_body(flags: u8, wire_body: &[u8], crc: u32) -> ExtentResult<Vec<u8>> {
-    let actual = extent_crc32c(wire_body);
+pub(crate) fn unwrap_body_owned(flags: u8, wire_body: Vec<u8>, crc: u32) -> ExtentResult<Vec<u8>> {
+    let crc_slice = if flags & FLAG_FRAME_CRC_COVERED != 0 && flags & FLAG_LZ4 == 0 {
+        &wire_body[..32.min(wire_body.len())]
+    } else {
+        &wire_body
+    };
+    let actual = extent_crc32c(crc_slice);
     if actual != crc {
         return Err(ExtentError::Protocol(format!(
             "wire body crc mismatch: expected={crc:#x} actual={actual:#x}"
         )));
     }
     if flags & FLAG_LZ4 != 0 {
-        lz4_flex::decompress_size_prepended(wire_body)
+        lz4_flex::decompress_size_prepended(&wire_body)
             .map_err(|e| ExtentError::Protocol(format!("lz4 decompress: {e}")))
     } else {
-        Ok(wire_body.to_vec())
+        Ok(wire_body)
     }
+}
+
+/// Byte offset where raw `XCHK` frames begin inside an in-place `OP_APPEND_BATCH_AT` wire buffer
+/// (`24B RDBEXT1 header + 32B OP_APPEND_BATCH_AT header = 56B`).
+pub(crate) const BATCH_WIRE_PREFIX_LEN: usize = WIRE_HEADER_LEN + 32;
+
+/// Finalize an in-place `OP_APPEND_BATCH_AT` wire buffer (`[24B hdr | 32B op hdr | frames | 4B crc]`)
+/// with ZERO payload copies (`24-1`).
+pub(crate) fn frame_append_batch_in_place(
+    wire: &mut Vec<u8>,
+    req_id: u64,
+    extent_id: ExtentId,
+    epoch: u64,
+    base_frame_off: u64,
+    chunk_count: u32,
+) -> ExtentResult<()> {
+    if wire.len() < BATCH_WIRE_PREFIX_LEN {
+        return Err(ExtentError::Protocol("short in-place batch buffer".into()));
+    }
+    let frames_len = wire.len() - BATCH_WIRE_PREFIX_LEN;
+    let body_len = 32 + frames_len;
+    if body_len > MAX_EXTENT_FRAME_BYTES + 1024 {
+        return Err(ExtentError::InvalidArg("batch frame exceeds wire cap".into()));
+    }
+    wire[0..7].copy_from_slice(&WIRE_MAGIC);
+    wire[7] = OP_APPEND_BATCH_AT;
+    wire[8] = FLAG_FRAME_CRC_COVERED;
+    wire[9..12].fill(0);
+    wire[12..20].copy_from_slice(&req_id.to_le_bytes());
+    wire[20..24].copy_from_slice(&(body_len as u32).to_le_bytes());
+    wire[24..32].copy_from_slice(&extent_id.to_le_bytes());
+    wire[32..40].copy_from_slice(&epoch.to_le_bytes());
+    wire[40..48].copy_from_slice(&base_frame_off.to_le_bytes());
+    wire[48..52].copy_from_slice(&chunk_count.to_le_bytes());
+    wire[52..56].copy_from_slice(&(frames_len as u32).to_le_bytes());
+    // Trailer CRC32C protects the 32B op header; every XCHK frame inside raw_frames
+    // carries its own 24B header CRC32C + full-payload CRC32C verified before disk write.
+    let crc = extent_crc32c(&wire[WIRE_HEADER_LEN..BATCH_WIRE_PREFIX_LEN]);
+    wire.extend_from_slice(&crc.to_le_bytes());
+    Ok(())
 }
 
 pub fn encode_request(req_id: u64, req: &ExtentRequest, lz4: bool) -> ExtentResult<Vec<u8>> {
@@ -154,6 +202,16 @@ pub fn encode_request(req_id: u64, req: &ExtentRequest, lz4: bool) -> ExtentResu
             b.extend_from_slice(&epoch.to_le_bytes());
             OP_FENCE
         }
+        ExtentRequest::AppendBatchAt { extent_id, epoch, base_frame_off, chunk_count, raw_frames } => {
+            b.reserve(28 + raw_frames.len());
+            b.extend_from_slice(&extent_id.to_le_bytes());
+            b.extend_from_slice(&epoch.to_le_bytes());
+            b.extend_from_slice(&base_frame_off.to_le_bytes());
+            b.extend_from_slice(&chunk_count.to_le_bytes());
+            b.extend_from_slice(&(raw_frames.len() as u32).to_le_bytes());
+            b.extend_from_slice(raw_frames);
+            OP_APPEND_BATCH_AT
+        }
     };
     wrap_frame(op, req_id, &b, lz4)
 }
@@ -205,6 +263,18 @@ pub fn decode_request(op: u8, body: &[u8]) -> ExtentResult<ExtentRequest> {
             extent_id: read_u64(body, &mut pos)?,
             epoch: read_u64(body, &mut pos)?,
         }),
+        OP_APPEND_BATCH_AT => {
+            let extent_id = read_u64(body, &mut pos)?;
+            let epoch = read_u64(body, &mut pos)?;
+            let base_frame_off = read_u64(body, &mut pos)?;
+            let chunk_count = read_u32(body, &mut pos)?;
+            let len = read_u32(body, &mut pos)? as usize;
+            let raw_frames = body
+                .get(pos..pos + len)
+                .ok_or_else(|| ExtentError::Protocol("truncated append_batch_at frames".into()))?
+                .to_vec();
+            Ok(ExtentRequest::AppendBatchAt { extent_id, epoch, base_frame_off, chunk_count, raw_frames })
+        }
         _ => Err(ExtentError::Protocol(format!("unknown request op {op}"))),
     }
 }

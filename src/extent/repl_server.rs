@@ -8,12 +8,12 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 
 use super::local_store::{
-    local_append, local_append_at, local_fence_epoch, local_read_range, local_seal, local_stat,
+    local_append, local_append_at, local_append_batch_at, local_fence_epoch, local_read_range, local_seal, local_stat,
     local_unlink, LocalExtentStore,
 };
 use super::repl_proto::{
-    decode_request, encode_response, error_to_response, unwrap_body, ExtentRequest, ExtentResponse,
-    WIRE_HEADER_LEN, WIRE_MAGIC,
+    decode_request, encode_response, error_to_response, unwrap_body_owned, ExtentRequest,
+    ExtentResponse, OP_APPEND_BATCH_AT, WIRE_HEADER_LEN, WIRE_MAGIC,
 };
 use super::types::{ExtentConfig, ExtentError, ExtentResult, MAX_EXTENT_FRAME_BYTES};
 
@@ -68,6 +68,14 @@ pub async fn start_extent_server(
 }
 
 pub(crate) async fn read_wire_frame(sock: &mut TcpStream) -> ExtentResult<(u8, u64, Vec<u8>)> {
+    let mut scratch = Vec::new();
+    read_wire_frame_reuse(sock, &mut scratch).await
+}
+
+async fn read_wire_frame_reuse(
+    sock: &mut TcpStream,
+    scratch: &mut Vec<u8>,
+) -> ExtentResult<(u8, u64, Vec<u8>)> {
     let mut hdr = [0u8; WIRE_HEADER_LEN];
     sock.read_exact(&mut hdr)
         .await
@@ -90,9 +98,9 @@ pub(crate) async fn read_wire_frame(sock: &mut TcpStream) -> ExtentResult<(u8, u
     if body_len > MAX_EXTENT_FRAME_BYTES + 1024 {
         return Err(ExtentError::Protocol(format!("wire frame too large: {body_len}")));
     }
-    let mut body = vec![0u8; body_len];
+    scratch.resize(body_len, 0);
     if body_len > 0 {
-        sock.read_exact(&mut body)
+        sock.read_exact(scratch)
             .await
             .map_err(|e| ExtentError::Io(e.to_string()))?;
     }
@@ -101,9 +109,12 @@ pub(crate) async fn read_wire_frame(sock: &mut TcpStream) -> ExtentResult<(u8, u
         .await
         .map_err(|e| ExtentError::Io(e.to_string()))?;
     let crc = u32::from_le_bytes(crc_b);
-    let raw = unwrap_body(flags, &body, crc)?;
+    let body = std::mem::take(scratch);
+    let raw = unwrap_body_owned(flags, body, crc)?;
     Ok((op, req_id, raw))
 }
+
+const MAX_RETAINED_WIRE_BUF: usize = 8 * 1024 * 1024;
 
 async fn serve_conn(
     mut sock: TcpStream,
@@ -111,6 +122,7 @@ async fn serve_conn(
     lz4: bool,
     stop_rx: &mut watch::Receiver<bool>,
 ) -> ExtentResult<()> {
+    let mut scratch = Vec::new();
     loop {
         let frame = tokio::select! {
             _ = stop_rx.changed() => {
@@ -119,16 +131,25 @@ async fn serve_conn(
                 }
                 continue;
             }
-            r = read_wire_frame(&mut sock) => match r {
+            r = read_wire_frame_reuse(&mut sock, &mut scratch) => match r {
                 Ok(v) => v,
                 Err(_) => return Ok(()),
             }
         };
         let (op, req_id, body) = frame;
-        let resp = match decode_request(op, &body) {
-            Ok(req) => dispatch_request(Arc::clone(&store), req).await,
-            Err(e) => error_to_response(&e),
+        let (resp, returned) = if op == OP_APPEND_BATCH_AT {
+            dispatch_append_batch_zero_copy(Arc::clone(&store), body).await
+        } else {
+            let r = match decode_request(op, &body) {
+                Ok(req) => dispatch_request(Arc::clone(&store), req).await,
+                Err(e) => error_to_response(&e),
+            };
+            (r, body)
         };
+        if returned.capacity() <= MAX_RETAINED_WIRE_BUF {
+            scratch = returned;
+            scratch.clear();
+        }
         let wire = encode_response(req_id, &resp, lz4)?;
         if sock.write_all(&wire).await.is_err() {
             return Ok(());
@@ -161,11 +182,45 @@ async fn dispatch_request(store: Arc<LocalExtentStore>, req: ExtentRequest) -> E
         ExtentRequest::FenceEpoch { extent_id, epoch } => {
             local_fence_epoch(&store, extent_id, epoch).map(|_| ExtentResponse::Unit)
         }
+        ExtentRequest::AppendBatchAt { extent_id, epoch, base_frame_off, chunk_count, raw_frames } => {
+            local_append_batch_at(&store, extent_id, epoch, base_frame_off, chunk_count, &raw_frames)
+                .map(|()| ExtentResponse::Unit)
+        }
     })
     .await;
     match res {
         Ok(Ok(r)) => r,
         Ok(Err(e)) => error_to_response(&e),
         Err(e) => error_to_response(&ExtentError::Io(e.to_string())),
+    }
+}
+
+/// Zero-copy fast dispatch for `OP_APPEND_BATCH_AT`: moves `body` directly to the disk thread
+/// without cloning the multi-MiB `raw_frames` payload (`24-1`).
+async fn dispatch_append_batch_zero_copy(
+    store: Arc<LocalExtentStore>,
+    body: Vec<u8>,
+) -> (ExtentResponse, Vec<u8>) {
+    if body.len() < 32 {
+        return (error_to_response(&ExtentError::Protocol("short append_batch_at body".into())), body);
+    }
+    let extent_id = u64::from_le_bytes([body[0], body[1], body[2], body[3], body[4], body[5], body[6], body[7]]);
+    let epoch = u64::from_le_bytes([body[8], body[9], body[10], body[11], body[12], body[13], body[14], body[15]]);
+    let base_frame_off = u64::from_le_bytes([body[16], body[17], body[18], body[19], body[20], body[21], body[22], body[23]]);
+    let chunk_count = u32::from_le_bytes([body[24], body[25], body[26], body[27]]);
+    let len = u32::from_le_bytes([body[28], body[29], body[30], body[31]]) as usize;
+    if 32 + len > body.len() {
+        return (error_to_response(&ExtentError::Protocol("truncated append_batch_at frames".into())), body);
+    }
+    let res = tokio::task::spawn_blocking(move || {
+        let out = local_append_batch_at(&store, extent_id, epoch, base_frame_off, chunk_count, &body[32..32 + len])
+            .map(|()| ExtentResponse::Unit);
+        (out, body)
+    })
+    .await;
+    match res {
+        Ok((Ok(r), b)) => (r, b),
+        Ok((Err(e), b)) => (error_to_response(&e), b),
+        Err(e) => (error_to_response(&ExtentError::Io(e.to_string())), Vec::new()),
     }
 }

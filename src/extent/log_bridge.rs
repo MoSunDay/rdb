@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use bytes::Bytes;
 
 use super::log_codec::{
-    encode_loge_frame, hydrate_segment_index, parse_loge_header, LOGE_HDR_LEN,
+    encode_loge_frame, encode_loge_header, hydrate_segment_index, parse_loge_header, LOGE_HDR_LEN,
 };
 pub use super::log_codec::{stat_extent_any_replica, SparseIndexEntry};
 use super::meta_plane::{get_extent_meta, put_extent_meta, ExtentMetaPlane};
@@ -18,18 +18,23 @@ use super::meta_schema::LogSegmentMeta;
 use super::placement::{allocate_open_extent, PlacementRegistry};
 use super::read_router::smart_read_range;
 use super::repl_client::{
-    replicated_append, replicated_fence_epoch, replicated_seal, replicated_unlink,
+    replicated_append, replicated_append_prebuilt_batch, replicated_fence_epoch, replicated_seal, replicated_unlink,
     ReplicatedExtentCluster,
 };
-use super::segment_codec::{CHUNK_HEADER_LEN, CHUNK_TRAILER_LEN, FILE_HEADER_LEN};
+use super::repl_proto::BATCH_WIRE_PREFIX_LEN;
+use super::segment_codec::{encode_chunk_header, CHUNK_HEADER_LEN, CHUNK_TRAILER_LEN, FILE_HEADER_LEN};
 use super::types::{
-    ExtentError, ExtentId, ExtentResult, ExtentState, ReplicaTarget, DEFAULT_SEGMENT_MAX_BYTES,
+    extent_crc32c, ExtentError, ExtentId, ExtentResult, ExtentState, ReplicaTarget,
+    DEFAULT_SEGMENT_MAX_BYTES, MAX_EXTENT_FRAME_BYTES,
 };
+
+const META_CHECKPOINT_BYTES: u64 = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 struct LiveSegment {
     meta: LogSegmentMeta,
     bytes_written: u64,
+    last_ckpt_bytes: u64,
     hydrated: bool,
     entries: Vec<SparseIndexEntry>,
 }
@@ -103,7 +108,7 @@ pub fn open_segmented_log(
     let next_offset = initial_segments.last().map_or(0, |s| s.end_offset);
     let segments = initial_segments
         .into_iter()
-        .map(|meta| LiveSegment { meta, bytes_written: 0, hydrated: false, entries: Vec::new() })
+        .map(|meta| LiveSegment { meta, bytes_written: 0, last_ckpt_bytes: 0, hydrated: false, entries: Vec::new() })
         .collect();
     ExtentSegmentedLog {
         stream_id: stream_id.into(),
@@ -187,9 +192,11 @@ where
             sealed: false,
             epoch,
         };
+        persist_seg_meta(&seg_meta)?;
         let live = LiveSegment {
             meta: seg_meta,
             bytes_written: FILE_HEADER_LEN,
+            last_ckpt_bytes: FILE_HEADER_LEN,
             hydrated: true,
             entries: Vec::new(),
         };
@@ -270,10 +277,18 @@ pub async fn fetch_range(
         if !*hydrated {
             let (sz, entries) = hydrate_segment_index(&log.cluster, &log.meta, meta).await?;
             let mut st = log.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut bumped = None;
             if let Some(seg) = st.segments.get_mut(*idx).filter(|s| s.meta.extent_id == meta.extent_id) {
+                if let Some(last_e) = entries.last() {
+                    seg.meta.end_offset = seg.meta.end_offset.max(last_e.end_offset);
+                    bumped = Some(seg.meta.end_offset);
+                }
                 seg.bytes_written = sz;
                 seg.entries = entries;
                 seg.hydrated = true;
+            }
+            if let Some(n) = bumped {
+                st.next_offset = st.next_offset.max(n);
             }
         }
     }
@@ -368,18 +383,211 @@ pub async fn fence_and_promote_leader(
     for seg in &reloaded_segments {
         let _ = replicated_fence_epoch(&log.cluster, seg.extent_id, new_epoch, &seg.replicas).await?;
     }
-    let next_off = reloaded_segments.last().map_or(0, |s| s.end_offset);
     let start_off = reloaded_segments.first().map_or(0, |s| s.base_offset);
     let mut hydrated = Vec::with_capacity(reloaded_segments.len());
     for mut seg in reloaded_segments {
         seg.epoch = new_epoch;
         let (sz, entries) = hydrate_segment_index(&log.cluster, &log.meta, &seg).await?;
-        hydrated.push(LiveSegment { meta: seg, bytes_written: sz, hydrated: true, entries });
+        if let Some(last_e) = entries.last() {
+            seg.end_offset = seg.end_offset.max(last_e.end_offset);
+            seg.max_ts = seg.max_ts.max(last_e.ts_max);
+        }
+        if let Some(first_e) = entries.first() {
+            if seg.min_ts == 0 {
+                seg.min_ts = first_e.ts_min;
+            }
+        }
+        hydrated.push(LiveSegment { meta: seg, bytes_written: sz, last_ckpt_bytes: sz, hydrated: true, entries });
     }
+    let next_off = hydrated.last().map_or(0, |s| s.meta.end_offset);
     let mut st = log.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     st.epoch = new_epoch;
     st.log_start_offset = start_off;
     st.next_offset = next_off;
     st.segments = hydrated;
     Ok(next_off)
+}
+
+/// One item in a coalesced multi-batch wave (`24-1`).
+pub struct WaveAppendItem {
+    pub record_count: u32,
+    pub ts_min: i64,
+    pub ts_max: i64,
+    pub payload: Vec<u8>,
+}
+
+/// Commit a wave of `items` into 3-replica Extent Store with ONE parallel `OP_APPEND_BATCH_AT`
+/// (`1x fdatasync` across all 3 nodes, `RPO=0`) and ONE wave-end `LogSegmentMeta` checkpoint.
+pub async fn append_batches_wave<F, S>(
+    log: &ExtentSegmentedLog,
+    items: Vec<WaveAppendItem>,
+    stamp_payload: S,
+    persist_seg_meta: F,
+) -> ExtentResult<Vec<AppendedEntry>>
+where
+    S: Fn(&mut [u8], u64, u64),
+    F: Fn(&LogSegmentMeta) -> ExtentResult<()>,
+{
+    if items.is_empty() {
+        return Ok(Vec::new());
+    }
+    let frame_oh = (CHUNK_HEADER_LEN + LOGE_HDR_LEN + CHUNK_TRAILER_LEN) as u64;
+    let wave_bytes: u64 = items.iter().map(|it| frame_oh + it.payload.len() as u64).sum();
+
+    let (epoch, start_offset, need_roll, old_active) = {
+        let st = log.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let active = st.segments.last();
+        let roll = match active {
+            None => true,
+            Some(s) if s.meta.sealed => true,
+            Some(s) => s.bytes_written > 0 && s.bytes_written + wave_bytes > log.segment_max_bytes,
+        };
+        let old = if roll { active.filter(|s| !s.meta.sealed).map(|s| s.meta.clone()) } else { None };
+        (st.epoch, st.next_offset, roll, old)
+    };
+
+    let mut rolled_segment = false;
+    if let Some(mut seal_meta) = old_active {
+        let st_seal = replicated_seal(&log.cluster, seal_meta.extent_id, epoch, &seal_meta.replicas).await?;
+        seal_meta.sealed = true;
+        if let Some(mut em) = get_extent_meta(&log.meta, seal_meta.extent_id)? {
+            em.state = ExtentState::Sealed;
+            em.size = st_seal.len;
+            put_extent_meta(&log.meta, &em)?;
+        }
+        persist_seg_meta(&seal_meta)?;
+        let mut st = log.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(last) = st.segments.last_mut().filter(|s| s.meta.extent_id == seal_meta.extent_id) {
+            last.meta.sealed = true;
+        }
+        rolled_segment = true;
+    }
+
+    let (extent_id, replicas, pending_seg) = if need_roll {
+        let mut em = allocate_open_extent(
+            &log.meta, &log.registry, log.replication_factor, log.cluster.local_node_id, epoch,
+        )?;
+        em.refcount = 1;
+        put_extent_meta(&log.meta, &em)?;
+        let seg_meta = LogSegmentMeta {
+            extent_id: em.extent_id,
+            replicas: em.replicas.clone(),
+            base_offset: start_offset,
+            end_offset: start_offset,
+            min_ts: items[0].ts_min,
+            max_ts: items[0].ts_max,
+            sealed: false,
+            epoch,
+        };
+        persist_seg_meta(&seg_meta)?;
+        (
+            em.extent_id,
+            em.replicas,
+            Some(LiveSegment { meta: seg_meta, bytes_written: FILE_HEADER_LEN, last_ckpt_bytes: FILE_HEADER_LEN, hydrated: true, entries: Vec::new() }),
+        )
+    } else {
+        let st = log.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let last = st.segments.last().ok_or_else(|| ExtentError::Io("missing active segment".into()))?;
+        (last.meta.extent_id, last.meta.replicas.clone(), None)
+    };
+
+    if wave_bytes as usize > MAX_EXTENT_FRAME_BYTES {
+        return Err(ExtentError::InvalidArg("wave exceeds 32 MiB frame limit".into()));
+    }
+    let mut wire = Vec::with_capacity(BATCH_WIRE_PREFIX_LEN + wave_bytes as usize + 4);
+    wire.resize(BATCH_WIRE_PREFIX_LEN, 0);
+    let mut payload_lens = Vec::with_capacity(items.len());
+    let mut crcs = Vec::with_capacity(items.len());
+    let mut bounds = Vec::with_capacity(items.len());
+    let mut cur_off = start_offset;
+    for it in &items {
+        if it.record_count == 0 {
+            return Err(ExtentError::InvalidArg("record_count must be >= 1".into()));
+        }
+        let xchk_start = wire.len();
+        let loge_len = LOGE_HDR_LEN + it.payload.len();
+        wire.resize(xchk_start + CHUNK_HEADER_LEN, 0);
+        let loge_start = wire.len();
+        let lhdr = encode_loge_header(cur_off, it.record_count, it.ts_min, it.ts_max, it.payload.len() as u32);
+        wire.extend_from_slice(&lhdr);
+        let pay_start = wire.len();
+        wire.extend_from_slice(&it.payload);
+        let pay_end = wire.len();
+        stamp_payload(&mut wire[pay_start..pay_end], cur_off, epoch);
+        let pcrc = extent_crc32c(&wire[loge_start..pay_end]);
+        let chdr = encode_chunk_header(epoch, loge_len as u32, pcrc);
+        let hcrc = extent_crc32c(&chdr);
+        wire[xchk_start..loge_start].copy_from_slice(&chdr);
+        wire.extend_from_slice(&hcrc.to_le_bytes());
+        payload_lens.push(loge_len as u32);
+        crcs.push(pcrc);
+        let end_off = cur_off.saturating_add(u64::from(it.record_count));
+        bounds.push((cur_off, end_off, it.ts_min, it.ts_max));
+        cur_off = end_off;
+    }
+
+    let required_acks = replicas.len().min(log.replication_factor);
+    let slices = match replicated_append_prebuilt_batch(
+        &log.cluster, extent_id, epoch, wire, &payload_lens, &crcs, &replicas, required_acks,
+    ).await {
+        Ok(s) => s,
+        Err(e) => {
+            if pending_seg.is_some() {
+                if let Some(mut em) = get_extent_meta(&log.meta, extent_id).ok().flatten() {
+                    em.refcount = 0;
+                    em.state = ExtentState::Deleting;
+                    let _ = put_extent_meta(&log.meta, &em);
+                }
+                let _ = replicated_unlink(&log.cluster, extent_id, epoch, &replicas).await;
+            }
+            return Err(e);
+        }
+    };
+
+    let mut out = Vec::with_capacity(slices.len());
+    let updated_meta = {
+        let mut st = log.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(fresh) = pending_seg {
+            st.segments.push(fresh);
+        }
+        st.next_offset = cur_off;
+        let last = st.segments.last_mut().ok_or_else(|| ExtentError::Io("missing active segment".into()))?;
+        for (idx, (sl, (bo, eo, tmin, tmax))) in slices.iter().zip(bounds.iter()).enumerate() {
+            if last.meta.end_offset == last.meta.base_offset {
+                last.meta.min_ts = *tmin;
+            } else {
+                last.meta.min_ts = last.meta.min_ts.min(*tmin);
+            }
+            last.meta.max_ts = last.meta.max_ts.max(*tmax);
+            last.meta.end_offset = *eo;
+            last.bytes_written = sl.offset + u64::from(sl.len) + CHUNK_TRAILER_LEN as u64;
+            last.entries.push(SparseIndexEntry {
+                base_offset: *bo,
+                end_offset: *eo,
+                data_offset: sl.offset,
+                frame_len: sl.len,
+                crc32c: sl.crc32c,
+                ts_min: *tmin,
+                ts_max: *tmax,
+            });
+            out.push(AppendedEntry {
+                extent_id,
+                base_offset: *bo,
+                end_offset: *eo,
+                data_offset: sl.offset,
+                rolled_segment: rolled_segment && idx == 0,
+            });
+        }
+        let need_ckpt = last.bytes_written.saturating_sub(last.last_ckpt_bytes) >= META_CHECKPOINT_BYTES;
+        if need_ckpt {
+            last.last_ckpt_bytes = last.bytes_written;
+            Some(last.meta.clone())
+        } else {
+            None
+        }
+    };
+    if let Some(m) = updated_meta {
+        persist_seg_meta(&m)?;
+    }
+    Ok(out)
 }

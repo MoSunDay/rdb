@@ -16,9 +16,10 @@ use dashmap::DashMap;
 
 use crate::extent::gc::{drain_orphan_gc_queue, GcReclaimStats};
 use crate::extent::log_bridge::{
-    append_batch, fence_and_promote_leader, fetch_range, log_bounds_snapshot, open_segmented_log,
-    truncate_before, ExtentSegmentedLog, TruncateReport,
+    append_batch, append_batches_wave, fence_and_promote_leader, fetch_range, log_bounds_snapshot,
+    open_segmented_log, truncate_before, ExtentSegmentedLog, TruncateReport, WaveAppendItem,
 };
+use crate::extent::write_coalesce::ExtentLogCoalescer;
 use crate::extent::meta_plane::{
     delete_kafka_segment_and_enqueue_gc, get_consumer_offset, get_producer_part_state,
     list_kafka_segments, now_ms, put_consumer_offset, put_kafka_segment, put_producer_part_state,
@@ -68,6 +69,7 @@ pub struct KafkaExtentPartition {
     pub topic: String,
     pub partition: u32,
     pub log: ExtentSegmentedLog,
+    pub coalescer: Arc<ExtentLogCoalescer>,
 }
 
 /// Registry of active cluster-mode Kafka Extent partitions (optional hook for `elr_coalescer`/`fetch`).
@@ -127,12 +129,16 @@ pub fn validate_record_batch_v2(raw: &[u8]) -> Result<RecordBatchV2Header, i16> 
 /// Stamp canonical monotonic `baseOffset` & `partitionLeaderEpoch` into a RecordBatch v2 buffer.
 /// Note: in Kafka v2, CRC32C covers bytes `21..` (`attributes` onwards), so stamping `0..16`
 /// preserves the exact Castagnoli CRC32C without re-hashing the payload.
+pub fn stamp_batch_v2_offsets_in_place(buf: &mut [u8], base_offset: i64, leader_epoch: i32) {
+    if buf.len() >= V2_MIN_BATCH_LEN {
+        buf[0..8].copy_from_slice(&base_offset.to_be_bytes());
+        buf[12..16].copy_from_slice(&leader_epoch.to_be_bytes());
+    }
+}
+
 pub fn stamp_batch_v2_offsets(raw: &[u8], base_offset: i64, leader_epoch: i32) -> Vec<u8> {
     let mut out = raw.to_vec();
-    if out.len() >= V2_MIN_BATCH_LEN {
-        out[0..8].copy_from_slice(&base_offset.to_be_bytes());
-        out[12..16].copy_from_slice(&leader_epoch.to_be_bytes());
-    }
+    stamp_batch_v2_offsets_in_place(&mut out, base_offset, leader_epoch);
     out
 }
 
@@ -160,7 +166,7 @@ pub fn open_kafka_extent_partition(
         segment_max_bytes,
         segs,
     );
-    Ok(Arc::new(KafkaExtentPartition { topic, partition, log }))
+    Ok(Arc::new(KafkaExtentPartition { topic, partition, log, coalescer: Arc::new(ExtentLogCoalescer::new()) }))
 }
 
 /// Produce one CRC-verified RecordBatch v2 to 3-replica Extent Store (`RPO=0`) with idempotent check.
@@ -348,4 +354,95 @@ pub fn kafka_extent_fetch_group_offset(
     partition: u32,
 ) -> ExtentResult<Option<ConsumerGroupOffsetMeta>> {
     get_consumer_offset(meta, group, topic, partition)
+}
+
+/// High-throughput wave-coalesced Produce (`24-1`, `RPO=0`): merges concurrent callers into ONE
+/// parallel 3-replica `OP_APPEND_BATCH_AT` wave (`1x fdatasync`) + ONE wave-end Meta checkpoint.
+/// Non-idempotent batches (`producer_id < 0`) coalesce freely; idempotent batches delegate to
+/// `kafka_extent_produce` to preserve strict per-producer sequence ordering.
+pub async fn kafka_extent_produce_coalesced(
+    part: &KafkaExtentPartition,
+    raw_batch: &[u8],
+) -> Result<KafkaExtentProduceResult, (i16, String)> {
+    let hdr = validate_record_batch_v2(raw_batch)
+        .map_err(|code| (code, "invalid RecordBatch v2".to_string()))?;
+    if hdr.producer_id >= 0 {
+        return kafka_extent_produce(part, raw_batch).await;
+    }
+    let item = WaveAppendItem {
+        record_count: hdr.record_count,
+        ts_min: hdr.first_ts,
+        ts_max: hdr.max_ts,
+        payload: raw_batch.to_vec(),
+    };
+    let topic = part.topic.clone();
+    let partition = part.partition;
+    let meta_c = Arc::clone(&part.log.meta);
+    let res = part
+        .coalescer
+        .submit(
+            &part.log,
+            item,
+            |raw, off, ep| stamp_batch_v2_offsets_in_place(raw, off as i64, ep as i32),
+            move |seg| put_kafka_segment(&meta_c, &topic, partition, seg),
+        )
+        .await
+        .map_err(|e| {
+            let code = match e {
+                ExtentError::StaleEpoch { .. } => errors::NOT_LEADER_OR_FOLLOWER,
+                _ => errors::UNKNOWN_SERVER_ERROR,
+            };
+            (code, e.to_string())
+        })?;
+    Ok(KafkaExtentProduceResult {
+        base_offset: res.base_offset as i64,
+        end_offset: res.end_offset as i64,
+        duplicate: false,
+        rolled_segment: res.rolled_segment,
+    })
+}
+
+/// Pipelined multi-batch Produce (`24-1`): commits a slice of validated RecordBatch v2 frames in
+/// ONE parallel 3-replica `OP_APPEND_BATCH_AT` wave (`1x fdatasync`, `RPO=0`).
+pub async fn kafka_extent_produce_batch(
+    part: &KafkaExtentPartition,
+    raw_batches: &[&[u8]],
+) -> Result<Vec<KafkaExtentProduceResult>, (i16, String)> {
+    let mut items = Vec::with_capacity(raw_batches.len());
+    for raw in raw_batches {
+        let hdr = validate_record_batch_v2(raw)
+            .map_err(|code| (code, "invalid RecordBatch v2".to_string()))?;
+        items.push(WaveAppendItem {
+            record_count: hdr.record_count,
+            ts_min: hdr.first_ts,
+            ts_max: hdr.max_ts,
+            payload: raw.to_vec(),
+        });
+    }
+    let topic = part.topic.clone();
+    let partition = part.partition;
+    let meta_c = Arc::clone(&part.log.meta);
+    let appended = append_batches_wave(
+        &part.log,
+        items,
+        |raw, off, ep| stamp_batch_v2_offsets_in_place(raw, off as i64, ep as i32),
+        move |seg| put_kafka_segment(&meta_c, &topic, partition, seg),
+    )
+    .await
+    .map_err(|e| {
+        let code = match e {
+            ExtentError::StaleEpoch { .. } => errors::NOT_LEADER_OR_FOLLOWER,
+            _ => errors::UNKNOWN_SERVER_ERROR,
+        };
+        (code, e.to_string())
+    })?;
+    Ok(appended
+        .into_iter()
+        .map(|r| KafkaExtentProduceResult {
+            base_offset: r.base_offset as i64,
+            end_offset: r.end_offset as i64,
+            duplicate: false,
+            rolled_segment: r.rolled_segment,
+        })
+        .collect())
 }

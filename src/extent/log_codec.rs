@@ -26,6 +26,23 @@ pub struct SparseIndexEntry {
     pub ts_max: i64,
 }
 
+pub(crate) fn encode_loge_header(
+    base_offset: u64,
+    count: u32,
+    ts_min: i64,
+    ts_max: i64,
+    payload_len: u32,
+) -> [u8; LOGE_HDR_LEN] {
+    let mut hdr = [0u8; LOGE_HDR_LEN];
+    hdr[0..4].copy_from_slice(&LOGE_MAGIC);
+    hdr[4..12].copy_from_slice(&base_offset.to_le_bytes());
+    hdr[12..16].copy_from_slice(&count.to_le_bytes());
+    hdr[16..24].copy_from_slice(&ts_min.to_le_bytes());
+    hdr[24..32].copy_from_slice(&ts_max.to_le_bytes());
+    hdr[32..36].copy_from_slice(&payload_len.to_le_bytes());
+    hdr
+}
+
 pub(crate) fn encode_loge_frame(
     base_offset: u64,
     count: u32,

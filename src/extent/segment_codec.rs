@@ -104,6 +104,100 @@ pub(crate) fn write_chunk_frame(
     Ok(())
 }
 
+/// Pack `payloads` into one contiguous `XCHK` frame buffer for single-syscall `write_all_at`.
+/// Returns `(raw_frames, per_item_crcs)`.
+/// Pack `payloads` into one contiguous buffer with `prefix_pad` leading zero bytes
+/// and `suffix_reserve` trailing capacity so the caller can frame an `RDBEXT1` packet in-place
+/// with ZERO memcpy (`24-1`).
+pub(crate) fn pack_chunk_frames_with_prefix(
+    epoch: u64,
+    payloads: &[&[u8]],
+    prefix_pad: usize,
+    suffix_reserve: usize,
+) -> ExtentResult<(Vec<u8>, Vec<u32>)> {
+    let mut total_bytes = 0usize;
+    for p in payloads {
+        if p.len() > MAX_EXTENT_FRAME_BYTES {
+            return Err(ExtentError::InvalidArg("payload exceeds 32 MiB frame limit".into()));
+        }
+        total_bytes = total_bytes
+            .checked_add(CHUNK_HEADER_LEN + p.len() + CHUNK_TRAILER_LEN)
+            .ok_or_else(|| ExtentError::InvalidArg("packed batch size overflow".into()))?;
+    }
+    if total_bytes > MAX_EXTENT_FRAME_BYTES {
+        return Err(ExtentError::InvalidArg("packed batch exceeds 32 MiB wire limit".into()));
+    }
+    let mut out = Vec::with_capacity(prefix_pad + total_bytes + suffix_reserve);
+    out.resize(prefix_pad, 0);
+    let mut crcs = Vec::with_capacity(payloads.len());
+    for p in payloads {
+        let pcrc = extent_crc32c(p);
+        let chdr = encode_chunk_header(epoch, p.len() as u32, pcrc);
+        let hcrc = extent_crc32c(&chdr).to_le_bytes();
+        out.extend_from_slice(&chdr);
+        out.extend_from_slice(p);
+        out.extend_from_slice(&hcrc);
+        crcs.push(pcrc);
+    }
+    Ok((out, crcs))
+}
+
+/// Validate every `XCHK` frame header & payload CRC32C inside a packed batch buffer.
+pub(crate) fn validate_packed_frames(
+    extent_id: ExtentId,
+    base_frame_off: u64,
+    expected_chunks: u32,
+    raw_frames: &[u8],
+) -> ExtentResult<()> {
+    let mut pos = 0usize;
+    let mut seen = 0u32;
+    while pos < raw_frames.len() {
+        if pos + CHUNK_HEADER_LEN + CHUNK_TRAILER_LEN > raw_frames.len() {
+            return Err(ExtentError::Protocol("truncated packed XCHK header".into()));
+        }
+        let chdr = &raw_frames[pos..pos + CHUNK_HEADER_LEN];
+        if chdr[0..4] != CHUNK_MAGIC {
+            return Err(ExtentError::Protocol("bad XCHK magic in packed batch".into()));
+        }
+        let plen = u32::from_le_bytes([chdr[16], chdr[17], chdr[18], chdr[19]]) as usize;
+        let want_pcrc = u32::from_le_bytes([chdr[20], chdr[21], chdr[22], chdr[23]]);
+        let data_start = pos + CHUNK_HEADER_LEN;
+        let data_end = data_start + plen;
+        let trl_end = data_end + CHUNK_TRAILER_LEN;
+        if trl_end > raw_frames.len() {
+            return Err(ExtentError::Protocol("truncated packed XCHK payload".into()));
+        }
+        let trl = &raw_frames[data_end..trl_end];
+        let want_hcrc = u32::from_le_bytes([trl[0], trl[1], trl[2], trl[3]]);
+        let got_hcrc = extent_crc32c(chdr);
+        if got_hcrc != want_hcrc {
+            return Err(ExtentError::ChecksumMismatch {
+                extent_id,
+                offset: base_frame_off + pos as u64,
+                expected: want_hcrc,
+                actual: got_hcrc,
+            });
+        }
+        let got_pcrc = extent_crc32c(&raw_frames[data_start..data_end]);
+        if got_pcrc != want_pcrc {
+            return Err(ExtentError::ChecksumMismatch {
+                extent_id,
+                offset: base_frame_off + data_start as u64,
+                expected: want_pcrc,
+                actual: got_pcrc,
+            });
+        }
+        pos = trl_end;
+        seen = seen.saturating_add(1);
+    }
+    if seen != expected_chunks {
+        return Err(ExtentError::Protocol(format!(
+            "packed batch chunk count mismatch: expected {expected_chunks}, got {seen}"
+        )));
+    }
+    Ok(())
+}
+
 /// Replay one `.ext` file on cold open, verifying every chunk CRC32C and truncating any torn tail.
 pub(crate) fn replay_segment(path: &Path) -> ExtentResult<Option<ReplayedSegment>> {
     let mut f = OpenOptions::new().read(true).write(true).open(path).map_err(map_io)?;

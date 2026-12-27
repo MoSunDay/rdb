@@ -28,6 +28,7 @@ pub mod runtime;
 pub mod snapshot_store;
 pub mod tiering;
 pub mod types;
+pub mod write_coalesce;
 
 #[cfg(test)]
 mod erasure_tests;
@@ -41,6 +42,8 @@ mod runtime_tests;
 mod stream_bridge_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod write_coalesce_tests;
 
 pub use local_store::{
     local_append, local_append_at, local_extent_file_path, local_fence_epoch, local_list_extents,
