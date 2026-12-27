@@ -314,3 +314,40 @@ def evaluate_round6_20x_gates(data: Dict[str, Any]) -> List[str]:
     }
     rules = [(k, ops.get(k, ">="), v) for k, v in ROUND6_20X_THRESHOLDS.items()]
     return _check_rules("round6", metrics, rules, require_all=True)
+
+ROUND7_20X_THRESHOLDS: Dict[str, float] = {
+    "snapshot_4m_save_mb_s": 850.0,
+    "snapshot_16m_save_mb_s": 1000.0,
+    "snapshot_16m_load_mb_s": 1800.0,
+    "gc_compact_500obj_per_s": 4000.0,
+    "gc_compact_speedup_x": 15.0,
+    "gc_ec9_27shards_unlink_ms": 40.0,
+    "gc_leaked_ext_files": 0.0,
+    "rs_4_2_encode_mb_s": 2500.0,
+    "rs_4_2_decode_2loss_mb_s": 2500.0,
+    "rs_6_3_encode_mb_s": 2500.0,
+    "rs_6_3_decode_3loss_mb_s": 2500.0,
+    "ec_6node_parallel_tier_4m_ms": 30.0,
+    "rs_4_2_storage_ratio": 1.50,
+    "ec_6node_dual_kill_read_mb_s": 1300.0,
+    "s3_single_conn_16m_put_mb_s": 450.0,
+    "kafka_3rep_produce_rpo0_mb_s": 250.0,
+    "kafka_write_amp": 1.05,
+    "amqp_wire_wave_rpo0_mb_s": 150.0,
+    "cf_kv_payload_leak_keys": 0.0,
+    "round7_all_integrity_ok": 1.0,
+}
+
+
+def evaluate_round7_20x_gates(data: Dict[str, Any]) -> List[str]:
+    metrics = data.get("round7_metrics", data)
+    ops = {
+        "gc_ec9_27shards_unlink_ms": "<=",
+        "gc_leaked_ext_files": "<=",
+        "ec_6node_parallel_tier_4m_ms": "<=",
+        "rs_4_2_storage_ratio": "<=",
+        "kafka_write_amp": "<=",
+        "cf_kv_payload_leak_keys": "<=",
+    }
+    rules = [(k, ops.get(k, ">="), v) for k, v in ROUND7_20X_THRESHOLDS.items()]
+    return _check_rules("round7", metrics, rules, require_all=True)
