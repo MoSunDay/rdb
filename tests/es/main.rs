@@ -14,3 +14,4 @@ mod es_search_e2e;
 
 mod es_bulk_batch_cache_e2e;
 mod es_protocol_conformance_e2e;
+mod es_bulk_update_mget_chaos_e2e;
