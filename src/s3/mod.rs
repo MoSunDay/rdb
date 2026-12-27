@@ -52,7 +52,7 @@ pub mod multipart_xml;
 pub mod object;
 pub(crate) mod ops_ext;
 pub mod router;
-pub(crate) mod cluster_read;
+pub mod cluster_read;
 pub mod xml;
 
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};

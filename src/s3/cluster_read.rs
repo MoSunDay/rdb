@@ -176,7 +176,7 @@ pub(crate) async fn stream_extent_body_to_sock(
 /// Core bounded-memory incremental streamer (`<= 512 KiB/conn` hard cap), generic over
 /// [`AsyncWrite`] so unit tests can directly assert peak in-flight memory and disconnect abort.
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn stream_extent_body_to_writer<W: AsyncWrite + Unpin>(
+pub async fn stream_extent_body_to_writer<W: AsyncWrite + Unpin>(
     writer: &mut W,
     head: &[u8],
     cluster: &Arc<ReplicatedExtentCluster>,

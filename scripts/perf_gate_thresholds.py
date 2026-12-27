@@ -351,3 +351,40 @@ def evaluate_round7_20x_gates(data: Dict[str, Any]) -> List[str]:
     }
     rules = [(k, ops.get(k, ">="), v) for k, v in ROUND7_20X_THRESHOLDS.items()]
     return _check_rules("round7", metrics, rules, require_all=True)
+
+
+ROUND8_20X_THRESHOLDS: Dict[str, float] = {
+    "s3_delete_objects_1k_keys_per_sec": 10000.0,
+    "s3_delete_objects_speedup": 20.0,
+    "s3_stream_get_16m_mb_s": 1500.0,
+    "s3_stream_get_peak_kib": 512.0,
+    "ec_tier_4m_rs42_fused_ms": 13.0,
+    "ec_tier_4m_rs42_mb_s": 310.0,
+    "ec_tier_space_amp": 1.50,
+    "rocksmq_produce_batch_100_items_s": 15000.0,
+    "rocksmq_produce_batch_speedup": 20.0,
+    "rocksmq_ack_batch_100_items_s": 15000.0,
+    "rocksmq_ack_batch_speedup": 20.0,
+    "pgwire_ext_pipeline_100_ops_s": 300000.0,
+    "pgwire_ext_pipeline_speedup": 20.0,
+    "sql_delete_in_500_rows_s": 25000.0,
+    "sql_delete_in_500_speedup": 20.0,
+    "sql_update_in_500_rows_s": 40000.0,
+    "sql_update_in_500_speedup": 20.0,
+    "extent_amqp_async_16c_mb_s": 150.0,
+    "extent_kafka_async_16c_mb_s": 200.0,
+    "cf_kv_payload_leak_bytes": 0.0,
+    "round8_all_integrity_ok": 1.0,
+}
+
+
+def evaluate_round8_20x_gates(data: Dict[str, Any]) -> List[str]:
+    metrics = data.get("round8_metrics", data)
+    ops = {
+        "s3_stream_get_peak_kib": "<=",
+        "ec_tier_4m_rs42_fused_ms": "<=",
+        "ec_tier_space_amp": "<=",
+        "cf_kv_payload_leak_bytes": "<=",
+    }
+    rules = [(k, ops.get(k, ">="), v) for k, v in ROUND8_20X_THRESHOLDS.items()]
+    return _check_rules("round8", metrics, rules, require_all=True)
