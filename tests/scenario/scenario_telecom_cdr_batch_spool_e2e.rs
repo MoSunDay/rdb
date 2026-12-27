@@ -69,8 +69,12 @@ async fn cdr_batch_spool_range_ack_delay_and_audit_ledger() {
         assert!(id.contains('-'), "id shape: {id}");
         ids.push(id.clone());
     }
+    let sid = |s: &str| -> (u64, u64) {
+        let (ms, seq) = s.split_once("-").expect("ms-seq");
+        (ms.parse().expect("ms"), seq.parse().expect("seq"))
+    };
     for pair in ids.windows(2) {
-        assert!(pair[0] < pair[1], "ids must ascend: {pair:?}");
+        assert!(sid(&pair[0]) < sid(&pair[1]), "ids must ascend: {pair:?}");
     }
 
     // b) `/range` replays the whole spool in id order, payloads intact.

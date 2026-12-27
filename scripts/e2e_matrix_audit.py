@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Pure-functional Round-7 full-stack E2E coverage, hygiene & regression auditor (28-4)."""
+"""Pure-functional Round-8 full-stack E2E coverage, hygiene & triple-perf regression auditor (31-4)."""
 
 from __future__ import annotations
 
@@ -11,9 +11,9 @@ import subprocess
 from pathlib import Path
 from typing import Any, Dict, List, Tuple
 
-from perf_gate_thresholds import evaluate_round6_20x_gates, evaluate_round7_20x_gates
+from perf_gate_thresholds import evaluate_round6_20x_gates, evaluate_round7_20x_gates, evaluate_round8_20x_gates
 
-MIN_SURFACE_TESTS, MIN_CHAOS_FILES, MAX_PROD_LINES = 6, 2, 650
+MIN_SURFACE_TESTS, MIN_CHAOS_FILES, MAX_PROD_LINES = 12, 3, 620
 TEST_ATTR_RE = re.compile(r"#\[(?:tokio::)?test(?:\([^\]]*\))?\]")
 CHAOS_RE = re.compile(r"SIGKILL|SIGTERM|kill_node|kill_now|respawn|restart|failover|bitflip|flip_shard|torn|disconnect|EpochFence", re.IGNORECASE)
 RESULT_RE = re.compile(r"test result:\s+(\w+)\.\s+(\d+)\s+passed;\s+(\d+)\s+failed;\s+(\d+)\s+ignored;")
@@ -21,15 +21,49 @@ FORBIDDEN_RE = re.compile(r"\b(turso|libsql|faiss|hnswlib|rocksdb|openraft)\b", 
 
 SURFACES: List[Tuple[str, List[str]]] = [
     ("RESP (Redis/Streams/PubSub)", ["tests/kv", "tests/lite", "tests/scenario"]),
-    ("MySQL Wire", ["tests/sql/sql_e2e.rs", "tests/sql/mysql_compat_e2e.rs", "tests/sql/sql_mysql_wire_conformance_e2e.rs", "tests/sql/sql_fk_trigger_mysql_wire_e2e.rs", "tests/sql/sql_restart_e2e.rs", "tests/sql/cross_protocol_sql_parity_e2e.rs", "tests/scenario/full_ops_interop_e2e.rs"]),
-    ("PGWire v3", ["tests/sql/pg_wire_e2e.rs", "tests/sql/pg_wire_deep_e2e.rs", "tests/sql/cross_protocol_sql_parity_e2e.rs", "tests/scenario/full_ops_interop_e2e.rs"]),
-    ("Hrana HTTP v2/v3", ["tests/sql/hrana_e2e.rs", "tests/sql/cross_protocol_sql_parity_e2e.rs", "tests/cluster/standalone_e2e.rs", "tests/scenario/full_ops_interop_e2e.rs"]),
-    ("SQLite-Proxy (UDS/C-ABI)", ["crates/rdb-sqlite-proxy/tests", "crates/rdb-sqlite-proxy/src", "tests/sql/cross_protocol_sql_parity_e2e.rs", "tests/sql/sqlite_proxy_cabi_chaos_e2e.rs"]),
-    ("ES + HNSW SQ8 Hybrid", ["tests/es", "tests/search", "tests/scenario/full_ops_interop_e2e.rs"]),
-    ("S3 (Standalone + Cluster EC)", ["tests/s3", "tests/extent/cluster_s3_ec_e2e.rs", "tests/cluster/extent_process_chaos_e2e.rs", "tests/cluster/extent_full_protocols_e2e.rs", "tests/scenario/full_ops_interop_e2e.rs"]),
-    ("Kafka (Wire + Cluster Extent)", ["tests/kafka", "tests/extent/cluster_kafka_amqp_failover_e2e.rs", "tests/cluster/extent_process_chaos_e2e.rs", "tests/cluster/extent_full_protocols_e2e.rs"]),
-    ("AMQP 0-9-1 (lapin + Extent)", ["tests/amqp", "tests/extent/cluster_kafka_amqp_failover_e2e.rs", "tests/cluster/extent_process_chaos_e2e.rs", "tests/cluster/extent_full_protocols_e2e.rs"]),
-    ("Extent / EC / HA3 / Ops", ["tests/extent", "tests/cluster", "tests/store", "tests/rocksmq", "crates/rdb-migrate/tests", "tests/scenario/full_ops_interop_e2e.rs"]),
+    ("MySQL Wire", [
+        "tests/sql/sql_e2e.rs", "tests/sql/mysql_compat_e2e.rs",
+        "tests/sql/sql_mysql_wire_conformance_e2e.rs", "tests/sql/sql_fk_trigger_mysql_wire_e2e.rs",
+        "tests/sql/sql_restart_e2e.rs", "tests/sql/cross_protocol_sql_parity_e2e.rs",
+        "tests/sql/pg_mysql_prepared_pipeline_e2e.rs", "tests/scenario/full_ops_interop_e2e.rs",
+    ]),
+    ("PGWire v3", [
+        "tests/sql/pg_wire_e2e.rs", "tests/sql/pg_wire_deep_e2e.rs",
+        "tests/sql/cross_protocol_sql_parity_e2e.rs", "tests/sql/pg_mysql_prepared_pipeline_e2e.rs",
+        "tests/scenario/full_ops_interop_e2e.rs",
+    ]),
+    ("Hrana HTTP v2/v3", [
+        "tests/sql/hrana_e2e.rs", "tests/sql/cross_protocol_sql_parity_e2e.rs",
+        "tests/sql/sqlite_proxy_cabi_deep_e2e.rs", "tests/sql/pg_mysql_prepared_pipeline_e2e.rs",
+        "tests/cluster/standalone_e2e.rs", "tests/scenario/full_ops_interop_e2e.rs",
+    ]),
+    ("SQLite-Proxy (UDS/C-ABI)", [
+        "crates/rdb-sqlite-proxy/tests", "crates/rdb-sqlite-proxy/src",
+        "tests/sql/cross_protocol_sql_parity_e2e.rs", "tests/sql/sqlite_proxy_cabi_chaos_e2e.rs",
+        "tests/sql/sqlite_proxy_cabi_deep_e2e.rs", "tests/sql/pg_mysql_prepared_pipeline_e2e.rs",
+    ]),
+    ("ES + HNSW SQ8 Hybrid", [
+        "tests/es", "tests/search",
+        "tests/cluster/ha_extent_multimodel_deep_e2e.rs", "tests/scenario/full_ops_interop_e2e.rs",
+    ]),
+    ("S3 (Standalone + Cluster EC)", [
+        "tests/s3", "tests/extent/cluster_s3_ec_e2e.rs",
+        "tests/cluster/extent_process_chaos_e2e.rs", "tests/cluster/extent_full_protocols_e2e.rs",
+        "tests/cluster/ha_extent_multimodel_deep_e2e.rs", "tests/scenario/full_ops_interop_e2e.rs",
+    ]),
+    ("Kafka (Wire + Cluster Extent)", [
+        "tests/kafka", "tests/extent/cluster_kafka_amqp_failover_e2e.rs",
+        "tests/cluster/extent_process_chaos_e2e.rs", "tests/cluster/extent_full_protocols_e2e.rs",
+    ]),
+    ("AMQP 0-9-1 (lapin + Extent)", [
+        "tests/amqp", "tests/extent/cluster_kafka_amqp_failover_e2e.rs",
+        "tests/cluster/extent_process_chaos_e2e.rs", "tests/cluster/extent_full_protocols_e2e.rs",
+        "tests/cluster/ha_extent_multimodel_deep_e2e.rs",
+    ]),
+    ("Extent / EC / HA3 / Ops", [
+        "tests/extent", "tests/cluster", "tests/store", "tests/rocksmq",
+        "crates/rdb-migrate/tests", "tests/scenario/full_ops_interop_e2e.rs",
+    ]),
 ]
 
 
@@ -60,7 +94,7 @@ def audit_surface(root: Path, name: str, specs: List[str]) -> Dict[str, Any]:
 
 
 def audit_line_budgets(root: Path) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], int, int]:
-    over_800, prod_over_650, max_prod, py_classes = [], [], 0, 0
+    over_800, prod_over_limit, max_prod, py_classes = [], [], 0, 0
     for d in ("src", "crates", "bench/src", "scripts"):
         base = root / d
         if not base.exists():
@@ -76,10 +110,10 @@ def audit_line_budgets(root: Path) -> Tuple[List[Dict[str, Any]], List[Dict[str,
             if f.suffix == ".rs" and d in ("src", "crates") and "/tests/" not in f"/{rel}" and not f.name.endswith("_tests.rs") and f.name != "tests.rs":
                 max_prod = max(max_prod, n)
                 if n > MAX_PROD_LINES:
-                    prod_over_650.append({"path": rel, "lines": n})
+                    prod_over_limit.append({"path": rel, "lines": n})
             if f.suffix == ".py" and d == "scripts":
                 py_classes += sum(1 for node in ast.walk(ast.parse(src, filename=rel)) if isinstance(node, ast.ClassDef))
-    return over_800, prod_over_650, max_prod, py_classes
+    return over_800, prod_over_limit, max_prod, py_classes
 
 
 def audit_forbidden_deps(root: Path) -> List[str]:
@@ -105,17 +139,21 @@ def parse_test_log(path: str) -> Dict[str, int]:
 
 def render_markdown(report: Dict[str, Any]) -> str:
     lines = [
-        "# rdb v1.0 七轮全栈 E2E 覆盖率与总回归终审矩阵（28-4）",
+        "# rdb v1.0 八轮全栈 E2E 覆盖率与总回归终审矩阵（31-4）",
         "",
         f"- **总门禁结论**：`{'PASS (ok=true)' if report['ok'] else 'FAIL'}`",
-        f"- **代码卫生**：`max_prod_file_lines = {report['max_prod_file_lines']} <= {MAX_PROD_LINES}`，`PROD_GT_650 = {len(report['prod_files_over_650'])}`，`FILES_OVER_800 = {len(report['files_over_800'])}`，`scripts/*.py class = {report['py_classes']}`，`FORBIDDEN_DEPS = {report['forbidden_deps'] or 'NONE'}`",
+        f"- **代码卫生**：`max_prod_file_lines = {report['max_prod_file_lines']} <= {MAX_PROD_LINES}`，`PROD_GT_{MAX_PROD_LINES} = {len(report['prod_files_over_620'])}`，`FILES_OVER_800 = {len(report['files_over_800'])}`，`scripts/*.py class = {report['py_classes']}`，`FORBIDDEN_DEPS = {report['forbidden_deps'] or 'NONE'}`",
     ]
     ws = report.get("workspace_tests") or {}
     if ws:
-        lines.append(f"- **全仓工作空间回归（`cargo test --workspace -- --test-threads=8`）**：**`{ws['suites']}` 套件 / `{ws['passed']}` passed / `{ws['failed']}` failed / `{ws['ignored']}` ignored**")
+        lines.append(
+            f"- **全仓工作空间回归（`cargo test --workspace -- --test-threads=8`）**：**`{ws['suites']}` 套件 / `{ws['passed']}` passed / `{ws['failed']}` failed / `{ws['ignored']}` ignored**"
+        )
     pg = report.get("perf_gate") or {}
     if pg:
-        lines.append(f"- **双轮性能总门禁（`perf_gate.py --round6-json --round7-json`）**：`ok={pg.get('ok')}`, `failures={len(pg.get('failures', []))}`, `ha_lease_read_decay={pg.get('ha_lease_read_decay_pct')}%`, `ha_semi_sync_decay={pg.get('ha_semi_sync_write_decay_pct')}%`, `round6_failures={len(report['round6_failures'])}`, `round7_failures={len(report['round7_failures'])}`")
+        lines.append(
+            f"- **三轮联合性能总门禁（`perf_gate.py --round6-json --round7-json --round8-json`）**：`ok={pg.get('ok')}`, `failures={len(pg.get('failures', []))}`, `ha_lease_read_decay={pg.get('ha_lease_read_decay_pct')}%`, `ha_semi_sync_decay={pg.get('ha_semi_sync_write_decay_pct')}%`, `round6_failures={len(report['round6_failures'])}`, `round7_failures={len(report['round7_failures'])}`, `round8_failures={len(report['round8_failures'])}`"
+        )
     lines += [
         "",
         f"## 10 大协议与集群数据面 E2E 覆盖率矩阵（门槛：`e2e_tests >= {MIN_SURFACE_TESTS}` 且 `chaos_files >= {MIN_CHAOS_FILES}`）",
@@ -129,23 +167,26 @@ def render_markdown(report: Dict[str, Any]) -> str:
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Audit rdb Round-7 full-stack E2E matrix & hygiene gates")
+    ap = argparse.ArgumentParser(description="Audit rdb Round-8 full-stack E2E matrix & hygiene gates")
     ap.add_argument("--root", default=".")
     ap.add_argument("--test-log", default="")
     ap.add_argument("--perf-gate-json", default="")
     ap.add_argument("--round6-json", default="evidence/24-4-round6-20x-before-after.json")
     ap.add_argument("--round7-json", default="evidence/27-4-round7-20x-before-after.json")
-    ap.add_argument("--out", default="evidence/28-4-round7-e2e-matrix.json")
-    ap.add_argument("--out-md", default="evidence/28-4-round7-e2e-report.md")
+    ap.add_argument("--round8-json", default="evidence/30-4-round8-20x-before-after.json")
+    ap.add_argument("--out", default="evidence/31-4-round8-e2e-matrix.json")
+    ap.add_argument("--out-md", default="evidence/31-4-round8-e2e-report.md")
     args = ap.parse_args()
 
     root = Path(args.root).resolve()
     surfaces = [audit_surface(root, n, sp) for n, sp in SURFACES]
-    over_800, prod_over_650, max_prod, py_classes = audit_line_budgets(root)
+    over_800, prod_over_620, max_prod, py_classes = audit_line_budgets(root)
     forbidden = audit_forbidden_deps(root)
     ws_tests = parse_test_log(args.test_log)
-    r6_fails = evaluate_round6_20x_gates(json.loads((root / args.round6_json).read_text(encoding="utf-8"))) if args.round6_json and (root / args.round6_json).exists() else []
-    r7_fails = evaluate_round7_20x_gates(json.loads((root / args.round7_json).read_text(encoding="utf-8"))) if args.round7_json and (root / args.round7_json).exists() else []
+    eval_round = lambda rel, fn: fn(json.loads((root / rel).read_text(encoding="utf-8"))) if rel and (root / rel).exists() else []
+    r6_fails = eval_round(args.round6_json, evaluate_round6_20x_gates)
+    r7_fails = eval_round(args.round7_json, evaluate_round7_20x_gates)
+    r8_fails = eval_round(args.round8_json, evaluate_round8_20x_gates)
     perf_summary: Dict[str, Any] = {}
     if args.perf_gate_json and Path(args.perf_gate_json).exists():
         pg = json.loads(Path(args.perf_gate_json).read_text(encoding="utf-8"))
@@ -155,17 +196,19 @@ def main() -> int:
             "ha_semi_sync_write_decay_pct": pg.get("ha_3node", {}).get("ha_semi_sync_write_decay_pct"),
         }
     ok = (
-        all(s["covered"] for s in surfaces) and not over_800 and not prod_over_650
-        and max_prod <= MAX_PROD_LINES and py_classes == 0 and not forbidden and not r6_fails and not r7_fails
-        and (not ws_tests or (ws_tests["failed"] == 0 and ws_tests["passed"] > 0))
+        all(s["covered"] for s in surfaces) and not over_800 and not prod_over_620
+        and max_prod <= MAX_PROD_LINES and py_classes == 0 and not forbidden
+        and not r6_fails and not r7_fails and not r8_fails
+        and (not ws_tests or (ws_tests["failed"] == 0 and ws_tests["ignored"] == 0 and ws_tests["passed"] > 0))
         and (not perf_summary or (perf_summary["ok"] and not perf_summary["failures"]))
     )
     report: Dict[str, Any] = {
-        "todo": "28-4", "ok": ok, "min_surface_tests": MIN_SURFACE_TESTS, "min_chaos_files": MIN_CHAOS_FILES,
+        "todo": "31-4", "ok": ok,
+        "min_surface_tests": MIN_SURFACE_TESTS, "min_chaos_files": MIN_CHAOS_FILES, "max_prod_lines_limit": MAX_PROD_LINES,
         "surfaces": surfaces, "total_matrix_e2e_tests": sum(s["e2e_tests"] for s in surfaces),
-        "max_prod_file_lines": max_prod, "prod_files_over_650": prod_over_650,
+        "max_prod_file_lines": max_prod, "prod_files_over_620": prod_over_620,
         "files_over_800": over_800, "py_classes": py_classes, "forbidden_deps": forbidden,
-        "round6_failures": r6_fails, "round7_failures": r7_fails,
+        "round6_failures": r6_fails, "round7_failures": r7_fails, "round8_failures": r8_fails,
         "workspace_tests": ws_tests, "perf_gate": perf_summary,
     }
     Path(args.out).parent.mkdir(parents=True, exist_ok=True)
