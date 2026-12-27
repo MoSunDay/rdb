@@ -59,9 +59,7 @@ pub async fn handle_parse<W: AsyncWrite + Unpin>(
         ast_cache::get_or_parse(crate::state::sql_ast_cache(shared), &rewritten.sql)
             .map_err(|e| (sql_error_to_sqlstate(&e), e.msg))?
             .stmt;
-    if oids.len() < rewritten.max_param {
-        oids.resize(rewritten.max_param, 0);
-    }
+    let oids = super::param_infer::infer_pg_param_oids(shared, &parsed_template, &rewritten, &oids);
     state.stmts.insert(
         name.to_string(),
         PreparedStmt {

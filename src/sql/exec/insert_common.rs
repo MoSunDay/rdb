@@ -394,10 +394,8 @@ pub(crate) async fn build_and_allocate(
     if let Some(idx) = ai {
         let first_auto;
         let is_local_txn = sess.strict_pk
-            && sess.txn.is_some()
-            && shared.raft.read().unwrap().local_sink.is_some();
-        if is_local_txn {
-            let txn = sess.txn.as_mut().expect("checked");
+            && shared.raft.read().unwrap_or_else(std::sync::PoisonError::into_inner).local_sink.is_some();
+        if let (true, Some(txn)) = (is_local_txn, sess.txn.as_mut()) {
             (full_rows, first_auto) = crate::sql::exec::sequence::allocate_in_txn(
                 shared,
                 txn,
@@ -413,7 +411,7 @@ pub(crate) async fn build_and_allocate(
                 .iter()
                 .all(|r| matches!(r.get(idx), Some(Value::Int(i)) if *i > 0))
             && {
-                let g = shared.raft.read().unwrap();
+                let g = shared.raft.read().unwrap_or_else(std::sync::PoisonError::into_inner);
                 g.apply_tx.is_none() && g.local_sink.is_some()
             }
         {
@@ -429,7 +427,7 @@ pub(crate) async fn build_and_allocate(
                 .max()
                 .unwrap_or(0);
             if max_id > 0 {
-                let g = shared.raft.read().unwrap();
+                let g = shared.raft.read().unwrap_or_else(std::sync::PoisonError::into_inner);
                 let mut floors = g.sql_seq_floors.lock();
                 let entry = floors.entry(schema.name.clone()).or_insert(0);
                 if max_id + 1 > *entry {

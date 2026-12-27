@@ -119,7 +119,7 @@ pub fn rewrite_attached_sql(sql: &str, attached: &HashMap<String, String>) -> St
                 res.push_str(&pfx);
                 i += needle.len();
             } else {
-                let ch = out[i..].chars().next().unwrap();
+                let Some(ch) = out[i..].chars().next() else { break; };
                 res.push(ch);
                 i += ch.len_utf8();
             }

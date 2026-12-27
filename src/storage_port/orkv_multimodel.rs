@@ -58,17 +58,19 @@ fn decode_headers(raw: &[u8]) -> PortResult<Vec<(String, Vec<u8>)>> {
     if raw.is_empty() {
         return Ok(Vec::new());
     }
-    if raw.len() < 4 {
-        return Err(PortError::Corruption("truncated log headers count".into()));
-    }
-    let count = u32::from_be_bytes(raw[0..4].try_into().unwrap()) as usize;
+    let count_arr: [u8; 4] = raw
+        .get(0..4)
+        .and_then(|s| s.try_into().ok())
+        .ok_or_else(|| PortError::Corruption("truncated log headers count".into()))?;
+    let count = u32::from_be_bytes(count_arr) as usize;
     let mut pos = 4;
     let mut out = Vec::with_capacity(count.min(256));
     for _ in 0..count {
-        if pos + 4 > raw.len() {
-            return Err(PortError::Corruption("truncated header key len".into()));
-        }
-        let klen = u32::from_be_bytes(raw[pos..pos + 4].try_into().unwrap()) as usize;
+        let klen_arr: [u8; 4] = raw
+            .get(pos..pos + 4)
+            .and_then(|s| s.try_into().ok())
+            .ok_or_else(|| PortError::Corruption("truncated header key len".into()))?;
+        let klen = u32::from_be_bytes(klen_arr) as usize;
         pos += 4;
         if pos + klen + 4 > raw.len() {
             return Err(PortError::Corruption("truncated header key".into()));
@@ -76,7 +78,11 @@ fn decode_headers(raw: &[u8]) -> PortResult<Vec<(String, Vec<u8>)>> {
         let key = String::from_utf8(raw[pos..pos + klen].to_vec())
             .map_err(|e| PortError::Corruption(e.to_string()))?;
         pos += klen;
-        let vlen = u32::from_be_bytes(raw[pos..pos + 4].try_into().unwrap()) as usize;
+        let vlen_arr: [u8; 4] = raw
+            .get(pos..pos + 4)
+            .and_then(|s| s.try_into().ok())
+            .ok_or_else(|| PortError::Corruption("truncated header val len".into()))?;
+        let vlen = u32::from_be_bytes(vlen_arr) as usize;
         pos += 4;
         if pos + vlen > raw.len() {
             return Err(PortError::Corruption("truncated header value".into()));
@@ -92,8 +98,10 @@ fn read_logical_earliest(handle: &OrkvHandle, topic: &str, partition: u32) -> Po
     let db = borrow_db(handle)?;
     let key = log_bounds_key(topic, partition);
     match orkv_get_vec(db, to_orkv_cf(CF_MQ_META), &key).map_err(map_orkv_err)? {
-        Some(raw) if raw.len() >= 8 => Ok(u64::from_be_bytes(raw[0..8].try_into().unwrap())),
-        Some(_) => Err(PortError::Corruption("invalid log earliest floor".into())),
+        Some(raw) => match raw.get(0..8).and_then(|s| s.try_into().ok()) {
+            Some(arr) => Ok(u64::from_be_bytes(arr)),
+            None => Err(PortError::Corruption("invalid log earliest floor".into())),
+        },
         None => Ok(0),
     }
 }

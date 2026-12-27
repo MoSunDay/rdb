@@ -69,12 +69,23 @@ pub async fn run_pipeline_in_db(
             });
             continue;
         }
-        let sess = guard.session.as_mut().expect("in-flight session present");
+        let Some(sess) = guard.session.as_mut() else {
+            results.push(StreamResult::Error {
+                error: hrana_err("INTERNAL", "in-flight session missing"),
+            });
+            break;
+        };
         let res = run_stream_req(shared, sess, item, &mut closed).await;
         results.push(res);
     }
 
-    let mut sess = guard.session.take().expect("in-flight session present");
+    let Some(mut sess) = guard.session.take() else {
+        return PipelineOutcome::Ok(PipelineResp {
+            baton: None,
+            base_url: None,
+            results,
+        });
+    };
     if closed {
         rollback_session(&shared.sql_ts, &mut sess.sql_sess);
         return PipelineOutcome::Ok(PipelineResp {
@@ -514,7 +525,10 @@ async fn exec_stmt_cached(
                         stmt: parsed,
                     });
                 }
-                let template = &stmt_cache.as_ref().expect("populated").stmt;
+                let Some(cached_entry) = stmt_cache.as_ref() else {
+                    return Err(hrana_err("INTERNAL", "statement cache missing"));
+                };
+                let template = &cached_entry.stmt;
                 let prev_last_id = sess.sql_sess.last_insert_id;
                 let is_insert = matches!(template, Statement::Insert { .. });
                 let outcome = if stmt.args.is_empty() {

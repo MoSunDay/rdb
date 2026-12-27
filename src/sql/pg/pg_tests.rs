@@ -263,3 +263,130 @@ fn pg_negative_count_frames_rejected_without_panic() {
         let _ = std::fs::write(path, serde_json::to_string_pretty(&ev).unwrap());
     }
 }
+
+
+#[tokio::test]
+async fn pg_oid_zero_text_param_inference_and_strict_explicit_oid() {
+    use super::extended::{handle_bind, handle_describe, handle_execute, handle_parse};
+    use crate::sql::exec::{execute, SqlSession};
+    use crate::sql::parse::parse_statement;
+
+    let (shared, _dir) = super::fast_wire_tests::open_test_shared("pg_oid0").await;
+    let mut sql_sess = SqlSession::default();
+    let ddl = parse_statement(
+        "CREATE TABLE pg_infer (id INT PRIMARY KEY, name TEXT, score DOUBLE, active BOOLEAN, price DECIMAL(10,2))",
+    )
+    .unwrap();
+    execute(&shared, &mut sql_sess, ddl).await.unwrap();
+
+    let mut st = new_conn_state("postgres", "127.0.0.1", 1);
+    let mut out = Vec::new();
+
+    let build_parse = |name: &str, sql: &str, oids: &[i32]| {
+        let mut p = Vec::new();
+        p.extend_from_slice(name.as_bytes());
+        p.push(0);
+        p.extend_from_slice(sql.as_bytes());
+        p.push(0);
+        p.extend_from_slice(&(oids.len() as i16).to_be_bytes());
+        for &o in oids {
+            p.extend_from_slice(&o.to_be_bytes());
+        }
+        p
+    };
+    let build_bind = |portal: &str, stmt: &str, params: &[&str]| {
+        let mut p = Vec::new();
+        p.extend_from_slice(portal.as_bytes());
+        p.push(0);
+        p.extend_from_slice(stmt.as_bytes());
+        p.push(0);
+        p.extend_from_slice(&0i16.to_be_bytes());
+        p.extend_from_slice(&(params.len() as i16).to_be_bytes());
+        for &v in params {
+            p.extend_from_slice(&(v.len() as i32).to_be_bytes());
+            p.extend_from_slice(v.as_bytes());
+        }
+        p.extend_from_slice(&0i16.to_be_bytes());
+        p
+    };
+    let build_exec = |portal: &str| {
+        let mut p = portal.as_bytes().to_vec();
+        p.push(0);
+        p.extend_from_slice(&0i32.to_be_bytes());
+        p
+    };
+
+    // 1. Parse INSERT with OID=0 (0 oids supplied) -> Describe('S') reports inferred OIDs!
+    let p_ins = build_parse(
+        "ins_oid0",
+        "INSERT INTO pg_infer (id, name, score, active, price) VALUES ($1, $2, $3, $4, $5)",
+        &[],
+    );
+    handle_parse(&shared, &mut st, &p_ins, &mut out).await.unwrap();
+    out.clear();
+    let mut d_stmt = vec![b'S'];
+    d_stmt.extend_from_slice(b"ins_oid0\0");
+    handle_describe(&shared, &mut st, &d_stmt, &mut out).await.unwrap();
+    assert_eq!(out[0], b't', "Describe('S') must emit ParameterDescription");
+    let cnt = i16::from_be_bytes([out[5], out[6]]) as usize;
+    assert_eq!(cnt, 5);
+    let mut got_oids = Vec::new();
+    for i in 0..cnt {
+        let off = 7 + i * 4;
+        got_oids.push(i32::from_be_bytes([out[off], out[off + 1], out[off + 2], out[off + 3]]));
+    }
+    assert_eq!(got_oids, vec![OID_INT8, OID_TEXT, OID_FLOAT8, OID_BOOL, OID_NUMERIC]);
+
+    // 2. Bind text params with OID=0 inference and Execute -> row lands cleanly!
+    out.clear();
+    let b_ins = build_bind("p1", "ins_oid0", &["1", "alice", "9.5", "t", "12.34"]);
+    handle_bind(&mut st, &b_ins, &mut out).await.unwrap();
+    handle_execute(&shared, &mut st, &build_exec("p1"), &mut out).await.unwrap();
+
+    // 3. Invalid integer literal under OID=0 must still fail strictly with 22P02!
+    let b_bad = build_bind("p_bad", "ins_oid0", &["not_an_int", "bob", "1.0", "f", "1.00"]);
+    let err_bad = handle_bind(&mut st, &b_bad, &mut out).await.unwrap_err();
+    assert_eq!(err_bad.0, "22P02");
+
+    // 4. Explicit OID_TEXT into INT column must remain strictly rejected with 22P02!
+    let p_strict = build_parse(
+        "ins_strict",
+        "INSERT INTO pg_infer (id, name) VALUES ($1, $2)",
+        &[OID_TEXT, OID_TEXT],
+    );
+    handle_parse(&shared, &mut st, &p_strict, &mut out).await.unwrap();
+    let b_strict = build_bind("p_strict", "ins_strict", &["2", "bob"]);
+    handle_bind(&mut st, &b_strict, &mut out).await.unwrap();
+    let err_strict = handle_execute(&shared, &mut st, &build_exec("p_strict"), &mut out)
+        .await
+        .unwrap_err();
+    assert_eq!(err_strict.0, "22P02");
+
+    // 5. SELECT / UPDATE / DELETE with OID=0 text parameters all succeed!
+    let p_sel = build_parse(
+        "sel_oid0",
+        "SELECT name, score FROM pg_infer WHERE id = $1 AND active = $2 LIMIT $3",
+        &[0, 0, 0],
+    );
+    handle_parse(&shared, &mut st, &p_sel, &mut out).await.unwrap();
+    handle_bind(&mut st, &build_bind("ps", "sel_oid0", &["1", "true", "5"]), &mut out)
+        .await
+        .unwrap();
+    out.clear();
+    handle_execute(&shared, &mut st, &build_exec("ps"), &mut out).await.unwrap();
+    assert!(out.windows(5).any(|w| w == b"alice"), "OID=0 SELECT must return inserted row");
+
+    let p_upd = build_parse("upd_oid0", "UPDATE pg_infer SET score = $1 WHERE id = $2", &[]);
+    handle_parse(&shared, &mut st, &p_upd, &mut out).await.unwrap();
+    handle_bind(&mut st, &build_bind("pu", "upd_oid0", &["11.25", "1"]), &mut out)
+        .await
+        .unwrap();
+    handle_execute(&shared, &mut st, &build_exec("pu"), &mut out).await.unwrap();
+
+    let p_del = build_parse("del_oid0", "DELETE FROM pg_infer WHERE id = $1", &[]);
+    handle_parse(&shared, &mut st, &p_del, &mut out).await.unwrap();
+    handle_bind(&mut st, &build_bind("pd", "del_oid0", &["1"]), &mut out)
+        .await
+        .unwrap();
+    handle_execute(&shared, &mut st, &build_exec("pd"), &mut out).await.unwrap();
+}

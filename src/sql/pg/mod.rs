@@ -14,6 +14,7 @@ pub mod exec;
 pub mod fast_wire;
 pub mod fast_wire_cache;
 pub mod extended;
+pub mod param_infer;
 pub mod params;
 pub mod serve;
 pub mod types;

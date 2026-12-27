@@ -423,8 +423,12 @@ async fn handle_rdbp_stream<S: AsyncRead + AsyncWrite + Unpin>(
                                                 }
                                             }
                                         }
-                                        let (b_id, _, guard) = pinned.as_mut().expect("pinned");
-                                        let sess = guard.session.as_mut().expect("pinned sess");
+                                        let Some((b_id, _, guard)) = pinned.as_mut() else {
+                                            return;
+                                        };
+                                        let Some(sess) = guard.session.as_mut() else {
+                                            return;
+                                        };
                                         match tokio::time::timeout(
                                             QUERY_TIMEOUT,
                                             run_pipeline_pinned(shared, sess, parsed, &mut stmt_cache),

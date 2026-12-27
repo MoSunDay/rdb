@@ -386,10 +386,10 @@ pub(crate) async fn drop_index(
         .indexes
         .iter()
         .position(|i| i.name.eq_ignore_ascii_case(name))
-        .expect("dropped index present in the pre-removal snapshot");
+        .ok_or_else(|| SqlError::new(ErrorCode::Unknown, format!("dropped index '{name}' missing from snapshot")))?;
     let col_pos = snapshot
         .column_index(&snapshot.indexes[pos].column)
-        .expect("dropped index column present in the pre-removal snapshot");
+        .ok_or_else(|| SqlError::new(ErrorCode::Unknown, "dropped index column missing from snapshot"))?;
     // A vector index's records live under the same slot rule but in
     // dedicated kinds (0x24-0x26) invisible to the 0x21/0.22 parser:
     // sweep them explicitly.
@@ -489,11 +489,11 @@ pub(crate) async fn create_vector_index(
         return Ok(ExecOutcome::Ok);
     }
     let schema = lookup_table(shared, &target)?;
-    let col_pos = schema.column_index(&col).expect("validated in the window");
+    let col_pos = schema.column_index(&col).ok_or_else(|| SqlError::new(ErrorCode::Unknown, format!("vector column '{col}' missing from schema")))?;
     let params = schema
         .index(&idxname)
         .and_then(|d| d.vector.clone())
-        .expect("just-created vector index");
+        .ok_or_else(|| SqlError::new(ErrorCode::Unknown, format!("vector index '{idxname}' missing from schema")))?;
     // Serialize the backfill against concurrent DML transitions on the
     // same index (the postings are full-partition rewrites here).
     let _vec_guards = crate::sql::index::vector::lock_schema_indexes(&shared.latch, &schema).await;

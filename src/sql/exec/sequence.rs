@@ -142,7 +142,7 @@ pub async fn allocate_with_zero_mode(
     // await (see `exec::ddl::catalog_apply`).
     let (rows, first_auto, queued) =
         tokio::task::spawn_blocking(move || -> SqlResult<AssignOutcome> {
-            let mut guard = raft.write().unwrap();
+            let mut guard = raft.write().unwrap_or_else(std::sync::PoisonError::into_inner);
             let floor = catalog::sequence_next_state(&guard, &table);
             let walk = assign_with_zero_mode(&mut rows, ai, floor, zero_triggers_auto);
             // Local/embedded sink has no Raft round-trip overhead: persist exact `walk.next`
@@ -202,7 +202,7 @@ pub fn allocate_in_txn(
     ai: usize,
     zero_triggers_auto: bool,
 ) -> (Vec<Vec<Value>>, Option<i64>) {
-    let guard = shared.raft.read().unwrap();
+    let guard = shared.raft.read().unwrap_or_else(std::sync::PoisonError::into_inner);
     let disk_floor = catalog::sequence_next_state(&guard, table);
     let hwm_key = format!("sql_sequence_hwm/{table}");
     let disk_hwm = state::raft_get(&guard, &hwm_key)
@@ -250,7 +250,7 @@ pub async fn flush_staged_sequences(
     let _catalog = crate::sql::exec::ddl::CATALOG_MUX.lock().await;
     let raft = Arc::clone(&shared.raft);
     let queued = tokio::task::spawn_blocking(move || -> SqlResult<Vec<catalog::QueuedApply>> {
-        let mut guard = raft.write().unwrap();
+        let mut guard = raft.write().unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut to_put: Vec<(String, String)> = Vec::new();
         for (table, next_val, hwm_val) in entries {
             let cur = catalog::sequence_next_state(&guard, &table);
@@ -298,7 +298,7 @@ pub fn stage_local_sequences_in_batch(
     if staged.is_empty() {
         return Some(Vec::new());
     }
-    let guard = shared.raft.read().unwrap();
+    let guard = shared.raft.read().unwrap_or_else(std::sync::PoisonError::into_inner);
     if guard.apply_tx.is_some() || guard.local_sink.is_none() {
         return None;
     }
@@ -339,7 +339,7 @@ pub fn apply_local_sequence_updates(shared: &Shared, updates: Vec<(String, i64)>
     if updates.is_empty() {
         return;
     }
-    let mut guard = shared.raft.write().unwrap();
+    let mut guard = shared.raft.write().unwrap_or_else(std::sync::PoisonError::into_inner);
     for (k, val) in updates {
         let prev = state::raft_get(&guard, &k).parse::<i64>().unwrap_or(0);
         if val > prev {

@@ -109,6 +109,8 @@ pub fn decode_pg_param(raw: Option<&[u8]>, fmt: i16, oid: i32) -> Result<Value, 
         OID_TIMESTAMP => temporal::parse_datetime(text)
             .map(Value::DateTime)
             .ok_or_else(|| format!("invalid timestamp parameter '{text}'")),
+        OID_NUMERIC => Value::parse_decimal(text.trim())
+            .map_err(|e| format!("invalid numeric parameter '{text}': {e}")),
         _ => Ok(Value::Str(text.to_string())),
     }
 }

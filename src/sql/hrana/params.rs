@@ -57,7 +57,7 @@ pub fn rewrite_params(
             i = end;
             continue;
         }
-        let ch = sql[i..].chars().next().unwrap();
+        let Some(ch) = sql[i..].chars().next() else { break; };
         out.push(ch);
         i += ch.len_utf8();
     }

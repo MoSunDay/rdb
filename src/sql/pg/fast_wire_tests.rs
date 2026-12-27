@@ -19,7 +19,7 @@ use crate::sql::storage::schema::Value;
 use crate::state::{stub_raft, Mode, Shared};
 use crate::store::SyncMode;
 
-async fn open_test_shared(tag: &str) -> (Arc<Shared>, tempfile::TempDir) {
+pub(super) async fn open_test_shared(tag: &str) -> (Arc<Shared>, tempfile::TempDir) {
     let dir = tempfile::tempdir().expect("tempdir");
     let conf = crate::conf::Config {
         bind: format!("127.0.0.1:{tag}"),

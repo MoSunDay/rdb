@@ -316,8 +316,8 @@ fn finalize_batch(
     let parallel = dirty_vec.len() >= 64;
 
     let (encoded_postings, encoded_docs): (Vec<EncodedPostingOut>, Vec<EncodedDocOut>) = if parallel {
-        std::thread::scope(|s| {
-            let h_post = s.spawn(|| {
+        std::thread::scope(|s| -> Result<(Vec<EncodedPostingOut>, Vec<EncodedDocOut>), String> {
+            let h_post = s.spawn(|| -> Result<Vec<EncodedPostingOut>, String> {
                 let n = term_jobs.len();
                 if n >= 16 {
                     let mid = n / 2;
@@ -325,17 +325,18 @@ fn finalize_batch(
                     std::thread::scope(|s2| {
                         let hr = s2.spawn(|| right.into_iter().map(&encode_term_job).collect::<Vec<_>>());
                         let mut left_out: Vec<_> = term_jobs.into_iter().map(&encode_term_job).collect();
-                        left_out.extend(hr.join().unwrap());
-                        left_out
+                        let r_out = hr.join().map_err(|_| "es bulk posting sub-worker panicked".to_string())?;
+                        left_out.extend(r_out);
+                        Ok(left_out)
                     })
                 } else {
-                    term_jobs.into_iter().map(&encode_term_job).collect()
+                    Ok(term_jobs.into_iter().map(&encode_term_job).collect())
                 }
             });
             let docs_out = {
                 let mid = dirty_vec.len() / 2;
                 let (d_left, d_right) = dirty_vec.split_at(mid);
-                std::thread::scope(|s2| {
+                std::thread::scope(|s2| -> Result<Vec<EncodedDocOut>, String> {
                     let hr = s2.spawn(|| {
                         d_right
                             .iter()
@@ -346,12 +347,16 @@ fn finalize_batch(
                         .iter()
                         .map(|(id, (r, _))| (doc_key(prefix, ikey, id), r.as_ref().map(|x| encode_doc(x))))
                         .collect();
-                    left_out.extend(hr.join().unwrap());
-                    left_out
-                })
+                    let r_out = hr.join().map_err(|_| "es bulk doc sub-worker panicked".to_string())?;
+                    left_out.extend(r_out);
+                    Ok(left_out)
+                })?
             };
-            (h_post.join().unwrap(), docs_out)
-        })
+            let post_out = h_post
+                .join()
+                .map_err(|_| "es bulk posting worker panicked".to_string())??;
+            Ok((post_out, docs_out))
+        })?
     } else {
         let p_out = term_jobs.into_iter().map(encode_term_job).collect();
         let d_out = dirty_vec
@@ -448,7 +453,7 @@ pub async fn exec_chunk(
     }
 
     // Parallel pure JSON parse + tokenization across up to 4 threads for >= 64 ops (`17-4`).
-    let mut pre_parsed: Vec<Option<Result<DocRecordWithValue, &'static str>>> = if chunk.len() >= 64 {
+    let parsed_res: Result<Vec<Option<Result<DocRecordWithValue, &'static str>>>, ()> = if chunk.len() >= 64 {
         let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(2, 4);
         let slice_len = chunk.len().div_ceil(threads);
         std::thread::scope(|s| {
@@ -470,12 +475,15 @@ pub async fn exec_chunk(
                 .collect();
             let mut all = Vec::with_capacity(chunk.len());
             for h in handles {
-                all.extend(h.join().unwrap());
+                match h.join() {
+                    Ok(part) => all.extend(part),
+                    Err(_) => return Err(()),
+                }
             }
-            all
+            Ok(all)
         })
     } else {
-        chunk
+        Ok(chunk
             .iter()
             .map(|(op, src)| {
                 if op.action == "delete" || (!op.id.is_empty() && !valid_doc_id(&op.id)) {
@@ -484,7 +492,17 @@ pub async fn exec_chunk(
                     src.as_deref().map(|b| doc_record_and_value_of(&meta, b))
                 }
             })
-            .collect()
+            .collect())
+    };
+    let mut pre_parsed = match parsed_res {
+        Ok(v) => v,
+        Err(()) => {
+            return all_err(
+                chunk,
+                index,
+                &EsErr::new(500, "internal_error", "es bulk parse worker panicked"),
+            );
+        }
     };
 
     let empty_on_entry = meta.num_docs == 0;

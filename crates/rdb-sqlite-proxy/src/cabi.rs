@@ -61,7 +61,7 @@ type ExecCallback =
 fn set_db_error(db: &mut Sqlite3Handle, code: c_int, msg: &str) -> c_int {
     db.last_errcode = code;
     db.last_errmsg =
-        CString::new(msg.replace('\0', " ")).unwrap_or_else(|_| CString::new("error").unwrap());
+        CString::new(msg.replace('\0', " ")).unwrap_or_else(|_| c"error".to_owned());
     code
 }
 
@@ -127,7 +127,7 @@ pub unsafe extern "C" fn sqlite3_open_v2(
             let handle = Box::new(Sqlite3Handle {
                 proxy,
                 last_errcode: SQLITE_OK,
-                last_errmsg: CString::new("not an error").unwrap(),
+                last_errmsg: c"not an error".to_owned(),
             });
             *pp_db = Box::into_raw(handle);
             SQLITE_OK
@@ -236,7 +236,7 @@ pub unsafe extern "C" fn sqlite3_exec(
             let col_names: Vec<CString> = res
                 .columns
                 .iter()
-                .map(|c| CString::new(c.as_str()).unwrap_or_else(|_| CString::new("").unwrap()))
+                .map(|c| CString::new(c.replace('\0', " ")).unwrap_or_default())
                 .collect();
             let mut col_ptrs: Vec<*mut c_char> = col_names
                 .iter()
@@ -359,7 +359,7 @@ pub unsafe extern "C" fn sqlite3_step(stmt: *mut Sqlite3Stmt) -> c_int {
                     st.col_names = res
                         .columns
                         .iter()
-                        .map(|c| CString::new(c.as_str()).unwrap_or_else(|_| CString::new("").unwrap()))
+                        .map(|c| CString::new(c.replace('\0', " ")).unwrap_or_default())
                         .collect();
                 }
                 if st.text_cache.len() != st.col_names.len() {
