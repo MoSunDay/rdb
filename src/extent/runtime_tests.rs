@@ -286,9 +286,20 @@ async fn extent_runtime_node_id_prefix_and_full_protocol_wiring() {
     let rec = try_extent_recover_queue(&port, "/", "q.wire").unwrap();
     assert_eq!(rec.len(), 1);
     assert_eq!(rec[0].body, b"hello-amqp-extent");
+    let count_ext = || {
+        std::fs::read_dir(rdir.path().join("extents"))
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".ext"))
+            .count()
+    };
+    let ext_before_purge = count_ext();
+    assert!(ext_before_purge >= 2, "expected >=2 .ext files (kafka+amqp) before purge, got {ext_before_purge}");
     let cur = QueueCursor { head_offset: 1, ..Default::default() };
     assert!(try_extent_sync_cursor(&port, "/", "q.wire", &cur, Some(1)));
     assert!(try_extent_purge_queue(&port, "/", "q.wire"));
+    let ext_after_purge = count_ext();
+    assert!(ext_after_purge < ext_before_purge, "purge must reclaim AMQP .ext segment ({ext_before_purge} -> {ext_after_purge})");
 
     // HNSW SQ8 snapshot via hot_cache -> ExtentSnapshotStore
     let mat = VectorMatrix::from_doc_vectors(
@@ -303,12 +314,8 @@ async fn extent_runtime_node_id_prefix_and_full_protocol_wiring() {
     let loaded = load_snapshot(&rt.snapshot_store, "hnsw:idx-ext", "vec", None).await.unwrap();
     assert!(loaded.is_some(), "HNSW SQ8 snapshot must be stored in ExtentSnapshotStore");
 
-    let ext_count = std::fs::read_dir(rdir.path().join("extents"))
-        .unwrap()
-        .filter_map(|e| e.ok())
-        .filter(|e| e.file_name().to_string_lossy().ends_with(".ext"))
-        .count();
-    assert!(ext_count >= 3, "expected >=3 .ext files (kafka+amqp+hnsw), got {ext_count}");
+    let ext_count = count_ext();
+    assert!(ext_count >= 2 && ext_count > ext_after_purge, "expected kafka+hnsw .ext files after AMQP purge GC, got {ext_count}");
 
     detach_extent_runtime(&st);
     assert!(lookup_extent_runtime(&st).is_none());
