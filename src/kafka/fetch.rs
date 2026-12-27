@@ -145,7 +145,8 @@ pub async fn handle_fetch_vectored(
     keys.sort();
     keys.dedup();
 
-    let scan_once = || -> Result<ScanResult, String> {
+    let ert = crate::state::extent_runtime(shared);
+    let scan_once = || async {
         let mut parts: Vec<(String, Vec<PartOut>)> = Vec::with_capacity(topics.len());
         let mut total = 0usize;
         let mut live = false;
@@ -163,15 +164,39 @@ pub async fn handle_fetch_vectored(
                     },
                     Some((prefix, stream)) => {
                         live = true;
-                        read_partition(
-                            shared,
-                            &t.name,
-                            prefix,
-                            stream,
-                            g.partition,
-                            g.fetch_offset,
-                            g.budget,
-                        )?
+                        if let Some(rt) = ert.as_ref().filter(|_| g.partition >= 0) {
+                            match crate::extent::runtime::get_or_open_kafka_partition(rt, &t.name, g.partition as u32) {
+                                Ok(part) => {
+                                    let fr = super::extent_log::kafka_extent_fetch(&part, g.fetch_offset, g.budget.max(0) as usize).await;
+                                    PartOut {
+                                        partition: g.partition,
+                                        error: fr.error,
+                                        hwm: fr.hwm,
+                                        log_start_offset: fr.log_start_offset,
+                                        record_bytes: fr.record_bytes,
+                                        records: fr.batches,
+                                    }
+                                }
+                                Err(_) => PartOut {
+                                    partition: g.partition,
+                                    error: errors::UNKNOWN_SERVER_ERROR,
+                                    hwm: -1,
+                                    log_start_offset: -1,
+                                    record_bytes: 0,
+                                    records: Vec::new(),
+                                },
+                            }
+                        } else {
+                            read_partition(
+                                shared,
+                                &t.name,
+                                prefix,
+                                stream,
+                                g.partition,
+                                g.fetch_offset,
+                                g.budget,
+                            )?
+                        }
                     }
                 };
                 total += out.record_bytes;
@@ -179,12 +204,12 @@ pub async fn handle_fetch_vectored(
             }
             parts.push((t.name.clone(), outs));
         }
-        Ok((parts, total, live))
+        Ok::<ScanResult, String>((parts, total, live))
     };
 
     // Fast path (`21-5`): scan once BEFORE touching wait_hub so hot non-empty fetches
     // skip Arc<Waiter> + DashMap register/unregister completely.
-    let (first_parts, first_total, first_live) = scan_once()?;
+    let (first_parts, first_total, first_live) = scan_once().await?;
     if first_total >= min
         || deadline.is_none_or(|d| Instant::now() >= d)
         || keys.is_empty()
@@ -200,7 +225,7 @@ pub async fn handle_fetch_vectored(
         for k in &keys {
             wait::register_shared(&shared.wait_hub, k, &waiter);
         }
-        let (parts, total, live) = scan_once()?;
+        let (parts, total, live) = scan_once().await?;
         let spent = deadline.is_none_or(|d| Instant::now() >= d);
         if total >= min || spent || keys.is_empty() || !live {
             for k in &keys {

@@ -201,9 +201,11 @@ impl AmqpFastStore {
         };
         drop(entry);
         if let Some((snap, adv_head)) = sync_snap {
-            broker_store::save_cursor(port, vhost, queue, &snap);
-            if let Some(head) = adv_head {
-                let _ = log_truncate_before(port, &broker_store::log_topic(vhost, queue), 0, head);
+            if !super::extent_bridge::try_extent_sync_cursor(port, vhost, queue, &snap, adv_head) {
+                broker_store::save_cursor(port, vhost, queue, &snap);
+                if let Some(head) = adv_head {
+                    let _ = log_truncate_before(port, &broker_store::log_topic(vhost, queue), 0, head);
+                }
             }
             return;
         }
@@ -340,7 +342,19 @@ impl AmqpFastStore {
         }
         let mut job_err: Vec<Option<String>> = vec![None; wave.len()];
         for ((vhost, qname), (locs, entries)) in grouped {
-            match log_append(&rt.port, &broker_store::log_topic(&vhost, &qname), 0, &entries) {
+            let ext_res = if crate::state::lookup_extent_runtime_for_port(&rt.port).is_some() {
+                let raw_items: Vec<(i64, Vec<u8>)> =
+                    entries.iter().map(|e| (e.ts_ms, e.value.clone())).collect();
+                super::extent_bridge::try_extent_publish_encoded_batch(&rt.port, &vhost, &qname, raw_items)
+            } else {
+                None
+            };
+            let append_res = match ext_res {
+                Some(r) => r,
+                None => log_append(&rt.port, &broker_store::log_topic(&vhost, &qname), 0, &entries)
+                    .map_err(|e| e.to_string()),
+            };
+            match append_res {
                 Ok(base_off) => {
                     for (idx, (ji, ti)) in locs.into_iter().enumerate() {
                         wave[ji].targets[ti].msg.log_offset =
@@ -391,9 +405,11 @@ impl AmqpFastStore {
                 Some((cur, adv))
             });
             if let Some((cur, adv_head)) = snap {
-                broker_store::save_cursor(port, vhost, queue, &cur);
-                if let Some(head) = adv_head {
-                    let _ = log_truncate_before(port, &broker_store::log_topic(vhost, queue), 0, head);
+                if !super::extent_bridge::try_extent_sync_cursor(port, vhost, queue, &cur, adv_head) {
+                    broker_store::save_cursor(port, vhost, queue, &cur);
+                    if let Some(head) = adv_head {
+                        let _ = log_truncate_before(port, &broker_store::log_topic(vhost, queue), 0, head);
+                    }
                 }
             }
         }

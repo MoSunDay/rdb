@@ -287,6 +287,24 @@ async fn extent_process_chaos_e2e_sigkill_torn_tail_sigterm_and_metrics() {
     hrana_sql(&proc_addr(&n2, 11), &tok2, "INSERT INTO chaos_t VALUES (2, 'n2-pre-kill')").await;
     assert!(contains_bytes(&cmd_one_shot(&proc_addr(&n2, 0), &tok2, &[b"SET", b"rk", b"rv-pre"]).await, b"OK"));
 
+    // ES dense_vector + knn on node 1 persists RDBHNSW2 SQ8 snapshot directly onto 3-replica Extent Store!
+    let es_map = br#"{"mappings":{"properties":{"t":{"type":"text"},"v":{"type":"dense_vector","dims":4,"similarity":"cosine"}}}}"#;
+    assert_eq!(http_call(&proc_addr(&n1, 9), "PUT", "/es-ext", Some(&tok1), "Content-Type: application/json\r\n", es_map).await.0, 200);
+    for chunk in 0..2usize {
+        let mut bulk = String::with_capacity(140_000);
+        for i in 0..2048usize {
+            let id = chunk * 2048 + i;
+            let (a, b) = if id == 0 { (1.0, 0.0) } else { (0.01, (id % 97) as f32 + 1.0) };
+            bulk.push_str(&format!("{{\"index\":{{\"_index\":\"es-ext\",\"_id\":\"d{id}\"}}}}\n{{\"t\":\"x\",\"v\":[{a},{b},0,0]}}\n"));
+        }
+        assert_eq!(http_call(&proc_addr(&n1, 9), "POST", "/_bulk", Some(&tok1), "Content-Type: application/x-ndjson\r\n", bulk.as_bytes()).await.0, 200);
+    }
+    let es_knn = br#"{"knn":{"field":"v","query_vector":[1,0,0,0],"k":1,"num_candidates":4}}"#;
+    let (ks, kb) = http_call(&proc_addr(&n1, 9), "POST", "/es-ext/_search", Some(&tok1), "Content-Type: application/json\r\n", es_knn).await;
+    assert!(ks == 200 && String::from_utf8_lossy(&kb).contains("d0"), "es knn via ExtentRuntime failed: {ks}");
+    let (e1_all, e2_all, e3_all) = (ext_files(&n1.dir), ext_files(&n2.dir), ext_files(&n3.dir));
+    assert!(e1_all.len() >= 4 && e2_all.len() >= 4 && e3_all.len() >= 4, "S3+Kafka+AMQP+HNSW must each create distinct .ext replicas: n1={} n2={} n3={}", e1_all.len(), e2_all.len(), e3_all.len());
+
     // 2. Real OS SIGKILL on node 2 -> nodes 1 & 3 keep serving RPO=0 quorum reads & writes!
     proc_kill_sigkill(&mut n2);
     tokio::time::sleep(Duration::from_millis(50)).await;

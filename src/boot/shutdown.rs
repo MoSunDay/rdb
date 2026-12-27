@@ -51,6 +51,7 @@ pub async fn wait_for_signal() {
 /// Flush Lite offsets and checkpoint optional Turso WALs cleanly (zero-Raft).
 pub async fn drain_local_and_stop(shared: &Arc<state::Shared>) {
     flush_lite_offsets(shared).await;
+    state::detach_extent_runtime(&shared.store);
     #[cfg(feature = "turso-engine")]
     if tokio::time::timeout(Duration::from_secs(3), sql::turso::shutdown_all())
         .await
@@ -67,6 +68,7 @@ pub async fn drain_and_stop(
     http_store_slot: &StoreSlot,
 ) {
     flush_lite_offsets(shared).await;
+    state::detach_extent_runtime(&shared.store);
     #[cfg(feature = "turso-engine")]
     if tokio::time::timeout(Duration::from_secs(3), sql::turso::shutdown_all())
         .await

@@ -130,6 +130,44 @@ pub fn log_bounds_snapshot(log: &ExtentSegmentedLog) -> (u64, u64, u64, usize) {
     (st.log_start_offset, st.next_offset, st.epoch, st.segments.len())
 }
 
+/// Hydrate an unhydrated tail segment from `.ext` replicas after crash/restart (`RPO=0`).
+/// Steady-state fast path does only a single in-memory boolean check with zero I/O.
+pub async fn ensure_tail_hydrated(log: &ExtentSegmentedLog) -> ExtentResult<u64> {
+    let tail_meta = {
+        let st = log.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        match st.segments.last() {
+            Some(last) if !last.hydrated => Some((st.segments.len() - 1, last.meta.clone())),
+            _ => return Ok(st.next_offset),
+        }
+    };
+    if let Some((idx, meta)) = tail_meta {
+        let (sz, entries) = hydrate_segment_index(&log.cluster, &log.meta, &meta).await?;
+        let mut st = log.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut bumped = None;
+        if let Some(seg) = st.segments.get_mut(idx).filter(|s| s.meta.extent_id == meta.extent_id) {
+            if let Some(first_e) = entries.first() {
+                if seg.meta.min_ts == 0 {
+                    seg.meta.min_ts = first_e.ts_min;
+                }
+            }
+            if let Some(last_e) = entries.last() {
+                seg.meta.end_offset = seg.meta.end_offset.max(last_e.end_offset);
+                seg.meta.max_ts = seg.meta.max_ts.max(last_e.ts_max);
+                bumped = Some(seg.meta.end_offset);
+            }
+            seg.bytes_written = sz;
+            seg.last_ckpt_bytes = sz;
+            seg.entries = entries;
+            seg.hydrated = true;
+        }
+        if let Some(n) = bumped {
+            st.next_offset = st.next_offset.max(n);
+        }
+        return Ok(st.next_offset);
+    }
+    Ok(log_bounds_snapshot(log).1)
+}
+
 /// Append one batch (`record_count >= 1`) to 3-replica Extent Store (`RPO=0`), rolling & sealing on limit.
 pub async fn append_batch<F>(
     log: &ExtentSegmentedLog,
@@ -145,6 +183,7 @@ where
     if record_count == 0 {
         return Err(ExtentError::InvalidArg("record_count must be >= 1".into()));
     }
+    ensure_tail_hydrated(log).await?;
     let frame_overhead = (CHUNK_HEADER_LEN + LOGE_HDR_LEN + CHUNK_TRAILER_LEN) as u64;
     let need_bytes = frame_overhead + payload.len() as u64;
     let (epoch, base_offset, need_roll, old_active) = {
@@ -262,13 +301,14 @@ pub async fn fetch_range(
     max_bytes: usize,
 ) -> ExtentResult<FetchRangeResult> {
     let budget = max_bytes.max(1);
+    ensure_tail_hydrated(log).await?;
     let (hwm, log_start, candidates): (u64, u64, Vec<(usize, LogSegmentMeta, bool)>) = {
         let st = log.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let cands = st
             .segments
             .iter()
             .enumerate()
-            .filter(|(_, s)| s.meta.end_offset > from_offset)
+            .filter(|(_, s)| !s.hydrated || s.meta.end_offset > from_offset)
             .map(|(i, s)| (i, s.meta.clone(), s.hydrated))
             .collect();
         (st.next_offset, st.log_start_offset, cands)
@@ -431,6 +471,7 @@ where
     if items.is_empty() {
         return Ok(Vec::new());
     }
+    ensure_tail_hydrated(log).await?;
     let frame_oh = (CHUNK_HEADER_LEN + LOGE_HDR_LEN + CHUNK_TRAILER_LEN) as u64;
     let wave_bytes: u64 = items.iter().map(|it| frame_oh + it.payload.len() as u64).sum();
 

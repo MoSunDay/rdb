@@ -512,14 +512,45 @@ pub fn get_or_build_hnsw_sq8(
     }
     let fp = hnsw_persist::corpus_fingerprint(&mat.docids, mat.dim, &mat.data_f32);
     let skey = hnsw_persist::hnsw_snapshot_key(prefix, index, field);
-    let built = match hnsw_persist::load_hnsw_sq8_from_store(store, &skey, fp) {
-        Ok(Some(loaded)) if loaded.metric == metric && loaded.levels.len() == mat.len() => {
-            Arc::new(loaded)
-        }
-        _ => {
-            let fresh = hnsw_par_build::hnsw_sq8_from_matrix_parallel(mat, metric, HnswParams::default());
-            let _ = hnsw_persist::save_hnsw_sq8_to_store(store, &skey, &fresh, fp);
-            Arc::new(fresh)
+    let ert = crate::state::lookup_extent_runtime(store);
+    let (ext_ns, ext_name) = (
+        format!("hnsw:{}", String::from_utf8_lossy(index)),
+        String::from_utf8_lossy(field).into_owned(),
+    );
+    let loaded_ext = ert.as_ref().and_then(|rt| {
+        crate::extent::runtime::run_extent_sync(
+            rt,
+            crate::extent::snapshot_store::load_snapshot(&rt.snapshot_store, &ext_ns, &ext_name, Some(fp)),
+        )
+        .ok()
+        .flatten()
+        .and_then(|(_, raw)| hnsw_persist::decode_hnsw_sq8(&raw, Some(fp)).ok())
+        .filter(|g| g.metric == metric && g.levels.len() == mat.len())
+    });
+    let built = if let Some(loaded) = loaded_ext {
+        Arc::new(loaded)
+    } else {
+        match hnsw_persist::load_hnsw_sq8_from_store(store, &skey, fp) {
+            Ok(Some(loaded)) if loaded.metric == metric && loaded.levels.len() == mat.len() => {
+                Arc::new(loaded)
+            }
+            _ => {
+                let fresh = hnsw_par_build::hnsw_sq8_from_matrix_parallel(mat, metric, HnswParams::default());
+                let saved_ext = ert.as_ref().is_some_and(|rt| {
+                    let blob = hnsw_persist::encode_hnsw_sq8(&fresh, fp);
+                    crate::extent::runtime::run_extent_sync(
+                        rt,
+                        crate::extent::snapshot_store::write_snapshot(
+                            &rt.snapshot_store, &ext_ns, &ext_name, "hnsw_sq8", 1, fp, &blob,
+                        ),
+                    )
+                    .is_ok()
+                });
+                if !saved_ext {
+                    let _ = hnsw_persist::save_hnsw_sq8_to_store(store, &skey, &fresh, fp);
+                }
+                Arc::new(fresh)
+            }
         }
     };
     *idx.hnsw_sq8.write() = Some((dim, mcode, Arc::clone(&built)));

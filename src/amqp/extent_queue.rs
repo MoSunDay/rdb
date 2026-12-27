@@ -13,7 +13,10 @@ use crate::amqp::broker_store::StoredMessage;
 use crate::amqp::fast_codec::{decode_stored_message, encode_stored_message};
 use crate::amqp::fast_store_cursor::AckRangeSet;
 use crate::extent::gc::{drain_orphan_gc_queue, GcReclaimStats};
+use crate::amqp::broker_store::QueueCursor;
+use crate::amqp::fast_store::to_extent_cursor_meta;
 use crate::extent::log_bridge::{
+    append_batches_wave,
     append_batch, fence_and_promote_leader, fetch_range, log_bounds_snapshot, open_segmented_log,
     truncate_before, ExtentSegmentedLog, WaveAppendItem,
 };
@@ -255,4 +258,82 @@ pub async fn amqp_extent_publish_coalesced(
         )
         .await?;
     Ok(res.base_offset)
+}
+
+
+/// Append a batch of pre-encoded AMQP messages in ONE 3-replica wave (`1x fdatasync`, `RPO=0`, `26-2`).
+pub async fn amqp_extent_publish_encoded_batch(
+    q: &AmqpExtentQueue,
+    items: Vec<(i64, Vec<u8>)>,
+) -> ExtentResult<u64> {
+    if items.is_empty() {
+        return Ok(log_bounds_snapshot(&q.log).1);
+    }
+    let wave: Vec<WaveAppendItem> = items
+        .into_iter()
+        .map(|(ts, payload)| WaveAppendItem { record_count: 1, ts_min: ts, ts_max: ts, payload })
+        .collect();
+    let vhost = q.vhost.clone();
+    let queue = q.queue.clone();
+    let meta_c = Arc::clone(&q.log.meta);
+    let outs = append_batches_wave(&q.log, wave, |_, _, _| {}, move |seg| {
+        let am = amqp_meta_from_seg(seg);
+        put_amqp_queue_seg(&meta_c, &vhost, &queue, seg.base_offset, &am)
+    })
+    .await?;
+    Ok(outs.first().map(|r| r.base_offset).unwrap_or(0))
+}
+
+/// Sync a compacted `QueueCursor` to ORkv Meta Plane & O(1) reclaim sealed Extent segments (`26-2`).
+pub async fn amqp_extent_sync_cursor(
+    q: &AmqpExtentQueue,
+    cur: &QueueCursor,
+    adv_head: Option<u64>,
+) -> ExtentResult<()> {
+    {
+        let mut st = q.ack.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        st.head_offset = st.head_offset.max(cur.head_offset);
+        st.acked = AckRangeSet::from_cursor(cur);
+    }
+    let cm = to_extent_cursor_meta(cur, now_ms());
+    put_amqp_cursor(&q.log.meta, &q.vhost, &q.queue, &cm)?;
+    if let Some(head) = adv_head {
+        let vhost = q.vhost.clone();
+        let queue = q.queue.clone();
+        let meta_c = Arc::clone(&q.log.meta);
+        let (_, _, epoch, _) = log_bounds_snapshot(&q.log);
+        let rep = truncate_before(&q.log, head, move |seg| {
+            let am = amqp_meta_from_seg(seg);
+            delete_amqp_queue_seg_and_enqueue_gc(&meta_c, &vhost, &queue, seg.base_offset, &am, epoch)
+        })
+        .await?;
+        if rep.deleted_segments > 0 {
+            let _ = drain_orphan_gc_queue(&q.log.meta, &q.log.cluster).await?;
+        }
+    }
+    Ok(())
+}
+
+/// Purge all Extent segments up to current HWM and reset cursor (`26-2`).
+pub async fn amqp_extent_purge_all(q: &AmqpExtentQueue) -> ExtentResult<()> {
+    let (_, hwm, epoch, _) = log_bounds_snapshot(&q.log);
+    {
+        let mut st = q.ack.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        st.head_offset = hwm;
+        st.acked = AckRangeSet::default();
+    }
+    let cm = AmqpQueueCursorMeta { head_offset: hwm, acked_ranges: Vec::new(), updated_ms: now_ms() };
+    put_amqp_cursor(&q.log.meta, &q.vhost, &q.queue, &cm)?;
+    let vhost = q.vhost.clone();
+    let queue = q.queue.clone();
+    let meta_c = Arc::clone(&q.log.meta);
+    let rep = truncate_before(&q.log, hwm, move |seg| {
+        let am = amqp_meta_from_seg(seg);
+        delete_amqp_queue_seg_and_enqueue_gc(&meta_c, &vhost, &queue, seg.base_offset, &am, epoch)
+    })
+    .await?;
+    if rep.deleted_segments > 0 {
+        let _ = drain_orphan_gc_queue(&q.log.meta, &q.log.cluster).await?;
+    }
+    Ok(())
 }

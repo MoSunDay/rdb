@@ -166,7 +166,7 @@ pub async fn run_native_cluster(mut c: conf::Config, collector: Arc<monitor::Col
             std::process::exit(1);
         }
     };
-    crate::boot::fronts::spawn_protocol_fronts(&c, &shared);
+    crate::boot::fronts::spawn_protocol_fronts(&c, &shared).await;
     eprintln!(
         "[orkv-cluster] node={} role={} repl={} resp={} (slot-free native cluster ready)",
         init_status.node_id,

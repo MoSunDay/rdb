@@ -166,6 +166,21 @@ async fn produce_one(
         }
     };
     let raw = target.records.as_deref().ok_or(errors::CORRUPT_MESSAGE)?; // null records: nothing to append
+    if target.partition >= 0 {
+        if let Some(ert) = crate::state::extent_runtime(shared) {
+            let part = crate::extent::runtime::get_or_open_kafka_partition(&ert, topic, target.partition as u32)
+                .map_err(|_| errors::UNKNOWN_SERVER_ERROR)?;
+            let res = super::extent_log::kafka_extent_produce_coalesced(&part, raw)
+                .await
+                .map_err(|(code, _)| code)?;
+            let mut stream = parent.clone();
+            stream.push(b'/');
+            stream.extend_from_slice(&child);
+            let mkey = model::meta_key(&prefix, &stream);
+            crate::ds::wait::notify(&shared.wait_hub, &mkey);
+            return Ok(res.base_offset);
+        }
+    }
     let pre_now = expire::now_ms();
     if let Some(fast) = batch_codec::try_prepare_fast_kblk(raw, pre_now as i64)
         .map_err(classify_parse_err)?

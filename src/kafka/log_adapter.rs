@@ -274,6 +274,26 @@ async fn delete_records_one(
         Ok(None) => return (-1, errors::UNKNOWN_TOPIC_OR_PARTITION),
         Err(_) => return (-1, errors::UNKNOWN_SERVER_ERROR),
     };
+    if partition >= 0 {
+        if let Some(ert) = crate::state::extent_runtime(shared) {
+            let Ok(part) = crate::extent::runtime::get_or_open_kafka_partition(&ert, topic, partition as u32) else {
+                return (-1, errors::UNKNOWN_SERVER_ERROR);
+            };
+            let (lwm, hwm, _, _) = crate::extent::log_bridge::log_bounds_snapshot(&part.log);
+            let target = if req_offset == -1 { hwm } else if req_offset < 0 || (req_offset as u64) > hwm {
+                return (-1, errors::OFFSET_OUT_OF_RANGE);
+            } else {
+                (req_offset as u64).max(lwm)
+            };
+            return match super::extent_log::kafka_extent_delete_records_before(&part, target).await {
+                Ok(_) => {
+                    let (new_lwm, _, _, _) = crate::extent::log_bridge::log_bounds_snapshot(&part.log);
+                    (new_lwm.max(target) as i64, errors::NONE)
+                }
+                Err(_) => (-1, errors::UNKNOWN_SERVER_ERROR),
+            };
+        }
+    }
     let mut stream = parent.to_vec();
     stream.push(b'/');
     stream.extend_from_slice(&child);

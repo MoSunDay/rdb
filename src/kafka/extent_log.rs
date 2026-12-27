@@ -15,7 +15,7 @@ use bytes::Bytes;
 use dashmap::DashMap;
 
 use crate::extent::gc::{drain_orphan_gc_queue, GcReclaimStats};
-use crate::extent::log_bridge::{
+use crate::extent::log_bridge::{ensure_tail_hydrated, 
     append_batch, append_batches_wave, fence_and_promote_leader, fetch_range, log_bounds_snapshot,
     open_segmented_log, truncate_before, ExtentSegmentedLog, TruncateReport, WaveAppendItem,
 };
@@ -177,6 +177,7 @@ pub async fn kafka_extent_produce(
     let hdr = validate_record_batch_v2(raw_batch)
         .map_err(|code| (code, "invalid RecordBatch v2".to_string()))?;
 
+    let _ = ensure_tail_hydrated(&part.log).await;
     let (_, cur_next, cur_epoch, _) = log_bounds_snapshot(&part.log);
     if hdr.producer_id >= 0 {
         let prev = get_producer_part_state(&part.log.meta, &part.topic, part.partition, hdr.producer_id)

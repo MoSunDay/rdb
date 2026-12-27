@@ -50,22 +50,43 @@ fn map_port(e: crate::storage_port::types::PortError) -> ExtentError {
 }
 
 /// Open an [`ExtentMetaPlane`] backed by `port`, hydrating monotonic `ExtentId` allocator.
-pub fn open_meta_plane(port: Arc<StoragePort>) -> ExtentResult<Arc<ExtentMetaPlane>> {
+/// When `node_id > 0`, the top 16 bits of allocated `ExtentId`s encode `(node_id & 0xFFFF) << 48`
+/// so independent cluster nodes sharing a multi-node Extent peer mesh never collide on `ExtentId`.
+pub fn open_meta_plane_for_node(
+    port: Arc<StoragePort>,
+    node_id: u64,
+) -> ExtentResult<Arc<ExtentMetaPlane>> {
     let ledger = storage_port::kv_scan_prefix(&port, META_CF, &extent_ledger_prefix(), 0)
         .map_err(map_port)?;
-    let mut max_eid = 0u64;
+    let prefix = (node_id & 0xFFFF) << 48;
+    let seq_mask = 0x0000_FFFF_FFFF_FFFFu64;
+    let mut max_seq = 0u64;
     for (_, v) in ledger {
         if let Ok(em) = dec::<ExtentMeta>(&v) {
-            max_eid = max_eid.max(em.extent_id);
+            if node_id == 0 {
+                max_seq = max_seq.max(em.extent_id);
+            } else if (em.extent_id & !seq_mask) == prefix {
+                max_seq = max_seq.max(em.extent_id & seq_mask);
+            }
         }
     }
+    let next_id = if node_id == 0 {
+        max_seq.saturating_add(1)
+    } else {
+        prefix | max_seq.saturating_add(1).min(seq_mask)
+    };
     Ok(Arc::new(ExtentMetaPlane {
         port,
         ledger_mu: Mutex::new(()),
         coalescer: Arc::new(MetaWriteCoalescer::new()),
-        next_extent_id: AtomicU64::new(max_eid + 1),
+        next_extent_id: AtomicU64::new(next_id),
         next_version_id: AtomicU64::new(now_ms().max(1) << 16),
     }))
+}
+
+/// Open an [`ExtentMetaPlane`] backed by `port`, hydrating monotonic `ExtentId` allocator.
+pub fn open_meta_plane(port: Arc<StoragePort>) -> ExtentResult<Arc<ExtentMetaPlane>> {
+    open_meta_plane_for_node(port, 0)
 }
 
 pub fn alloc_extent_id(mp: &ExtentMetaPlane) -> ExtentId { mp.next_extent_id.fetch_add(1, Ordering::AcqRel) }

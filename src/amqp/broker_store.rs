@@ -64,6 +64,9 @@ pub fn persist_message(
     queue: &str,
     msg: &StoredMessage,
 ) -> Result<u64, String> {
+    if let Some(res) = super::extent_bridge::try_extent_persist_one(port, vhost, queue, msg) {
+        return res;
+    }
     let payload = super::fast_codec::encode_stored_message(msg)?;
     let input = LogAppendInput {
         ts_ms: msg.enqueued_ms as i64,
@@ -94,6 +97,9 @@ pub fn mark_acked(port: &StoragePort, vhost: &str, queue: &str, offset: u64) {
 
 /// Purge all persisted records of a queue by truncating `LogPort` to `next_offset`.
 pub fn purge_queue_log(port: &StoragePort, vhost: &str, queue: &str) {
+    if super::extent_bridge::try_extent_purge_queue(port, vhost, queue) {
+        return;
+    }
     let topic = log_topic(vhost, queue);
     if let Ok(b) = log_bounds(port, &topic, 0) {
         let cur = QueueCursor {
@@ -114,6 +120,9 @@ pub fn delete_queue_log(port: &StoragePort, vhost: &str, queue: &str) {
 
 /// Recover all surviving unacked persistent messages for `(vhost, queue)` on restart.
 pub fn recover_queue_messages(port: &StoragePort, vhost: &str, queue: &str) -> Vec<StoredMessage> {
+    if let Some(msgs) = super::extent_bridge::try_extent_recover_queue(port, vhost, queue) {
+        return msgs;
+    }
     let topic = log_topic(vhost, queue);
     let cur = load_cursor(port, vhost, queue);
     let acked = super::fast_store_cursor::AckRangeSet::from_cursor(&cur);

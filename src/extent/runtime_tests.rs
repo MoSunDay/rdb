@@ -174,3 +174,142 @@ async fn extent_runtime_boot_cli_parsers_s3_and_prometheus_metrics() {
     s3_task.abort();
     stop_extent_runtime(&rt);
 }
+
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn extent_runtime_node_id_prefix_and_full_protocol_wiring() {
+    use crate::amqp::broker_store::{QueueCursor, StoredMessage};
+    use crate::amqp::extent_bridge::{
+        try_extent_persist_one, try_extent_purge_queue, try_extent_recover_queue,
+        try_extent_sync_cursor,
+    };
+    use crate::amqp::codec::BasicProperties;
+    use crate::extent::meta_plane::{alloc_extent_id, open_meta_plane_for_node, put_extent_meta};
+    use crate::extent::meta_schema::ExtentMeta;
+    use crate::extent::runtime::get_or_open_kafka_partition;
+    use crate::extent::snapshot_store::load_snapshot;
+    use crate::extent::types::ExtentState;
+    use crate::kafka::extent_log::{kafka_extent_fetch, kafka_extent_produce};
+    use crate::search::ann::hnsw::HnswMetric;
+    use crate::search::hot_cache::get_or_build_hnsw_sq8;
+    use crate::search::vecmath::VectorMatrix;
+    use crate::state::{attach_extent_runtime, detach_extent_runtime, lookup_extent_runtime};
+    use crate::storage_port::orkv_adapter::OrkvHandle;
+    use crate::store;
+
+    // 1. Distinct node_ids produce collision-free ExtentIds & recover monotonically across reopen.
+    let dir1 = tempfile::tempdir().unwrap();
+    let dir2 = tempfile::tempdir().unwrap();
+    let p1 = Arc::new(StoragePort::Orkv(open_orkv_handle(&dir1.path().join("orkv")).unwrap()));
+    let p2 = Arc::new(StoragePort::Orkv(open_orkv_handle(&dir2.path().join("orkv")).unwrap()));
+    let mp1 = open_meta_plane_for_node(Arc::clone(&p1), 1).unwrap();
+    let mp2 = open_meta_plane_for_node(Arc::clone(&p2), 2).unwrap();
+    let e1 = alloc_extent_id(&mp1);
+    let e2 = alloc_extent_id(&mp2);
+    assert_eq!(e1 >> 48, 1);
+    assert_eq!(e2 >> 48, 2);
+    assert_ne!(e1, e2);
+    put_extent_meta(
+        &mp1,
+        &ExtentMeta {
+            extent_id: e1,
+            epoch: 1,
+            state: ExtentState::Open,
+            size: 0,
+            replicas: vec![],
+            ec_stripe: None,
+            live_bytes: 0,
+            dead_bytes: 0,
+            refcount: 1,
+        },
+    )
+    .unwrap();
+    let mp1_re = open_meta_plane_for_node(p1, 1).unwrap();
+    assert_eq!(alloc_extent_id(&mp1_re), e1 + 1);
+
+    // 2. Attach ExtentRuntime to Store -> Kafka, AMQP bridge & HNSW SQ8 snapshot all land in .ext!
+    let rdir = tempfile::tempdir().unwrap();
+    let st_path = rdir.path().join("store");
+    let st = Arc::new(store::open(st_path.to_str().unwrap()).unwrap());
+    let port = Arc::new(StoragePort::Orkv(OrkvHandle::ViaStore(Arc::clone(&st))));
+    let rt = start_extent_runtime(
+        rdir.path(),
+        Arc::clone(&port),
+        ExtentRuntimeConfig {
+            bind: "127.0.0.1:0".into(),
+            node_id: 7,
+            peers: vec![],
+            ec_scheme: None,
+            gc_interval_ms: 0,
+            cold_ec_min_bytes: 16 * 1024 * 1024,
+            replication_factor: 1,
+        },
+    )
+    .await
+    .unwrap();
+    attach_extent_runtime(&st, Arc::clone(&rt));
+    assert!(lookup_extent_runtime(&st).is_some());
+
+    // Kafka partition via ExtentRuntime
+    let kp = get_or_open_kafka_partition(&rt, "wire-topic", 0).unwrap();
+    let batch = build_idempotent_batch(
+        0,
+        1,
+        1,
+        0,
+        0,
+        0,
+        &[BatchRecord {
+            key: Some(b"k"),
+            value: Some(b"v-ext"),
+            timestamp_delta: 0,
+            headers: vec![],
+        }],
+    );
+    let pres = kafka_extent_produce(&kp, &batch).await.unwrap();
+    assert_eq!(pres.base_offset, 0);
+    let fetched = kafka_extent_fetch(&kp, 0, 64 * 1024).await;
+    assert_eq!(fetched.batches.len(), 1);
+
+    // AMQP durable queue via extent_bridge
+    let msg = StoredMessage {
+        log_offset: None,
+        exchange: String::new(),
+        routing_key: "q.wire".into(),
+        props: BasicProperties { delivery_mode: Some(2), ..Default::default() },
+        body: b"hello-amqp-extent".to_vec(),
+        redelivered: false,
+        enqueued_ms: 1,
+        expires_ms: None,
+    };
+    assert!(matches!(try_extent_persist_one(&port, "/", "q.wire", &msg), Some(Ok(_))));
+    let rec = try_extent_recover_queue(&port, "/", "q.wire").unwrap();
+    assert_eq!(rec.len(), 1);
+    assert_eq!(rec[0].body, b"hello-amqp-extent");
+    let cur = QueueCursor { head_offset: 1, ..Default::default() };
+    assert!(try_extent_sync_cursor(&port, "/", "q.wire", &cur, Some(1)));
+    assert!(try_extent_purge_queue(&port, "/", "q.wire"));
+
+    // HNSW SQ8 snapshot via hot_cache -> ExtentSnapshotStore
+    let mat = VectorMatrix::from_doc_vectors(
+        4,
+        vec![
+            (b"d1".to_vec(), vec![1.0, 0.0, 0.0, 0.0]),
+            (b"d2".to_vec(), vec![0.0, 1.0, 0.0, 0.0]),
+        ],
+    );
+    let h1 = get_or_build_hnsw_sq8(&st, b"kv/", b"idx-ext", b"vec", &mat, HnswMetric::Cosine);
+    assert_eq!(h1.levels.len(), 2);
+    let loaded = load_snapshot(&rt.snapshot_store, "hnsw:idx-ext", "vec", None).await.unwrap();
+    assert!(loaded.is_some(), "HNSW SQ8 snapshot must be stored in ExtentSnapshotStore");
+
+    let ext_count = std::fs::read_dir(rdir.path().join("extents"))
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".ext"))
+        .count();
+    assert!(ext_count >= 3, "expected >=3 .ext files (kafka+amqp+hnsw), got {ext_count}");
+
+    detach_extent_runtime(&st);
+    assert!(lookup_extent_runtime(&st).is_none());
+}

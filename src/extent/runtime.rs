@@ -10,14 +10,17 @@ use std::time::Duration;
 
 use tokio::task::JoinHandle;
 
-use crate::kafka::extent_log::KafkaExtentRegistry;
+use dashmap::DashMap;
+
+use crate::amqp::extent_queue::AmqpExtentQueue;
+use crate::kafka::extent_log::{open_kafka_extent_partition, KafkaExtentPartition, KafkaExtentRegistry};
 use crate::s3::cluster_backend::{new_s3_cluster_backend, S3ClusterBackend};
 use crate::storage_port::StoragePort;
 
 use super::erasure::EcScheme;
 use super::gc::drain_orphan_gc_queue;
 use super::local_store::{open_local_extent_store, LocalExtentStore};
-use super::meta_plane::{list_extent_metas, open_meta_plane, ExtentMetaPlane};
+use super::meta_plane::{list_extent_metas, open_meta_plane_for_node, ExtentMetaPlane};
 use super::placement::{
     new_placement_registry, upsert_storage_node, PlacementRegistry, StorageNodeInfo,
 };
@@ -73,7 +76,10 @@ pub struct ExtentRuntime {
     pub placement: Arc<PlacementRegistry>,
     pub s3_backend: Arc<S3ClusterBackend>,
     pub kafka_registry: Arc<KafkaExtentRegistry>,
+    pub amqp_queues: DashMap<(String, String), Arc<AmqpExtentQueue>>,
     pub snapshot_store: Arc<ExtentSnapshotStore>,
+    pub replication_factor: usize,
+    pub rt_handle: tokio::runtime::Handle,
     pub metrics: Arc<ExtentRuntimeMetrics>,
     server: Mutex<Option<ExtentServerHandle>>,
     shutdown: Arc<AtomicBool>,
@@ -140,9 +146,9 @@ pub async fn start_extent_runtime(
     let local_store = open_local_extent_store(&data_dir.join("extents"), ext_cfg.clone())?;
     let srv = start_extent_server(&cfg.bind, Arc::clone(&local_store), ext_cfg.clone()).await?;
     let local_addr = srv.local_addr.to_string();
-    let meta = open_meta_plane(port)?;
-    let placement = new_placement_registry();
     let node_id = cfg.node_id.max(1);
+    let meta = open_meta_plane_for_node(port, node_id)?;
+    let placement = new_placement_registry();
     upsert_storage_node(
         &placement,
         StorageNodeInfo {
@@ -231,7 +237,10 @@ pub async fn start_extent_runtime(
         placement,
         s3_backend,
         kafka_registry,
+        amqp_queues: DashMap::new(),
         snapshot_store,
+        replication_factor: rf,
+        rt_handle: tokio::runtime::Handle::current(),
         metrics,
         server: Mutex::new(Some(srv)),
         shutdown,
@@ -299,4 +308,41 @@ pub fn extent_prometheus_metrics(rt: &ExtentRuntime) -> String {
         rt.metrics.ec_extents_converted.load(Ordering::Relaxed),
         rt.metrics.ec_bytes_saved.load(Ordering::Relaxed),
     )
+}
+
+
+/// Run an async Extent operation safely from either a Tokio worker thread (`block_in_place`)
+/// or an external OS thread (e.g., `AmqpFastStore` leader loop) (`26-2`).
+pub fn run_extent_sync<F, T>(rt: &ExtentRuntime, fut: F) -> T
+where
+    F: std::future::Future<Output = T>,
+{
+    if tokio::runtime::Handle::try_current().is_ok() {
+        tokio::task::block_in_place(|| rt.rt_handle.block_on(fut))
+    } else {
+        rt.rt_handle.block_on(fut)
+    }
+}
+
+/// Lazily open & cache one Kafka partition backed by `ExtentRuntime` (`26-2`).
+pub fn get_or_open_kafka_partition(
+    rt: &ExtentRuntime,
+    topic: &str,
+    partition: u32,
+) -> ExtentResult<Arc<KafkaExtentPartition>> {
+    if let Some(hit) = rt.kafka_registry.get(topic, partition) {
+        return Ok(hit);
+    }
+    let opened = open_kafka_extent_partition(
+        topic.to_string(),
+        partition,
+        Arc::clone(&rt.cluster),
+        Arc::clone(&rt.meta),
+        Arc::clone(&rt.placement),
+        rt.replication_factor,
+        1,
+        rt.cluster.cfg.segment_max_bytes,
+    )?;
+    rt.kafka_registry.register(Arc::clone(&opened));
+    Ok(rt.kafka_registry.get(topic, partition).unwrap_or(opened))
 }

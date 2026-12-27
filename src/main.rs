@@ -441,7 +441,7 @@ async fn run_legacy_raft_main(
             std::process::exit(1);
         }
     };
-    boot::fronts::spawn_protocol_fronts(&conf, &shared);
+    boot::fronts::spawn_protocol_fronts(&conf, &shared).await;
 
     tokio::select! {
         _ = resp::serve(listener, Arc::clone(&shared)) => {}

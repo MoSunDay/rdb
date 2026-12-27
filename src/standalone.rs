@@ -304,6 +304,7 @@ pub(crate) async fn run_no_raft(
     crate::boot::recover_sql_floor(&shared);
     crate::boot::spawn_background_sweeps(&shared);
 
+    crate::boot::fronts::spawn_protocol_fronts(&conf, &shared).await;
     if !conf.http_address.is_empty() {
         spawn_no_raft_control(
             conf.http_address.clone(),
@@ -322,7 +323,6 @@ pub(crate) async fn run_no_raft(
             std::process::exit(1);
         }
     };
-    crate::boot::fronts::spawn_protocol_fronts(&conf, &shared);
     eprintln!("[standalone] zero-raft pure-local mode ready");
     tokio::select! {
         _ = resp::serve(listener, Arc::clone(&shared)) => {}

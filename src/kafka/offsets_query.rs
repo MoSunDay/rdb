@@ -108,6 +108,30 @@ fn resolve(shared: &Shared, topic: &str, q: &OffsetQuery) -> Result<OffsetOut, S
     let Some(child) = mapping::partition_queue(&shared.store, &prefix, parent, q.partition)? else {
         return Ok(miss(errors::UNKNOWN_TOPIC_OR_PARTITION));
     };
+    if q.partition >= 0 {
+        if let Some(ert) = state::extent_runtime(shared) {
+            let part = crate::extent::runtime::get_or_open_kafka_partition(&ert, topic, q.partition as u32)
+                .map_err(|e| format!("extent open partition: {e}"))?;
+            let _ = crate::extent::runtime::run_extent_sync(
+                &ert,
+                crate::extent::log_bridge::ensure_tail_hydrated(&part.log),
+            );
+            let (lwm, hwm, _, _) = crate::extent::log_bridge::log_bounds_snapshot(&part.log);
+            return Ok(match q.timestamp {
+                -2 => OffsetOut { error: errors::NONE, offset: lwm as i64, timestamp: -1 },
+                -1 | -3 => OffsetOut { error: errors::NONE, offset: hwm as i64, timestamp: -1 },
+                ts => {
+                    let segs = crate::extent::meta_plane::list_kafka_segments(&ert.meta, topic, q.partition as u32)
+                        .unwrap_or_default();
+                    if let Some(seg) = segs.into_iter().find(|s| s.max_ts >= ts) {
+                        OffsetOut { error: errors::NONE, offset: seg.base_offset as i64, timestamp: seg.min_ts }
+                    } else {
+                        OffsetOut { error: errors::NONE, offset: -1, timestamp: -1 }
+                    }
+                }
+            });
+        }
+    }
     let mut stream = parent.to_vec();
     stream.push(b'/');
     stream.extend_from_slice(&child);
