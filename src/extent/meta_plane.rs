@@ -220,6 +220,30 @@ pub fn put_object_cas(
     }
 }
 
+/// Batch CAS-update multiple S3 [`ObjectManifest`]s in 1 atomic coalesced wave (`27-2`, `RPO=0`).
+pub fn put_objects_cas_batch(
+    mp: &ExtentMetaPlane,
+    bucket: &str,
+    updates: Vec<(ObjectManifest, Option<u64>)>,
+) -> ExtentResult<Vec<ExtentResult<u64>>> {
+    let ops: Vec<MetaWriteOp> = updates
+        .into_iter()
+        .map(|(manifest, expected_version_id)| MetaWriteOp::PutObjectCas {
+            bucket: bucket.to_string(),
+            manifest,
+            expected_version_id,
+        })
+        .collect();
+    let outcomes = mp.coalescer.submit_batch_sync(mp, ops)?;
+    Ok(outcomes
+        .into_iter()
+        .map(|r| match r? {
+            MetaWriteOutcome::PutVersion(v) => Ok(v),
+            _ => Err(ExtentError::Protocol("unexpected meta put outcome".into())),
+        })
+        .collect())
+}
+
 /// Non-blocking async 1-wave group-commit `put_object_cas` (`24-2`, `RPO=0`).
 pub async fn put_object_cas_async(
     mp: &Arc<ExtentMetaPlane>,
@@ -603,5 +627,23 @@ pub fn complete_gc_entry(mp: &ExtentMetaPlane, extent_id: ExtentId) -> ExtentRes
     let mut wb = new_batch();
     batch_delete(&mut wb, META_CF, gc_queue_key(extent_id));
     batch_delete(&mut wb, META_CF, extent_ledger_key(extent_id));
+    storage_port::kv_write_batch(&mp.port, wb).map_err(map_port)
+}
+/// Atomically persist multiple `ExtentMeta` updates & `GcQueueEntry` records in 1 WriteBatch (`27-2`).
+pub fn enqueue_gc_batch(mp: &ExtentMetaPlane, metas: &[ExtentMeta], entries: &[GcQueueEntry]) -> ExtentResult<()> {
+    if metas.is_empty() && entries.is_empty() { return Ok(()); }
+    let mut wb = new_batch();
+    for em in metas { batch_put(&mut wb, META_CF, extent_ledger_key(em.extent_id), enc(em)?); }
+    for g in entries { batch_put(&mut wb, META_CF, gc_queue_key(g.extent_id), enc(g)?); }
+    storage_port::kv_write_batch(&mp.port, wb).map_err(map_port)
+}
+/// Atomically clear multiple reclaimed `gc/` + `extent/` ledger keys in 1 WriteBatch (`27-2`).
+pub fn complete_gc_entries_batch(mp: &ExtentMetaPlane, extent_ids: &[ExtentId]) -> ExtentResult<()> {
+    if extent_ids.is_empty() { return Ok(()); }
+    let mut wb = new_batch();
+    for &eid in extent_ids {
+        batch_delete(&mut wb, META_CF, gc_queue_key(eid));
+        batch_delete(&mut wb, META_CF, extent_ledger_key(eid));
+    }
     storage_port::kv_write_batch(&mp.port, wb).map_err(map_port)
 }

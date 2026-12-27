@@ -49,6 +49,8 @@ mod read_router_tests;
 #[cfg(test)]
 mod runtime_tests;
 #[cfg(test)]
+mod gc_perf_tests;
+#[cfg(test)]
 mod snapshot_perf_tests;
 #[cfg(test)]
 mod stream_bridge_tests;

@@ -1,7 +1,7 @@
 //! 256-stripe CAS + 1-wave direct-baton ORkv Meta Plane group-commit (`24-2`, strict `RPO=0`).
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, Thread};
 use std::time::{Duration, Instant};
@@ -19,7 +19,7 @@ use super::meta_schema::{
 };
 use super::types::{ExtentError, ExtentId, ExtentResult};
 
-const MAX_META_WAVE_OPS: usize = 128;
+const MAX_META_WAVE_OPS: usize = 512;
 const PHASE_ALIGN_TIMEOUT_MS: u64 = 2;
 const IDLE_RESET_MS: u64 = 15;
 const NUM_CAS_STRIPES: usize = 256;
@@ -54,8 +54,15 @@ struct SyncWaiter {
     slot: Mutex<Option<ExtentResult<MetaWriteOutcome>>>,
 }
 
+struct BatchSyncWaiter {
+    thread: Thread,
+    remaining: AtomicUsize,
+    slots: Vec<Mutex<Option<ExtentResult<MetaWriteOutcome>>>>,
+}
+
 enum MetaReply {
     Sync(Arc<SyncWaiter>),
+    BatchSync { waiter: Arc<BatchSyncWaiter>, idx: usize },
     Async(oneshot::Sender<ExtentResult<MetaWriteOutcome>>),
 }
 
@@ -65,6 +72,12 @@ impl MetaReply {
             MetaReply::Sync(w) => {
                 *w.slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(res);
                 w.thread.unpark();
+            }
+            MetaReply::BatchSync { waiter, idx } => {
+                *waiter.slots[idx].lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(res);
+                if waiter.remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
+                    waiter.thread.unpark();
+                }
             }
             MetaReply::Async(tx) => { let _ = tx.send(res); }
         }
@@ -136,6 +149,60 @@ impl MetaWriteCoalescer {
             }
             thread::park();
         }
+    }
+
+
+    /// Submit a batch of CAS meta ops atomically through the shared 256-stripe coalescer (`27-2`, `RPO=0`).
+    pub(crate) fn submit_batch_sync(
+        &self,
+        mp: &ExtentMetaPlane,
+        ops: Vec<MetaWriteOp>,
+    ) -> ExtentResult<Vec<ExtentResult<MetaWriteOutcome>>> {
+        if ops.is_empty() {
+            return Ok(Vec::new());
+        }
+        for op in &ops {
+            validate_meta_op(op)?;
+        }
+        let n = ops.len();
+        let waiter = Arc::new(BatchSyncWaiter {
+            thread: thread::current(),
+            remaining: AtomicUsize::new(n),
+            slots: (0..n).map(|_| Mutex::new(None)).collect(),
+        });
+        let (leader, wake) = {
+            let mut st = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            st.urgent = true;
+            for (idx, op) in ops.into_iter().enumerate() {
+                st.queue.push_back(QueuedMetaOp {
+                    op,
+                    reply: MetaReply::BatchSync { waiter: Arc::clone(&waiter), idx },
+                });
+            }
+            if !st.in_flight {
+                st.in_flight = true;
+                (true, false)
+            } else {
+                let hit = st.waiting_target > 0;
+                if hit { st.waiting_target = 0; }
+                (false, hit)
+            }
+        };
+        if wake { self.target_ready.notify_one(); }
+        if leader { self.drain_sync_waves(mp); }
+        while waiter.remaining.load(Ordering::Acquire) > 0 {
+            thread::park();
+        }
+        let mut out = Vec::with_capacity(n);
+        for slot in &waiter.slots {
+            let item = slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
+                .unwrap_or_else(|| Err(ExtentError::Io("missing batch meta reply".into())));
+            out.push(item);
+        }
+        Ok(out)
     }
 
     /// Non-blocking async submission (`oneshot` + zero-spin `Notify` phase alignment + `spawn_blocking`).
