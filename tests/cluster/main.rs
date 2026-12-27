@@ -42,5 +42,6 @@ mod quorum_durability_e2e;
 mod raft_transport;
 mod routing_newcmds_e2e;
 mod security_hardening_e2e;
+mod extent_full_protocols_e2e;
 mod extent_process_chaos_e2e;
 mod standalone_e2e;
