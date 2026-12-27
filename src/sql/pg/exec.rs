@@ -21,13 +21,16 @@ use super::cancel::{
     push_pg_sleep_row, run_cancellable_sleep, try_parse_pg_sleep, PgCancelHandle,
     MSG_QUERY_CANCELED, SQLSTATE_QUERY_CANCELED,
 };
-use super::extended::{handle_bind, handle_close, handle_describe, handle_execute, handle_parse};
+use super::extended::{
+    handle_bind_buffered, handle_close_buffered, handle_describe_buffered,
+    handle_execute_buffered, handle_parse_buffered,
+};
 use super::params::{result_fmt_for, RewrittenPgSql};
 use super::types::{command_tag, sql_error_to_sqlstate, sql_type_to_pg};
 use super::wire::{
-    flush_out_buf, push_command_complete, push_data_row, push_row_description, read_cstr,
-    write_empty_query, write_error, write_ready_for_query, ClientMsg,
-    PgColDesc, PG_OUT_FLUSH_THRESHOLD,
+    flush_out_buf, maybe_flush_out_buf, push_command_complete, push_data_row, push_error,
+    push_ready_for_query, push_row_description, read_cstr, write_empty_query, write_error,
+    write_ready_for_query, ClientMsg, PgColDesc, PG_OUT_FLUSH_THRESHOLD,
 };
 
 /// Parsed prepared statement stored on one PG connection.
@@ -51,7 +54,7 @@ pub struct PortalRows {
 /// Bound portal ready for `Describe('P')` and `Execute('E')`.
 #[derive(Debug, Clone)]
 pub struct BoundPortal {
-    pub stmt: PreparedStmt,
+    pub stmt: Arc<PreparedStmt>,
     pub bound_values: Vec<Value>,
     pub result_fmts: Vec<i16>,
     pub cached_rows: Option<PortalRows>,
@@ -65,7 +68,7 @@ pub struct PgConnState {
     pub sql_sess: SqlSession,
     pub in_failed_txn: bool,
     pub skip_until_sync: bool,
-    pub stmts: HashMap<String, PreparedStmt>,
+    pub stmts: HashMap<String, Arc<PreparedStmt>>,
     pub portals: HashMap<String, BoundPortal>,
     pub out_buf: BytesMut,
     /// Single-slot pre-encoded PG `RowDescription` wire cache (`15-5`).
@@ -146,12 +149,15 @@ pub async fn dispatch_msg_slice<W: AsyncWrite + Unpin>(
     }
     if tag == b'S' {
         state.skip_until_sync = false;
-        write_ready_for_query(w, tx_status(state)).await?;
+        let st = tx_status(state);
+        push_ready_for_query(&mut state.out_buf, st);
+        flush_out_buf(w, &mut state.out_buf).await?;
         w.flush().await?;
         return Ok(true);
     }
     if tag == b'Q' {
         state.skip_until_sync = false;
+        flush_out_buf(w, &mut state.out_buf).await?;
         handle_simple_query(shared, state, payload, w).await?;
         return Ok(true);
     }
@@ -159,12 +165,13 @@ pub async fn dispatch_msg_slice<W: AsyncWrite + Unpin>(
         return Ok(true);
     }
     let res = match tag {
-        b'P' => handle_parse(shared, state, payload, w).await,
-        b'B' => handle_bind(state, payload, w).await,
-        b'D' => handle_describe(shared, state, payload, w).await,
-        b'E' => handle_execute(shared, state, payload, w).await,
-        b'C' => handle_close(state, payload, w).await,
+        b'P' => handle_parse_buffered(shared, state, payload, w).await,
+        b'B' => handle_bind_buffered(state, payload, w).await,
+        b'D' => handle_describe_buffered(shared, state, payload, w).await,
+        b'E' => handle_execute_buffered(shared, state, payload, w).await,
+        b'C' => handle_close_buffered(state, payload, w).await,
         b'H' => {
+            flush_out_buf(w, &mut state.out_buf).await?;
             w.flush().await?;
             Ok(())
         }
@@ -175,7 +182,8 @@ pub async fn dispatch_msg_slice<W: AsyncWrite + Unpin>(
     };
     if let Err((sqlstate, err_msg)) = res {
         state.skip_until_sync = true;
-        write_error(w, "ERROR", sqlstate, &err_msg).await?;
+        push_error(&mut state.out_buf, "ERROR", sqlstate, &err_msg);
+        maybe_flush_out_buf(w, &mut state.out_buf).await?;
     }
     Ok(true)
 }

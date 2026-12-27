@@ -84,7 +84,7 @@ async fn handle_conn(
 ) {
     sock.set_nodelay(true).ok();
     let (read_half, write_half) = sock.into_split();
-    let mut reader = BufReader::with_capacity(8 * 1024, read_half);
+    let mut reader = BufReader::with_capacity(WRITE_BUF_CAP, read_half);
     let mut writer = BufWriter::with_capacity(WRITE_BUF_CAP, write_half);
 
     let conn_id = NEXT_CONN_ID.fetch_add(1, Ordering::Relaxed);
@@ -118,19 +118,22 @@ async fn handle_conn(
 
     let mut read_buf: Vec<u8> = Vec::with_capacity(512);
     loop {
-        // Zero-copy fast path: when a complete Simple Query ('Q') sits in BufReader,
-        // dispatch straight from the borrowed buffer and write ONE syscall directly to socket.
-        let fast_done = {
+        // Zero-copy fast paths on borrowed BufReader slice:
+        // 1) Simple Query ('Q'): ONE syscall direct write.
+        // 2) Extended pipeline N*(Bind+Execute)+Sync ('B'): batch-encoded into out_buf,
+        //    flushed ONCE on Sync (or threshold if spanning multiple TCP packets).
+        let fast_done: Option<(usize, bool)> = {
             let buf = match reader.fill_buf().await {
                 Ok([]) => break,
                 Ok(b) => b,
                 Err(e) => {
+                    let _ = super::wire::flush_out_buf(&mut writer, &mut guard.state.out_buf).await;
                     let _ = write_error(&mut writer, "FATAL", "08P01", &e.to_string()).await;
                     let _ = writer.flush().await;
                     break;
                 }
             };
-            if buf.len() >= 5 && buf[0] == b'Q' {
+            if buf.len() >= 5 && buf[0] == b'Q' && guard.state.out_buf.is_empty() {
                 let mlen = u32::from_be_bytes([buf[1], buf[2], buf[3], buf[4]]) as usize;
                 let total = 1 + mlen;
                 if (5..=512).contains(&mlen)
@@ -150,26 +153,35 @@ async fn handle_conn(
                     )
                 {
                     guard.state.sql_sess.last_row_count = -1;
-                    Some(total)
+                    Some((total, true))
                 } else {
                     None
                 }
+            } else if buf.len() >= 5 && buf[0] == b'B' {
+                super::fast_pipeline::try_consume_pg_extended_pipeline(&shared, &mut guard.state, buf)
             } else {
                 None
             }
         };
-        if let Some(consumed) = fast_done {
+        if let Some((consumed, should_flush)) = fast_done {
             reader.consume(consumed);
-            if writer.buffer().is_empty() {
-                if writer.get_mut().write_all(&guard.state.out_buf).await.is_err() {
+            if should_flush {
+                if writer.buffer().is_empty() {
+                    if writer.get_mut().write_all(&guard.state.out_buf).await.is_err() {
+                        break;
+                    }
+                } else if writer.write_all(&guard.state.out_buf).await.is_err()
+                    || writer.flush().await.is_err()
+                {
                     break;
                 }
-            } else if writer.write_all(&guard.state.out_buf).await.is_err()
-                || writer.flush().await.is_err()
+                guard.state.out_buf.clear();
+            } else if super::wire::maybe_flush_out_buf(&mut writer, &mut guard.state.out_buf)
+                .await
+                .is_err()
             {
                 break;
             }
-            guard.state.out_buf.clear();
             continue;
         }
         match read_client_msg_into(&mut reader, &mut read_buf).await {
@@ -188,6 +200,7 @@ async fn handle_conn(
             }
         }
     }
+    let _ = super::wire::flush_out_buf(&mut writer, &mut guard.state.out_buf).await;
     let _ = writer.flush().await;
     // `guard` drops here, rolling back any uncommitted MVCC txn + row latches.
 }

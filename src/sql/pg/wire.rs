@@ -456,6 +456,68 @@ pub fn push_portal_suspended(buf: &mut BytesMut) {
     buf.put_u32(4);
 }
 
+/// Append a `ParseComplete ('1')` frame into reusable `buf`.
+pub fn push_parse_complete(buf: &mut BytesMut) {
+    buf.extend_from_slice(&[b'1', 0, 0, 0, 4]);
+}
+
+/// Append a `BindComplete ('2')` frame into reusable `buf`.
+pub fn push_bind_complete(buf: &mut BytesMut) {
+    buf.extend_from_slice(&[b'2', 0, 0, 0, 4]);
+}
+
+/// Append a `CloseComplete ('3')` frame into reusable `buf`.
+pub fn push_close_complete(buf: &mut BytesMut) {
+    buf.extend_from_slice(&[b'3', 0, 0, 0, 4]);
+}
+
+/// Append a `NoData ('n')` frame into reusable `buf`.
+pub fn push_no_data(buf: &mut BytesMut) {
+    buf.extend_from_slice(&[b'n', 0, 0, 0, 4]);
+}
+
+/// Append a `ReadyForQuery ('Z')` frame into reusable `buf`.
+pub fn push_ready_for_query(buf: &mut BytesMut, status: u8) {
+    buf.extend_from_slice(&[b'Z', 0, 0, 0, 5, status]);
+}
+
+/// Append a `ParameterDescription ('t')` frame into reusable `buf`.
+pub fn push_param_description(buf: &mut BytesMut, oids: &[i32]) {
+    let len = (4 + 2 + oids.len() * 4) as u32;
+    buf.put_u8(b't');
+    buf.put_u32(len);
+    buf.put_i16(oids.len() as i16);
+    for &oid in oids {
+        buf.put_i32(oid);
+    }
+}
+
+/// Append an `ErrorResponse ('E')` frame into reusable `buf`.
+pub fn push_error(buf: &mut BytesMut, severity: &str, sqlstate: &str, message: &str) {
+    let start = buf.len();
+    buf.put_u8(b'E');
+    buf.put_u32(0);
+    for (field, val) in [(b'S', severity), (b'V', severity), (b'C', sqlstate), (b'M', message)] {
+        buf.put_u8(field);
+        buf.extend_from_slice(val.as_bytes());
+        buf.put_u8(0);
+    }
+    buf.put_u8(0);
+    let frame_len = (buf.len() - start - 1) as u32;
+    buf[start + 1..start + 5].copy_from_slice(&frame_len.to_be_bytes());
+}
+
+/// Flush `buf` only when accumulated frames reach [`PG_OUT_FLUSH_THRESHOLD`].
+pub async fn maybe_flush_out_buf<W: AsyncWrite + Unpin>(
+    w: &mut W,
+    buf: &mut BytesMut,
+) -> io::Result<()> {
+    if buf.len() >= PG_OUT_FLUSH_THRESHOLD {
+        flush_out_buf(w, buf).await?;
+    }
+    Ok(())
+}
+
 /// Flush accumulated frames from `buf` to `w`, preserving allocated capacity.
 pub async fn flush_out_buf<W: AsyncWrite + Unpin>(w: &mut W, buf: &mut BytesMut) -> io::Result<()> {
     if !buf.is_empty() {

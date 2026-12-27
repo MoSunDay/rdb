@@ -12,6 +12,7 @@
 
 pub mod cancel;
 pub mod exec;
+pub mod fast_pipeline;
 pub mod fast_wire;
 pub mod fast_wire_cache;
 pub mod extended;
@@ -29,3 +30,6 @@ mod pg_tests;
 mod fast_wire_tests;
 
 pub use serve::{bind, serve};
+
+#[cfg(test)]
+pub(crate) mod fast_pipeline_tests;

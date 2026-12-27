@@ -16,6 +16,9 @@ mod correlated_map;
 pub mod ddl;
 mod dispatch;
 mod delete_fast;
+mod update_in_fast;
+#[cfg(test)]
+mod update_in_fast_tests;
 /// ALTER-family DDL (M4): CREATE/DROP INDEX backfills, TRUNCATE and
 /// RENAME TABLE, all riding `ddl`'s raft-guarded catalog machinery.
 pub(crate) mod ddl_alter;

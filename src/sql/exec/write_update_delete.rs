@@ -68,6 +68,21 @@ pub async fn update(
     if let Some(f) = &filter {
         scan::check_expr(f, &scope)?;
     }
+    if let Some(fast_out) = crate::sql::exec::update_in_fast::try_fast_pk_in_update(
+        shared,
+        sess,
+        &schema,
+        &assignments,
+        filter.as_ref(),
+        &order_by,
+        limit.as_ref(),
+        &returning,
+        or_ignore,
+    )
+    .await?
+    {
+        return Ok(fast_out);
+    }
     if let Some(txn) = sess.txn.as_mut() {
         if !cluster_spans_remote(shared) {
             if let Some(pk) = tx::row_intent::extract_point_pk(&schema, filter.as_ref()) {

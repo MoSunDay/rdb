@@ -27,7 +27,7 @@ const MAX_FAST_RANGE_SPAN: i64 = 256;
 /// Per-connection reusable PG fast-wire buffers & pre-encoded `RowDescription` cache.
 pub struct PgFastWireState {
     cached_desc: Option<(Arc<TableSchema>, Vec<u8>)>,
-    dense_rows: Option<Arc<PgDenseWireRows>>,
+    pub(super) dense_rows: Option<Arc<PgDenseWireRows>>,
     key_buf: Vec<u8>,
 }
 
@@ -46,7 +46,7 @@ impl PgFastWireState {
 }
 
 #[inline]
-fn latest_int_key(table_id: u32, id: i64) -> [u8; 14] {
+pub(super) fn latest_int_key(table_id: u32, id: i64) -> [u8; 14] {
     let mut key = [0u8; 14];
     key[0] = LATEST_ROW_TAG;
     key[1..5].copy_from_slice(&table_id.to_be_bytes());
@@ -56,7 +56,7 @@ fn latest_int_key(table_id: u32, id: i64) -> [u8; 14] {
     key
 }
 
-fn parse_i64_tok(s: &str) -> Option<i64> {
+pub(super) fn parse_i64_tok(s: &str) -> Option<i64> {
     let b = s.as_bytes();
     if b.is_empty() || b.len() > 20 { return None; }
     let start = usize::from(b[0] == b'-');
@@ -148,7 +148,7 @@ pub(super) fn append_pg_raw_row(schema: &TableSchema, raw: &[u8], out: &mut Byte
     Ok(true)
 }
 
-fn schema_eligible(shared: &Shared, schema: &TableSchema) -> bool {
+pub(super) fn schema_eligible(shared: &Shared, schema: &TableSchema) -> bool {
     schema.ordered_native
         && !schema.engine.is_columnar()
         && schema.pk.len() == 1
@@ -160,7 +160,7 @@ fn schema_eligible(shared: &Shared, schema: &TableSchema) -> bool {
         && crate::sql::dist::gather::gatherable_by_name(shared).is_none()
 }
 
-fn push_select_tag(out: &mut BytesMut, count: u64) {
+pub(super) fn push_select_tag(out: &mut BytesMut, count: u64) {
     let mut buf = [0u8; 32];
     buf[..7].copy_from_slice(b"SELECT ");
     let mut tmp = [0u8; 20];
@@ -188,7 +188,7 @@ fn ensure_desc_cached<'a>(state: &'a mut PgFastWireState, schema: &Arc<TableSche
     state.cached_desc.as_ref().map(|(_, b)| b.as_slice()).unwrap_or(&[])
 }
 
-fn append_shadow_row(schema: &TableSchema, buf: &[u8], read_ts: u64, out: &mut BytesMut) -> Result<u64, ()> {
+pub(super) fn append_shadow_row(schema: &TableSchema, buf: &[u8], read_ts: u64, out: &mut BytesMut) -> Result<u64, ()> {
     let (ts, raw) = decode_shadow(buf).ok_or(())?;
     if ts > read_ts || crate::sql::storage::row::is_prepared(raw) { return Err(()); }
     append_pg_raw_row(schema, raw, out).map(u64::from)
@@ -229,10 +229,13 @@ pub fn try_encode_pg_extended_pk(
         return true;
     }
     let key = latest_int_key(schema.id, pk_val);
-    let Ok(Some(buf)) = crate::store::get_physical_bytes(&shared.store, &key) else { return false };
-    match append_shadow_row(&schema, &buf, read_ts, out_buf) {
-        Ok(cnt) => { push_select_tag(out_buf, cnt); true }
-        Err(()) => { out_buf.truncate(start); false }
+    match crate::store::get_physical_bytes(&shared.store, &key) {
+        Ok(Some(buf)) => match append_shadow_row(&schema, &buf, read_ts, out_buf) {
+            Ok(cnt) => { push_select_tag(out_buf, cnt); true }
+            Err(()) => { out_buf.truncate(start); false }
+        },
+        Ok(None) => { push_select_tag(out_buf, 0); true }
+        Err(_) => { out_buf.truncate(start); false }
     }
 }
 
