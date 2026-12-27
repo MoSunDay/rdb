@@ -57,5 +57,6 @@ mod sql_upsert_cluster_e2e;
 mod sql_upsert_e2e;
 mod sql_vector_e2e;
 mod sqlite_proxy_cabi_chaos_e2e;
+mod sqlite_proxy_cabi_deep_e2e;
 mod starrocks_model_e2e;
 mod txn_semantics_e2e;

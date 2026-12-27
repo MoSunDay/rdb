@@ -14,12 +14,12 @@ use std::time::{Duration, Instant};
 
 use crate::common::{self, cmd_one_shot, contains_bytes};
 
-struct StandaloneGuard {
-    child: Child,
-    dir: PathBuf,
-    uds_dir: PathBuf,
+pub(crate) struct StandaloneGuard {
+    pub(crate) child: Child,
+    pub(crate) dir: PathBuf,
+    pub(crate) uds_dir: PathBuf,
     stderr_path: PathBuf,
-    port: u16,
+    pub(crate) port: u16,
 }
 
 impl Drop for StandaloneGuard {
@@ -29,7 +29,7 @@ impl Drop for StandaloneGuard {
     }
 }
 
-struct ChildGuard(Child);
+pub(crate) struct ChildGuard(pub(crate) Child);
 impl Drop for ChildGuard {
     fn drop(&mut self) {
         let _ = self.0.kill();
@@ -52,7 +52,7 @@ fn reserve_port_block() -> u16 {
     panic!("no free 14-port block");
 }
 
-fn spawn_standalone(dir: &Path, uds_dir: &Path, port: u16) -> StandaloneGuard {
+pub(crate) fn spawn_standalone(dir: &Path, uds_dir: &Path, port: u16) -> StandaloneGuard {
     std::fs::create_dir_all(dir).expect("mkdir dir");
     std::fs::create_dir_all(uds_dir).expect("mkdir uds");
     let stderr_path = dir.join("stderr.log");
@@ -67,7 +67,7 @@ fn spawn_standalone(dir: &Path, uds_dir: &Path, port: u16) -> StandaloneGuard {
     StandaloneGuard { child, dir: dir.to_path_buf(), uds_dir: uds_dir.to_path_buf(), stderr_path, port }
 }
 
-fn stderr_tail(p: &StandaloneGuard) -> String {
+pub(crate) fn stderr_tail(p: &StandaloneGuard) -> String {
     let Ok(mut f) = std::fs::File::open(&p.stderr_path) else { return "<no stderr>".into(); };
     let len = f.metadata().map(|m| m.len()).unwrap_or(0);
     let _ = f.seek(SeekFrom::Start(len.saturating_sub(4096)));
@@ -76,7 +76,7 @@ fn stderr_tail(p: &StandaloneGuard) -> String {
     s
 }
 
-async fn wait_uds_ready(p: &mut StandaloneGuard) -> String {
+pub(crate) async fn wait_uds_ready(p: &mut StandaloneGuard) -> String {
     let deadline = Instant::now() + Duration::from_secs(20);
     let sock = p.uds_dir.join("rdb.sock");
     let resp_addr = format!("127.0.0.1:{}", p.port);
@@ -96,7 +96,7 @@ async fn wait_uds_ready(p: &mut StandaloneGuard) -> String {
     }
 }
 
-fn locate_proxy_cdylib() -> PathBuf {
+pub(crate) fn locate_proxy_cdylib() -> PathBuf {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let target_root = std::env::var_os("CARGO_TARGET_DIR")
         .map(PathBuf::from)
