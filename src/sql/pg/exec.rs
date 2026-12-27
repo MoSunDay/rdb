@@ -17,6 +17,10 @@ use crate::sql::storage::schema::{TableSchema, Value};
 use crate::sql::tx::{self, Oracle};
 use crate::state::Shared;
 
+use super::cancel::{
+    push_pg_sleep_row, run_cancellable_sleep, try_parse_pg_sleep, PgCancelHandle,
+    MSG_QUERY_CANCELED, SQLSTATE_QUERY_CANCELED,
+};
 use super::extended::{handle_bind, handle_close, handle_describe, handle_execute, handle_parse};
 use super::params::{result_fmt_for, RewrittenPgSql};
 use super::types::{command_tag, sql_error_to_sqlstate, sql_type_to_pg};
@@ -68,6 +72,7 @@ pub struct PgConnState {
     pub last_row_desc: Option<(Vec<ColMeta>, Vec<u8>)>,
     pub fast_wire_desc: FastWireDesc,
     pub pg_fast_wire: super::fast_wire::PgFastWireState,
+    pub cancel: Arc<PgCancelHandle>,
 }
 
 /// RAII guard guaranteeing uncommitted MVCC snapshots and row latches are
@@ -103,6 +108,7 @@ pub fn new_conn_state(user: &str, peer_host: &str, conn_id: i64) -> PgConnState 
         last_row_desc: None,
         fast_wire_desc: None,
         pg_fast_wire: super::fast_wire::PgFastWireState::new(),
+        cancel: Arc::new(PgCancelHandle::new()),
     }
 }
 
@@ -181,6 +187,7 @@ async fn handle_simple_query<W: AsyncWrite + Unpin>(
     w: &mut W,
 ) -> io::Result<()> {
     if !state.in_failed_txn
+        && !state.cancel.is_cancelled()
         && state.sql_sess.txn.is_none()
         && state.sql_sess.trigger_depth == 0
         && (state.sql_sess.db.is_empty() || state.sql_sess.db.eq_ignore_ascii_case("rdb"))
@@ -200,7 +207,7 @@ async fn handle_simple_query<W: AsyncWrite + Unpin>(
         .map(|(s, _)| s)
         .unwrap_or_else(|| std::str::from_utf8(payload).unwrap_or(""));
     let trimmed = raw.trim().trim_end_matches(';').trim();
-    if !state.in_failed_txn && !trimmed.contains(';') {
+    if !state.in_failed_txn && !state.cancel.is_cancelled() && !trimmed.contains(';') {
         if let Some(res) = select_fast::try_fast_wire_read(shared, &state.sql_sess, trimmed) {
             match res {
                 Ok((schema, proj, rows)) => {
@@ -250,6 +257,27 @@ async fn handle_simple_query<W: AsyncWrite + Unpin>(
         return w.flush().await;
     }
     for sql in stmts {
+        if state.cancel.take_cancelled() {
+            mark_txn_failed(state);
+            flush_out_buf(w, &mut state.out_buf).await?;
+            write_error(w, "ERROR", SQLSTATE_QUERY_CANCELED, MSG_QUERY_CANCELED).await?;
+            break;
+        }
+        if let Some(sleep_res) = match try_parse_pg_sleep(&sql) {
+            Ok(Some(dur)) => Some(run_cancellable_sleep(dur, &state.cancel).await),
+            Err(e) => Some(Err(e)),
+            Ok(None) => None,
+        } {
+            match sleep_res {
+                Ok(()) => { push_pg_sleep_row(&mut state.out_buf); continue; }
+                Err((sqlstate, err_msg)) => {
+                    mark_txn_failed(state);
+                    flush_out_buf(w, &mut state.out_buf).await?;
+                    write_error(w, "ERROR", sqlstate, &err_msg).await?;
+                    break;
+                }
+            }
+        }
         match run_parsed_sql(shared, state, &sql, &[]).await {
             Ok((stmt, ExecOutcome::Rows { columns, rows })) => {
                 let hit = state
@@ -379,12 +407,24 @@ async fn execute_with_tx_state(
             }
         }
     }
-    let out = exec::execute_ref(shared, &mut state.sql_sess, &parsed)
-        .await
-        .map_err(|e| {
+    if state.cancel.take_cancelled() {
+        mark_txn_failed(state);
+        return Err((SQLSTATE_QUERY_CANCELED, MSG_QUERY_CANCELED.into()));
+    }
+    let cancel = Arc::clone(&state.cancel);
+    let out = tokio::select! {
+        biased;
+        () = cancel.wait_cancelled() => {
             mark_txn_failed(state);
-            (sql_error_to_sqlstate(&e), e.msg)
-        })?;
+            return Err((SQLSTATE_QUERY_CANCELED, MSG_QUERY_CANCELED.into()));
+        }
+        res = exec::execute_ref(shared, &mut state.sql_sess, &parsed) => {
+            res.map_err(|e| {
+                mark_txn_failed(state);
+                (sql_error_to_sqlstate(&e), e.msg)
+            })?
+        }
+    };
     if matches!(
         parsed,
         Statement::CreateTable { .. }

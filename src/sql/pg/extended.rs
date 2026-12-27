@@ -215,6 +215,15 @@ pub async fn handle_execute<W: AsyncWrite + Unpin>(
 ) -> Result<(), (&'static str, String)> {
     let (name, p1) = read_cstr(payload, 0).ok_or(("08P01", "malformed Execute portal".into()))?;
     let max_rows = read_i32(payload, p1)?;
+    if state.cancel.take_cancelled() {
+        if state.sql_sess.txn.is_some() {
+            state.in_failed_txn = true;
+        }
+        return Err((
+            super::cancel::SQLSTATE_QUERY_CANCELED,
+            super::cancel::MSG_QUERY_CANCELED.into(),
+        ));
+    }
     if max_rows <= 0
         && !state.in_failed_txn
         && state.sql_sess.txn.is_none()

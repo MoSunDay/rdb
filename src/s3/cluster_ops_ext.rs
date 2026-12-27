@@ -10,9 +10,11 @@ use md5::{Digest, Md5};
 use tokio::io::AsyncReadExt;
 use tokio::net::TcpStream;
 
+use crate::extent::meta_coalesce::{copy_object_atomic, CopyObjectAtomicReq};
 use crate::extent::meta_plane::{
-    delete_object_cas_async, get_bucket, get_object, mark_orphan_chunks_dead, now_ms, put_object_cas,
+    delete_object_cas_async, get_bucket, mark_orphan_chunks_dead,
 };
+use crate::extent::types::ExtentError;
 use crate::extent::meta_schema::{ChunkRef, ObjectManifest, INLINE_MAX_BYTES};
 use crate::extent::placement::route_or_allocate_open_extent;
 use crate::extent::repl_client::replicated_append;
@@ -27,8 +29,8 @@ use super::http_chunked::{
     BodyFraming,
 };
 use super::object::{self, ObjectMeta};
-use super::ops_ext::{check_write_preconditions, parse_copy_source, parse_delete_objects_xml};
-use super::router::{decode_base64_md5, etag_matches};
+use super::ops_ext::{parse_copy_source, parse_delete_objects_xml};
+use super::router::decode_base64_md5;
 use super::xml;
 
 const MAX_DELETE_BODY: usize = 4 * 1024 * 1024;
@@ -242,48 +244,32 @@ pub(crate) fn copy_object_cluster(
         Ok(None) => return error_reply(404, "NoSuchBucket", "destination bucket does not exist", resource),
         Err(e) => return map_ext_err(&e, resource),
     }
-    let src = match get_object(&be.meta, &src_bucket, &src_key) {
-        Ok(Some(m)) => m,
-        Ok(None) => return error_reply(404, "NoSuchKey", "source key does not exist", resource),
-        Err(e) => return map_ext_err(&e, resource),
+    let atomic_req = CopyObjectAtomicReq {
+        src_bucket,
+        src_key,
+        dst_bucket: req.bucket.clone(),
+        dst_key: dest_key.to_string(),
+        replace_content_type: directive_replace.then_some(req_ct),
+        src_if_match: req.header("x-amz-copy-source-if-match").map(str::to_string),
+        src_if_none_match: req.header("x-amz-copy-source-if-none-match").map(str::to_string),
+        dst_if_match: req.header("if-match").map(str::to_string),
+        dst_if_none_match: req.header("if-none-match").map(str::to_string),
     };
-    if let Some(im) = req.header("x-amz-copy-source-if-match") {
-        if !etag_matches(im, &src.etag) {
-            return error_reply(412, "PreconditionFailed", "copy source If-Match failed", resource);
-        }
-    }
-    if let Some(inm) = req.header("x-amz-copy-source-if-none-match") {
-        if etag_matches(inm, &src.etag) {
-            return error_reply(412, "PreconditionFailed", "copy source If-None-Match failed", resource);
-        }
-    }
-    let dest_existing = get_object(&be.meta, &req.bucket, dest_key).ok().flatten().map(|m| manifest_to_meta(&m));
-    if let Some(cond) = check_write_preconditions(req, dest_existing.as_ref(), resource) {
-        return cond;
-    }
-
-    let ts = now_ms();
-    let dst_manifest = ObjectManifest {
-        key: dest_key.to_string(),
-        size: src.size,
-        etag: src.etag.clone(),
-        content_type: if directive_replace { req_ct } else { src.content_type },
-        version_id: 0,
-        last_modified_ms: ts,
-        inline_data: src.inline_data,
-        chunks: src.chunks,
-    };
-    match put_object_cas(&be.meta, &req.bucket, dst_manifest.clone(), None) {
-        Ok(ver) => {
-            let mut cached = dst_manifest;
-            cached.version_id = ver;
-            be.meta_cache.insert((req.bucket.clone(), dest_key.to_string()), (current_epoch(be), cached));
+    match copy_object_atomic(&be.meta, atomic_req) {
+        Ok(committed) => {
+            let ts = committed.last_modified_ms;
+            let etag = committed.etag.clone();
+            be.meta_cache.insert((req.bucket.clone(), dest_key.to_string()), (current_epoch(be), committed));
             let body = format!(
                 "{XML_DECL}<CopyObjectResult xmlns=\"{NS}\"><LastModified>{}</LastModified><ETag>{}</ETag></CopyObjectResult>",
                 super::iso8601_millis(ts as i64),
-                xml::escape(&src.etag),
+                xml::escape(&etag),
             );
             xml_reply(200, body)
+        }
+        Err(ExtentError::NotFound(_)) => error_reply(404, "NoSuchKey", "source key does not exist", resource),
+        Err(ExtentError::InvalidArg(msg)) if msg.starts_with("precondition_failed:") => {
+            error_reply(412, "PreconditionFailed", msg.trim_start_matches("precondition_failed:").trim(), resource)
         }
         Err(e) => map_ext_err(&e, resource),
     }

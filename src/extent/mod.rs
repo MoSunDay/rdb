@@ -20,6 +20,7 @@ pub mod local_store;
 pub mod log_bridge;
 mod log_codec;
 pub mod meta_coalesce;
+mod meta_coalesce_ops;
 pub mod meta_plane;
 pub mod meta_schema;
 pub mod placement;

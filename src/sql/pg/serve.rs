@@ -13,6 +13,10 @@ use tokio::sync::Semaphore;
 use crate::conf::Config;
 use crate::state::Shared;
 
+use super::cancel::{
+    new_cancel_registry, register_cancel, trigger_cancel, PgCancelGuard, PgCancelHandle,
+    PgCancelRegistry,
+};
 use super::exec::{dispatch_msg_slice, new_conn_state, PgSessionGuard};
 use super::wire::{
     random_salt, read_client_msg, read_client_msg_into, read_cstr, read_startup, verify_password, write_auth_md5,
@@ -48,6 +52,7 @@ pub fn effective_password(conf: &Config) -> &str {
 /// Accept loop matching the MySQL frontend's safety and performance envelope.
 pub async fn serve(listener: TcpListener, shared: Arc<Shared>) {
     let sem = Arc::new(Semaphore::new(MAX_PG_CONNS));
+    let cancel_reg = new_cancel_registry();
     loop {
         match listener.accept().await {
             Ok((sock, peer)) => {
@@ -59,10 +64,11 @@ pub async fn serve(listener: TcpListener, shared: Arc<Shared>) {
                 };
                 let _ = sock.set_nodelay(true);
                 let shared = Arc::clone(&shared);
+                let cancel_reg = Arc::clone(&cancel_reg);
                 let peer_host = peer.ip().to_string();
                 tokio::spawn(async move {
                     let _permit = permit;
-                    handle_conn(sock, shared, peer_host).await;
+                    handle_conn(sock, shared, peer_host, cancel_reg).await;
                 });
             }
             Err(_) => tokio::time::sleep(Duration::from_millis(10)).await,
@@ -70,7 +76,12 @@ pub async fn serve(listener: TcpListener, shared: Arc<Shared>) {
     }
 }
 
-async fn handle_conn(sock: TcpStream, shared: Arc<Shared>, peer_host: String) {
+async fn handle_conn(
+    sock: TcpStream,
+    shared: Arc<Shared>,
+    peer_host: String,
+    cancel_reg: Arc<PgCancelRegistry>,
+) {
     sock.set_nodelay(true).ok();
     let (read_half, write_half) = sock.into_split();
     let mut reader = BufReader::with_capacity(8 * 1024, read_half);
@@ -80,12 +91,12 @@ async fn handle_conn(sock: TcpStream, shared: Arc<Shared>, peer_host: String) {
     let expected_pw = effective_password(&shared.conf).to_string();
     let auth_res = tokio::time::timeout(
         PRE_AUTH_TIMEOUT,
-        handshake(&mut reader, &mut writer, &expected_pw, conn_id),
+        handshake(&mut reader, &mut writer, &expected_pw, conn_id, &cancel_reg),
     )
     .await;
 
-    let user = match auth_res {
-        Ok(Ok(Some(u))) => u,
+    let (user, cancel_handle, _cancel_guard) = match auth_res {
+        Ok(Ok(Some(res))) => res,
         Ok(Ok(None)) => return,
         Ok(Err(e)) => {
             eprintln!("[pg] handshake error from {peer_host}: {e}");
@@ -98,9 +109,11 @@ async fn handle_conn(sock: TcpStream, shared: Arc<Shared>, peer_host: String) {
         }
     };
 
+    let mut state = new_conn_state(&user, &peer_host, conn_id);
+    state.cancel = cancel_handle;
     let mut guard = PgSessionGuard {
         oracle: &shared.sql_ts,
-        state: new_conn_state(&user, &peer_host, conn_id),
+        state,
     };
 
     let mut read_buf: Vec<u8> = Vec::with_capacity(512);
@@ -123,6 +136,7 @@ async fn handle_conn(sock: TcpStream, shared: Arc<Shared>, peer_host: String) {
                 if (5..=512).contains(&mlen)
                     && buf.len() >= total
                     && !guard.state.in_failed_txn
+                    && !guard.state.cancel.is_cancelled()
                     && guard.state.sql_sess.txn.is_none()
                     && guard.state.sql_sess.trigger_depth == 0
                     && (guard.state.sql_sess.db.is_empty()
@@ -183,14 +197,19 @@ async fn handshake<R, W>(
     writer: &mut W,
     expected_pw: &str,
     conn_id: i64,
-) -> std::io::Result<Option<String>>
+    cancel_reg: &Arc<PgCancelRegistry>,
+) -> std::io::Result<Option<(String, Arc<PgCancelHandle>, PgCancelGuard)>>
 where
     R: tokio::io::AsyncRead + Unpin,
     W: tokio::io::AsyncWrite + Unpin,
 {
     let params = loop {
         match read_startup(reader).await? {
-            None | Some(StartupFrame::CancelRequest { .. }) => return Ok(None),
+            None => return Ok(None),
+            Some(StartupFrame::CancelRequest { pid, secret }) => {
+                trigger_cancel(cancel_reg, pid, secret);
+                return Ok(None);
+            }
             Some(StartupFrame::SslRequest | StartupFrame::GssEncRequest) => {
                 write_ssl_reject(writer).await?;
             }
@@ -264,9 +283,11 @@ where
     ] {
         write_param_status(writer, k, v).await?;
     }
-    let secret = i32::from_be_bytes(random_salt());
+    let raw_secret = i32::from_be_bytes(random_salt());
+    let secret = if raw_secret == 0 { 1 } else { raw_secret };
+    let (cancel_handle, cancel_guard) = register_cancel(cancel_reg, conn_id as i32, secret);
     write_backend_key(writer, conn_id as i32, secret).await?;
     write_ready_for_query(writer, b'I').await?;
     writer.flush().await?;
-    Ok(Some(user))
+    Ok(Some((user, cancel_handle, cancel_guard)))
 }

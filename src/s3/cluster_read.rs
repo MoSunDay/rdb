@@ -1,15 +1,21 @@
 //! Cluster S3 read path: ORkv ordered `ListObjectsV2`, Inline fast GET, and `256 KiB` Extent Range GET (`22-3`).
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 use crate::extent::meta_plane::{get_bucket, get_object, list_objects_ordered, ExtentMetaPlane};
 use crate::extent::meta_schema::{ChunkRef, ObjectManifest};
-use crate::extent::read_router::smart_read_stream;
+use crate::extent::read_router::smart_read_range;
 use crate::extent::repl_client::ReplicatedExtentCluster;
+use crate::extent::types::{ExtentId, ReplicaTarget};
+
+/// Hard per-slice cap (256 KiB): paired with a 1-slot bounded channel, total in-flight
+/// bytes per connection are mathematically bounded to `<= 2 * 256 KiB = 512 KiB/conn`.
+const MAX_STREAM_SLICE_BYTES: usize = 256 * 1024;
 
 use super::cluster_backend::{current_epoch, map_ext_err, S3ClusterBackend};
 use super::http::{error_reply, xml_reply, Body, Req, Response};
@@ -147,23 +153,47 @@ pub(crate) fn get_object_cluster(
     Response { status, content_type: manifest.content_type, headers, body }
 }
 
-/// Stream `[start_offset..start_offset+total_len)` across ordered `ChunkRef`s in `256 KiB` chunks.
+/// Stream `[start_offset..start_offset+total_len)` across ordered `ChunkRef`s with a
+/// bounded 2-slot (`<= 512 KiB/conn`) overlapped reader/writer pipeline (`29-1`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn stream_extent_body_to_sock(
     sock: &mut TcpStream,
     head: &[u8],
-    cluster: &ReplicatedExtentCluster,
-    meta: &ExtentMetaPlane,
+    cluster: &Arc<ReplicatedExtentCluster>,
+    meta: &Arc<ExtentMetaPlane>,
     chunks: &[ChunkRef],
     start_offset: u64,
     total_len: u64,
     timeout: Duration,
 ) -> std::io::Result<()> {
+    stream_extent_body_to_writer(sock, head, cluster, meta, chunks, start_offset, total_len, timeout, None).await
+}
+
+/// Core bounded-memory incremental streamer (`<= 512 KiB/conn` hard cap), generic over
+/// [`AsyncWrite`] so unit tests can directly assert peak in-flight memory and disconnect abort.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn stream_extent_body_to_writer<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    head: &[u8],
+    cluster: &Arc<ReplicatedExtentCluster>,
+    meta: &Arc<ExtentMetaPlane>,
+    chunks: &[ChunkRef],
+    start_offset: u64,
+    total_len: u64,
+    timeout: Duration,
+    peak_in_flight: Option<Arc<AtomicUsize>>,
+) -> std::io::Result<()> {
     let deadline = Instant::now() + timeout;
     let rem = || deadline.saturating_duration_since(Instant::now());
-    tokio::time::timeout(rem(), sock.write_all(head))
-        .await
-        .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "write head timeout"))??;
+    if !head.is_empty() {
+        tokio::time::timeout(rem(), writer.write_all(head))
+            .await
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "write head timeout"))??;
+    }
+    if total_len == 0 {
+        return Ok(());
+    }
+    let mut plan: Vec<(ExtentId, u64, u64, Vec<ReplicaTarget>)> = Vec::new();
     let mut logical_pos = 0u64;
     let req_end = start_offset.saturating_add(total_len);
     for ch in chunks {
@@ -179,27 +209,83 @@ pub(crate) async fn stream_extent_body_to_sock(
         let sub_start = start_offset.saturating_sub(logical_pos);
         let sub_end = req_end.min(ch_end) - logical_pos;
         let sub_len = sub_end - sub_start;
-        let mut buf_chunks: Vec<Vec<u8>> = Vec::new();
-        smart_read_stream(
-            cluster,
-            meta,
-            ch.extent_id,
-            ch.offset + sub_start,
-            sub_len,
-            &ch.replicas,
-            |slice| {
-                buf_chunks.push(slice.to_vec());
-                Ok(())
-            },
-        )
-        .await
-        .map_err(|e| std::io::Error::other(e.to_string()))?;
-        for b in buf_chunks {
-            tokio::time::timeout(rem(), sock.write_all(&b))
-                .await
-                .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "stream write timeout"))??;
+        if sub_len > 0 {
+            plan.push((ch.extent_id, ch.offset + sub_start, sub_len, ch.replicas.clone()));
         }
         logical_pos = ch_end;
     }
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<Vec<u8>, String>>(1);
+    let cur_bytes = Arc::new(AtomicUsize::new(0));
+    let cur_c = Arc::clone(&cur_bytes);
+    let peak_c = peak_in_flight;
+    let cluster_c = Arc::clone(cluster);
+    let meta_c = Arc::clone(meta);
+    let reader_task = tokio::spawn(async move {
+        let step = cluster_c.cfg.stream_chunk_bytes.clamp(4096, MAX_STREAM_SLICE_BYTES) as u64;
+        for (eid, base_off, sub_len, replicas) in plan {
+            let mut pos = 0u64;
+            while pos < sub_len {
+                let Ok(permit) = tx.reserve().await else {
+                    return;
+                };
+                let take = (sub_len - pos).min(step) as usize;
+                match smart_read_range(&cluster_c, &meta_c, eid, base_off + pos, take, None, &replicas).await {
+                    Ok(chunk) => {
+                        let n = chunk.len();
+                        if n == 0 {
+                            permit.send(Err("unexpected short read on extent stream".into()));
+                            return;
+                        }
+                        pos += n as u64;
+                        let now = cur_c.fetch_add(n, Ordering::AcqRel) + n;
+                        if let Some(ref p) = peak_c {
+                            p.fetch_max(now, Ordering::AcqRel);
+                        }
+                        permit.send(Ok(chunk));
+                    }
+                    Err(e) => {
+                        permit.send(Err(e.to_string()));
+                        return;
+                    }
+                }
+            }
+        }
+    });
+    let mut write_err: Option<std::io::Error> = None;
+    while let Some(item) = rx.recv().await {
+        match item {
+            Ok(buf) => {
+                let n = buf.len();
+                let res = tokio::time::timeout(rem(), writer.write_all(&buf)).await;
+                drop(buf);
+                cur_bytes.fetch_sub(n, Ordering::AcqRel);
+                match res {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => {
+                        write_err = Some(e);
+                        break;
+                    }
+                    Err(_) => {
+                        write_err = Some(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "stream write timeout",
+                        ));
+                        break;
+                    }
+                }
+            }
+            Err(msg) => {
+                write_err = Some(std::io::Error::other(msg));
+                break;
+            }
+        }
+    }
+    drop(rx);
+    if let Some(err) = write_err {
+        reader_task.abort();
+        let _ = reader_task.await;
+        return Err(err);
+    }
+    let _ = reader_task.await;
     Ok(())
 }

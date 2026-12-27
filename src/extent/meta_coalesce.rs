@@ -1,6 +1,6 @@
 //! 256-stripe CAS + 1-wave direct-baton ORkv Meta Plane group-commit (`24-2`, strict `RPO=0`).
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, Thread};
@@ -8,16 +8,12 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::{oneshot, Notify};
 
-use crate::storage_port::types::{batch_delete, batch_put, new_batch, PortWriteBatch};
-use crate::storage_port;
-
-use super::meta_plane::{alloc_version_id, apply_chunk_ref_deltas_map, now_ms, ExtentMetaPlane};
+use super::meta_coalesce_ops::{execute_meta_wave, validate_meta_op};
+use super::meta_plane::ExtentMetaPlane;
 use super::meta_schema::{
-    decode_object_manifest, encode_object_manifest, extent_ledger_key, gc_queue_key, mp_part_key,
-    mp_session_key, object_key, snapshot_key, ExtentMeta, GcQueueEntry, MultipartPartMeta,
-    ObjectManifest, SnapshotManifest, INLINE_MAX_BYTES, META_CF,
+    EcStripeRef, ExtentMeta, GcQueueEntry, MultipartPartMeta, ObjectManifest, SnapshotManifest,
 };
-use super::types::{ExtentError, ExtentId, ExtentResult};
+use super::types::{ExtentError, ExtentId, ExtentResult, ReplicaTarget};
 
 const MAX_META_WAVE_OPS: usize = 512;
 const PHASE_ALIGN_TIMEOUT_MS: u64 = 2;
@@ -34,18 +30,35 @@ pub fn cas_stripe_index(bucket: &str, key: &str) -> usize {
     (h as usize) & (NUM_CAS_STRIPES - 1)
 }
 
+/// Atomic S3 `CopyObject` request serialized inside [`MetaWriteCoalescer`] (`29-1`).
+pub struct CopyObjectAtomicReq {
+    pub src_bucket: String,
+    pub src_key: String,
+    pub dst_bucket: String,
+    pub dst_key: String,
+    pub replace_content_type: Option<String>,
+    pub src_if_match: Option<String>,
+    pub src_if_none_match: Option<String>,
+    pub dst_if_match: Option<String>,
+    pub dst_if_none_match: Option<String>,
+}
+
 pub(crate) enum MetaWriteOp {
     PutObjectCas { bucket: String, manifest: ObjectManifest, expected_version_id: Option<u64> },
     DeleteObjectCas { bucket: String, key: String, expected_version_id: Option<u64> },
+    CopyObjectAtomic(Box<CopyObjectAtomicReq>),
+    CasAttachEcStripe { extent_id: ExtentId, expected_epoch: u64, ec_stripe: EcStripeRef },
     PutMpPart { bucket: String, upload_id: String, part: MultipartPartMeta },
     CompleteMultipart { bucket: String, upload_id: String, manifest: ObjectManifest, part_numbers: Vec<u32> },
     CommitSnapshot { sealed_em: ExtentMeta, snap: SnapshotManifest, old_obsolete: Vec<ExtentMeta>, gc_entries: Vec<GcQueueEntry> },
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(crate) enum MetaWriteOutcome {
     PutVersion(u64),
     Deleted(bool),
+    Copied(Box<ObjectManifest>),
+    EcAttached(Box<(ExtentMeta, Vec<ReplicaTarget>)>),
     Unit,
 }
 
@@ -130,10 +143,14 @@ impl MetaWriteCoalescer {
         (self.waves_committed.load(Ordering::Relaxed), self.ops_committed.load(Ordering::Relaxed))
     }
 
-    pub(crate) fn lock_stripe(&self, bucket: &str, key: &str) -> std::sync::MutexGuard<'_, ()> {
-        self.stripes[cas_stripe_index(bucket, key)]
+    pub(crate) fn lock_stripe_idx(&self, idx: usize) -> std::sync::MutexGuard<'_, ()> {
+        self.stripes[idx & (NUM_CAS_STRIPES - 1)]
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub(crate) fn lock_stripe(&self, bucket: &str, key: &str) -> std::sync::MutexGuard<'_, ()> {
+        self.lock_stripe_idx(cas_stripe_index(bucket, key))
     }
 
     /// Synchronous direct-baton submission (`thread::park/unpark`, zero `notify_all` herd).
@@ -220,7 +237,13 @@ impl MetaWriteCoalescer {
     }
 
     fn enqueue(&self, op: MetaWriteOp, reply: MetaReply) -> (bool, bool) {
-        let is_urgent = matches!(op, MetaWriteOp::PutMpPart { .. } | MetaWriteOp::CompleteMultipart { .. });
+        let is_urgent = matches!(
+            op,
+            MetaWriteOp::PutMpPart { .. }
+                | MetaWriteOp::CompleteMultipart { .. }
+                | MetaWriteOp::CasAttachEcStripe { .. }
+                | MetaWriteOp::CopyObjectAtomic(_)
+        );
         let mut st = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if is_urgent { st.urgent = true; }
         st.queue.push_back(QueuedMetaOp { op, reply });
@@ -317,164 +340,32 @@ impl MetaWriteCoalescer {
     }
 }
 
-fn validate_meta_op(op: &MetaWriteOp) -> ExtentResult<()> {
-    if let MetaWriteOp::PutObjectCas { manifest, .. } = op {
-        if let Some(ref inline) = manifest.inline_data {
-            if inline.len() > INLINE_MAX_BYTES {
-                return Err(ExtentError::InvalidArg(format!(
-                    "inline object {} bytes exceeds {} KiB cap", inline.len(), INLINE_MAX_BYTES / 1024
-                )));
-            }
-            if !manifest.chunks.is_empty() {
-                return Err(ExtentError::InvalidArg("inline object must not carry chunks".into()));
-            }
-        }
-    }
-    Ok(())
-}
-
-fn add_chunk_deltas(map: &mut HashMap<ExtentId, (i64, u64, u64)>, chunks: &[super::meta_schema::ChunkRef], add: bool) {
-    for c in chunks {
-        let e = map.entry(c.extent_id).or_insert((0, 0, 0));
-        if add { e.0 += 1; e.1 += u64::from(c.len); } else { e.0 -= 1; e.2 += u64::from(c.len); }
-    }
-}
-
-fn load_with_overlay(
+/// Atomically copy an S3 [`ObjectManifest`] and increment shared chunk refcounts in one
+/// serialized coalescer wave (`29-1`), eliminating copy-vs-delete dangling chunk races.
+pub fn copy_object_atomic(
     mp: &ExtentMetaPlane,
-    overlay: &HashMap<Vec<u8>, Option<ObjectManifest>>,
-    ok_key: &[u8],
-    skip_inline_decode: bool,
-) -> ExtentResult<Option<ObjectManifest>> {
-    if let Some(hit) = overlay.get(ok_key) { return Ok(hit.clone()); }
-    match storage_port::kv_get(&mp.port, META_CF, ok_key).map_err(|e| ExtentError::Io(e.to_string()))? {
-        // OMN1 inline objects are guaranteed to carry 0 chunks; unconditional PUTs need no decode!
-        Some(raw) if skip_inline_decode && raw.len() >= 8 && &raw[0..4] == b"OMN1" => Ok(None),
-        Some(raw) => Ok(Some(decode_object_manifest(&raw)?)),
-        None => Ok(None),
+    req: CopyObjectAtomicReq,
+) -> ExtentResult<ObjectManifest> {
+    match mp.coalescer.submit_sync(mp, MetaWriteOp::CopyObjectAtomic(Box::new(req)))? {
+        MetaWriteOutcome::Copied(m) => Ok(*m),
+        _ => Err(ExtentError::Protocol("unexpected atomic copy outcome".into())),
     }
 }
 
-fn execute_meta_wave(mp: &ExtentMetaPlane, ops: Vec<MetaWriteOp>) -> Vec<ExtentResult<MetaWriteOutcome>> {
-    let mut wb: PortWriteBatch = new_batch();
-    let mut overlay: HashMap<Vec<u8>, Option<ObjectManifest>> = HashMap::with_capacity(ops.len());
-    let mut deltas: HashMap<ExtentId, (i64, u64, u64)> = HashMap::new();
-    let mut out: Vec<ExtentResult<MetaWriteOutcome>> = Vec::with_capacity(ops.len());
-
-    for op in ops {
-        match op {
-            MetaWriteOp::PutObjectCas { bucket, mut manifest, expected_version_id } => {
-                let _s = mp.coalescer.lock_stripe(&bucket, &manifest.key);
-                let ok_key = object_key(&bucket, &manifest.key);
-                let prev = match load_with_overlay(mp, &overlay, &ok_key, expected_version_id.is_none()) { Ok(p) => p, Err(e) => { out.push(Err(e)); continue; } };
-                if let Some(exp) = expected_version_id {
-                    let cur_v = prev.as_ref().map_or(0, |m| m.version_id);
-                    if cur_v != exp {
-                        out.push(Err(ExtentError::InvalidArg(format!("cas version conflict: expected={exp} actual={cur_v}"))));
-                        continue;
-                    }
-                }
-                let ver = alloc_version_id(mp);
-                manifest.version_id = ver;
-                if manifest.last_modified_ms == 0 { manifest.last_modified_ms = now_ms(); }
-                let enc = match encode_object_manifest(&manifest) { Ok(b) => b, Err(e) => { out.push(Err(e)); continue; } };
-                add_chunk_deltas(&mut deltas, &manifest.chunks, true);
-                if let Some(ref old) = prev { add_chunk_deltas(&mut deltas, &old.chunks, false); }
-                batch_put(&mut wb, META_CF, ok_key.clone(), enc);
-                overlay.insert(ok_key, Some(manifest));
-                out.push(Ok(MetaWriteOutcome::PutVersion(ver)));
-            }
-            MetaWriteOp::CommitSnapshot { sealed_em, snap, old_obsolete, gc_entries } => {
-                let mut enc_err = None;
-                let mut rows: Vec<(Vec<u8>, Vec<u8>)> = Vec::with_capacity(2 + old_obsolete.len() + gc_entries.len());
-                match serde_json::to_vec(&sealed_em) {
-                    Ok(v) => rows.push((extent_ledger_key(sealed_em.extent_id), v)),
-                    Err(e) => enc_err = Some(ExtentError::Protocol(format!("meta encode: {e}"))),
-                }
-                if enc_err.is_none() {
-                    match serde_json::to_vec(&snap) {
-                        Ok(v) => rows.push((snapshot_key(&snap.namespace, &snap.name), v)),
-                        Err(e) => enc_err = Some(ExtentError::Protocol(format!("meta encode: {e}"))),
-                    }
-                }
-                for em in old_obsolete {
-                    if enc_err.is_some() { break; }
-                    match serde_json::to_vec(&em) {
-                        Ok(v) => rows.push((extent_ledger_key(em.extent_id), v)),
-                        Err(e) => enc_err = Some(ExtentError::Protocol(format!("meta encode: {e}"))),
-                    }
-                }
-                for gc in gc_entries {
-                    if enc_err.is_some() { break; }
-                    match serde_json::to_vec(&gc) {
-                        Ok(v) => rows.push((gc_queue_key(gc.extent_id), v)),
-                        Err(e) => enc_err = Some(ExtentError::Protocol(format!("meta encode: {e}"))),
-                    }
-                }
-                if let Some(e) = enc_err {
-                    out.push(Err(e));
-                    continue;
-                }
-                for (k, v) in rows {
-                    batch_put(&mut wb, META_CF, k, v);
-                }
-                out.push(Ok(MetaWriteOutcome::Unit));
-            }
-            MetaWriteOp::DeleteObjectCas { bucket, key, expected_version_id } => {
-                let _s = mp.coalescer.lock_stripe(&bucket, &key);
-                let ok_key = object_key(&bucket, &key);
-                let prev = match load_with_overlay(mp, &overlay, &ok_key, false) {
-                    Ok(Some(p)) => p,
-                    Ok(None) => { out.push(Ok(MetaWriteOutcome::Deleted(false))); continue; }
-                    Err(e) => { out.push(Err(e)); continue; }
-                };
-                if let Some(exp) = expected_version_id {
-                    if prev.version_id != exp {
-                        out.push(Err(ExtentError::InvalidArg(format!("cas delete version conflict: expected={exp} actual={}", prev.version_id))));
-                        continue;
-                    }
-                }
-                add_chunk_deltas(&mut deltas, &prev.chunks, false);
-                batch_delete(&mut wb, META_CF, ok_key.clone());
-                overlay.insert(ok_key, None);
-                out.push(Ok(MetaWriteOutcome::Deleted(true)));
-            }
-            MetaWriteOp::PutMpPart { bucket, upload_id, part } => {
-                let enc = match serde_json::to_vec(&part) {
-                    Ok(b) => b,
-                    Err(e) => { out.push(Err(ExtentError::Protocol(format!("meta encode: {e}")))); continue; }
-                };
-                batch_put(&mut wb, META_CF, mp_part_key(&bucket, &upload_id, part.part_number), enc);
-                out.push(Ok(MetaWriteOutcome::Unit));
-            }
-            MetaWriteOp::CompleteMultipart { bucket, upload_id, mut manifest, part_numbers } => {
-                let _s = mp.coalescer.lock_stripe(&bucket, &manifest.key);
-                let ok_key = object_key(&bucket, &manifest.key);
-                let prev = match load_with_overlay(mp, &overlay, &ok_key, true) { Ok(p) => p, Err(e) => { out.push(Err(e)); continue; } };
-                let ver = alloc_version_id(mp);
-                manifest.version_id = ver;
-                if manifest.last_modified_ms == 0 { manifest.last_modified_ms = now_ms(); }
-                let enc = match encode_object_manifest(&manifest) { Ok(b) => b, Err(e) => { out.push(Err(e)); continue; } };
-                add_chunk_deltas(&mut deltas, &manifest.chunks, true);
-                if let Some(ref old) = prev { add_chunk_deltas(&mut deltas, &old.chunks, false); }
-                batch_put(&mut wb, META_CF, ok_key.clone(), enc);
-                batch_delete(&mut wb, META_CF, mp_session_key(&bucket, &upload_id));
-                for pno in part_numbers { batch_delete(&mut wb, META_CF, mp_part_key(&bucket, &upload_id, pno)); }
-                overlay.insert(ok_key, Some(manifest));
-                out.push(Ok(MetaWriteOutcome::PutVersion(ver)));
-            }
-        }
-    }
-    if wb.ops.is_empty() { return out; }
-    let res = (|| -> ExtentResult<()> {
-        if !deltas.is_empty() {
-            let _lg = mp.ledger_mu.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            apply_chunk_ref_deltas_map(mp, &mut wb, deltas)?;
-        }
-        storage_port::kv_write_batch(&mp.port, wb).map_err(|e| ExtentError::Io(e.to_string()))
-    })();
-    match res {
-        Ok(()) => out,
-        Err(e) => { let msg = e.to_string(); out.into_iter().map(|_| Err(ExtentError::Io(msg.clone()))).collect() }
+/// Atomically attach an [`EcStripeRef`] to a `Sealed` extent inside [`MetaWriteCoalescer`]
+/// + `ledger_mu` (`29-1`), rejecting concurrently deleted, already-tiered, or stale-epoch extents.
+pub fn cas_attach_ec_stripe(
+    mp: &ExtentMetaPlane,
+    extent_id: ExtentId,
+    expected_epoch: u64,
+    ec_stripe: EcStripeRef,
+) -> ExtentResult<(ExtentMeta, Vec<ReplicaTarget>)> {
+    match mp.coalescer.submit_sync(
+        mp,
+        MetaWriteOp::CasAttachEcStripe { extent_id, expected_epoch, ec_stripe },
+    )? {
+        MetaWriteOutcome::EcAttached(pair) => Ok(*pair),
+        _ => Err(ExtentError::Protocol("unexpected EC CAS attach outcome".into())),
     }
 }
+

@@ -10,6 +10,7 @@
 //! - `serve`: TCP listener (`MAX_PG_CONNS = 1024`, `allow_ip_list`, `TCP_NODELAY`,
 //!   64 KiB `BufWriter`, 10s pre-auth timeout).
 
+pub mod cancel;
 pub mod exec;
 pub mod fast_wire;
 pub mod fast_wire_cache;
@@ -20,6 +21,8 @@ pub mod serve;
 pub mod types;
 pub mod wire;
 
+#[cfg(test)]
+mod cancel_tests;
 #[cfg(test)]
 mod pg_tests;
 #[cfg(test)]

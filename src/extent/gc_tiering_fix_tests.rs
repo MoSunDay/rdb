@@ -190,3 +190,104 @@ async fn ec_transcode_abort_and_mid_failure_cleanup_orphan_shards_zero_leak() {
     }
     shutdown(rig);
 }
+
+#[tokio::test]
+async fn ec_tiering_cas_rejects_concurrent_delete_without_resurrection_or_shard_leak() {
+    use super::tiering::transcode_sealed_extent_to_ec_inner;
+
+    let rig = boot_fix_rig(6, 4 * 1024 * 1024).await;
+    let mut em = allocate_open_extent(&rig.meta, &rig.registry, 3, 1, 1).expect("alloc");
+    let payload: Vec<u8> = (0..128 * 1024usize).map(|i| ((i * 37 + 11) % 251) as u8).collect();
+    let sl = replicated_append(&rig.clusters[0], em.extent_id, 1, &payload, &em.replicas, 3).await.unwrap();
+    let st = replicated_seal(&rig.clusters[0], em.extent_id, 1, &em.replicas).await.unwrap();
+    em.state = ExtentState::Sealed;
+    em.size = st.len;
+    put_extent_meta(&rig.meta, &em).unwrap();
+    put_object_cas(&rig.meta, "race", ObjectManifest {
+        key: "obj1".into(), size: u64::from(sl.len), etag: "\"e1\"".into(),
+        content_type: "application/octet-stream".into(), version_id: 0, last_modified_ms: 1,
+        inline_data: None,
+        chunks: vec![ChunkRef {
+            extent_id: sl.extent_id, offset: sl.offset, len: sl.len,
+            crc32c: sl.crc32c, replicas: em.replicas.clone(),
+        }],
+    }, None).unwrap();
+    assert_eq!(count_ext_files(&rig.stores), 3);
+
+    // Deterministically delete the sole referencing object RIGHT AFTER EC shards are sealed and
+    // RIGHT BEFORE cas_attach_ec_stripe runs -> extent enters Deleting, CAS rejects, 0 shards leak!
+    let meta_hook = Arc::clone(&rig.meta);
+    let pol = TieringPolicy { scheme: EcScheme::Rs4_2, min_cold_bytes: 32 * 1024, stripe_bytes: 64 * 1024 };
+    let res = transcode_sealed_extent_to_ec_inner(
+        &rig.clusters[0], &rig.meta, &rig.registry, em.extent_id, pol, false,
+        Some(Box::new(move || {
+            assert!(delete_object_cas(&meta_hook, "race", "obj1", None).unwrap());
+        })),
+    ).await;
+    assert!(res.is_err(), "CAS must reject attaching EC stripe to concurrently Deleting extent");
+    let after = get_extent_meta(&rig.meta, em.extent_id).unwrap().unwrap();
+    assert_eq!(after.state, ExtentState::Deleting, "dead extent must NOT be resurrected to Sealed");
+    assert!(after.ec_stripe.is_none(), "Deleting extent must NOT acquire ec_stripe");
+    assert_eq!(after.refcount, 0);
+    // Only the original 3 replicas (awaiting GC unlink) remain; ALL 6 newly written EC shards were cleaned up!
+    assert_eq!(count_ext_files(&rig.stores), 3, "newly created EC shards leaked on CAS conflict");
+    shutdown(rig);
+}
+
+#[tokio::test]
+async fn ec_tiering_cas_preserves_concurrent_copy_and_ec_source_copy_survives_delete() {
+    use super::meta_coalesce::{copy_object_atomic, CopyObjectAtomicReq};
+    use super::read_router::smart_read_range;
+    use super::tiering::transcode_sealed_extent_to_ec_inner;
+
+    let rig = boot_fix_rig(6, 4 * 1024 * 1024).await;
+    let mut em = allocate_open_extent(&rig.meta, &rig.registry, 3, 1, 1).expect("alloc");
+    let payload: Vec<u8> = (0..128 * 1024usize).map(|i| ((i * 41 + 3) % 251) as u8).collect();
+    let sl = replicated_append(&rig.clusters[0], em.extent_id, 1, &payload, &em.replicas, 3).await.unwrap();
+    let st = replicated_seal(&rig.clusters[0], em.extent_id, 1, &em.replicas).await.unwrap();
+    em.state = ExtentState::Sealed;
+    em.size = st.len;
+    put_extent_meta(&rig.meta, &em).unwrap();
+    put_object_cas(&rig.meta, "bcopy", ObjectManifest {
+        key: "src".into(), size: u64::from(sl.len), etag: "\"ec1\"".into(),
+        content_type: "application/octet-stream".into(), version_id: 0, last_modified_ms: 1,
+        inline_data: None,
+        chunks: vec![ChunkRef {
+            extent_id: sl.extent_id, offset: sl.offset, len: sl.len,
+            crc32c: sl.crc32c, replicas: em.replicas.clone(),
+        }],
+    }, None).unwrap();
+
+    // Concurrent atomic CopyObject increments refcount 1 -> 2 right before EC attach!
+    let meta_hook = Arc::clone(&rig.meta);
+    let pol = TieringPolicy { scheme: EcScheme::Rs4_2, min_cold_bytes: 32 * 1024, stripe_bytes: 64 * 1024 };
+    let (updated, unlinked) = transcode_sealed_extent_to_ec_inner(
+        &rig.clusters[0], &rig.meta, &rig.registry, em.extent_id, pol, false,
+        Some(Box::new(move || {
+            let copied = copy_object_atomic(&meta_hook, CopyObjectAtomicReq {
+                src_bucket: "bcopy".into(), src_key: "src".into(),
+                dst_bucket: "bcopy".into(), dst_key: "dst".into(),
+                replace_content_type: None, src_if_match: None, src_if_none_match: None,
+                dst_if_match: None, dst_if_none_match: None,
+            }).unwrap();
+            assert_eq!(copied.key, "dst");
+        })),
+    ).await.unwrap();
+    assert_eq!(unlinked, 3);
+    assert_eq!(updated.refcount, 2, "EC CAS attach must preserve concurrent CopyObject refcount=2");
+    assert!(updated.ec_stripe.is_some());
+
+    // Delete original source -> refcount drops 2 -> 1, EC extent stays Sealed, and dst reads byte-exact!
+    assert!(delete_object_cas(&rig.meta, "bcopy", "src", None).unwrap());
+    let em_after = get_extent_meta(&rig.meta, em.extent_id).unwrap().unwrap();
+    assert_eq!(em_after.refcount, 1);
+    assert_eq!(em_after.state, ExtentState::Sealed);
+
+    let dst = get_object(&rig.meta, "bcopy", "dst").unwrap().unwrap();
+    let got = smart_read_range(
+        &rig.clusters[0], &rig.meta, dst.chunks[0].extent_id,
+        dst.chunks[0].offset, dst.chunks[0].len as usize, Some(dst.chunks[0].crc32c), &dst.chunks[0].replicas,
+    ).await.unwrap();
+    assert_eq!(got, payload);
+    shutdown(rig);
+}

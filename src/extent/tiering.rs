@@ -19,8 +19,9 @@ use super::repl_pool::is_peer_dead;
 use super::erasure::{rs_encode_stripe, rs_reconstruct_stripe_into_slice, EcScheme};
 use super::local_store::{local_append_batch_at, local_seal};
 use super::log_codec::stat_extent_any_replica;
+use super::meta_coalesce::cas_attach_ec_stripe;
 use super::meta_plane::{
-    alloc_extent_id, enqueue_gc, get_extent_meta, list_extent_metas, now_ms, put_extent_meta, ExtentMetaPlane,
+    alloc_extent_id, enqueue_gc, get_extent_meta, list_extent_metas, now_ms, ExtentMetaPlane,
 };
 use super::meta_schema::{EcStripeRef, ExtentMeta, GcQueueEntry};
 use super::placement::{list_storage_nodes, select_replicas, PlacementRegistry};
@@ -205,7 +206,7 @@ async fn cleanup_failed_ec_shards(
 }
 
 /// Transcode one `Sealed` 3-replica extent into an EC-striped extent with full-parallel
-/// `join_all` shard persistence & `seal` (`24-3`, strict `RPO=0` crash atomicity).
+/// `join_all` shard persistence, `seal`, and atomic CAS meta attach (`24-3`/`29-1`, strict `RPO=0`).
 pub async fn transcode_sealed_extent_to_ec(
     cluster: &ReplicatedExtentCluster,
     meta: &ExtentMetaPlane,
@@ -213,6 +214,18 @@ pub async fn transcode_sealed_extent_to_ec(
     extent_id: ExtentId,
     policy: TieringPolicy,
     abort_before_meta_switch: bool,
+) -> ExtentResult<(ExtentMeta, usize)> {
+    transcode_sealed_extent_to_ec_inner(cluster, meta, registry, extent_id, policy, abort_before_meta_switch, None).await
+}
+
+pub(crate) async fn transcode_sealed_extent_to_ec_inner(
+    cluster: &ReplicatedExtentCluster,
+    meta: &ExtentMetaPlane,
+    registry: &PlacementRegistry,
+    extent_id: ExtentId,
+    policy: TieringPolicy,
+    abort_before_meta_switch: bool,
+    before_cas_hook: Option<Box<dyn FnOnce() + Send>>,
 ) -> ExtentResult<(ExtentMeta, usize)> {
     let mut em = get_extent_meta(meta, extent_id)?.ok_or(ExtentError::NotFound(extent_id))?;
     if em.state != ExtentState::Sealed {
@@ -300,9 +313,8 @@ pub async fn transcode_sealed_extent_to_ec(
         }
     }
 
-    let old_replicas = std::mem::take(&mut em.replicas);
     let shard_backup = shard_extents.clone();
-    em.ec_stripe = Some(EcStripeRef {
+    let ec_stripe = EcStripeRef {
         data_shards: k,
         parity_shards: m,
         stripe_bytes,
@@ -311,14 +323,20 @@ pub async fn transcode_sealed_extent_to_ec(
         stripe_orig_lens,
         shard_offsets,
         shard_crcs,
-    });
-    if let Err(e) = put_extent_meta(meta, &em) {
-        cleanup_failed_ec_shards(cluster, meta, em.epoch, &shard_backup).await;
-        return Err(e);
+    };
+    if let Some(hook) = before_cas_hook {
+        hook();
     }
+    let (updated_em, old_replicas) = match cas_attach_ec_stripe(meta, extent_id, em.epoch, ec_stripe) {
+        Ok(pair) => pair,
+        Err(e) => {
+            cleanup_failed_ec_shards(cluster, meta, em.epoch, &shard_backup).await;
+            return Err(e);
+        }
+    };
 
-    let unlinked = replicated_unlink(cluster, extent_id, em.epoch, &old_replicas).await?;
-    Ok((em, unlinked))
+    let unlinked = replicated_unlink(cluster, extent_id, updated_em.epoch, &old_replicas).await?;
+    Ok((updated_em, unlinked))
 }
 
 /// Background scanner: convert all eligible cold `Sealed` extents (`size >= min_cold_bytes`) to EC.

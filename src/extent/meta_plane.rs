@@ -121,33 +121,23 @@ pub(crate) fn apply_chunk_ref_deltas_map(
     mp: &ExtentMetaPlane,
     wb: &mut PortWriteBatch,
     deltas: HashMap<ExtentId, (i64, u64, u64)>,
+    updated: &mut HashMap<ExtentId, ExtentMeta>,
 ) -> ExtentResult<()> {
     for (eid, (ref_d, live_add, dead_add)) in deltas {
         let ek = extent_ledger_key(eid);
-        let Some(raw) = storage_port::kv_get(&mp.port, META_CF, &ek).map_err(map_port)? else {
-            continue;
-        };
+        let Some(raw) = storage_port::kv_get(&mp.port, META_CF, &ek).map_err(map_port)? else { continue; };
         let mut em: ExtentMeta = dec(&raw)?;
-        if ref_d >= 0 {
-            em.refcount = em.refcount.saturating_add(ref_d as u64);
-        } else {
-            em.refcount = em.refcount.saturating_sub(ref_d.unsigned_abs());
-        }
+        em.refcount = if ref_d >= 0 { em.refcount.saturating_add(ref_d as u64) } else { em.refcount.saturating_sub(ref_d.unsigned_abs()) };
         em.live_bytes = em.live_bytes.saturating_add(live_add).saturating_sub(dead_add);
         em.dead_bytes = em.dead_bytes.saturating_add(dead_add);
         em.size = em.size.max(em.live_bytes + em.dead_bytes);
         if em.refcount == 0 && em.state == ExtentState::Sealed {
             em.state = ExtentState::Deleting;
-            let gc = GcQueueEntry {
-                extent_id: eid,
-                epoch: em.epoch,
-                replicas: em.replicas.clone(),
-                enqueued_ms: now_ms(),
-                reason: "refcount_zero".to_string(),
-            };
+            let gc = GcQueueEntry { extent_id: eid, epoch: em.epoch, replicas: em.replicas.clone(), enqueued_ms: now_ms(), reason: "refcount_zero".to_string() };
             batch_put(wb, META_CF, gc_queue_key(eid), enc(&gc)?);
         }
         batch_put(wb, META_CF, ek, enc(&em)?);
+        updated.insert(eid, em);
     }
     Ok(())
 }

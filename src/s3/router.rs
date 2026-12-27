@@ -555,7 +555,8 @@ pub(super) async fn read_body_to_vec(
 
 #[path = "router_read.rs"]
 mod router_read;
-pub(super) use self::router_read::{decode_base64_md5, empty_reply, etag_matches, internal};
+pub(super) use self::router_read::{decode_base64_md5, empty_reply, internal};
+pub(crate) use self::router_read::etag_matches;
 use self::router_read::{eof, get_object, head_object};
 
 #[cfg(test)]

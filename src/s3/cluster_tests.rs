@@ -265,3 +265,140 @@ async fn cluster_s3_10k_list_objects_v2_and_delete_gc_reclaim() {
     }
     teardown(h);
 }
+
+struct SlowLimitedSink {
+    out: Vec<u8>,
+    fail_after: Option<usize>,
+}
+
+impl tokio::io::AsyncWrite for SlowLimitedSink {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        if let Some(limit) = self.fail_after {
+            if self.out.len() >= limit {
+                return std::task::Poll::Ready(Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "simulated client disconnect",
+                )));
+            }
+        }
+        let take = buf.len().min(64 * 1024);
+        self.out.extend_from_slice(&buf[..take]);
+        std::task::Poll::Ready(Ok(take))
+    }
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+}
+
+#[tokio::test]
+async fn cluster_s3_16m_stream_get_bounded_512k_and_abort_on_disconnect() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+    use crate::extent::meta_schema::ChunkRef;
+    use crate::extent::placement::allocate_open_extent;
+    use crate::extent::repl_client::replicated_append;
+    use super::cluster_read::stream_extent_body_to_writer;
+
+    let h = spawn_s3_cluster("stream16m").await;
+    let total_len: usize = 16 * 1024 * 1024;
+    let payload: Vec<u8> = (0..total_len).map(|i| ((i * 29 + 13) % 251) as u8).collect();
+    let mut em = allocate_open_extent(&h.meta, &h.placement, 3, 1, 1).unwrap();
+    let mut chunks = Vec::new();
+    for piece in payload.chunks(2 * 1024 * 1024) {
+        let sl = replicated_append(&h.backend_a.extent, em.extent_id, 1, piece, &em.replicas, 3).await.unwrap();
+        chunks.push(ChunkRef {
+            extent_id: sl.extent_id, offset: sl.offset, len: sl.len, crc32c: sl.crc32c, replicas: em.replicas.clone(),
+        });
+    }
+    let st = replicated_seal(&h.backend_a.extent, em.extent_id, 1, &em.replicas).await.unwrap();
+    em.state = ExtentState::Sealed;
+    em.size = st.len;
+    put_extent_meta(&h.meta, &em).unwrap();
+
+    // 1. Full 16 MiB stream: peak in-flight buffer strictly <= 512 KiB/conn and byte-exact!
+    let peak = Arc::new(AtomicUsize::new(0));
+    let mut sink = SlowLimitedSink { out: Vec::with_capacity(total_len + 16), fail_after: None };
+    stream_extent_body_to_writer(
+        &mut sink, b"HEAD\r\n\r\n", &h.backend_a.extent, &h.meta, &chunks, 0,
+        total_len as u64, Duration::from_secs(30), Some(Arc::clone(&peak)),
+    ).await.unwrap();
+    assert_eq!(&sink.out[..8], b"HEAD\r\n\r\n");
+    assert_eq!(&sink.out[8..], payload.as_slice());
+    let peak_bytes = peak.load(Ordering::Acquire);
+    assert!(peak_bytes > 0 && peak_bytes <= 512 * 1024, "peak_in_flight={peak_bytes} exceeded 512 KiB/conn");
+
+    // 2. Cross-chunk Range stream [3 MiB + 17 .. 7 MiB + 99) byte-exact & <= 512 KiB/conn!
+    let r_start = 3 * 1024 * 1024 + 17usize;
+    let r_len = 4 * 1024 * 1024 + 82usize;
+    let peak_r = Arc::new(AtomicUsize::new(0));
+    let mut rsink = SlowLimitedSink { out: Vec::with_capacity(r_len), fail_after: None };
+    stream_extent_body_to_writer(
+        &mut rsink, b"", &h.backend_a.extent, &h.meta, &chunks, r_start as u64,
+        r_len as u64, Duration::from_secs(30), Some(Arc::clone(&peak_r)),
+    ).await.unwrap();
+    assert_eq!(rsink.out, payload[r_start..r_start + r_len]);
+    assert!(peak_r.load(Ordering::Acquire) <= 512 * 1024);
+
+    // 3. Client disconnect mid-stream immediately returns BrokenPipe and aborts reader cleanly!
+    let mut broken = SlowLimitedSink { out: Vec::new(), fail_after: Some(512 * 1024) };
+    let err = stream_extent_body_to_writer(
+        &mut broken, b"", &h.backend_a.extent, &h.meta, &chunks, 0,
+        total_len as u64, Duration::from_secs(10), None,
+    ).await.unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe);
+    teardown(h);
+}
+
+#[tokio::test]
+async fn cluster_s3_copy_object_atomic_encoded_key_preconditions_and_source_delete() {
+    let h = spawn_s3_cluster("copy29").await;
+    assert_eq!(http_req(&h.addr_a, b"PUT /bcopy HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.0, 200);
+    let payload: Vec<u8> = (0..96 * 1024usize).map(|i| ((i * 19 + 5) % 251) as u8).collect();
+    let mut put = format!(
+        "PUT /bcopy/dir/src%20file.bin HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        payload.len()
+    ).into_bytes();
+    put.extend_from_slice(&payload);
+    let (st, head, _) = http_req(&h.addr_a, &put).await;
+    assert_eq!(st, 200);
+    let etag = head
+        .lines()
+        .find_map(|l| {
+            let (k, v) = l.split_once(':')?;
+            k.eq_ignore_ascii_case("etag").then(|| v.trim().to_string())
+        })
+        .unwrap();
+
+    // 1. Copy with bad If-Match -> 412 PreconditionFailed!
+    let bad_cp = "PUT /bcopy/dst.bin HTTP/1.1\r\nHost: localhost\r\nx-amz-copy-source: /bcopy/dir/src%20file.bin\r\nx-amz-copy-source-if-match: \"deadbeef\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    assert_eq!(http_req(&h.addr_b, bad_cp.as_bytes()).await.0, 412);
+
+    // 2. Atomic CopyObject with URL-encoded source + REPLACE content-type -> 200 & refcount++!
+    let ok_cp = format!(
+        "PUT /bcopy/dst.bin HTTP/1.1\r\nHost: localhost\r\nx-amz-copy-source: /bcopy/dir/src%20file.bin\r\nx-amz-copy-source-if-match: {etag}\r\nx-amz-metadata-directive: REPLACE\r\nContent-Type: application/x-custom\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    );
+    assert_eq!(http_req(&h.addr_b, ok_cp.as_bytes()).await.0, 200);
+
+    // 3. Delete source -> destination remains 100% readable; copying deleted source returns 404!
+    assert_eq!(http_req(&h.addr_a, b"DELETE /bcopy/dir/src%20file.bin HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").await.0, 204);
+    let (gst, ghead, gbody) = http_req(&h.addr_a, b"GET /bcopy/dst.bin HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").await;
+    assert_eq!(gst, 200);
+    assert_eq!(gbody, payload);
+    assert!(ghead.to_ascii_lowercase().contains("content-type: application/x-custom"));
+    let gone_cp = "PUT /bcopy/dst2.bin HTTP/1.1\r\nHost: localhost\r\nx-amz-copy-source: /bcopy/dir/src%20file.bin\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    assert_eq!(http_req(&h.addr_b, gone_cp.as_bytes()).await.0, 404);
+    teardown(h);
+}
