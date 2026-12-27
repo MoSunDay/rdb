@@ -28,7 +28,7 @@ use super::types::OrkvNodeRole;
 
 const MAX_WAVE_BATCHES: usize = 256;
 const MAX_WAVE_OPS: usize = 4096;
-const COALESCE_WAIT_US: u64 = 35;
+const COALESCE_WAIT_US: u64 = 80;
 
 type RegionHint = Option<(u64, OrkvEpoch)>;
 type RegionGroupMap = HashMap<Option<(u64, u64, u64)>, (RegionHint, Vec<PendingWrite>)>;
@@ -77,7 +77,6 @@ struct PendingWrite {
 #[derive(Default)]
 struct CoalesceQueue {
     has_leader: bool,
-    leader_waiting: Option<Thread>,
     pending_ops: usize,
     pending: Vec<PendingWrite>,
 }
@@ -85,6 +84,8 @@ struct CoalesceQueue {
 /// Shared direct-baton 1-wave Leader-Handoff coalescer owned by [`OrkvNativeCluster`].
 pub struct ClusterWriteCoalescer {
     queue: Mutex<CoalesceQueue>,
+    pending_count: AtomicUsize,
+    pending_ops_count: AtomicUsize,
     inflight: AtomicUsize,
     last_wave_len: AtomicUsize,
     waves_total: AtomicU64,
@@ -95,6 +96,8 @@ impl Default for ClusterWriteCoalescer {
     fn default() -> Self {
         Self {
             queue: Mutex::new(CoalesceQueue::default()),
+            pending_count: AtomicUsize::new(0),
+            pending_ops_count: AtomicUsize::new(0),
             inflight: AtomicUsize::new(0),
             last_wave_len: AtomicUsize::new(1),
             waves_total: AtomicU64::new(0),
@@ -236,17 +239,8 @@ pub fn orkv_cluster_dispatch_write_coalesced(
             routing_key: routing_key.map(|k| k.to_vec()),
             reply: Arc::clone(&slot),
         });
-        let target = coal
-            .inflight
-            .load(Ordering::Acquire)
-            .max(coal.last_wave_len.load(Ordering::Acquire))
-            .min(MAX_WAVE_BATCHES);
-        let desired = if target >= 8 { (target * 7) / 8 } else { target };
-        if q.pending.len() >= desired || q.pending_ops >= MAX_WAVE_OPS {
-            if let Some(lt) = q.leader_waiting.take() {
-                lt.unpark();
-            }
-        }
+        coal.pending_count.store(q.pending.len(), Ordering::Release);
+        coal.pending_ops_count.store(q.pending_ops, Ordering::Release);
         if !q.has_leader {
             q.has_leader = true;
             true
@@ -273,32 +267,25 @@ pub fn orkv_cluster_dispatch_write_coalesced(
         .load(Ordering::Acquire)
         .max(coal.last_wave_len.load(Ordering::Acquire))
         .min(MAX_WAVE_BATCHES);
-    let desired = if target >= 8 { (target * 7) / 8 } else { target };
+    let desired = target;
+    if desired > 1 && coal.pending_count.load(Ordering::Acquire) < desired && coal.pending_ops_count.load(Ordering::Acquire) < MAX_WAVE_OPS {
+        let deadline = Instant::now() + Duration::from_micros(COALESCE_WAIT_US);
+        let mut spins = 0u32;
+        while coal.pending_count.load(Ordering::Acquire) < desired && coal.pending_ops_count.load(Ordering::Acquire) < MAX_WAVE_OPS && Instant::now() < deadline {
+            spins += 1;
+            if spins < 32 {
+                std::hint::spin_loop();
+            } else {
+                thread::yield_now();
+            }
+        }
+    }
     let mut wave = {
         let mut q = coal.queue.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if desired > 1 && q.pending.len() < desired && q.pending_ops < MAX_WAVE_OPS {
-            q.leader_waiting = Some(thread::current());
-            drop(q);
-            let deadline = Instant::now() + Duration::from_micros(COALESCE_WAIT_US);
-            loop {
-                let rem = deadline.saturating_duration_since(Instant::now());
-                if rem.is_zero() {
-                    break;
-                }
-                thread::park_timeout(rem);
-                let q2 = coal.queue.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                if q2.pending.len() >= desired || q2.pending_ops >= MAX_WAVE_OPS {
-                    break;
-                }
-            }
-            let mut q3 = coal.queue.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            q3.leader_waiting = None;
-            q3.pending_ops = 0;
-            std::mem::take(&mut q3.pending)
-        } else {
-            q.pending_ops = 0;
-            std::mem::take(&mut q.pending)
-        }
+        q.pending_ops = 0;
+        coal.pending_count.store(0, Ordering::Release);
+        coal.pending_ops_count.store(0, Ordering::Release);
+        std::mem::take(&mut q.pending)
     };
 
     if !wave.is_empty() {

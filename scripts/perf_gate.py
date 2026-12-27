@@ -43,6 +43,7 @@ from perf_gate_thresholds import (
     evaluate_round8_20x_gates,
     evaluate_v5_storage_gates,
 )
+from perf_gate_thresholds_r9 import evaluate_round9_20x_gates
 
 
 def parse_bench_output(raw: str) -> Dict[str, Any]:
@@ -293,6 +294,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--round6-json", default="", help="Optional Initiative-24 Round-6 20x+ cluster data-plane JSON to gate")
     p.add_argument("--round7-json", default="", help="Optional Initiative-27 Round-7 20x+ cluster data-plane JSON to gate")
     p.add_argument("--round8-json", default="", help="Optional Initiative-30 Round-8 20x+ full-stack JSON to gate")
+    p.add_argument("--round9-json", default="", help="Optional Initiative-33 Round-9 20x+ full-stack JSON to gate")
     p.add_argument("--out", default="", help="Optional JSON output path")
     return p.parse_args()
 
@@ -324,7 +326,7 @@ def main() -> int:
             rdb_bin, bench_bin, tmp_dir, args.host, port,
             args.clients, args.duration, args.rows, args.extra_rdb_arg,
         )
-        ha_max_decay = 5.0 if (args.round4_json or args.round5_json or args.round6_json or args.round7_json or args.round8_json) else 15.0
+        ha_max_decay = 5.0 if (args.round4_json or args.round5_json or args.round6_json or args.round7_json or args.round8_json or args.round9_json) else 15.0
         failures = evaluate_gates(
             standalone, embedded, ha, min_qps, args.skip_turso, ha_max_decay
         )
@@ -339,6 +341,7 @@ def main() -> int:
             (args.round6_json, evaluate_round6_20x_gates),
             (args.round7_json, evaluate_round7_20x_gates),
             (args.round8_json, evaluate_round8_20x_gates),
+            (args.round9_json, evaluate_round9_20x_gates),
         ]
         for json_path, evaluator in gate_specs:
             if json_path:
