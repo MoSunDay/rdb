@@ -43,6 +43,8 @@ struct ExtentHandle {
     cursor: Mutex<ExtentCursor>,
     sync_mu: Mutex<SyncState>,
     sync_cv: Condvar,
+    pending_writes: Mutex<Vec<u64>>,
+    pending_cv: Condvar,
 }
 
 /// Process-local Append-Only Extent Store managing segment files under `root`.
@@ -81,6 +83,8 @@ fn new_handle(
             last_err: None,
         }),
         sync_cv: Condvar::new(),
+        pending_writes: Mutex::new(Vec::new()),
+        pending_cv: Condvar::new(),
     }
 }
 
@@ -268,12 +272,36 @@ pub fn local_append_at(
 }
 
 /// Prepared contiguous multi-frame wave ready for parallel Leader + Follower commit (`24-1`).
+/// Drop-safe token tracking an in-flight `pwrite` offset so `fdatasync` never commits past a hole.
+pub(crate) struct PendingWriteToken {
+    handle: Arc<ExtentHandle>,
+    off: u64,
+}
+
+impl Drop for PendingWriteToken {
+    fn drop(&mut self) {
+        let mut pw = self.handle.pending_writes.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(pos) = pw.iter().position(|&x| x == self.off) {
+            pw.swap_remove(pos);
+        }
+        self.handle.pending_cv.notify_all();
+    }
+}
+
+fn wait_earlier_writes(handle: &ExtentHandle, end_off: u64) {
+    let mut pw = handle.pending_writes.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    while pw.iter().any(|&o| o < end_off) {
+        pw = handle.pending_cv.wait(pw).unwrap_or_else(std::sync::PoisonError::into_inner);
+    }
+}
+
 pub(crate) struct PreparedBatchWrite {
     pub(crate) base_frame_off: u64,
     pub(crate) end_off: u64,
     pub(crate) chunk_count: u32,
     pub(crate) raw_frames: Vec<u8>,
     pub(crate) slices: Vec<ChunkSlice>,
+    pub(crate) token: PendingWriteToken,
 }
 
 /// Reserve contiguous offsets & pack `payloads` into one `XCHK` buffer on the Leader.
@@ -299,8 +327,10 @@ pub(crate) fn local_prepare_batch(
         let start = cur.write_off;
         cur.write_off += total_len;
         cur.chunk_count += payloads.len() as u64;
+        handle.pending_writes.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(start);
         (start, cur.write_off)
     };
+    let token = PendingWriteToken { handle: Arc::clone(&handle), off: base_frame_off };
     let mut slices = Vec::with_capacity(payloads.len());
     let mut off = base_frame_off;
     for (p, crc) in payloads.iter().zip(crcs) {
@@ -318,11 +348,57 @@ pub(crate) fn local_prepare_batch(
         chunk_count: payloads.len() as u32,
         raw_frames,
         slices,
+        token,
     })
 }
 
 /// Reserve contiguous offsets on the Leader for a pre-packed `[56B prefix | XCHK frames]` buffer
-/// with ZERO payload memcpy (`24-1`).
+/// with ZERO payload memcpy, returning `raw_frames` intact on error (`24-2`).
+pub(crate) fn local_prepare_prebuilt_batch_ret(
+    store: &LocalExtentStore,
+    extent_id: ExtentId,
+    epoch: u64,
+    raw_frames: Vec<u8>,
+    payload_lens: &[u32],
+    crcs: &[u32],
+) -> Result<PreparedBatchWrite, (ExtentError, Vec<u8>)> {
+    if payload_lens.is_empty() || payload_lens.len() != crcs.len() || raw_frames.len() < BATCH_WIRE_PREFIX_LEN {
+        return Err((ExtentError::InvalidArg("invalid prebuilt batch append".into()), raw_frames));
+    }
+    let handle = match get_or_create_extent(store, extent_id, epoch) {
+        Ok(h) => h,
+        Err(e) => return Err((e, raw_frames)),
+    };
+    if let Err(e) = check_write_fence(&handle, epoch) {
+        return Err((e, raw_frames));
+    }
+    let total_len = (raw_frames.len() - BATCH_WIRE_PREFIX_LEN) as u64;
+    let (base_frame_off, end_off) = {
+        let mut cur = handle.cursor.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Err(e) = check_write_fence(&handle, epoch) {
+            return Err((e, raw_frames));
+        }
+        if cur.write_off + total_len > store.cfg.segment_max_bytes && cur.write_off > FILE_HEADER_LEN {
+            return Err((ExtentError::Sealed(extent_id), raw_frames));
+        }
+        let start = cur.write_off;
+        cur.write_off += total_len;
+        cur.chunk_count += payload_lens.len() as u64;
+        handle.pending_writes.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(start);
+        (start, cur.write_off)
+    };
+    let token = PendingWriteToken { handle: Arc::clone(&handle), off: base_frame_off };
+    let mut slices = Vec::with_capacity(payload_lens.len());
+    let mut off = base_frame_off;
+    for (&plen, &crc) in payload_lens.iter().zip(crcs.iter()) {
+        slices.push(ChunkSlice { extent_id, offset: off + CHUNK_HEADER_LEN as u64, len: plen, crc32c: crc });
+        off += (CHUNK_HEADER_LEN + plen as usize + CHUNK_TRAILER_LEN) as u64;
+    }
+    Ok(PreparedBatchWrite {
+        base_frame_off, end_off, chunk_count: payload_lens.len() as u32, raw_frames, slices, token,
+    })
+}
+
 pub(crate) fn local_prepare_prebuilt_batch(
     store: &LocalExtentStore,
     extent_id: ExtentId,
@@ -331,71 +407,45 @@ pub(crate) fn local_prepare_prebuilt_batch(
     payload_lens: &[u32],
     crcs: &[u32],
 ) -> ExtentResult<PreparedBatchWrite> {
-    if payload_lens.is_empty() || payload_lens.len() != crcs.len() || raw_frames.len() < BATCH_WIRE_PREFIX_LEN {
-        return Err(ExtentError::InvalidArg("invalid prebuilt batch append".into()));
-    }
-    let handle = get_or_create_extent(store, extent_id, epoch)?;
-    check_write_fence(&handle, epoch)?;
-    let total_len = (raw_frames.len() - BATCH_WIRE_PREFIX_LEN) as u64;
-    let (base_frame_off, end_off) = {
-        let mut cur = handle.cursor.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        check_write_fence(&handle, epoch)?;
-        if cur.write_off + total_len > store.cfg.segment_max_bytes && cur.write_off > FILE_HEADER_LEN {
-            return Err(ExtentError::Sealed(extent_id));
-        }
-        let start = cur.write_off;
-        cur.write_off += total_len;
-        cur.chunk_count += payload_lens.len() as u64;
-        (start, cur.write_off)
-    };
-    let mut slices = Vec::with_capacity(payload_lens.len());
-    let mut off = base_frame_off;
-    for (&plen, &crc) in payload_lens.iter().zip(crcs.iter()) {
-        slices.push(ChunkSlice {
-            extent_id,
-            offset: off + CHUNK_HEADER_LEN as u64,
-            len: plen,
-            crc32c: crc,
-        });
-        off += (CHUNK_HEADER_LEN + plen as usize + CHUNK_TRAILER_LEN) as u64;
-    }
-    Ok(PreparedBatchWrite {
-        base_frame_off,
-        end_off,
-        chunk_count: payload_lens.len() as u32,
-        raw_frames,
-        slices,
-    })
+    local_prepare_prebuilt_batch_ret(store, extent_id, epoch, raw_frames, payload_lens, crcs)
+        .map_err(|(e, _)| e)
 }
 
 /// Persist a previously prepared contiguous wave in ONE `write_all_at` + ONE coalesced `fdatasync`.
-pub(crate) fn local_commit_prepared_batch(
+pub(crate) fn local_commit_prepared_batch_opts(
     store: &LocalExtentStore,
     extent_id: ExtentId,
     base_frame_off: u64,
     end_off: u64,
     raw_frames: &[u8],
+    token: PendingWriteToken,
+    sync: bool,
 ) -> ExtentResult<()> {
     let handle = store
         .extents
         .get(&extent_id)
         .map(|e| Arc::clone(e.value()))
         .ok_or(ExtentError::NotFound(extent_id))?;
-    handle.file.write_all_at(raw_frames, base_frame_off).map_err(map_io)?;
-    coalesce_sync(store, &handle)?;
-    handle.durable_len.fetch_max(end_off, Ordering::AcqRel);
+    let wres = handle.file.write_all_at(raw_frames, base_frame_off).map_err(map_io);
+    drop(token);
+    wres?;
+    if sync {
+        wait_earlier_writes(&handle, end_off);
+        coalesce_sync(store, &handle)?;
+        handle.durable_len.fetch_max(end_off, Ordering::AcqRel);
+    }
     Ok(())
 }
 
-/// Follower batch append at exact `base_frame_off`: verifies all `XCHK` CRCs, then executes
-/// ONE contiguous `write_all_at` + ONE coalesced `fdatasync` (`RPO=0`).
-pub fn local_append_batch_at(
+/// Follower batch append at exact `base_frame_off` with optional deferred sync (`24-2`).
+pub fn local_append_batch_at_opts(
     store: &LocalExtentStore,
     extent_id: ExtentId,
     epoch: u64,
     base_frame_off: u64,
     chunk_count: u32,
     raw_frames: &[u8],
+    sync: bool,
 ) -> ExtentResult<()> {
     if base_frame_off < FILE_HEADER_LEN || raw_frames.is_empty() || raw_frames.len() > MAX_EXTENT_FRAME_BYTES {
         return Err(ExtentError::InvalidArg("invalid append_batch_at bounds".into()));
@@ -404,17 +454,48 @@ pub fn local_append_batch_at(
     let handle = get_or_create_extent(store, extent_id, epoch)?;
     check_write_fence(&handle, epoch)?;
     let end_off = base_frame_off + raw_frames.len() as u64;
-    {
+    let token = {
         let mut cur = handle.cursor.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         check_write_fence(&handle, epoch)?;
-        if end_off > cur.write_off {
-            cur.write_off = end_off;
-        }
+        if end_off > cur.write_off { cur.write_off = end_off; }
         cur.chunk_count += u64::from(chunk_count);
+        handle.pending_writes.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(base_frame_off);
+        PendingWriteToken { handle: Arc::clone(&handle), off: base_frame_off }
+    };
+    let wres = handle.file.write_all_at(raw_frames, base_frame_off).map_err(map_io);
+    drop(token);
+    wres?;
+    if sync {
+        wait_earlier_writes(&handle, end_off);
+        coalesce_sync(store, &handle)?;
+        handle.durable_len.fetch_max(end_off, Ordering::AcqRel);
     }
-    handle.file.write_all_at(raw_frames, base_frame_off).map_err(map_io)?;
+    Ok(())
+}
+
+pub fn local_append_batch_at(
+    store: &LocalExtentStore,
+    extent_id: ExtentId,
+    epoch: u64,
+    base_frame_off: u64,
+    chunk_count: u32,
+    raw_frames: &[u8],
+) -> ExtentResult<()> {
+    local_append_batch_at_opts(store, extent_id, epoch, base_frame_off, chunk_count, raw_frames, true)
+}
+
+/// Explicit zero-hole `fdatasync` barrier for an extent segment (`OP_SYNC`, `RPO=0`).
+pub fn local_sync_extent(store: &LocalExtentStore, extent_id: ExtentId, epoch: u64) -> ExtentResult<()> {
+    let handle = store
+        .extents
+        .get(&extent_id)
+        .map(|e| Arc::clone(e.value()))
+        .ok_or(ExtentError::NotFound(extent_id))?;
+    check_write_fence(&handle, epoch)?;
+    let cur_off = handle.cursor.lock().unwrap_or_else(std::sync::PoisonError::into_inner).write_off;
+    wait_earlier_writes(&handle, cur_off);
     coalesce_sync(store, &handle)?;
-    handle.durable_len.fetch_max(end_off, Ordering::AcqRel);
+    handle.durable_len.fetch_max(cur_off, Ordering::AcqRel);
     Ok(())
 }
 

@@ -11,13 +11,15 @@ use serde::Serialize;
 use crate::storage_port::types::{batch_delete, batch_put, new_batch, PortWriteBatch};
 use crate::storage_port::{self, StoragePort};
 
+use super::meta_coalesce::{MetaWriteCoalescer, MetaWriteOp, MetaWriteOutcome};
 use super::meta_schema::{
+    decode_object_manifest,
     amqp_cursor_key, amqp_qseg_key, amqp_queue_prefix, bucket_key, bucket_prefix, extent_ledger_key,
     extent_ledger_prefix, gc_queue_key, gc_queue_prefix, kafka_cg_key, kafka_part_prefix,
     kafka_pe_key, kafka_pe_part_key, kafka_seg_key, meta_prefix_upper_bound, mp_part_key, mp_session_key,
     mp_session_prefix, object_bucket_prefix, object_key, AmqpQueueCursorMeta, AmqpQueueSegMeta, BucketMeta,
     ConsumerGroupOffsetMeta, ExtentMeta, GcQueueEntry, LogSegmentMeta, MetaListPage,
-    MultipartPartMeta, MultipartSessionMeta, ObjectManifest, ProducerStateMeta, SnapshotManifest, snapshot_key, snapshot_prefix, INLINE_MAX_BYTES,
+    MultipartPartMeta, MultipartSessionMeta, ObjectManifest, ProducerStateMeta, SnapshotManifest, snapshot_key, snapshot_prefix,
     META_CF,
 };
 use super::types::{ExtentError, ExtentId, ExtentResult, ExtentState};
@@ -25,7 +27,8 @@ use super::types::{ExtentError, ExtentId, ExtentResult, ExtentState};
 /// Shared handle to the ORkv-backed Extent Meta Plane.
 pub struct ExtentMetaPlane {
     pub port: Arc<StoragePort>,
-    cas_mu: Mutex<()>,
+    pub(crate) ledger_mu: Mutex<()>,
+    pub(crate) coalescer: Arc<MetaWriteCoalescer>,
     next_extent_id: AtomicU64,
     next_version_id: AtomicU64,
 }
@@ -58,7 +61,8 @@ pub fn open_meta_plane(port: Arc<StoragePort>) -> ExtentResult<Arc<ExtentMetaPla
     }
     Ok(Arc::new(ExtentMetaPlane {
         port,
-        cas_mu: Mutex::new(()),
+        ledger_mu: Mutex::new(()),
+        coalescer: Arc::new(MetaWriteCoalescer::new()),
         next_extent_id: AtomicU64::new(max_eid + 1),
         next_version_id: AtomicU64::new(now_ms().max(1) << 16),
     }))
@@ -73,6 +77,9 @@ pub fn put_bucket(mp: &ExtentMetaPlane, bucket: &str) -> ExtentResult<BucketMeta
     let meta = BucketMeta { name: bucket.to_string(), created_ms: now_ms() };
     storage_port::kv_put(&mp.port, META_CF, &bucket_key(bucket), &enc(&meta)?).map_err(map_port)?;
     Ok(meta)
+}
+pub fn bucket_exists_fast(mp: &ExtentMetaPlane, bucket: &str) -> ExtentResult<bool> {
+    Ok(storage_port::kv_get(&mp.port, META_CF, &bucket_key(bucket)).map_err(map_port)?.is_some())
 }
 pub fn get_bucket(mp: &ExtentMetaPlane, bucket: &str) -> ExtentResult<Option<BucketMeta>> {
     match storage_port::kv_get(&mp.port, META_CF, &bucket_key(bucket)).map_err(map_port)? {
@@ -89,23 +96,11 @@ pub fn list_buckets(mp: &ExtentMetaPlane) -> ExtentResult<Vec<BucketMeta>> {
 
 // --- S3 Objects with CAS versioning, Inline <= 16 KiB & Extent refcount/dead_bytes accounting ---
 
-fn apply_chunk_ref_deltas(
+pub(crate) fn apply_chunk_ref_deltas_map(
     mp: &ExtentMetaPlane,
     wb: &mut PortWriteBatch,
-    added: &[super::meta_schema::ChunkRef],
-    removed: &[super::meta_schema::ChunkRef],
+    deltas: HashMap<ExtentId, (i64, u64, u64)>,
 ) -> ExtentResult<()> {
-    let mut deltas: HashMap<ExtentId, (i64, u64, u64)> = HashMap::new(); // (ref_delta, live_add, dead_add)
-    for c in added {
-        let e = deltas.entry(c.extent_id).or_insert((0, 0, 0));
-        e.0 += 1;
-        e.1 += u64::from(c.len);
-    }
-    for c in removed {
-        let e = deltas.entry(c.extent_id).or_insert((0, 0, 0));
-        e.0 -= 1;
-        e.2 += u64::from(c.len);
-    }
     for (eid, (ref_d, live_add, dead_add)) in deltas {
         let ek = extent_ledger_key(eid);
         let Some(raw) = storage_port::kv_get(&mp.port, META_CF, &ek).map_err(map_port)? else {
@@ -145,7 +140,7 @@ pub fn mark_orphan_chunks_dead(
     if chunks.is_empty() {
         return Ok(());
     }
-    let _g = mp.cas_mu.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _g = mp.ledger_mu.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut dead_by_ext: HashMap<ExtentId, u64> = HashMap::new();
     for c in chunks {
         *dead_by_ext.entry(c.extent_id).or_insert(0) += u64::from(c.len);
@@ -175,85 +170,129 @@ pub fn mark_orphan_chunks_dead(
     storage_port::kv_write_batch(&mp.port, wb).map_err(map_port)
 }
 
-/// Atomically write/overwrite an S3 [`ObjectManifest`] with optional CAS `expected_version_id`.
-/// Enforces `<= 16 KiB` inline cap and updates referenced Extent `refcount`/`live_bytes`/`dead_bytes`.
+/// Atomically write/overwrite an S3 [`ObjectManifest`] with 256-stripe CAS & 1-wave group-commit (`RPO=0`).
 pub fn put_object_cas(
     mp: &ExtentMetaPlane,
     bucket: &str,
-    mut manifest: ObjectManifest,
+    manifest: ObjectManifest,
     expected_version_id: Option<u64>,
 ) -> ExtentResult<u64> {
-    if let Some(ref inline) = manifest.inline_data {
-        if inline.len() > INLINE_MAX_BYTES {
-            return Err(ExtentError::InvalidArg(format!(
-                "inline object {} bytes exceeds {} KiB cap",
-                inline.len(),
-                INLINE_MAX_BYTES / 1024
-            )));
-        }
-        if !manifest.chunks.is_empty() {
-            return Err(ExtentError::InvalidArg("inline object must not carry chunks".into()));
-        }
+    match mp.coalescer.submit_sync(
+        mp,
+        MetaWriteOp::PutObjectCas { bucket: bucket.to_string(), manifest, expected_version_id },
+    )? {
+        MetaWriteOutcome::PutVersion(v) => Ok(v),
+        _ => Err(ExtentError::Protocol("unexpected meta put outcome".into())),
     }
-    let _g = mp.cas_mu.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let ok_key = object_key(bucket, &manifest.key);
-    let prev: Option<ObjectManifest> = match storage_port::kv_get(&mp.port, META_CF, &ok_key).map_err(map_port)? {
-        Some(raw) => Some(dec(&raw)?),
-        None => None,
-    };
-    if let Some(exp) = expected_version_id {
-        let cur_v = prev.as_ref().map_or(0, |m| m.version_id);
-        if cur_v != exp {
-            return Err(ExtentError::InvalidArg(format!(
-                "cas version conflict: expected={exp} actual={cur_v}"
-            )));
-        }
+}
+
+/// Non-blocking async 1-wave group-commit `put_object_cas` (`24-2`, `RPO=0`).
+pub async fn put_object_cas_async(
+    mp: &Arc<ExtentMetaPlane>,
+    bucket: &str,
+    manifest: ObjectManifest,
+    expected_version_id: Option<u64>,
+) -> ExtentResult<u64> {
+    match mp.coalescer.submit_async(
+        mp,
+        MetaWriteOp::PutObjectCas { bucket: bucket.to_string(), manifest, expected_version_id },
+    ).await? {
+        MetaWriteOutcome::PutVersion(v) => Ok(v),
+        _ => Err(ExtentError::Protocol("unexpected meta put outcome".into())),
     }
-    let new_ver = alloc_version_id(mp);
-    manifest.version_id = new_ver;
-    if manifest.last_modified_ms == 0 {
-        manifest.last_modified_ms = now_ms();
-    }
-    let mut wb = new_batch();
-    batch_put(&mut wb, META_CF, ok_key, enc(&manifest)?);
-    let old_chunks = prev.as_ref().map_or(&[][..], |m| m.chunks.as_slice());
-    apply_chunk_ref_deltas(mp, &mut wb, &manifest.chunks, old_chunks)?;
-    storage_port::kv_write_batch(&mp.port, wb).map_err(map_port)?;
-    Ok(new_ver)
 }
 
 pub fn get_object(mp: &ExtentMetaPlane, bucket: &str, key: &str) -> ExtentResult<Option<ObjectManifest>> {
     match storage_port::kv_get(&mp.port, META_CF, &object_key(bucket, key)).map_err(map_port)? {
-        Some(raw) => Ok(Some(dec(&raw)?)), None => Ok(None),
+        Some(raw) => Ok(Some(decode_object_manifest(&raw)?)),
+        None => Ok(None),
     }
 }
 
-/// Atomically delete an S3 object manifest and account dead bytes / orphan GC.
+/// Atomically delete an S3 object manifest and account dead bytes / orphan GC (`RPO=0`).
 pub fn delete_object_cas(
     mp: &ExtentMetaPlane,
     bucket: &str,
     key: &str,
     expected_version_id: Option<u64>,
 ) -> ExtentResult<bool> {
-    let _g = mp.cas_mu.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let ok_key = object_key(bucket, key);
-    let Some(raw) = storage_port::kv_get(&mp.port, META_CF, &ok_key).map_err(map_port)? else {
-        return Ok(false);
-    };
-    let prev: ObjectManifest = dec(&raw)?;
-    if let Some(exp) = expected_version_id {
-        if prev.version_id != exp {
-            return Err(ExtentError::InvalidArg(format!(
-                "cas delete version conflict: expected={exp} actual={}",
-                prev.version_id
-            )));
-        }
+    match mp.coalescer.submit_sync(
+        mp,
+        MetaWriteOp::DeleteObjectCas {
+            bucket: bucket.to_string(),
+            key: key.to_string(),
+            expected_version_id,
+        },
+    )? {
+        MetaWriteOutcome::Deleted(b) => Ok(b),
+        _ => Err(ExtentError::Protocol("unexpected meta delete outcome".into())),
     }
-    let mut wb = new_batch();
-    batch_delete(&mut wb, META_CF, ok_key);
-    apply_chunk_ref_deltas(mp, &mut wb, &[], &prev.chunks)?;
-    storage_port::kv_write_batch(&mp.port, wb).map_err(map_port)?;
-    Ok(true)
+}
+
+/// Non-blocking async 1-wave group-commit `delete_object_cas` (`24-2`, `RPO=0`).
+pub async fn delete_object_cas_async(
+    mp: &Arc<ExtentMetaPlane>,
+    bucket: &str,
+    key: &str,
+    expected_version_id: Option<u64>,
+) -> ExtentResult<bool> {
+    match mp.coalescer.submit_async(
+        mp,
+        MetaWriteOp::DeleteObjectCas {
+            bucket: bucket.to_string(),
+            key: key.to_string(),
+            expected_version_id,
+        },
+    ).await? {
+        MetaWriteOutcome::Deleted(b) => Ok(b),
+        _ => Err(ExtentError::Protocol("unexpected meta delete outcome".into())),
+    }
+}
+
+/// Non-blocking async 1-wave group-commit `put_mp_part` (`24-2`, `RPO=0`).
+pub async fn put_mp_part_async(
+    mp: &Arc<ExtentMetaPlane>,
+    bucket: &str,
+    upload_id: &str,
+    part: MultipartPartMeta,
+) -> ExtentResult<()> {
+    let _ = mp.coalescer.submit_async(
+        mp,
+        MetaWriteOp::PutMpPart {
+            bucket: bucket.to_string(),
+            upload_id: upload_id.to_string(),
+            part,
+        },
+    ).await?;
+    Ok(())
+}
+
+/// Atomically commit `ObjectManifest`, update Extent refcounts, and clean up multipart session
+/// + parts in ONE ORkv `PortWriteBatch` (`1x fdatasync`, `RPO=0`).
+pub async fn complete_multipart_commit_async(
+    mp: &Arc<ExtentMetaPlane>,
+    bucket: &str,
+    upload_id: &str,
+    manifest: ObjectManifest,
+    part_numbers: Vec<u32>,
+) -> ExtentResult<u64> {
+    match mp.coalescer.submit_async(
+        mp,
+        MetaWriteOp::CompleteMultipart {
+            bucket: bucket.to_string(),
+            upload_id: upload_id.to_string(),
+            manifest,
+            part_numbers,
+        },
+    ).await? {
+        MetaWriteOutcome::PutVersion(v) => Ok(v),
+        _ => Err(ExtentError::Protocol("unexpected complete_multipart outcome".into())),
+    }
+}
+
+/// Snapshot `(waves_committed, ops_committed)` from the Meta Plane group-commit coalescer.
+pub fn meta_coalescer_stats(mp: &ExtentMetaPlane) -> (u64, u64) {
+    mp.coalescer.stats()
 }
 
 /// Cluster-wide `O(log N + K)` ordered `ListObjectsV2` with delimiter prefix jumping via ORkv range scan.
@@ -321,7 +360,7 @@ pub fn list_objects_ordered(
                 truncated = true;
                 return Ok(MetaListPage { objects, common_prefixes, truncated, next_after: last_token });
             }
-            let manifest: ObjectManifest = dec(raw_v)?;
+            let manifest: ObjectManifest = decode_object_manifest(raw_v)?;
             last_token = Some(manifest.key.clone());
             objects.push(manifest);
         }

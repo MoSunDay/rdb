@@ -15,8 +15,8 @@ use md5::{Digest, Md5};
 use tokio::net::TcpStream;
 
 use crate::extent::meta_plane::{
-    delete_mp_session, get_bucket, get_mp_session, list_mp_parts, mark_orphan_chunks_dead,
-    put_mp_part, put_mp_session, put_object_cas,
+    complete_multipart_commit_async, delete_mp_session, get_bucket, get_mp_session, list_mp_parts,
+    mark_orphan_chunks_dead, put_mp_part_async, put_mp_session,
 };
 use crate::extent::meta_schema::{
     ChunkRef, MultipartPartMeta, MultipartSessionMeta, ObjectManifest,
@@ -89,7 +89,7 @@ pub(crate) async fn upload_part(
         Ok(v) => v,
         Err(resp) => return resp,
     };
-    let tag = format!("s3mp:{}:{}", req.bucket, upload_id);
+    let tag = format!("s3:{}", req.bucket);
     let (chunks, digest, len) = match framing {
         BodyFraming::Fixed(len) => {
             if len == 0 || len > MAX_BODY_BYTES {
@@ -123,7 +123,7 @@ pub(crate) async fn upload_part(
         chunk: first.clone(),
         extra_chunks: rest.to_vec(),
     };
-    if let Err(e) = put_mp_part(&be.meta, &req.bucket, upload_id, &meta) {
+    if let Err(e) = put_mp_part_async(&be.meta, &req.bucket, upload_id, meta).await {
         return error_reply(500, "InternalError", &e.to_string(), resource);
     }
     Response {
@@ -214,14 +214,14 @@ pub(crate) async fn complete_multipart(
         inline_data: None,
         chunks: all_chunks,
     };
-    let ver = match put_object_cas(&be.meta, &req.bucket, manifest.clone(), None) {
+    let pnos: Vec<u32> = by_num.keys().copied().collect();
+    let ver = match complete_multipart_commit_async(&be.meta, &req.bucket, upload_id, manifest.clone(), pnos).await {
         Ok(v) => v,
         Err(e) => return error_reply(500, "InternalError", &e.to_string(), resource),
     };
     let mut cached = manifest;
     cached.version_id = ver;
     be.meta_cache.insert((req.bucket.clone(), key.to_string()), (current_epoch(be), cached));
-    let _ = delete_mp_session(&be.meta, &req.bucket, upload_id);
     xml_reply(200, multipart_xml::complete_result(resource, &req.bucket, key, &composite_etag))
 }
 

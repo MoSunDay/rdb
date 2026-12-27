@@ -1,7 +1,7 @@
 //! Stateless rack/node-aware 3-replica placement selector & hot Open Segment router (`22-2`).
 
 use std::collections::HashSet;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use dashmap::DashMap;
 
@@ -26,6 +26,7 @@ pub struct StorageNodeInfo {
 pub struct PlacementRegistry {
     nodes: DashMap<u64, StorageNodeInfo>,
     hot_open: DashMap<String, ExtentId>,
+    alloc_mu: Mutex<()>,
 }
 
 pub fn new_placement_registry() -> Arc<PlacementRegistry> {
@@ -156,6 +157,14 @@ pub fn route_or_allocate_open_extent(
     epoch: u64,
     max_seg_bytes: u64,
 ) -> ExtentResult<ExtentMeta> {
+    if let Some(cur_id) = reg.hot_open.get(tag).map(|e| *e.value()) {
+        if let Some(em) = get_extent_meta(mp, cur_id)? {
+            if em.state == ExtentState::Open && em.size < max_seg_bytes && em.epoch <= epoch {
+                return Ok(em);
+            }
+        }
+    }
+    let _g = reg.alloc_mu.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Some(cur_id) = reg.hot_open.get(tag).map(|e| *e.value()) {
         if let Some(em) = get_extent_meta(mp, cur_id)? {
             if em.state == ExtentState::Open && em.size < max_seg_bytes && em.epoch <= epoch {

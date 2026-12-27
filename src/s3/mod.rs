@@ -36,6 +36,8 @@ pub(crate) mod cluster_ops_ext;
 #[cfg(test)]
 mod cluster_parity_tests;
 #[cfg(test)]
+mod cluster_perf_tests;
+#[cfg(test)]
 mod cluster_tests;
 pub mod http;
 pub mod http_chunked;

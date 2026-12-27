@@ -11,7 +11,7 @@ use tokio::io::AsyncReadExt;
 use tokio::net::TcpStream;
 
 use crate::extent::meta_plane::{
-    delete_object_cas, get_bucket, get_object, mark_orphan_chunks_dead, now_ms, put_object_cas,
+    delete_object_cas_async, get_bucket, get_object, mark_orphan_chunks_dead, now_ms, put_object_cas,
 };
 use crate::extent::meta_schema::{ChunkRef, ObjectManifest, INLINE_MAX_BYTES};
 use crate::extent::placement::route_or_allocate_open_extent;
@@ -335,7 +335,7 @@ pub(crate) async fn delete_objects_cluster(
             continue;
         }
         be.meta_cache.remove(&(req.bucket.clone(), key.clone()));
-        match delete_object_cas(&be.meta, &req.bucket, &key, None) {
+        match delete_object_cas_async(&be.meta, &req.bucket, &key, None).await {
             Ok(_) => {
                 if !quiet {
                     out.push_str(&format!("<Deleted><Key>{}</Key></Deleted>", xml::escape(&key)));

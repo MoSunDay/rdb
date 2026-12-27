@@ -18,8 +18,8 @@ use tokio::net::TcpStream;
 use tokio::sync::Mutex as AsyncMutex;
 
 use super::local_store::{
-    local_append, local_commit_prepared_batch, local_fence_epoch, local_prepare_batch,
-    local_prepare_prebuilt_batch, PreparedBatchWrite,
+    local_append, local_commit_prepared_batch_opts, local_fence_epoch, local_prepare_batch,
+    local_prepare_prebuilt_batch, local_prepare_prebuilt_batch_ret, local_sync_extent, PreparedBatchWrite,
     local_read_range, local_seal, local_unlink, LocalExtentStore,
 };
 use super::repl_proto::{
@@ -87,6 +87,17 @@ fn peer_pool(pool: &ExtentClientPool, addr: &str) -> Arc<PeerPool> {
 }
 
 /// Execute a pre-encoded `RDBEXT1` wire buffer against `addr` (avoids per-replica re-encoding/memcpy).
+async fn acquire_peer_lane(pp: &PeerPool) -> tokio::sync::MutexGuard<'_, Option<TcpStream>> {
+    let n = pp.lanes.len();
+    let start = pp.rr.fetch_add(1, Ordering::Relaxed) % n;
+    for i in 0..n {
+        if let Ok(g) = pp.lanes[(start + i) % n].try_lock() {
+            return g;
+        }
+    }
+    pp.lanes[start].lock().await
+}
+
 async fn extent_rpc_prebuilt(
     pool: &ExtentClientPool,
     addr: &str,
@@ -94,10 +105,9 @@ async fn extent_rpc_prebuilt(
     wire: &[u8],
 ) -> ExtentResult<ExtentResponse> {
     let pp = peer_pool(pool, addr);
-    let lane_idx = pp.rr.fetch_add(1, Ordering::Relaxed) % pp.lanes.len();
     let timeout = Duration::from_millis(pool.cfg.io_timeout_ms.max(200));
 
-    let mut guard = pp.lanes[lane_idx].lock().await;
+    let mut guard = acquire_peer_lane(&pp).await;
     for attempt in 0..2 {
         if guard.is_none() {
             let conn = tokio::time::timeout(timeout, TcpStream::connect(addr))
@@ -145,12 +155,11 @@ pub async fn extent_rpc(
     req: &ExtentRequest,
 ) -> ExtentResult<ExtentResponse> {
     let pp = peer_pool(pool, addr);
-    let lane_idx = pp.rr.fetch_add(1, Ordering::Relaxed) % pp.lanes.len();
     let req_id = pool.req_seq.fetch_add(1, Ordering::Relaxed);
     let wire = encode_request(req_id, req, pool.cfg.lz4_enabled)?;
     let timeout = Duration::from_millis(pool.cfg.io_timeout_ms.max(200));
 
-    let mut guard = pp.lanes[lane_idx].lock().await;
+    let mut guard = acquire_peer_lane(&pp).await;
     for attempt in 0..2 {
         if guard.is_none() {
             let conn = tokio::time::timeout(timeout, TcpStream::connect(addr))
@@ -272,39 +281,33 @@ pub async fn replicated_append(
     }
 }
 
-async fn commit_prepared_batch_replicas(
+async fn commit_prepared_batch_replicas_ret(
     cluster: &ReplicatedExtentCluster,
     extent_id: ExtentId,
     epoch: u64,
     mut prep: PreparedBatchWrite,
     replicas: &[ReplicaTarget],
     required_acks: usize,
-) -> ExtentResult<Vec<ChunkSlice>> {
+    sync: bool,
+) -> (ExtentResult<Vec<ChunkSlice>>, Vec<u8>) {
     let base_off = prep.base_frame_off;
     let end_off = prep.end_off;
     let frames_end = prep.raw_frames.len();
+    let token = prep.token;
     let shared_req_id = cluster.pool.req_seq.fetch_add(1, Ordering::Relaxed);
-    frame_append_batch_in_place(
+    if let Err(e) = frame_append_batch_in_place(
         &mut prep.raw_frames,
         shared_req_id,
         extent_id,
         epoch,
         base_off,
         prep.chunk_count,
-    )?;
+        sync,
+    ) {
+        return (Err(e), prep.raw_frames);
+    }
     let shared_wire = Arc::new(prep.raw_frames);
 
-    let st_c = Arc::clone(&cluster.local_store);
-    let raw_local = Arc::clone(&shared_wire);
-    let local_fut = tokio::task::spawn_blocking(move || {
-        local_commit_prepared_batch(
-            &st_c,
-            extent_id,
-            base_off,
-            end_off,
-            &raw_local[BATCH_WIRE_PREFIX_LEN..frames_end],
-        )
-    });
     let remote_futs: Vec<_> = replicas
         .iter()
         .filter(|r| r.node_id != cluster.local_node_id)
@@ -324,27 +327,58 @@ async fn commit_prepared_batch_replicas(
         })
         .collect();
 
-    let (local_res, remote_res) = tokio::join!(local_fut, join_all(remote_futs));
+    let (local_res, remote_res) = if sync {
+        let st_c = Arc::clone(&cluster.local_store);
+        let raw_local = Arc::clone(&shared_wire);
+        let local_fut = tokio::task::spawn_blocking(move || {
+            local_commit_prepared_batch_opts(
+                &st_c, extent_id, base_off, end_off,
+                &raw_local[BATCH_WIRE_PREFIX_LEN..frames_end], token, true,
+            )
+        });
+        tokio::join!(local_fut, join_all(remote_futs))
+    } else {
+        // !sync only executes a ~20us page-cache pwrite64 (no fdatasync): run directly to skip spawn_blocking hop!
+        let lr = Ok(local_commit_prepared_batch_opts(
+            &cluster.local_store, extent_id, base_off, end_off,
+            &shared_wire[BATCH_WIRE_PREFIX_LEN..frames_end], token, false,
+        ));
+        (lr, join_all(remote_futs).await)
+    };
     let mut acked = 0usize;
     let mut last_err = String::new();
+    let recycled = Arc::try_unwrap(shared_wire).unwrap_or_default();
     match local_res {
         Ok(Ok(())) => acked += 1,
-        Ok(Err(e @ ExtentError::StaleEpoch { .. })) => return Err(e),
+        Ok(Err(e @ ExtentError::StaleEpoch { .. })) => return (Err(e), recycled),
         Ok(Err(e)) => last_err = e.to_string(),
         Err(e) => last_err = e.to_string(),
     }
     for oc in remote_res {
         match oc {
             Ok(()) => acked += 1,
-            Err(e @ ExtentError::StaleEpoch { .. }) => return Err(e),
+            Err(e @ ExtentError::StaleEpoch { .. }) => return (Err(e), recycled),
             Err(e) => last_err = e.to_string(),
         }
     }
-    if acked >= required_acks {
+    let out = if acked >= required_acks {
         Ok(prep.slices)
     } else {
         Err(ExtentError::QuorumFailed { acked, needed: required_acks, detail: last_err })
-    }
+    };
+    (out, recycled)
+}
+
+async fn commit_prepared_batch_replicas(
+    cluster: &ReplicatedExtentCluster,
+    extent_id: ExtentId,
+    epoch: u64,
+    prep: PreparedBatchWrite,
+    replicas: &[ReplicaTarget],
+    required_acks: usize,
+    sync: bool,
+) -> ExtentResult<Vec<ChunkSlice>> {
+    commit_prepared_batch_replicas_ret(cluster, extent_id, epoch, prep, replicas, required_acks, sync).await.0
 }
 
 /// Parallel 3-replica multi-frame batch append (`24-1`): reserves contiguous offsets on Leader,
@@ -366,7 +400,7 @@ pub async fn replicated_append_batch(
     }
     let refs: Vec<&[u8]> = payloads.iter().map(Vec::as_slice).collect();
     let prep = local_prepare_batch(&cluster.local_store, extent_id, epoch, &refs)?;
-    commit_prepared_batch_replicas(cluster, extent_id, epoch, prep, replicas, required_acks).await
+    commit_prepared_batch_replicas(cluster, extent_id, epoch, prep, replicas, required_acks, true).await
 }
 
 /// Single-pass zero-copy 3-replica batch append for pre-packed `[56B prefix | XCHK frames]` (`24-1`).
@@ -390,7 +424,7 @@ pub async fn replicated_append_prebuilt_batch(
     let prep = local_prepare_prebuilt_batch(
         &cluster.local_store, extent_id, epoch, raw_wire, payload_lens, crcs,
     )?;
-    commit_prepared_batch_replicas(cluster, extent_id, epoch, prep, replicas, required_acks).await
+    commit_prepared_batch_replicas(cluster, extent_id, epoch, prep, replicas, required_acks, true).await
 }
 
 /// Seal `extent_id` across local & remote replicas (makes segment immutable cluster-wide).
@@ -566,4 +600,113 @@ pub async fn replicated_unlink(
         }
     }
     Ok(removed)
+}
+
+/// Streaming 3-replica parallel single-chunk append (`24-2`): executes Leader + Followers in
+/// parallel via `OP_APPEND_BATCH_AT` (`sync = false` for intermediate chunks, `sync = true`
+/// on the final chunk to flush all prior chunks in ONE coalesced `fdatasync`, `RPO=0`).
+pub async fn replicated_append_stream_chunk(
+    cluster: &ReplicatedExtentCluster,
+    extent_id: ExtentId,
+    epoch: u64,
+    payload: &[u8],
+    replicas: &[ReplicaTarget],
+    required_acks: usize,
+    sync: bool,
+) -> ExtentResult<ChunkSlice> {
+    if required_acks == 0 || required_acks > replicas.len() {
+        return Err(ExtentError::InvalidArg("invalid required_acks".into()));
+    }
+    if !replicas.iter().any(|r| r.node_id == cluster.local_node_id) {
+        return Err(ExtentError::InvalidArg("leader must belong to replica set".into()));
+    }
+    let refs = [payload];
+    let prep = local_prepare_batch(&cluster.local_store, extent_id, epoch, &refs)?;
+    let slices = commit_prepared_batch_replicas(
+        cluster, extent_id, epoch, prep, replicas, required_acks, sync,
+    ).await?;
+    slices.into_iter().next().ok_or_else(|| ExtentError::Io("empty stream chunk slice".into()))
+}
+
+/// Parallel `fdatasync` barrier across all replicas of `extent_id` (`OP_SYNC`, `RPO=0`).
+pub async fn replicated_sync(
+    cluster: &ReplicatedExtentCluster,
+    extent_id: ExtentId,
+    epoch: u64,
+    replicas: &[ReplicaTarget],
+    required_acks: usize,
+) -> ExtentResult<()> {
+    let st_c = Arc::clone(&cluster.local_store);
+    let local_fut = tokio::task::spawn_blocking(move || local_sync_extent(&st_c, extent_id, epoch));
+    let req = ExtentRequest::Sync { extent_id, epoch };
+    let remote_futs: Vec<_> = replicas
+        .iter()
+        .filter(|r| r.node_id != cluster.local_node_id)
+        .map(|r| {
+            let pool = Arc::clone(&cluster.pool);
+            let addr = r.addr.clone();
+            let req_c = req.clone();
+            async move {
+                match extent_rpc(&pool, &addr, &req_c).await? {
+                    ExtentResponse::Unit => Ok(()),
+                    ExtentResponse::Err { code, epoch_hint, msg } => {
+                        Err(response_err_to_extent_error(code, epoch_hint, msg, epoch, extent_id))
+                    }
+                    _ => Err(ExtentError::Protocol("unexpected sync response".into())),
+                }
+            }
+        })
+        .collect();
+    let (lr, rrs) = tokio::join!(local_fut, join_all(remote_futs));
+    let mut acked = usize::from(matches!(lr, Ok(Ok(()))));
+    let mut last_err = String::new();
+    for oc in rrs {
+        match oc {
+            Ok(()) => acked += 1,
+            Err(e @ ExtentError::StaleEpoch { .. }) => return Err(e),
+            Err(e) => last_err = e.to_string(),
+        }
+    }
+    if acked >= required_acks {
+        Ok(())
+    } else {
+        Err(ExtentError::QuorumFailed { acked, needed: required_acks, detail: last_err })
+    }
+}
+
+/// Zero-copy, zero-`mmap` streaming single-chunk append (`24-2`): consumes a pre-framed
+/// `[56B prefix | 24B XCHK hdr | payload | 4B XCHK hcrc]` buffer and returns it for reuse.
+#[allow(clippy::too_many_arguments)]
+pub async fn replicated_append_framed_stream_chunk(
+    cluster: &ReplicatedExtentCluster,
+    extent_id: ExtentId,
+    epoch: u64,
+    framed_buf: Vec<u8>,
+    payload_len: u32,
+    payload_crc: u32,
+    replicas: &[ReplicaTarget],
+    required_acks: usize,
+    sync: bool,
+) -> (ExtentResult<ChunkSlice>, Vec<u8>) {
+    if required_acks == 0 || required_acks > replicas.len() {
+        return (Err(ExtentError::InvalidArg("invalid required_acks".into())), framed_buf);
+    }
+    if !replicas.iter().any(|r| r.node_id == cluster.local_node_id) {
+        return (Err(ExtentError::InvalidArg("leader must belong to replica set".into())), framed_buf);
+    }
+    let lens = [payload_len];
+    let crcs = [payload_crc];
+    let prep = match local_prepare_prebuilt_batch_ret(
+        &cluster.local_store, extent_id, epoch, framed_buf, &lens, &crcs,
+    ) {
+        Ok(p) => p,
+        Err((e, buf)) => return (Err(e), buf),
+    };
+    let (res, recycled) = commit_prepared_batch_replicas_ret(
+        cluster, extent_id, epoch, prep, replicas, required_acks, sync,
+    ).await;
+    let slice_res = res.and_then(|v| {
+        v.into_iter().next().ok_or_else(|| ExtentError::Io("empty stream chunk slice".into()))
+    });
+    (slice_res, recycled)
 }

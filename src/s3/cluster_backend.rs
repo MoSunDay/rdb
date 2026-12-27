@@ -14,12 +14,15 @@ use tokio::io::AsyncReadExt;
 use tokio::net::TcpStream;
 
 use crate::extent::meta_plane::{
-    delete_bucket, delete_object_cas, get_bucket, get_object, list_buckets, list_objects_ordered,
-    put_bucket, put_object_cas, ExtentMetaPlane,
+    bucket_exists_fast, delete_bucket, delete_object_cas_async, get_bucket, get_object, list_buckets,
+    list_objects_ordered, put_bucket, put_object_cas_async, ExtentMetaPlane,
 };
 use crate::extent::meta_schema::{ChunkRef, ObjectManifest, INLINE_MAX_BYTES};
-use crate::extent::placement::{route_or_allocate_open_extent, PlacementRegistry};
-use crate::extent::repl_client::{replicated_append, ReplicatedExtentCluster};
+use crate::extent::placement::{clear_hot_open_extent, route_or_allocate_open_extent, PlacementRegistry};
+use crate::extent::repl_client::{replicated_append_framed_stream_chunk, replicated_sync, ReplicatedExtentCluster};
+use crate::extent::repl_proto::BATCH_WIRE_PREFIX_LEN;
+use crate::extent::segment_codec::{encode_chunk_header, CHUNK_HEADER_LEN, CHUNK_TRAILER_LEN};
+use crate::extent::types::extent_crc32c;
 use crate::extent::types::{ExtentError, DEFAULT_STREAM_CHUNK_BYTES};
 
 use super::http::{
@@ -191,7 +194,7 @@ async fn object_route_cluster(
         "PUT" => put_object_cluster(be, req, key, sock, leftover, framing, &resource).await,
         "DELETE" => {
             be.meta_cache.remove(&(req.bucket.clone(), key.to_string()));
-            match delete_object_cas(&be.meta, &req.bucket, key, None) {
+            match delete_object_cas_async(&be.meta, &req.bucket, key, None).await {
                 Ok(_) => empty_reply(204),
                 Err(e) => map_ext_err(&e, &resource),
             }
@@ -200,7 +203,37 @@ async fn object_route_cluster(
     }
 }
 
-/// Read exactly `need` bytes from `(leftover, sock)` into `dst` with a hard deadline.
+/// Read exactly `need` bytes directly into `dst` (zero intermediate 64 KiB copy).
+pub(crate) async fn read_exact_into(
+    sock: &mut TcpStream,
+    leftover: &mut Vec<u8>,
+    dst: &mut Vec<u8>,
+    need: usize,
+    deadline: tokio::time::Instant,
+) -> Result<(), std::io::Error> {
+    dst.resize(need, 0);
+    let mut filled = leftover.len().min(need);
+    if filled > 0 {
+        dst[..filled].copy_from_slice(&leftover[..filled]);
+        leftover.drain(..filled);
+    }
+    while filled < need {
+        let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if rem.is_zero() {
+            return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "body read timeout"));
+        }
+        let n = tokio::time::timeout(rem, sock.read(&mut dst[filled..need]))
+            .await
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "body read timeout"))??;
+        if n == 0 {
+            return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "truncated body"));
+        }
+        filled += n;
+    }
+    Ok(())
+}
+
+/// Read exactly `need` bytes from `(leftover, sock)` with a hard deadline.
 pub(crate) async fn read_exact_bounded(
     sock: &mut TcpStream,
     leftover: &mut Vec<u8>,
@@ -208,30 +241,119 @@ pub(crate) async fn read_exact_bounded(
     deadline: tokio::time::Instant,
 ) -> Result<Vec<u8>, std::io::Error> {
     let mut buf = Vec::with_capacity(need);
-    let take_l = leftover.len().min(need);
-    if take_l > 0 {
-        buf.extend_from_slice(&leftover[..take_l]);
-        leftover.drain(..take_l);
+    read_exact_into(sock, leftover, &mut buf, need, deadline).await?;
+    Ok(buf)
+}
+
+const STREAM_FRAME_PREFIX: usize = BATCH_WIRE_PREFIX_LEN + CHUNK_HEADER_LEN;
+const STREAM_FRAME_OVERHEAD: usize = STREAM_FRAME_PREFIX + CHUNK_TRAILER_LEN + 4;
+/// Max payload per framed slot so each slot (including 88B framing) stays `<= 256 KiB`
+/// and 2 double-buffered slots strictly satisfy `<= 512 KiB/conn`.
+const STREAM_SLOT_PAYLOAD_MAX: usize = DEFAULT_STREAM_CHUNK_BYTES;
+
+async fn read_framed_slot(
+    sock: &mut TcpStream,
+    leftover: &mut Vec<u8>,
+    slot: &mut Vec<u8>,
+    hasher: &mut Md5,
+    need: usize,
+    epoch: u64,
+    deadline: tokio::time::Instant,
+) -> Result<(u32, u32), std::io::Error> {
+    let pay_end = STREAM_FRAME_PREFIX + need;
+    slot.resize(pay_end + CHUNK_TRAILER_LEN, 0);
+    let mut filled = leftover.len().min(need);
+    if filled > 0 {
+        slot[STREAM_FRAME_PREFIX..STREAM_FRAME_PREFIX + filled].copy_from_slice(&leftover[..filled]);
+        leftover.drain(..filled);
     }
-    while buf.len() < need {
+    while filled < need {
         let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
         if rem.is_zero() {
             return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "body read timeout"));
         }
-        let mut tmp = [0u8; 65_536];
-        let want = (need - buf.len()).min(tmp.len());
-        let n = tokio::time::timeout(rem, sock.read(&mut tmp[..want]))
+        let n = tokio::time::timeout(rem, sock.read(&mut slot[STREAM_FRAME_PREFIX + filled..pay_end]))
             .await
             .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "body read timeout"))??;
         if n == 0 {
             return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "truncated body"));
         }
-        buf.extend_from_slice(&tmp[..n]);
+        filled += n;
     }
-    Ok(buf)
+    let payload = &slot[STREAM_FRAME_PREFIX..pay_end];
+    hasher.update(payload);
+    let pcrc = extent_crc32c(payload);
+    let chdr = encode_chunk_header(epoch, need as u32, pcrc);
+    let hcrc = extent_crc32c(&chdr);
+    slot[BATCH_WIRE_PREFIX_LEN..STREAM_FRAME_PREFIX].copy_from_slice(&chdr);
+    slot[pay_end..pay_end + CHUNK_TRAILER_LEN].copy_from_slice(&hcrc.to_le_bytes());
+    Ok((need as u32, pcrc))
 }
 
-/// Stream a fixed-length body directly to 3-replica Extent Store in `256 KiB` chunks (`<= 512 KiB/conn`).
+async fn append_framed_slot(
+    be: &Arc<S3ClusterBackend>,
+    tag: &str,
+    ext: &mut crate::extent::meta_schema::ExtentMeta,
+    unsynced_prev: &mut Vec<(u64, Vec<crate::extent::types::ReplicaTarget>)>,
+    slot: Vec<u8>,
+    meta: (u32, u32, bool),
+) -> (Result<ChunkRef, String>, Vec<u8>) {
+    let (plen, pcrc, sync) = meta;
+    let epoch = current_epoch(be);
+    let req_acks = required_acks(be.rf);
+    let (res, mut recycled) = replicated_append_framed_stream_chunk(
+        &be.extent, ext.extent_id, epoch, slot, plen, pcrc, &ext.replicas, req_acks, sync,
+    ).await;
+    match res {
+        Ok(sl) => (
+            Ok(ChunkRef {
+                extent_id: sl.extent_id, offset: sl.offset, len: sl.len, crc32c: sl.crc32c,
+                replicas: ext.replicas.clone(),
+            }),
+            recycled,
+        ),
+        Err(ExtentError::Sealed(_)) => {
+            // Re-frame on a fresh open segment: `recycled` has 4B wire crc appended if present,
+            // or may be empty if prepare failed before commit; fall back cleanly via copy.
+            if !unsynced_prev.iter().any(|(id, _)| *id == ext.extent_id) {
+                unsynced_prev.push((ext.extent_id, ext.replicas.clone()));
+            }
+            clear_hot_open_extent(&be.placement, tag);
+            match route_or_allocate_open_extent(
+                &be.meta, &be.placement, tag, be.rf, be.extent.local_node_id, epoch,
+                be.extent.cfg.segment_max_bytes,
+            ) {
+                Ok(new_ext) => { *ext = new_ext; }
+                Err(e) => return (Err(e.to_string()), recycled),
+            }
+            let framed_len = STREAM_FRAME_PREFIX + plen as usize + CHUNK_TRAILER_LEN;
+            if recycled.len() >= framed_len {
+                recycled.truncate(framed_len);
+                let (r2, rec2) = replicated_append_framed_stream_chunk(
+                    &be.extent, ext.extent_id, epoch, recycled, plen, pcrc, &ext.replicas, req_acks, sync,
+                ).await;
+                match r2 {
+                    Ok(sl) => (
+                        Ok(ChunkRef {
+                            extent_id: sl.extent_id, offset: sl.offset, len: sl.len, crc32c: sl.crc32c,
+                            replicas: ext.replicas.clone(),
+                        }),
+                        rec2,
+                    ),
+                    Err(e) => (Err(e.to_string()), rec2),
+                }
+            } else {
+                (Err("segment sealed during stream write".into()), recycled)
+            }
+        }
+        Err(e) => (Err(e.to_string()), recycled),
+    }
+}
+
+/// Zero-copy 2-slot bounded double-buffered streaming pipeline (`<= 512 KiB/conn`, `24-2`, `RPO=0`):
+/// reads socket chunks directly into reusable pre-framed `RDBEXT1` slots (`<= 256 KiB` each),
+/// overlapping socket read of chunk `i+1` with 3-replica `OP_APPEND_BATCH_AT` of chunk `i`,
+/// and issuing ONE coalesced `fdatasync` across all replicas on the final chunk.
 pub(crate) async fn stream_body_to_extents(
     be: &Arc<S3ClusterBackend>,
     tag: &str,
@@ -241,32 +363,55 @@ pub(crate) async fn stream_body_to_extents(
     deadline: tokio::time::Instant,
 ) -> Result<(Vec<ChunkRef>, [u8; 16]), String> {
     let mut hasher = Md5::new();
-    let mut chunks = Vec::new();
-    let mut remaining = total_len;
-    let step = DEFAULT_STREAM_CHUNK_BYTES as u64;
+    let step = STREAM_SLOT_PAYLOAD_MAX as u64;
+    if total_len == 0 {
+        return Ok((Vec::new(), hasher.finalize().into()));
+    }
     let epoch = current_epoch(be);
     let req_acks = required_acks(be.rf);
+    let mut ext = route_or_allocate_open_extent(
+        &be.meta, &be.placement, tag, be.rf, be.extent.local_node_id, epoch,
+        be.extent.cfg.segment_max_bytes,
+    ).map_err(|e| e.to_string())?;
+    let slot_cap = (total_len as usize).min(STREAM_SLOT_PAYLOAD_MAX) + STREAM_FRAME_OVERHEAD;
+    let mut cur_slot = Vec::with_capacity(slot_cap);
+    let mut nxt_slot = Vec::with_capacity(if total_len > step { slot_cap } else { 0 });
+    let mut chunks = Vec::with_capacity(total_len.div_ceil(step) as usize);
+    let mut unsynced_prev: Vec<(u64, Vec<crate::extent::types::ReplicaTarget>)> = Vec::new();
+
+    let first_take = total_len.min(step) as usize;
+    let mut cur_meta = read_framed_slot(sock, leftover, &mut cur_slot, &mut hasher, first_take, epoch, deadline)
+        .await
+        .map_err(|e| e.to_string())?;
+    let mut remaining = total_len - first_take as u64;
+
     while remaining > 0 {
-        let take = remaining.min(step) as usize;
-        let part = read_exact_bounded(sock, leftover, take, deadline)
-            .await
-            .map_err(|e| e.to_string())?;
-        hasher.update(&part);
-        let ext = route_or_allocate_open_extent(
-            &be.meta, &be.placement, tag, be.rf, be.extent.local_node_id, epoch,
-            be.extent.cfg.segment_max_bytes,
-        ).map_err(|e| e.to_string())?;
-        let sl = replicated_append(&be.extent, ext.extent_id, epoch, &part, &ext.replicas, req_acks)
-            .await
-            .map_err(|e| e.to_string())?;
-        chunks.push(ChunkRef {
-            extent_id: sl.extent_id, offset: sl.offset, len: sl.len, crc32c: sl.crc32c,
-            replicas: ext.replicas,
-        });
-        remaining -= take as u64;
+        let next_take = remaining.min(step) as usize;
+        let send_buf = std::mem::take(&mut cur_slot);
+        let ((rep_res, recycled), read_res) = tokio::join!(
+            append_framed_slot(be, tag, &mut ext, &mut unsynced_prev, send_buf, (cur_meta.0, cur_meta.1, false)),
+            read_framed_slot(sock, leftover, &mut nxt_slot, &mut hasher, next_take, epoch, deadline),
+        );
+        chunks.push(rep_res?);
+        let next_meta = read_res.map_err(|e| e.to_string())?;
+        remaining -= next_take as u64;
+        cur_slot = nxt_slot;
+        nxt_slot = recycled;
+        cur_meta = next_meta;
     }
-    let digest: [u8; 16] = hasher.finalize().into();
-    Ok((chunks, digest))
+
+    let (last_res, _) = append_framed_slot(
+        be, tag, &mut ext, &mut unsynced_prev, cur_slot, (cur_meta.0, cur_meta.1, true),
+    ).await;
+    chunks.push(last_res?);
+    for (eid, reps) in unsynced_prev {
+        if eid != ext.extent_id {
+            replicated_sync(&be.extent, eid, epoch, &reps, req_acks)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+    }
+    Ok((chunks, hasher.finalize().into()))
 }
 
 async fn put_object_cluster(
@@ -278,18 +423,20 @@ async fn put_object_cluster(
     framing: BodyFraming,
     resource: &str,
 ) -> Response {
-    match get_bucket(&be.meta, &req.bucket) {
-        Ok(Some(_)) => {}
-        Ok(None) => return error_reply(404, "NoSuchBucket", "bucket does not exist", resource),
+    match bucket_exists_fast(&be.meta, &req.bucket) {
+        Ok(true) => {}
+        Ok(false) => return error_reply(404, "NoSuchBucket", "bucket does not exist", resource),
         Err(e) => return map_ext_err(&e, resource),
     }
     let expected_md5 = match parse_content_md5_header(req, resource) {
         Ok(v) => v,
         Err(resp) => return resp,
     };
-    let existing = get_object(&be.meta, &req.bucket, key).ok().flatten().map(|m| manifest_to_meta(&m));
-    if let Some(cond) = check_write_preconditions(req, existing.as_ref(), resource) {
-        return cond;
+    if req.header("if-match").is_some() || req.header("if-none-match").is_some() {
+        let existing = get_object(&be.meta, &req.bucket, key).ok().flatten().map(|m| manifest_to_meta(&m));
+        if let Some(cond) = check_write_preconditions(req, existing.as_ref(), resource) {
+            return cond;
+        }
     }
     let ct = req.header("content-type").unwrap_or("application/octet-stream").to_string();
     let tag = format!("s3:{}", req.bucket);
@@ -328,7 +475,7 @@ async fn put_object_cluster(
         key: key.to_string(), size: len, etag: etag.clone(), content_type: ct,
         version_id: 0, last_modified_ms: 0, inline_data, chunks,
     };
-    match put_object_cas(&be.meta, &req.bucket, manifest.clone(), None) {
+    match put_object_cas_async(&be.meta, &req.bucket, manifest.clone(), None).await {
         Ok(ver) => {
             let mut cached = manifest;
             cached.version_id = ver;

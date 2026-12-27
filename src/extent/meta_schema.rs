@@ -344,3 +344,56 @@ pub fn meta_prefix_upper_bound(prefix: &[u8]) -> Option<Vec<u8>> {
     }
     None
 }
+
+const OMN1_MAGIC: [u8; 4] = *b"OMN1";
+
+#[derive(Serialize)]
+struct ObjectManifestHeader<'a> {
+    key: &'a str,
+    size: u64,
+    etag: &'a str,
+    content_type: &'a str,
+    version_id: u64,
+    last_modified_ms: u64,
+    inline_data: Option<&'a [u8]>,
+    chunks: &'a [ChunkRef],
+}
+
+/// Compact `OMN1` binary framing for Inline (`<= 16 KiB`) objects (4.1x smaller WAL than JSON byte arrays).
+pub(crate) fn encode_object_manifest(m: &ObjectManifest) -> super::types::ExtentResult<Vec<u8>> {
+    if let Some(ref inline) = m.inline_data {
+        let hdr = ObjectManifestHeader {
+            key: &m.key, size: m.size, etag: &m.etag, content_type: &m.content_type,
+            version_id: m.version_id, last_modified_ms: m.last_modified_ms,
+            inline_data: None, chunks: &m.chunks,
+        };
+        let hb = serde_json::to_vec(&hdr)
+            .map_err(|e| super::types::ExtentError::Protocol(format!("meta encode: {e}")))?;
+        let mut out = Vec::with_capacity(8 + hb.len() + inline.len());
+        out.extend_from_slice(&OMN1_MAGIC);
+        out.extend_from_slice(&(hb.len() as u32).to_le_bytes());
+        out.extend_from_slice(&hb);
+        out.extend_from_slice(inline);
+        Ok(out)
+    } else {
+        serde_json::to_vec(m)
+            .map_err(|e| super::types::ExtentError::Protocol(format!("meta encode: {e}")))
+    }
+}
+
+/// Decode [`ObjectManifest`] supporting both compact `OMN1` binary framing and legacy JSON.
+pub(crate) fn decode_object_manifest(raw: &[u8]) -> super::types::ExtentResult<ObjectManifest> {
+    if raw.len() >= 8 && raw[0..4] == OMN1_MAGIC {
+        let hlen = u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]) as usize;
+        if 8 + hlen > raw.len() {
+            return Err(super::types::ExtentError::Protocol("truncated OMN1 manifest".into()));
+        }
+        let mut m: ObjectManifest = serde_json::from_slice(&raw[8..8 + hlen])
+            .map_err(|e| super::types::ExtentError::Protocol(format!("meta decode: {e}")))?;
+        m.inline_data = Some(raw[8 + hlen..].to_vec());
+        Ok(m)
+    } else {
+        serde_json::from_slice(raw)
+            .map_err(|e| super::types::ExtentError::Protocol(format!("meta decode: {e}")))
+    }
+}

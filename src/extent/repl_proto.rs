@@ -14,6 +14,7 @@ pub(crate) const WIRE_MAGIC: [u8; 7] = *b"RDBEXT1";
 pub(crate) const WIRE_HEADER_LEN: usize = 24;
 pub(crate) const FLAG_LZ4: u8 = 0x01;
 pub(crate) const FLAG_FRAME_CRC_COVERED: u8 = 0x02;
+pub(crate) const FLAG_NO_SYNC: u8 = 0x04;
 const LZ4_MIN_BYTES: usize = 512;
 
 pub(crate) const OP_APPEND: u8 = 1;
@@ -24,6 +25,7 @@ pub(crate) const OP_UNLINK: u8 = 5;
 pub(crate) const OP_STAT: u8 = 6;
 pub(crate) const OP_FENCE: u8 = 7;
 pub(crate) const OP_APPEND_BATCH_AT: u8 = 8;
+pub(crate) const OP_SYNC: u8 = 9;
 
 pub(crate) const RESP_OK_SLICE: u8 = 0x81;
 pub(crate) const RESP_OK_BYTES: u8 = 0x82;
@@ -41,6 +43,7 @@ pub enum ExtentRequest {
     Stat { extent_id: ExtentId },
     FenceEpoch { extent_id: ExtentId, epoch: u64 },
     AppendBatchAt { extent_id: ExtentId, epoch: u64, base_frame_off: u64, chunk_count: u32, raw_frames: Vec<u8> },
+    Sync { extent_id: ExtentId, epoch: u64 },
 }
 
 #[derive(Debug, Clone)]
@@ -124,6 +127,7 @@ pub(crate) fn frame_append_batch_in_place(
     epoch: u64,
     base_frame_off: u64,
     chunk_count: u32,
+    sync: bool,
 ) -> ExtentResult<()> {
     if wire.len() < BATCH_WIRE_PREFIX_LEN {
         return Err(ExtentError::Protocol("short in-place batch buffer".into()));
@@ -135,7 +139,7 @@ pub(crate) fn frame_append_batch_in_place(
     }
     wire[0..7].copy_from_slice(&WIRE_MAGIC);
     wire[7] = OP_APPEND_BATCH_AT;
-    wire[8] = FLAG_FRAME_CRC_COVERED;
+    wire[8] = if sync { FLAG_FRAME_CRC_COVERED } else { FLAG_FRAME_CRC_COVERED | FLAG_NO_SYNC };
     wire[9..12].fill(0);
     wire[12..20].copy_from_slice(&req_id.to_le_bytes());
     wire[20..24].copy_from_slice(&(body_len as u32).to_le_bytes());
@@ -212,6 +216,11 @@ pub fn encode_request(req_id: u64, req: &ExtentRequest, lz4: bool) -> ExtentResu
             b.extend_from_slice(raw_frames);
             OP_APPEND_BATCH_AT
         }
+        ExtentRequest::Sync { extent_id, epoch } => {
+            b.extend_from_slice(&extent_id.to_le_bytes());
+            b.extend_from_slice(&epoch.to_le_bytes());
+            OP_SYNC
+        }
     };
     wrap_frame(op, req_id, &b, lz4)
 }
@@ -275,6 +284,10 @@ pub fn decode_request(op: u8, body: &[u8]) -> ExtentResult<ExtentRequest> {
                 .to_vec();
             Ok(ExtentRequest::AppendBatchAt { extent_id, epoch, base_frame_off, chunk_count, raw_frames })
         }
+        OP_SYNC => Ok(ExtentRequest::Sync {
+            extent_id: read_u64(body, &mut pos)?,
+            epoch: read_u64(body, &mut pos)?,
+        }),
         _ => Err(ExtentError::Protocol(format!("unknown request op {op}"))),
     }
 }
