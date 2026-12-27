@@ -275,7 +275,7 @@ pub(crate) fn check_strict_pk_insert(
                 .iter()
                 .map(|(_, pk)| crate::sql::storage::latest::latest_key(schema.id, pk))
                 .collect();
-            let fetched = crate::store::multi_get_physical(&shared.store, &latest_keys)
+            let fetched = crate::store::multi_get_physical_published_bytes(&shared.store, &latest_keys)
                 .map_err(crate::sql::parse::error::SqlError::from)?;
             for ((idx, pk), raw_opt) in chunk.iter().zip(fetched) {
                 if let Some(raw) = raw_opt {

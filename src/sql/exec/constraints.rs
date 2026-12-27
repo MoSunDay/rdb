@@ -210,7 +210,7 @@ pub(crate) fn validate_fks_on_put(
                     .iter()
                     .map(|pk| crate::sql::storage::latest::latest_key(parent.id, pk))
                     .collect();
-                let fetched = crate::store::multi_get_physical(&shared.store, &latest_keys)
+                let fetched = crate::store::multi_get_physical_published_bytes(&shared.store, &latest_keys)
                     .map_err(SqlError::from)?;
                 for (pk, raw_opt) in chunk.iter().zip(fetched) {
                     if let Some(raw) = raw_opt {

@@ -158,7 +158,7 @@ fn keys_parse(key: &[u8], ty: Option<crate::sql::storage::schema::SqlType>) -> O
 
 /// Point get of a unique entry's owner by raw key (no value re-encode).
 fn unique_owner_by_key(store: &Store, key: &[u8]) -> Result<Option<Vec<u8>>, String> {
-    Ok(crate::store::ops::get_physical(store, key)?.filter(|v| !v.is_empty()))
+    Ok(crate::store::ops::get_physical_published(store, key)?.filter(|v| !v.is_empty()))
 }
 
 /// Append index ops to a row batch: puts carry their value (pk for

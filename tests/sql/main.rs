@@ -61,3 +61,4 @@ mod sqlite_proxy_cabi_chaos_e2e;
 mod sqlite_proxy_cabi_deep_e2e;
 mod starrocks_model_e2e;
 mod txn_semantics_e2e;
+mod hrana_pg_dml_pipeline_chaos_e2e;
