@@ -20,6 +20,7 @@ use orkv_rdb_compat as compat;
 
 use super::batch::{into_lsm_batch, WriteBatch};
 use super::group_commit::GroupCommitCoalescer;
+#[cfg(feature = "full")]
 use crate::resp::write_group_commit::RespGroupCommitter;
 use super::rocksdb::SyncMode;
 
@@ -77,7 +78,9 @@ pub struct OrkvStore {
     path: PathBuf,
     open_sync: SyncMode,
     coalescer: Arc<GroupCommitCoalescer>,
+    #[cfg(feature = "full")]
     resp_gc: Arc<RespGroupCommitter>,
+    #[cfg(feature = "full")]
     typed_filter: Arc<crate::resp::typed_key_filter::TypedKeyFilter>,
     has_dispatch: AtomicBool,
     write_dispatch: RwLock<Option<WriteDispatchFn>>,
@@ -111,13 +114,16 @@ pub fn open_with_sync(path: &str, sync: SyncMode) -> Result<OrkvStore, String> {
         path: PathBuf::from(path),
         open_sync: sync,
         coalescer: Arc::new(GroupCommitCoalescer::default()),
+        #[cfg(feature = "full")]
         resp_gc: Arc::new(RespGroupCommitter::default()),
+        #[cfg(feature = "full")]
         typed_filter: Arc::new(crate::resp::typed_key_filter::new_filter()),
         has_dispatch: AtomicBool::new(false),
         write_dispatch: RwLock::new(None),
     })
 }
 
+#[cfg(feature = "full")]
 #[inline]
 pub(crate) fn typed_key_filter(
     store: &OrkvStore,
@@ -136,6 +142,7 @@ pub(super) fn group_commit_coalescer(store: &OrkvStore) -> Arc<GroupCommitCoales
 }
 
 /// Shared cross-connection RESP write group-commit coordinator (`15-2`).
+#[cfg(feature = "full")]
 pub fn resp_group_committer(store: &OrkvStore) -> Arc<RespGroupCommitter> {
     Arc::clone(&store.resp_gc)
 }
@@ -148,7 +155,9 @@ pub fn open_read_only(path: &str) -> Result<OrkvStore, String> {
         path: PathBuf::from(path),
         open_sync: SyncMode::Full,
         coalescer: Arc::new(GroupCommitCoalescer::default()),
+        #[cfg(feature = "full")]
         resp_gc: Arc::new(RespGroupCommitter::default()),
+        #[cfg(feature = "full")]
         typed_filter: Arc::new(crate::resp::typed_key_filter::new_filter()),
         has_dispatch: AtomicBool::new(false),
         write_dispatch: RwLock::new(None),
@@ -313,6 +322,7 @@ pub fn get_physical_published(
 }
 
 pub fn set(store: &OrkvStore, prefix: &[u8], key: &[u8], val: &[u8]) -> Result<(), String> {
+    #[cfg(feature = "full")]
     crate::resp::typed_key_filter::observe_prefixed_key(&store.typed_filter, prefix, key);
     if store.has_dispatch.load(Ordering::Acquire) {
         let full = compose_key(prefix, key);
@@ -429,6 +439,7 @@ pub fn multi_get_physical(
 }
 
 pub fn mset(store: &OrkvStore, prefix: &[u8], pairs: &[Vec<u8>]) -> Result<(), String> {
+    #[cfg(feature = "full")]
     for chunk in pairs.as_chunks::<2>().0 {
         crate::resp::typed_key_filter::observe_prefixed_key(&store.typed_filter, prefix, &chunk[0]);
     }
@@ -482,6 +493,7 @@ pub fn batch_write(store: &OrkvStore, batch: WriteBatch) -> Result<(), String> {
     if batch.is_empty() {
         return Ok(());
     }
+    #[cfg(feature = "full")]
     crate::resp::typed_key_filter::observe_batch(&store.typed_filter, &batch);
     let route = batch.first_routing_key().map(|k| k.to_vec());
     let lsm_wb = into_lsm_batch(batch);
@@ -512,6 +524,7 @@ pub fn batch_write_direct_lsm(store: &OrkvStore, batch: WriteBatch) -> Result<()
     if batch.is_empty() {
         return Ok(());
     }
+    #[cfg(feature = "full")]
     if batch.first_routing_key().is_some_and(|k| k.starts_with(b"kv/")) {
         crate::resp::typed_key_filter::observe_batch(&store.typed_filter, &batch);
     }
@@ -550,6 +563,7 @@ pub fn stage_batch_elr(
     if store.has_dispatch.load(Ordering::Acquire) || store.open_sync != SyncMode::Full {
         return Ok(None);
     }
+    #[cfg(feature = "full")]
     if batch.first_routing_key().is_some_and(|k| k.starts_with(b"kv/")) {
         crate::resp::typed_key_filter::observe_batch(&store.typed_filter, &batch);
     }

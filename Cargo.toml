@@ -76,18 +76,18 @@ kafka-codecs = [
 
 [dependencies]
 bytes = "1"
-orkv = { path = "/root/orkv/crates/orkv", optional = true }
-orkv-core = { path = "/root/orkv/crates/orkv-core", optional = true }
-orkv-io = { path = "/root/orkv/crates/orkv-io", optional = true }
-orkv-lsm = { path = "/root/orkv/crates/orkv-lsm", optional = true }
-orkv-wal = { path = "/root/orkv/crates/orkv-wal", optional = true }
-orkv-tx = { path = "/root/orkv/crates/orkv-tx", optional = true }
-orkv-log = { path = "/root/orkv/crates/orkv-log", optional = true }
-orkv-jsonb = { path = "/root/orkv/crates/orkv-jsonb", optional = true }
-orkv-search = { path = "/root/orkv/crates/orkv-search", optional = true }
-orkv-columnar = { path = "/root/orkv/crates/orkv-columnar", optional = true }
-orkv-cluster = { path = "/root/orkv/crates/orkv-cluster", optional = true }
-orkv-rdb-compat = { path = "/root/orkv/crates/orkv-rdb-compat", optional = true }
+orkv = { git = "https://github.com/MoSunDay/orkv.git", rev = "8d09b4cb6e1688092cab216855d230e9ca8906ef", optional = true }
+orkv-core = { git = "https://github.com/MoSunDay/orkv.git", rev = "8d09b4cb6e1688092cab216855d230e9ca8906ef", optional = true }
+orkv-io = { git = "https://github.com/MoSunDay/orkv.git", rev = "8d09b4cb6e1688092cab216855d230e9ca8906ef", optional = true }
+orkv-lsm = { git = "https://github.com/MoSunDay/orkv.git", rev = "8d09b4cb6e1688092cab216855d230e9ca8906ef", optional = true }
+orkv-wal = { git = "https://github.com/MoSunDay/orkv.git", rev = "8d09b4cb6e1688092cab216855d230e9ca8906ef", optional = true }
+orkv-tx = { git = "https://github.com/MoSunDay/orkv.git", rev = "8d09b4cb6e1688092cab216855d230e9ca8906ef", optional = true }
+orkv-log = { git = "https://github.com/MoSunDay/orkv.git", rev = "8d09b4cb6e1688092cab216855d230e9ca8906ef", optional = true }
+orkv-jsonb = { git = "https://github.com/MoSunDay/orkv.git", rev = "8d09b4cb6e1688092cab216855d230e9ca8906ef", optional = true }
+orkv-search = { git = "https://github.com/MoSunDay/orkv.git", rev = "8d09b4cb6e1688092cab216855d230e9ca8906ef", optional = true }
+orkv-columnar = { git = "https://github.com/MoSunDay/orkv.git", rev = "8d09b4cb6e1688092cab216855d230e9ca8906ef", optional = true }
+orkv-cluster = { git = "https://github.com/MoSunDay/orkv.git", rev = "8d09b4cb6e1688092cab216855d230e9ca8906ef", optional = true }
+orkv-rdb-compat = { git = "https://github.com/MoSunDay/orkv.git", rev = "8d09b4cb6e1688092cab216855d230e9ca8906ef", optional = true }
 parking_lot = { version = "0.12", optional = true }
 rocksdb = { version = "0.24", optional = true }
 tokio = { version = "1", features = ["full"] }

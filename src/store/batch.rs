@@ -122,6 +122,7 @@ impl WriteBatch {
         self.bytes
     }
 
+    #[cfg(feature = "full")]
     #[inline]
     pub(crate) fn for_each_put_key(&self, mut f: impl FnMut(&[u8])) {
         for op in &self.inner.ops {
@@ -218,6 +219,7 @@ impl WriteBatch {
             .sum()
     }
 
+    #[cfg(feature = "full")]
     #[inline]
     pub(crate) fn for_each_put_key(&self, mut f: impl FnMut(&[u8])) {
         for op in &self.ops {

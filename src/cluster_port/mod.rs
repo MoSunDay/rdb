@@ -8,6 +8,7 @@
 pub mod http_admin;
 #[cfg(feature = "backend-orkv")]
 pub mod learner_route;
+#[cfg(feature = "full")]
 pub mod legacy_guard;
 #[cfg(feature = "backend-orkv")]
 pub mod orkv_cluster;
