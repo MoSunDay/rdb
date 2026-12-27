@@ -124,31 +124,31 @@ async fn commit_prepared_batch_replicas_ret(
     let use_lz4 = cluster.cfg.lz4_enabled && !remote_addrs.is_empty() && frames_end >= 64 * 1024;
     let pool_ref = Arc::clone(&cluster.pool);
     let wire_for_remote = Arc::clone(&shared_wire);
-    let direct_spawn = !use_lz4 && remote_addrs.len() > 1 && frames_end >= 256 * 1024;
-    let (local_res, remote_res) = if direct_spawn {
-        let handles: Vec<_> = remote_addrs
-            .into_iter()
-            .map(|addr| {
-                let pool = Arc::clone(&pool_ref);
-                let wire_c = Arc::clone(&wire_for_remote);
-                tokio::spawn(async move {
-                    decode_unit_resp(extent_rpc_prebuilt(&pool, &addr, shared_req_id, &wire_c).await?, epoch, extent_id)
-                })
+    let direct_spawn = !use_lz4 && remote_addrs.len() > 1 && frames_end >= 64 * 1024;
+    let (local_res, remote_res) = if !sync && !seal_after && !remote_addrs.is_empty() && (64 * 1024..512 * 1024).contains(&frames_end) {
+        // Zero-spawn lockstep: optional inline LZ4 (<512 KiB, ~40us) -> flush Follower sockets -> overlap Leader pwrite64 -> 28B ACKs!
+        let tx_wire = if use_lz4 { maybe_compress_batch_wire(&wire_for_remote).map(Arc::new).unwrap_or(wire_for_remote) } else { wire_for_remote };
+        let sent = join_all(remote_addrs.iter().map(|addr| send_prebuilt_lane(&pool_ref, addr, shared_req_id, &tx_wire))).await;
+        let lr = Ok(local_commit_prepared_batch_opts(
+            &cluster.local_store, extent_id, epoch, base_off, end_off,
+            &shared_wire[BATCH_WIRE_PREFIX_LEN..frames_end], token, false, false,
+        ));
+        let recved = join_all(sent.into_iter().map(|sr| async {
+            decode_unit_resp(recv_prebuilt_lane(&pool_ref, sr?, &tx_wire).await?, epoch, extent_id)
+        })).await;
+        (lr, recved)
+    } else if direct_spawn {
+        let handles: Vec<_> = remote_addrs.into_iter().map(|addr| {
+            let (pool, wire_c) = (Arc::clone(&pool_ref), Arc::clone(&wire_for_remote));
+            tokio::spawn(async move {
+                decode_unit_resp(extent_rpc_prebuilt(&pool, &addr, shared_req_id, &wire_c).await?, epoch, extent_id)
             })
-            .collect();
-        let st_c = Arc::clone(&cluster.local_store);
-        let raw_local = Arc::clone(&shared_wire);
-        let local_fut = tokio::task::spawn_blocking(move || {
-            local_commit_prepared_batch_opts(
-                &st_c, extent_id, epoch, base_off, end_off,
-                &raw_local[BATCH_WIRE_PREFIX_LEN..frames_end], token, sync, seal_after,
-            )
-        });
+        }).collect();
+        let (st_c, raw_local) = (Arc::clone(&cluster.local_store), Arc::clone(&shared_wire));
+        let local_fut = tokio::task::spawn_blocking(move || local_commit_prepared_batch_opts(&st_c, extent_id, epoch, base_off, end_off, &raw_local[BATCH_WIRE_PREFIX_LEN..frames_end], token, sync, seal_after));
         let remote_join = async move {
             let mut out = Vec::with_capacity(handles.len());
-            for h in handles {
-                out.push(h.await.map_err(|e| ExtentError::Io(e.to_string())).and_then(|r| r));
-            }
+            for h in handles { out.push(h.await.map_err(|e| ExtentError::Io(e.to_string())).and_then(|r| r)); }
             out
         };
         tokio::join!(local_fut, remote_join)

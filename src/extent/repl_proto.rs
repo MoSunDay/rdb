@@ -577,31 +577,33 @@ pub(crate) async fn send_request_vectored(
 
 /// Zero-copy `IoSlice` `write_vectored` response sender (`24-3`): eliminates double-copying
 /// large `ExtentResponse::Bytes` payloads on ReadRange / EC shard fetches.
+pub(crate) async fn send_bytes_response_vectored(
+    sock: &mut tokio::net::TcpStream, req_id: u64, data: &[u8],
+) -> ExtentResult<()> {
+    let body_len = 4 + data.len();
+    if body_len > MAX_EXTENT_FRAME_BYTES + 1024 {
+        return Err(ExtentError::InvalidArg("frame exceeds wire cap".into()));
+    }
+    let mut hdr = [0u8; WIRE_HEADER_LEN + 4];
+    hdr[0..7].copy_from_slice(&WIRE_MAGIC);
+    hdr[7] = RESP_OK_BYTES;
+    hdr[12..20].copy_from_slice(&req_id.to_le_bytes());
+    hdr[20..24].copy_from_slice(&(body_len as u32).to_le_bytes());
+    hdr[24..28].copy_from_slice(&(data.len() as u32).to_le_bytes());
+    let seed = crate::kafka::record::crc32c_update(0xFFFF_FFFF, &hdr[24..28]);
+    let crc = (!crate::kafka::record::crc32c_update(seed, data)).to_le_bytes();
+    write_vectored_all(sock, &[&hdr, data, &crc]).await.map_err(|e| ExtentError::Io(e.to_string()))
+}
+
 pub(crate) async fn send_response_vectored(
-    sock: &mut tokio::net::TcpStream,
-    req_id: u64,
-    resp: &ExtentResponse,
-    lz4: bool,
+    sock: &mut tokio::net::TcpStream, req_id: u64, resp: &ExtentResponse, lz4: bool,
 ) -> ExtentResult<()> {
     use tokio::io::AsyncWriteExt;
-    let map_w = |e: std::io::Error| ExtentError::Io(e.to_string());
     if !lz4 {
         if let ExtentResponse::Bytes(data) = resp {
-            let body_len = 4 + data.len();
-            if body_len > MAX_EXTENT_FRAME_BYTES + 1024 {
-                return Err(ExtentError::InvalidArg("frame exceeds wire cap".into()));
-            }
-            let mut hdr = [0u8; WIRE_HEADER_LEN + 4];
-            hdr[0..7].copy_from_slice(&WIRE_MAGIC);
-            hdr[7] = RESP_OK_BYTES;
-            hdr[12..20].copy_from_slice(&req_id.to_le_bytes());
-            hdr[20..24].copy_from_slice(&(body_len as u32).to_le_bytes());
-            hdr[24..28].copy_from_slice(&(data.len() as u32).to_le_bytes());
-            let seed = crate::kafka::record::crc32c_update(0xFFFF_FFFF, &hdr[24..28]);
-            let crc = (!crate::kafka::record::crc32c_update(seed, data)).to_le_bytes();
-            return write_vectored_all(sock, &[&hdr, data, &crc]).await.map_err(map_w);
+            return send_bytes_response_vectored(sock, req_id, data).await;
         }
     }
     let wire = encode_response(req_id, resp, lz4)?;
-    sock.write_all(&wire).await.map_err(map_w)
+    sock.write_all(&wire).await.map_err(|e| ExtentError::Io(e.to_string()))
 }

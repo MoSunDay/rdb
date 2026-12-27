@@ -1,18 +1,20 @@
-//! Pure-Rust GF(2^8) Cauchy Reed-Solomon erasure coding (`RS 4+2`, `RS 6+3`, custom) (`22-5`, `24-3`).
+//! Pure-Rust GF(2^8) Cauchy Reed-Solomon erasure coding (`RS 4+2`, `RS 6+3`, custom) (`22-5`, `24-3`, `27-3`).
 //!
 //! - Zero external C/FFI dependencies; systematic Cauchy generator matrix guarantees
 //!   every `k x k` submatrix is invertible for any `k + m <= 256`.
-//! - Hardware-accelerated AVX2 2-way 64B unrolled + prefetched nibble-split `pshufb`
-//!   kernels (`gf_mul_set_avx2`, `gf_mul_add_avx2`, `gf_xor_avx2`) with SSSE3 and scalar fallback.
-//! - L1-cache-blocked (`32 KiB`) tiled encoding/decoding + pure-stdlib `std::thread::scope`
-//!   stripe-chunk parallelism for large stripes (`>= 256 KiB`), zero source cloning on decode.
+//! - Cached `(k, m, present_mask)` inverted decode matrices eliminate per-stripe Gauss-Jordan overhead.
+//! - 2D L1-32 KiB horizontal-sliced parallel AVX2-64B dual-output decode + fused SSE4.2 CRC32C
+//!   direct-into-output writes across `min(8, cores)` persistent workers (zero `memset(0)`, zero extra copy).
 
+use super::erasure_matrix::{cached_cauchy_matrix, cached_decode_inverse};
+use super::erasure_simd::{gf_mul_add_2_slice, gf_mul_set_2_slice};
+use super::par_pool::{effective_par_lanes, run_par_batch_lanes, run_par_mut_lanes, MAX_EC_PAR_LANES};
+use super::types::{extent_crc32c, extent_crc32c_combine, ExtentError, ExtentResult};
 
-use super::types::{extent_crc32c, ExtentError, ExtentResult};
+pub use super::erasure_simd::{gf_inv, gf_mul, gf_mul_add_slice, gf_mul_set_slice};
 
 const EC_L1_TILE: usize = 32 * 1024;
-const EC_PAR_MIN_SHARD: usize = 512 * 1024;
-const EC_PAR_THREADS: usize = 4;
+const EC_PAR_MIN_SHARD: usize = 256 * 1024;
 
 /// Predefined or custom Reed-Solomon erasure coding schemes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,66 +50,11 @@ impl EcScheme {
     }
 }
 
-pub use super::erasure_simd::{gf_inv, gf_mul, gf_mul_add_slice, gf_mul_set_slice};
-
 fn validate_params(k: u8, m: u8) -> ExtentResult<(usize, usize)> {
     if k == 0 || m == 0 || usize::from(k) + usize::from(m) > 255 {
         return Err(ExtentError::InvalidArg(format!("invalid RS({k},{m}) parameters")));
     }
     Ok((usize::from(k), usize::from(m)))
-}
-
-/// Build systematic `(k + m) x k` Cauchy generator matrix `[I_k ; P_{m x k}]`.
-fn build_cauchy_matrix(k: usize, m: usize) -> Vec<Vec<u8>> {
-    let mut mat = vec![vec![0u8; k]; k + m];
-    for (r, row) in mat.iter_mut().take(k).enumerate() {
-        row[r] = 1;
-    }
-    for r in 0..m {
-        let xr = (k + r) as u8;
-        for (c, cell) in mat[k + r].iter_mut().enumerate().take(k) {
-            *cell = gf_inv(xr ^ (c as u8));
-        }
-    }
-    mat
-}
-
-/// Invert a `k x k` non-singular matrix over GF(2^8) via Gauss-Jordan elimination.
-fn invert_matrix(mut a: Vec<Vec<u8>>) -> ExtentResult<Vec<Vec<u8>>> {
-    let k = a.len();
-    let mut inv = vec![vec![0u8; k]; k];
-    for (i, row) in inv.iter_mut().enumerate() {
-        row[i] = 1;
-    }
-    for col in 0..k {
-        let pivot = (col..k)
-            .find(|&r| a[r][col] != 0)
-            .ok_or_else(|| ExtentError::Protocol("singular RS matrix".into()))?;
-        if pivot != col {
-            a.swap(col, pivot);
-            inv.swap(col, pivot);
-        }
-        let scale = gf_inv(a[col][col]);
-        if scale != 1 {
-            for j in 0..k {
-                a[col][j] = gf_mul(a[col][j], scale);
-                inv[col][j] = gf_mul(inv[col][j], scale);
-            }
-        }
-        for r in 0..k {
-            if r == col {
-                continue;
-            }
-            let factor = a[r][col];
-            if factor != 0 {
-                for j in 0..k {
-                    a[r][j] ^= gf_mul(factor, a[col][j]);
-                    inv[r][j] ^= gf_mul(factor, inv[col][j]);
-                }
-            }
-        }
-    }
-    Ok(inv)
 }
 
 /// Result of encoding one payload stripe into `data_shards + parity_shards` CRC-protected shards.
@@ -121,315 +68,138 @@ pub struct EcEncodedStripe {
     pub shard_crcs: Vec<u32>,
 }
 
-/// Compute `dst_rows[r] = sum_c coeff[r][c] * srcs[c]` using L1-cache-blocked 32 KiB tiles.
-fn mul_matrix_tiled(dst_rows: &mut [&mut [u8]], srcs: &[&[u8]], coeffs: &[&[u8]]) {
-    let len = dst_rows.first().map_or(0, |r| r.len());
-    let mut off = 0usize;
-    while off < len {
-        let end = (off + EC_L1_TILE).min(len);
-        for (c, src) in srcs.iter().enumerate() {
-            let st = &src[off..end];
-            for (r, dst) in dst_rows.iter_mut().enumerate() {
-                if c == 0 {
-                    gf_mul_set_slice(&mut dst[off..end], st, coeffs[r][0]);
-                } else {
-                    gf_mul_add_slice(&mut dst[off..end], st, coeffs[r][c]);
-                }
-            }
-        }
-        off = end;
-    }
-}
-
-fn mul_matrix_parallel(dst_vecs: &mut [Vec<u8>], srcs: &[&[u8]], coeffs: &[&[u8]], shard_len: usize) {
-    if shard_len < EC_PAR_MIN_SHARD || dst_vecs.is_empty() {
-        let mut refs: Vec<&mut [u8]> = dst_vecs.iter_mut().map(Vec::as_mut_slice).collect();
-        mul_matrix_tiled(&mut refs, srcs, coeffs);
-        return;
-    }
-    let n_dst = dst_vecs.len();
-    let chunk = shard_len.div_ceil(EC_PAR_THREADS).div_ceil(64) * 64;
-    let mut row_chunks: Vec<Vec<&mut [u8]>> = dst_vecs
-        .iter_mut()
-        .map(|v| v.chunks_mut(chunk).collect())
-        .collect();
-    let n_parts = row_chunks[0].len();
-    let mut parts_dst: Vec<Vec<&mut [u8]>> = (0..n_parts).map(|_| Vec::with_capacity(n_dst)).collect();
-    for mut rcs in row_chunks.drain(..) {
-        for (p_idx, slice) in rcs.drain(..).enumerate() {
-            parts_dst[p_idx].push(slice);
-        }
-    }
-    std::thread::scope(|sc| {
-        for (p_idx, mut dsts) in parts_dst.into_iter().enumerate() {
-            let base = p_idx * chunk;
-            let end = (base + chunk).min(shard_len);
-            sc.spawn(move || {
-                let sub_srcs: Vec<&[u8]> = srcs.iter().map(|s| &s[base..end]).collect();
-                mul_matrix_tiled(&mut dsts, &sub_srcs, coeffs);
-            });
-        }
-    });
-}
-
-/// Encode one parity shard directly from `payload` in L1-blocked 32 KiB tiles + fused CRC32C.
-fn encode_one_parity_from_payload(
-    payload: &[u8],
-    k: usize,
-    shard_len: usize,
-    coeffs: &[u8],
-) -> (Vec<u8>, u32) {
-    let mut parity = vec![0u8; shard_len];
-    let mut crc = 0xFFFF_FFFFu32;
-    let mut tail_pad = [0u8; EC_L1_TILE];
-    let mut off = 0usize;
-    while off < shard_len {
-        let end = (off + EC_L1_TILE).min(shard_len);
-        let tlen = end - off;
-        let dst = &mut parity[off..end];
-        for (c, &coeff) in coeffs.iter().enumerate().take(k) {
-            let p0 = c * shard_len + off;
-            let src: &[u8] = if p0 + tlen <= payload.len() {
-                &payload[p0..p0 + tlen]
-            } else if p0 < payload.len() {
-                let avail = payload.len() - p0;
-                tail_pad[..avail].copy_from_slice(&payload[p0..payload.len()]);
-                tail_pad[avail..tlen].fill(0);
-                &tail_pad[..tlen]
-            } else {
-                tail_pad[..tlen].fill(0);
-                &tail_pad[..tlen]
-            };
+/// Apply dual-output AVX2-64B GF multiply-set/add across `dst_rows` from `srcs[..k]` for one L1 tile.
+#[inline]
+fn mul_tile_multi_dst(dst_rows: &mut [&mut [u8]], srcs: &[&[u8]], coeffs: &[&[u8]], tile_off: usize, tile_end: usize) {
+    let n_dst = dst_rows.len();
+    for (c, src) in srcs.iter().enumerate() {
+        let st = &src[tile_off..tile_end];
+        let mut r = 0usize;
+        while r + 2 <= n_dst {
+            let (left, right) = dst_rows.split_at_mut(r + 1);
             if c == 0 {
-                gf_mul_set_slice(dst, src, coeff);
+                gf_mul_set_2_slice(left[r], right[0], st, coeffs[r][0], coeffs[r + 1][0]);
             } else {
-                gf_mul_add_slice(dst, src, coeff);
+                gf_mul_add_2_slice(left[r], right[0], st, coeffs[r][c], coeffs[r + 1][c]);
+            }
+            r += 2;
+        }
+        if r < n_dst {
+            if c == 0 {
+                gf_mul_set_slice(dst_rows[r], st, coeffs[r][0]);
+            } else {
+                gf_mul_add_slice(dst_rows[r], st, coeffs[r][c]);
             }
         }
-        crc = crate::kafka::record::crc32c_update(crc, dst);
-        off = end;
     }
-    (parity, !crc)
-}
-
-fn copy_one_data_shard(payload: &[u8], i: usize, shard_len: usize) -> (Vec<u8>, u32) {
-    let start = i * shard_len;
-    let end = (start + shard_len).min(payload.len());
-    let buf = if start < payload.len() && end - start == shard_len {
-        payload[start..end].to_vec()
-    } else {
-        let mut s = vec![0u8; shard_len];
-        if start < payload.len() {
-            s[..end - start].copy_from_slice(&payload[start..end]);
-        }
-        s
-    };
-    let crc = extent_crc32c(&buf);
-    (buf, crc)
 }
 
 /// Encode `payload` into `k` systematic data shards + `m` Cauchy parity shards with per-shard CRC32C.
-/// For large stripes (`shard_len >= 512 KiB`), runs all `k` data copies + all `m` L1-tiled AVX2
-/// parity encodings + CRC32C simultaneously in ONE `std::thread::scope` (eliminating serial mmap page faults!).
+/// Uses balanced 2D L1-32 KiB horizontal bands + dual-output AVX2-64B parity generation across `min(8, cores)`
+/// persistent workers so both `RS(4,2)` and `RS(6,3)` scale linearly without shard-count imbalance (`27-3`).
 pub fn rs_encode_stripe(data_shards: u8, parity_shards: u8, payload: &[u8]) -> ExtentResult<EcEncodedStripe> {
     let (k, m) = validate_params(data_shards, parity_shards)?;
     let shard_len = payload.len().div_ceil(k).max(1);
-    let mat = build_cauchy_matrix(k, m);
+    let mat = cached_cauchy_matrix(k, m);
+    let total = k + m;
+    #[allow(clippy::uninit_vec)]
+    let mut shards: Vec<Vec<u8>> = (0..total).map(|_| {
+        let mut v = Vec::with_capacity(shard_len);
+        unsafe { v.set_len(shard_len); }
+        v
+    }).collect();
 
-    let (shards, shard_crcs): (Vec<Vec<u8>>, Vec<u32>) = if shard_len >= EC_PAR_MIN_SHARD {
-        std::thread::scope(|sc| {
-            let mut handles = Vec::with_capacity(k + m);
-            for i in 0..k {
-                handles.push(sc.spawn(move || copy_one_data_shard(payload, i, shard_len)));
-            }
-            for r in 0..m {
-                let row = mat[k + r].as_slice();
-                handles.push(sc.spawn(move || encode_one_parity_from_payload(payload, k, shard_len, row)));
-            }
-            let mut shs = Vec::with_capacity(k + m);
-            let mut crcs = Vec::with_capacity(k + m);
-            for h in handles {
-                let (s, c) = h.join().unwrap_or_else(|_| (vec![0u8; shard_len], 0));
-                shs.push(s);
-                crcs.push(c);
-            }
-            (shs, crcs)
-        })
+    let n_bands = if shard_len >= EC_PAR_MIN_SHARD {
+        effective_par_lanes(MAX_EC_PAR_LANES).min(shard_len.div_ceil(EC_L1_TILE).max(1))
     } else {
-        let mut shs = Vec::with_capacity(k + m);
-        let mut crcs = Vec::with_capacity(k + m);
-        for i in 0..k {
-            let (s, c) = copy_one_data_shard(payload, i, shard_len);
-            shs.push(s);
-            crcs.push(c);
-        }
-        for r in 0..m {
-            let (s, c) = encode_one_parity_from_payload(payload, k, shard_len, &mat[k + r]);
-            shs.push(s);
-            crcs.push(c);
-        }
-        (shs, crcs)
+        1
     };
+    let band_step = shard_len.div_ceil(n_bands).div_ceil(EC_L1_TILE) * EC_L1_TILE;
+    let mut bands: Vec<(usize, usize)> = Vec::with_capacity(n_bands);
+    let mut b_off = 0usize;
+    while b_off < shard_len {
+        let b_end = (b_off + band_step).min(shard_len);
+        bands.push((b_off, b_end));
+        b_off = b_end;
+    }
+    let shard_ptrs: Vec<usize> = shards.iter_mut().map(|v| v.as_mut_ptr() as usize).collect();
+    let coeff_rows: Vec<&[u8]> = (0..m).map(|p| mat[k + p].as_slice()).collect();
+
+    let band_crcs: Vec<(usize, Vec<u32>)> = run_par_batch_lanes(&bands, MAX_EC_PAR_LANES, |&(b0, b1)| {
+        let mut crcs = vec![0xFFFF_FFFFu32; total];
+        let mut off = b0;
+        while off < b1 {
+            let end = (off + EC_L1_TILE).min(b1);
+            let tlen = end - off;
+            let mut src_ptrs: Vec<(*const u8, usize)> = Vec::with_capacity(k);
+            for d in 0..k {
+                let dst = unsafe { std::slice::from_raw_parts_mut((shard_ptrs[d] as *mut u8).add(off), tlen) };
+                let p0 = d * shard_len + off;
+                if p0 + tlen <= payload.len() {
+                    let s = &payload[p0..p0 + tlen];
+                    dst.copy_from_slice(s);
+                    src_ptrs.push((s.as_ptr(), tlen));
+                } else {
+                    if p0 < payload.len() {
+                        let avail = payload.len() - p0;
+                        dst[..avail].copy_from_slice(&payload[p0..payload.len()]);
+                        dst[avail..].fill(0);
+                    } else {
+                        dst.fill(0);
+                    }
+                    src_ptrs.push((dst.as_ptr(), tlen));
+                }
+                crcs[d] = crate::kafka::record::crc32c_update(crcs[d], dst);
+            }
+            let mut parity_dsts: Vec<&mut [u8]> = (0..m)
+                .map(|p| unsafe { std::slice::from_raw_parts_mut((shard_ptrs[k + p] as *mut u8).add(off), tlen) })
+                .collect();
+            let srcs: Vec<&[u8]> = src_ptrs.iter().map(|&(p, l)| unsafe { std::slice::from_raw_parts(p, l) }).collect();
+            mul_tile_multi_dst(&mut parity_dsts, &srcs, &coeff_rows, 0, tlen);
+            for (p, dst) in parity_dsts.iter().enumerate() {
+                crcs[k + p] = crate::kafka::record::crc32c_update(crcs[k + p], dst);
+            }
+            off = end;
+        }
+        (b1 - b0, crcs.into_iter().map(|c| !c).collect())
+    });
+
+    let mut shard_crcs = vec![0u32; total];
+    for (bi, (blen, bc)) in band_crcs.into_iter().enumerate() {
+        for (acc, c) in shard_crcs.iter_mut().zip(bc) {
+            *acc = if bi == 0 { c } else { extent_crc32c_combine(*acc, c, blen) };
+        }
+    }
     Ok(EcEncodedStripe { data_shards, parity_shards, orig_len: payload.len(), shard_len, shards, shard_crcs })
 }
 
-/// Reconstruct the exact `orig_len` payload from any `>= k` valid shards (auto-healing bit-rot).
-pub fn rs_reconstruct_stripe(
-    data_shards: u8,
-    parity_shards: u8,
-    orig_len: usize,
+/// Validate input shard lengths & CRC32Cs (parallelized across persistent workers for large shards).
+fn filter_valid_shards(
     shards: &mut [Option<Vec<u8>>],
-    expected_crcs: Option<&[u32]>,
-) -> ExtentResult<Vec<u8>> {
-    rs_reconstruct_stripe_opts(data_shards, parity_shards, orig_len, shards, expected_crcs, false)
-}
-
-/// Internal reconstruct helper allowing callers that already verified input shard CRC32Cs
-/// (e.g. `tiering::read_one_ec_stripe`) to avoid duplicate CRC passes while still verifying
-/// every newly reconstructed shard against `expected_crcs`.
-pub(crate) fn rs_reconstruct_stripe_opts(
-    data_shards: u8,
-    parity_shards: u8,
-    orig_len: usize,
-    shards: &mut [Option<Vec<u8>>],
+    shard_len: usize,
     expected_crcs: Option<&[u32]>,
     inputs_crc_verified: bool,
-) -> ExtentResult<Vec<u8>> {
-    let (k, m) = validate_params(data_shards, parity_shards)?;
-    if shards.len() != k + m {
-        return Err(ExtentError::InvalidArg("shard slice length mismatch".into()));
-    }
-    let shard_len = orig_len.div_ceil(k).max(1);
-
-    for (idx, slot) in shards.iter_mut().enumerate() {
-        let bad = match slot {
-            Some(buf) if buf.len() != shard_len => true,
-            Some(buf) if !inputs_crc_verified => expected_crcs
-                .and_then(|crcs| crcs.get(idx).copied())
-                .is_some_and(|want| extent_crc32c(buf) != want),
-            _ => false,
-        };
-        if bad {
-            *slot = None;
-        }
-    }
-
-    let present: Vec<usize> = shards.iter().enumerate().filter_map(|(i, s)| s.is_some().then_some(i)).collect();
-    if present.len() < k {
-        return Err(ExtentError::QuorumFailed {
-            acked: present.len(),
-            needed: k,
-            detail: format!("insufficient valid EC shards ({}/{k})", present.len()),
-        });
-    }
-
-    let missing_data: Vec<usize> = (0..k).filter(|&i| shards[i].is_none()).collect();
-    if !missing_data.is_empty() {
-        let mat = build_cauchy_matrix(k, m);
-        let chosen = &present[..k];
-        let sub: Vec<Vec<u8>> = chosen.iter().map(|&r| mat[r].clone()).collect();
-        let inv = invert_matrix(sub)?;
-        let src_refs: Vec<&[u8]> = chosen.iter().filter_map(|&idx| shards[idx].as_deref()).collect();
-        if src_refs.len() != k {
-            return Err(ExtentError::Protocol("missing chosen shard".into()));
-        }
-        let recovered: Vec<(Vec<u8>, u32)> = if shard_len >= EC_PAR_MIN_SHARD && missing_data.len() > 1 {
-            std::thread::scope(|sc| {
-                let hs: Vec<_> = missing_data
-                    .iter()
-                    .map(|&d| {
-                        let row = inv[d].as_slice();
-                        let sref = src_refs.as_slice();
-                        sc.spawn(move || {
-                            let mut dst = vec![0u8; shard_len];
-                            let mut crc = 0xFFFF_FFFFu32;
-                            let mut off = 0usize;
-                            while off < shard_len {
-                                let end = (off + EC_L1_TILE).min(shard_len);
-                                let dslice = &mut dst[off..end];
-                                for (c, s) in sref.iter().enumerate() {
-                                    if c == 0 {
-                                        gf_mul_set_slice(dslice, &s[off..end], row[0]);
-                                    } else {
-                                        gf_mul_add_slice(dslice, &s[off..end], row[c]);
-                                    }
-                                }
-                                crc = crate::kafka::record::crc32c_update(crc, dslice);
-                                off = end;
-                            }
-                            (dst, !crc)
-                        })
-                    })
-                    .collect();
-                hs.into_iter().map(|h| h.join().unwrap_or_else(|_| (vec![0u8; shard_len], 0))).collect()
-            })
-        } else {
-            let coeff_refs: Vec<&[u8]> = missing_data.iter().map(|&d| inv[d].as_slice()).collect();
-            let mut recs: Vec<Vec<u8>> = (0..missing_data.len()).map(|_| vec![0u8; shard_len]).collect();
-            mul_matrix_parallel(&mut recs, &src_refs, &coeff_refs, shard_len);
-            recs.into_iter().map(|b| { let c = extent_crc32c(&b); (b, c) }).collect()
-        };
-        for (d_idx, (buf, got_crc)) in missing_data.into_iter().zip(recovered) {
-            if let Some(want) = expected_crcs.and_then(|crcs| crcs.get(d_idx).copied()) {
-                if got_crc != want {
-                    return Err(ExtentError::ChecksumMismatch {
-                        extent_id: d_idx as u64, offset: 0, expected: want, actual: got_crc,
-                    });
-                }
-            }
-            shards[d_idx] = Some(buf);
-        }
-    }
-
-    let mut out = vec![0u8; orig_len];
-    if shard_len >= EC_PAR_MIN_SHARD && k > 1 {
-        std::thread::scope(|sc| {
-            let mut rem = out.as_mut_slice();
-            for slot in shards.iter().take(k) {
-                if rem.is_empty() { break; }
-                let take = rem.len().min(shard_len);
-                let (head, tail) = rem.split_at_mut(take);
-                rem = tail;
-                if let Some(buf) = slot.as_deref() {
-                    sc.spawn(move || head.copy_from_slice(&buf[..take]));
-                }
+) {
+    if !inputs_crc_verified && expected_crcs.is_some() && shard_len >= EC_PAR_MIN_SHARD {
+        let crcs = expected_crcs.unwrap_or(&[]);
+        let mut checks: Vec<_> = shards
+            .iter()
+            .enumerate()
+            .map(|(i, s)| (i, s.as_deref(), crcs.get(i).copied()))
+            .collect();
+        let bads = run_par_batch_lanes(&checks, MAX_EC_PAR_LANES, |&(_, buf_opt, want_opt)| {
+            match buf_opt {
+                Some(b) if b.len() != shard_len => true,
+                Some(b) => want_opt.is_some_and(|w| extent_crc32c(b) != w),
+                None => false,
             }
         });
-    } else {
-        let mut pos = 0usize;
-        for slot in shards.iter().take(k) {
-            let Some(buf) = slot.as_ref() else {
-                return Err(ExtentError::Protocol("data shard missing after decode".into()));
-            };
-            let take = orig_len.saturating_sub(pos).min(buf.len());
-            if take == 0 { break; }
-            out[pos..pos + take].copy_from_slice(&buf[..take]);
-            pos += take;
+        checks.clear();
+        for (slot, is_bad) in shards.iter_mut().zip(bads) {
+            if is_bad { *slot = None; }
         }
+        return;
     }
-    Ok(out)
-}
-
-/// Zero-intermediate-allocation stripe reconstruction directly into `dst[0..rel_end-rel_start]` (`24-3`).
-/// For full-stripe reads (`rel_start == 0 && rel_end == orig_len`), recovers missing data shards
-/// directly into `dst` without allocating any intermediate `1 MiB` or `256 KiB` buffers!
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn rs_reconstruct_stripe_into_slice(
-    data_shards: u8,
-    parity_shards: u8,
-    orig_len: usize,
-    rel_start: usize,
-    rel_end: usize,
-    shards: &mut [Option<Vec<u8>>],
-    expected_crcs: Option<&[u32]>,
-    inputs_crc_verified: bool,
-    dst: &mut [u8],
-) -> ExtentResult<()> {
-    let (k, m) = validate_params(data_shards, parity_shards)?;
-    if shards.len() != k + m || dst.len() != rel_end.saturating_sub(rel_start) {
-        return Err(ExtentError::InvalidArg("shard or dst slice length mismatch".into()));
-    }
-    let shard_len = orig_len.div_ceil(k).max(1);
     for (idx, slot) in shards.iter_mut().enumerate() {
         let bad = match slot {
             Some(buf) if buf.len() != shard_len => true,
@@ -440,6 +210,140 @@ pub(crate) fn rs_reconstruct_stripe_into_slice(
         };
         if bad { *slot = None; }
     }
+}
+
+/// 2D horizontal-sliced parallel AVX2-64B decode + present-shard copy straight into `dst[0..orig_len]`.
+/// Splits `[0..shard_len]` into L1-aligned bands across up to `min(8, cores)` persistent workers,
+/// combining per-band CRC32Cs in O(1) via `extent_crc32c_combine` (`27-3`).
+#[allow(clippy::too_many_arguments)]
+fn reconstruct_full_into_2d(
+    k: usize,
+    shard_len: usize,
+    orig_len: usize,
+    shards: &[Option<Vec<u8>>],
+    missing_data: &[usize],
+    src_refs: &[&[u8]],
+    coeff_rows: &[&[u8]],
+    expected_crcs: Option<&[u32]>,
+    dst: &mut [u8],
+) -> ExtentResult<()> {
+    let n_miss = missing_data.len();
+    let lanes = if shard_len >= EC_PAR_MIN_SHARD { effective_par_lanes(MAX_EC_PAR_LANES) } else { 1 };
+    let band_len = if lanes > 1 {
+        shard_len.div_ceil(lanes).div_ceil(EC_L1_TILE) * EC_L1_TILE
+    } else {
+        shard_len
+    };
+    let mut bands: Vec<(usize, usize)> = Vec::with_capacity(lanes);
+    let mut pos = 0usize;
+    while pos < shard_len {
+        let end = (pos + band_len).min(shard_len);
+        bands.push((pos, end));
+        pos = end;
+    }
+
+    // Disjoint horizontal output slices per band across all `k` data shards:
+    // SAFETY: Every `(d_idx, b0..b1)` occupies a strictly disjoint sub-range `[d_idx*shard_len + b0 .. d_idx*shard_len + b1]` of `dst`.
+    let dst_base = dst.as_mut_ptr() as usize;
+    let mut band_jobs: Vec<(usize, usize)> = bands.clone();
+
+    let run_band = |&(b0, b1): &(usize, usize)| -> Vec<u32> {
+        let mut band_crcs = vec![0xFFFF_FFFFu32; n_miss];
+        let mut scratch_tail: Vec<[u8; EC_L1_TILE]> = Vec::new();
+        let mut off = b0;
+        while off < b1 {
+            let end = (off + EC_L1_TILE).min(b1);
+            let tlen = end - off;
+            if n_miss > 0 {
+                // Check if any missing shard overflows `orig_len` in this tile (partial unaligned last shard).
+                let need_tail = missing_data.iter().any(|&d| d * shard_len + end > orig_len);
+                if !need_tail {
+                    let mut tile_dsts: Vec<&mut [u8]> = Vec::with_capacity(n_miss);
+                    for &d in missing_data {
+                        let ptr = (dst_base + d * shard_len + off) as *mut u8;
+                        tile_dsts.push(unsafe { std::slice::from_raw_parts_mut(ptr, tlen) });
+                    }
+                    mul_tile_multi_dst(&mut tile_dsts, src_refs, coeff_rows, off, end);
+                    for (mi, sl) in tile_dsts.iter().enumerate() {
+                        band_crcs[mi] = crate::kafka::record::crc32c_update(band_crcs[mi], sl);
+                    }
+                } else {
+                    if scratch_tail.len() < n_miss {
+                        scratch_tail.resize(n_miss, [0u8; EC_L1_TILE]);
+                    }
+                    let mut tile_dsts: Vec<&mut [u8]> = scratch_tail.iter_mut().take(n_miss).map(|b| &mut b[..tlen]).collect();
+                    mul_tile_multi_dst(&mut tile_dsts, src_refs, coeff_rows, off, end);
+                    for (mi, (&d, sl)) in missing_data.iter().zip(tile_dsts.iter()).enumerate() {
+                        band_crcs[mi] = crate::kafka::record::crc32c_update(band_crcs[mi], sl);
+                        let g0 = d * shard_len + off;
+                        if g0 < orig_len {
+                            let copy_n = (orig_len - g0).min(tlen);
+                            let ptr = (dst_base + g0) as *mut u8;
+                            unsafe { std::slice::from_raw_parts_mut(ptr, copy_n).copy_from_slice(&sl[..copy_n]); }
+                        }
+                    }
+                }
+            }
+            // Copy present systematic data shards for this L1 tile while cache lines are hot.
+            for (d, slot) in shards.iter().enumerate().take(k) {
+                if let Some(buf) = slot.as_deref() {
+                    let g0 = d * shard_len + off;
+                    if g0 < orig_len {
+                        let copy_n = (orig_len - g0).min(tlen);
+                        let ptr = (dst_base + g0) as *mut u8;
+                        unsafe { std::slice::from_raw_parts_mut(ptr, copy_n).copy_from_slice(&buf[off..off + copy_n]); }
+                    }
+                }
+            }
+            off = end;
+        }
+        for c in &mut band_crcs { *c = !*c; }
+        band_crcs
+    };
+
+    let all_band_crcs: Vec<Vec<u32>> = if band_jobs.len() > 1 {
+        run_par_mut_lanes(&mut band_jobs, MAX_EC_PAR_LANES, |b| run_band(b))
+    } else {
+        band_jobs.iter().map(run_band).collect()
+    };
+
+    if let Some(crcs) = expected_crcs {
+        for (mi, &d_idx) in missing_data.iter().enumerate() {
+            if let Some(&want) = crcs.get(d_idx) {
+                let mut combined = 0u32;
+                for ((b0, b1), bcrcs) in bands.iter().zip(all_band_crcs.iter()) {
+                    combined = extent_crc32c_combine(combined, bcrcs[mi], b1 - b0);
+                }
+                if combined != want {
+                    return Err(ExtentError::ChecksumMismatch {
+                        extent_id: d_idx as u64, offset: 0, expected: want, actual: combined,
+                    });
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Reconstruct the exact `orig_len` payload from any `>= k` valid shards (auto-healing bit-rot).
+pub fn rs_reconstruct_stripe(
+    data_shards: u8, parity_shards: u8, orig_len: usize,
+    shards: &mut [Option<Vec<u8>>], expected_crcs: Option<&[u32]>,
+) -> ExtentResult<Vec<u8>> {
+    rs_reconstruct_stripe_opts(data_shards, parity_shards, orig_len, shards, expected_crcs, false)
+}
+
+pub(crate) fn rs_reconstruct_stripe_opts(
+    data_shards: u8, parity_shards: u8, orig_len: usize,
+    shards: &mut [Option<Vec<u8>>], expected_crcs: Option<&[u32]>, inputs_crc_verified: bool,
+) -> ExtentResult<Vec<u8>> {
+    let (k, m) = validate_params(data_shards, parity_shards)?;
+    if shards.len() != k + m {
+        return Err(ExtentError::InvalidArg("shard slice length mismatch".into()));
+    }
+    let shard_len = orig_len.div_ceil(k).max(1);
+    filter_valid_shards(shards, shard_len, expected_crcs, inputs_crc_verified);
+
     let present: Vec<usize> = shards.iter().enumerate().filter_map(|(i, s)| s.is_some().then_some(i)).collect();
     if present.len() < k {
         return Err(ExtentError::QuorumFailed {
@@ -447,54 +351,72 @@ pub(crate) fn rs_reconstruct_stripe_into_slice(
             detail: format!("insufficient valid EC shards ({}/{k})", present.len()),
         });
     }
-    // Fast direct-into-dst path for full-stripe reads with exact k-aligned orig_len!
-    let full_aligned = rel_start == 0 && rel_end == orig_len && orig_len == k * shard_len;
     let missing_data: Vec<usize> = (0..k).filter(|&i| shards[i].is_none()).collect();
-    if full_aligned {
-        if !missing_data.is_empty() {
-            let mat = build_cauchy_matrix(k, m);
-            let chosen = &present[..k];
-            let sub: Vec<Vec<u8>> = chosen.iter().map(|&r| mat[r].clone()).collect();
-            let inv = invert_matrix(sub)?;
-            let src_refs: Vec<&[u8]> = chosen.iter().filter_map(|&idx| shards[idx].as_deref()).collect();
-            for &d_idx in &missing_data {
-                let target = &mut dst[d_idx * shard_len..(d_idx + 1) * shard_len];
-                let row = inv[d_idx].as_slice();
-                let mut crc = 0xFFFF_FFFFu32;
-                let mut off = 0usize;
-                while off < shard_len {
-                    let end = (off + EC_L1_TILE).min(shard_len);
-                    let t = &mut target[off..end];
-                    for (c, s) in src_refs.iter().enumerate() {
-                        if c == 0 {
-                            gf_mul_set_slice(t, &s[off..end], row[0]);
-                        } else {
-                            gf_mul_add_slice(t, &s[off..end], row[c]);
-                        }
-                    }
-                    crc = crate::kafka::record::crc32c_update(crc, t);
-                    off = end;
-                }
-                if let Some(want) = expected_crcs.and_then(|crcs| crcs.get(d_idx).copied()) {
-                    let got = !crc;
-                    if got != want {
-                        return Err(ExtentError::ChecksumMismatch {
-                            extent_id: d_idx as u64, offset: 0, expected: want, actual: got,
-                        });
-                    }
-                }
-            }
-        }
-        for (d_idx, slot) in shards.iter().enumerate().take(k) {
-            if let Some(buf) = slot.as_deref() {
-                dst[d_idx * shard_len..(d_idx + 1) * shard_len].copy_from_slice(buf);
-            }
-        }
-        return Ok(());
+    let inv_arc = if !missing_data.is_empty() {
+        Some(cached_decode_inverse(k, m, &present[..k])?)
+    } else {
+        None
+    };
+    let src_refs: Vec<&[u8]> = if !missing_data.is_empty() {
+        present[..k].iter().filter_map(|&idx| shards[idx].as_deref()).collect()
+    } else {
+        Vec::new()
+    };
+    let coeff_rows: Vec<&[u8]> = match &inv_arc {
+        Some(inv) => missing_data.iter().map(|&d| inv[d].as_slice()).collect(),
+        None => Vec::new(),
+    };
+
+    // Zero-`memset` allocation: `reconstruct_full_into_2d` strictly overwrites all `0..orig_len` bytes.
+    #[allow(clippy::uninit_vec)]
+    let mut out = {
+        let mut v = Vec::with_capacity(orig_len);
+        unsafe { v.set_len(orig_len); }
+        v
+    };
+    reconstruct_full_into_2d(k, shard_len, orig_len, shards, &missing_data, &src_refs, &coeff_rows, expected_crcs, &mut out)?;
+    Ok(out)
+}
+
+/// Zero-intermediate-allocation stripe reconstruction directly into `dst[0..rel_end-rel_start]` (`24-3` / `27-3`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn rs_reconstruct_stripe_into_slice(
+    data_shards: u8, parity_shards: u8, orig_len: usize, rel_start: usize, rel_end: usize,
+    shards: &mut [Option<Vec<u8>>], expected_crcs: Option<&[u32]>, inputs_crc_verified: bool, dst: &mut [u8],
+) -> ExtentResult<()> {
+    let (k, m) = validate_params(data_shards, parity_shards)?;
+    if shards.len() != k + m || dst.len() != rel_end.saturating_sub(rel_start) {
+        return Err(ExtentError::InvalidArg("shard or dst slice length mismatch".into()));
     }
-    let dec = rs_reconstruct_stripe_opts(
-        data_shards, parity_shards, orig_len, shards, expected_crcs, inputs_crc_verified,
-    )?;
+    let shard_len = orig_len.div_ceil(k).max(1);
+    filter_valid_shards(shards, shard_len, expected_crcs, inputs_crc_verified);
+
+    let present: Vec<usize> = shards.iter().enumerate().filter_map(|(i, s)| s.is_some().then_some(i)).collect();
+    if present.len() < k {
+        return Err(ExtentError::QuorumFailed {
+            acked: present.len(), needed: k,
+            detail: format!("insufficient valid EC shards ({}/{k})", present.len()),
+        });
+    }
+    if rel_start == 0 && rel_end == orig_len {
+        let missing_data: Vec<usize> = (0..k).filter(|&i| shards[i].is_none()).collect();
+        let inv_arc = if !missing_data.is_empty() {
+            Some(cached_decode_inverse(k, m, &present[..k])?)
+        } else {
+            None
+        };
+        let src_refs: Vec<&[u8]> = if !missing_data.is_empty() {
+            present[..k].iter().filter_map(|&idx| shards[idx].as_deref()).collect()
+        } else {
+            Vec::new()
+        };
+        let coeff_rows: Vec<&[u8]> = match &inv_arc {
+            Some(inv) => missing_data.iter().map(|&d| inv[d].as_slice()).collect(),
+            None => Vec::new(),
+        };
+        return reconstruct_full_into_2d(k, shard_len, orig_len, shards, &missing_data, &src_refs, &coeff_rows, expected_crcs, dst);
+    }
+    let dec = rs_reconstruct_stripe_opts(data_shards, parity_shards, orig_len, shards, expected_crcs, true)?;
     dst.copy_from_slice(&dec[rel_start..rel_end]);
     Ok(())
 }

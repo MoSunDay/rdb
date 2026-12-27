@@ -12,6 +12,7 @@
 //!   exact-offset `AppendAt`, `EpochFence`, and automatic failover Range Read.
 
 pub mod erasure;
+mod erasure_matrix;
 pub(crate) mod erasure_simd;
 pub mod gc;
 pub(crate) mod dir_sync;

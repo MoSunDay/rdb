@@ -14,6 +14,8 @@ use dashmap::DashSet;
 use futures::future::join_all;
 use futures::stream::{FuturesUnordered, StreamExt};
 
+use super::par_pool::{run_par_mut_lanes, MAX_EC_PAR_LANES};
+use super::repl_pool::is_peer_dead;
 use super::erasure::{rs_encode_stripe, rs_reconstruct_stripe_into_slice, EcScheme};
 use super::local_store::{local_append_batch_at, local_seal};
 use super::log_codec::stat_extent_any_replica;
@@ -397,6 +399,11 @@ async fn fetch_one_ec_stripe(
     let mut fetched_slots: Vec<Option<Vec<u8>>> = vec![None; total];
     let mut launched = vec![false; total];
     let mut inflight = FuturesUnordered::new();
+    for (_, tgt) in ec.shard_extents.iter().take(total) {
+        if is_peer_dead(&cluster.pool, &tgt.addr) {
+            dead_nodes.insert(tgt.node_id);
+        }
+    }
     let mut degraded = (first_d..=last_d).any(|d| dead_nodes.contains(&ec.shard_extents[d].1.node_id));
 
     let push_shard = |inflight: &mut FuturesUnordered<_>, launched: &mut [bool], idx: usize| {
@@ -414,13 +421,17 @@ async fn fetch_one_ec_stripe(
     };
 
     if degraded {
+        let mut live_launched = 0usize;
         for (idx, (_, tgt)) in ec.shard_extents.iter().enumerate().take(total) {
             if !dead_nodes.contains(&tgt.node_id) {
                 push_shard(&mut inflight, &mut launched, idx);
+                live_launched += 1;
             }
         }
-        for idx in 0..total {
-            push_shard(&mut inflight, &mut launched, idx);
+        if live_launched < k {
+            for idx in 0..total {
+                push_shard(&mut inflight, &mut launched, idx);
+            }
         }
     } else {
         for d in first_d..=last_d {
@@ -507,16 +518,28 @@ pub async fn ec_read_range(
     let last_stripe = ((offset + len as u64 - 1) / stripe_step) as usize;
     let dead_nodes = Arc::new(DashSet::new());
 
-    let fetch_futs: Vec<_> = (first_stripe..=last_stripe)
-        .map(|s_idx| {
-            let dn = Arc::clone(&dead_nodes);
-            async move { fetch_one_ec_stripe(cluster, ec, s_idx, offset, len, &dn).await }
-        })
-        .collect();
-    let fetched = join_all(fetch_futs)
-        .await
-        .into_iter()
-        .collect::<ExtentResult<Vec<_>>>()?;
+    let fetched: Vec<FetchedStripe> = if last_stripe > first_stripe {
+        let ec_arc = Arc::new(ec.clone());
+        let handles: Vec<_> = (first_stripe..=last_stripe)
+            .map(|s_idx| {
+                let cl = ReplicatedExtentCluster {
+                    local_node_id: cluster.local_node_id,
+                    local_store: Arc::clone(&cluster.local_store),
+                    pool: Arc::clone(&cluster.pool),
+                    cfg: cluster.cfg.clone(),
+                };
+                let (ec_c, dn) = (Arc::clone(&ec_arc), Arc::clone(&dead_nodes));
+                tokio::spawn(async move { fetch_one_ec_stripe(&cl, &ec_c, s_idx, offset, len, &dn).await })
+            })
+            .collect();
+        let mut out = Vec::with_capacity(handles.len());
+        for h in handles {
+            out.push(h.await.map_err(|e| ExtentError::Io(e.to_string()))??);
+        }
+        out
+    } else {
+        vec![fetch_one_ec_stripe(cluster, ec, first_stripe, offset, len, &dead_nodes).await?]
+    };
 
     let data_shards = ec.data_shards;
     let parity_shards = ec.parity_shards;
@@ -537,40 +560,37 @@ pub async fn ec_read_range(
         return Ok(out);
     }
 
-    // Reconstruct directly into `out` (zero intermediate stripe allocs; inline for <=4MiB, parallel for >4MiB).
-    let mut out = vec![0u8; len];
+    // Reconstruct directly into `out` (zero memset + zero-spawn persistent multi-core stripe pool, `27-3`).
+    #[allow(clippy::uninit_vec)]
+    let mut out = {
+        let mut v = Vec::with_capacity(len);
+        unsafe { v.set_len(len); }
+        v
+    };
     let mut pos = 0usize;
-    if degraded_cnt > 1 && len > 4 * 1024 * 1024 {
-        let mut dest_slices: Vec<&mut [u8]> = Vec::with_capacity(fetched.len());
+    if degraded_cnt > 1 && len >= 256 * 1024 {
+        let mut jobs: Vec<(Option<FetchedStripe>, &mut [u8])> = Vec::with_capacity(fetched.len());
         let mut rem = out.as_mut_slice();
-        for f in &fetched {
-            let slen = match f {
+        for f in fetched {
+            let slen = match &f {
                 FetchedStripe::Fast(b) => b.len(),
                 FetchedStripe::Degraded { rel_start, rel_end, .. } => rel_end - rel_start,
             };
             let (head, tail) = rem.split_at_mut(slen);
-            dest_slices.push(head);
+            jobs.push((Some(f), head));
             rem = tail;
         }
-        let results: Vec<ExtentResult<()>> = std::thread::scope(|sc| {
-            let hs: Vec<_> = fetched
-                .into_iter()
-                .zip(dest_slices)
-                .map(|(item, dst)| {
-                    sc.spawn(move || match item {
-                        FetchedStripe::Fast(b) => { dst.copy_from_slice(&b); Ok(()) }
-                        FetchedStripe::Degraded { orig_len, rel_start, rel_end, mut slots, crcs_row } => {
-                            rs_reconstruct_stripe_into_slice(
-                                data_shards, parity_shards, orig_len, rel_start, rel_end,
-                                &mut slots, Some(&crcs_row), true, dst,
-                            )
-                        }
-                    })
-                })
-                .collect();
-            hs.into_iter()
-                .map(|h| h.join().unwrap_or_else(|_| Err(ExtentError::Io("ec worker panic".into()))))
-                .collect()
+        let results = run_par_mut_lanes(&mut jobs, MAX_EC_PAR_LANES, |(item_opt, dst)| {
+            match item_opt.take() {
+                Some(FetchedStripe::Fast(b)) => { dst.copy_from_slice(&b); Ok(()) }
+                Some(FetchedStripe::Degraded { orig_len, rel_start, rel_end, mut slots, crcs_row }) => {
+                    rs_reconstruct_stripe_into_slice(
+                        data_shards, parity_shards, orig_len, rel_start, rel_end,
+                        &mut slots, Some(&crcs_row), true, dst,
+                    )
+                }
+                None => Ok(()),
+            }
         });
         for r in results { r?; }
     } else {

@@ -18,7 +18,7 @@ use super::meta_schema::LogSegmentMeta;
 use super::placement::{allocate_open_extent, PlacementRegistry};
 use super::read_router::smart_read_range;
 use super::repl_client::{
-    replicated_append, replicated_append_prebuilt_batch, replicated_fence_epoch, replicated_seal, replicated_unlink,
+    replicated_append, replicated_append_prebuilt_batch_ret, replicated_fence_epoch, replicated_seal, replicated_unlink,
     ReplicatedExtentCluster,
 };
 use super::repl_proto::BATCH_WIRE_PREFIX_LEN;
@@ -89,6 +89,7 @@ pub struct ExtentSegmentedLog {
     pub replication_factor: usize,
     pub segment_max_bytes: u64,
     state: Mutex<LogBridgeState>,
+    wire_pool: Mutex<Vec<Vec<u8>>>,
 }
 
 /// Construct an [`ExtentSegmentedLog`] initialized from ORkv Meta Plane segments.
@@ -122,6 +123,7 @@ pub fn open_segmented_log(
             segment_max_bytes
         },
         state: Mutex::new(LogBridgeState { epoch, next_offset, log_start_offset, segments }),
+        wire_pool: Mutex::new(Vec::new()),
     }
 }
 
@@ -535,7 +537,10 @@ where
     if wave_bytes as usize > MAX_EXTENT_FRAME_BYTES {
         return Err(ExtentError::InvalidArg("wave exceeds 32 MiB frame limit".into()));
     }
-    let mut wire = Vec::with_capacity(BATCH_WIRE_PREFIX_LEN + wave_bytes as usize + 4);
+    let mut wire = log.wire_pool.lock().unwrap_or_else(std::sync::PoisonError::into_inner).pop().unwrap_or_default();
+    wire.clear();
+    let need_cap = BATCH_WIRE_PREFIX_LEN + wave_bytes as usize + 4;
+    if wire.capacity() < need_cap { wire.reserve(need_cap); }
     wire.resize(BATCH_WIRE_PREFIX_LEN, 0);
     let mut payload_lens = Vec::with_capacity(items.len());
     let mut crcs = Vec::with_capacity(items.len());
@@ -568,9 +573,14 @@ where
     }
 
     let required_acks = replicas.len().min(log.replication_factor);
-    let slices = match replicated_append_prebuilt_batch(
-        &log.cluster, extent_id, epoch, wire, &payload_lens, &crcs, &replicas, required_acks,
-    ).await {
+    let (res_w, rec_w) = replicated_append_prebuilt_batch_ret(
+        &log.cluster, extent_id, epoch, wire, &payload_lens, &crcs, &replicas, required_acks, true, false,
+    ).await;
+    if rec_w.capacity() > 0 && rec_w.capacity() <= 8 * 1024 * 1024 {
+        let mut wp = log.wire_pool.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if wp.len() < 4 { wp.push(rec_w); }
+    }
+    let slices = match res_w {
         Ok(s) => s,
         Err(e) => {
             if pending_seg.is_some() {

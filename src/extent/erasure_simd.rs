@@ -270,3 +270,125 @@ pub fn gf_mul_add_slice(dst: &mut [u8], src: &[u8], coeff: u8) {
     }
 }
 
+
+/// Dual-output 64B-unrolled AVX2 GF(2^8) multiply-store: loads `src` ONCE for 2 destinations (`27-3`).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn gf_mul_set_2_avx2(
+    d0: &mut [u8], d1: &mut [u8], src: &[u8],
+    lo0: &[u8; 16], hi0: &[u8; 16], lo1: &[u8; 16], hi1: &[u8; 16],
+) {
+    use std::arch::x86_64::{
+        __m128i, _mm256_and_si256, _mm256_broadcastsi128_si256, _mm256_loadu_si256,
+        _mm256_set1_epi8, _mm256_shuffle_epi8, _mm256_srli_epi16, _mm256_storeu_si256,
+        _mm256_xor_si256, _mm_loadu_si128, _mm_prefetch, _MM_HINT_T0,
+    };
+    let vlo0 = _mm256_broadcastsi128_si256(_mm_loadu_si128(lo0.as_ptr().cast::<__m128i>()));
+    let vhi0 = _mm256_broadcastsi128_si256(_mm_loadu_si128(hi0.as_ptr().cast::<__m128i>()));
+    let vlo1 = _mm256_broadcastsi128_si256(_mm_loadu_si128(lo1.as_ptr().cast::<__m128i>()));
+    let vhi1 = _mm256_broadcastsi128_si256(_mm_loadu_si128(hi1.as_ptr().cast::<__m128i>()));
+    let mask = _mm256_set1_epi8(0x0F);
+    let len = src.len().min(d0.len()).min(d1.len());
+    let mut i = 0usize;
+    while i + 64 <= len {
+        if i + 512 < len { _mm_prefetch(src.as_ptr().add(i + 512).cast(), _MM_HINT_T0); }
+        let s0 = _mm256_loadu_si256(src.as_ptr().add(i).cast());
+        let s1 = _mm256_loadu_si256(src.as_ptr().add(i + 32).cast());
+        let s0_lo = _mm256_and_si256(s0, mask);
+        let s0_hi = _mm256_and_si256(_mm256_srli_epi16(s0, 4), mask);
+        let s1_lo = _mm256_and_si256(s1, mask);
+        let s1_hi = _mm256_and_si256(_mm256_srli_epi16(s1, 4), mask);
+        _mm256_storeu_si256(d0.as_mut_ptr().add(i).cast(), _mm256_xor_si256(_mm256_shuffle_epi8(vlo0, s0_lo), _mm256_shuffle_epi8(vhi0, s0_hi)));
+        _mm256_storeu_si256(d0.as_mut_ptr().add(i + 32).cast(), _mm256_xor_si256(_mm256_shuffle_epi8(vlo0, s1_lo), _mm256_shuffle_epi8(vhi0, s1_hi)));
+        _mm256_storeu_si256(d1.as_mut_ptr().add(i).cast(), _mm256_xor_si256(_mm256_shuffle_epi8(vlo1, s0_lo), _mm256_shuffle_epi8(vhi1, s0_hi)));
+        _mm256_storeu_si256(d1.as_mut_ptr().add(i + 32).cast(), _mm256_xor_si256(_mm256_shuffle_epi8(vlo1, s1_lo), _mm256_shuffle_epi8(vhi1, s1_hi)));
+        i += 64;
+    }
+    while i < len {
+        let v = *src.get_unchecked(i);
+        *d0.get_unchecked_mut(i) = lo0[(v & 0x0F) as usize] ^ hi0[(v >> 4) as usize];
+        *d1.get_unchecked_mut(i) = lo1[(v & 0x0F) as usize] ^ hi1[(v >> 4) as usize];
+        i += 1;
+    }
+}
+
+/// Dual-output 64B-unrolled AVX2 GF(2^8) multiply-accumulate: loads `src` ONCE for 2 destinations (`27-3`).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn gf_mul_add_2_avx2(
+    d0: &mut [u8], d1: &mut [u8], src: &[u8],
+    lo0: &[u8; 16], hi0: &[u8; 16], lo1: &[u8; 16], hi1: &[u8; 16],
+) {
+    use std::arch::x86_64::{
+        __m128i, _mm256_and_si256, _mm256_broadcastsi128_si256, _mm256_loadu_si256,
+        _mm256_set1_epi8, _mm256_shuffle_epi8, _mm256_srli_epi16, _mm256_storeu_si256,
+        _mm256_xor_si256, _mm_loadu_si128, _mm_prefetch, _MM_HINT_T0,
+    };
+    let vlo0 = _mm256_broadcastsi128_si256(_mm_loadu_si128(lo0.as_ptr().cast::<__m128i>()));
+    let vhi0 = _mm256_broadcastsi128_si256(_mm_loadu_si128(hi0.as_ptr().cast::<__m128i>()));
+    let vlo1 = _mm256_broadcastsi128_si256(_mm_loadu_si128(lo1.as_ptr().cast::<__m128i>()));
+    let vhi1 = _mm256_broadcastsi128_si256(_mm_loadu_si128(hi1.as_ptr().cast::<__m128i>()));
+    let mask = _mm256_set1_epi8(0x0F);
+    let len = src.len().min(d0.len()).min(d1.len());
+    let mut i = 0usize;
+    while i + 64 <= len {
+        if i + 512 < len { _mm_prefetch(src.as_ptr().add(i + 512).cast(), _MM_HINT_T0); }
+        let s0 = _mm256_loadu_si256(src.as_ptr().add(i).cast());
+        let s1 = _mm256_loadu_si256(src.as_ptr().add(i + 32).cast());
+        let s0_lo = _mm256_and_si256(s0, mask);
+        let s0_hi = _mm256_and_si256(_mm256_srli_epi16(s0, 4), mask);
+        let s1_lo = _mm256_and_si256(s1, mask);
+        let s1_hi = _mm256_and_si256(_mm256_srli_epi16(s1, 4), mask);
+        let a0 = _mm256_loadu_si256(d0.as_ptr().add(i).cast());
+        let a1 = _mm256_loadu_si256(d0.as_ptr().add(i + 32).cast());
+        let b0 = _mm256_loadu_si256(d1.as_ptr().add(i).cast());
+        let b1 = _mm256_loadu_si256(d1.as_ptr().add(i + 32).cast());
+        _mm256_storeu_si256(d0.as_mut_ptr().add(i).cast(), _mm256_xor_si256(a0, _mm256_xor_si256(_mm256_shuffle_epi8(vlo0, s0_lo), _mm256_shuffle_epi8(vhi0, s0_hi))));
+        _mm256_storeu_si256(d0.as_mut_ptr().add(i + 32).cast(), _mm256_xor_si256(a1, _mm256_xor_si256(_mm256_shuffle_epi8(vlo0, s1_lo), _mm256_shuffle_epi8(vhi0, s1_hi))));
+        _mm256_storeu_si256(d1.as_mut_ptr().add(i).cast(), _mm256_xor_si256(b0, _mm256_xor_si256(_mm256_shuffle_epi8(vlo1, s0_lo), _mm256_shuffle_epi8(vhi1, s0_hi))));
+        _mm256_storeu_si256(d1.as_mut_ptr().add(i + 32).cast(), _mm256_xor_si256(b1, _mm256_xor_si256(_mm256_shuffle_epi8(vlo1, s1_lo), _mm256_shuffle_epi8(vhi1, s1_hi))));
+        i += 64;
+    }
+    while i < len {
+        let v = *src.get_unchecked(i);
+        *d0.get_unchecked_mut(i) ^= lo0[(v & 0x0F) as usize] ^ hi0[(v >> 4) as usize];
+        *d1.get_unchecked_mut(i) ^= lo1[(v & 0x0F) as usize] ^ hi1[(v >> 4) as usize];
+        i += 1;
+    }
+}
+
+/// Fused dual-output GF(2^8) multiply-store (`d0 = c0*src`, `d1 = c1*src`, `27-3`).
+pub fn gf_mul_set_2_slice(d0: &mut [u8], d1: &mut [u8], src: &[u8], c0: u8, c1: u8) {
+    let len = src.len().min(d0.len()).min(d1.len());
+    #[cfg(target_arch = "x86_64")]
+    if c0 > 1 && c1 > 1 && std::is_x86_feature_detected!("avx2") {
+        let t = gf_tables();
+        unsafe {
+            gf_mul_set_2_avx2(
+                &mut d0[..len], &mut d1[..len], &src[..len],
+                &t.lo16[c0 as usize], &t.hi16[c0 as usize], &t.lo16[c1 as usize], &t.hi16[c1 as usize],
+            );
+        }
+        return;
+    }
+    gf_mul_set_slice(&mut d0[..len], &src[..len], c0);
+    gf_mul_set_slice(&mut d1[..len], &src[..len], c1);
+}
+
+/// Fused dual-output GF(2^8) multiply-accumulate (`d0 ^= c0*src`, `d1 ^= c1*src`, `27-3`).
+pub fn gf_mul_add_2_slice(d0: &mut [u8], d1: &mut [u8], src: &[u8], c0: u8, c1: u8) {
+    let len = src.len().min(d0.len()).min(d1.len());
+    #[cfg(target_arch = "x86_64")]
+    if c0 > 1 && c1 > 1 && std::is_x86_feature_detected!("avx2") {
+        let t = gf_tables();
+        unsafe {
+            gf_mul_add_2_avx2(
+                &mut d0[..len], &mut d1[..len], &src[..len],
+                &t.lo16[c0 as usize], &t.hi16[c0 as usize], &t.lo16[c1 as usize], &t.hi16[c1 as usize],
+            );
+        }
+        return;
+    }
+    gf_mul_add_slice(&mut d0[..len], &src[..len], c0);
+    gf_mul_add_slice(&mut d1[..len], &src[..len], c1);
+}

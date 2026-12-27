@@ -231,6 +231,12 @@ pub(crate) async fn extent_rpc_prebuilt(
     Err(ExtentError::Io(format!("rpc failed {addr}")))
 }
 
+/// Fast non-blocking check whether `addr` is within the 200 ms dead-peer cooldown window (`27-3`).
+#[inline]
+pub(crate) fn is_peer_dead(pool: &ExtentClientPool, addr: &str) -> bool {
+    pool.dead_peers.get(addr).is_some_and(|ts| ts.elapsed() < Duration::from_millis(200))
+}
+
 /// Execute one `RDBEXT1` RPC against `addr` over a persistent pooled lane (1 reconnect retry).
 pub async fn extent_rpc(
     pool: &ExtentClientPool,

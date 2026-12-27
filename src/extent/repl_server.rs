@@ -9,12 +9,13 @@ use tokio::sync::watch;
 
 use super::local_store::{
     local_append, local_append_at, local_append_batch_at, local_append_batch_at_opts,
-    local_fence_epoch, local_read_range, local_seal, local_stat, local_sync_extent,
+    local_fence_epoch, local_read_into_slice, local_read_range, local_seal, local_stat, local_sync_extent,
     local_unlink, LocalExtentStore,
 };
 use super::repl_proto::{
-    decode_request, error_to_response, send_response_vectored, unwrap_body_owned, unwrap_body_reuse, ExtentRequest,
-    decode_response_owned, ExtentResponse, FLAG_LZ4, FLAG_NO_SYNC, FLAG_SEAL_AFTER, OP_APPEND_BATCH_AT,
+    decode_request, error_to_response, send_bytes_response_vectored, send_response_vectored, unwrap_body_owned,
+    unwrap_body_reuse, ExtentRequest,
+    decode_response_owned, ExtentResponse, FLAG_LZ4, FLAG_NO_SYNC, FLAG_SEAL_AFTER, OP_APPEND_BATCH_AT, OP_READ_RANGE,
     RESP_OK_BYTES, WIRE_HEADER_LEN, WIRE_MAGIC,
 };
 use super::types::{ExtentConfig, ExtentError, ExtentResult, MAX_EXTENT_FRAME_BYTES};
@@ -97,7 +98,8 @@ pub(crate) async fn read_wire_response_owned(
         if 4 + data_len != body_len {
             return Err(ExtentError::Protocol("bytes response length mismatch".into()));
         }
-        let mut data = vec![0u8; data_len];
+        #[allow(clippy::uninit_vec)]
+        let mut data = { let mut v = Vec::with_capacity(data_len); unsafe { v.set_len(data_len); } v };
         if data_len > 0 {
             sock.read_exact(&mut data).await.map_err(|e| ExtentError::Io(e.to_string()))?;
         }
@@ -125,10 +127,31 @@ pub(crate) async fn read_wire_response_owned(
 }
 
 pub(crate) async fn read_wire_frame(sock: &mut TcpStream) -> ExtentResult<(u8, u64, Vec<u8>)> {
-    let mut scratch = Vec::new();
-    let mut decomp = Vec::new();
-    let (op, _flags, req_id, body, _) = read_wire_frame_reuse(sock, &mut scratch, &mut decomp).await?;
-    Ok((op, req_id, body))
+    // Every RDBEXT1 frame is >= 28 bytes (24B header + body_len + 4B CRC32C); read 28B in ONE syscall!
+    let mut head28 = [0u8; WIRE_HEADER_LEN + 4];
+    sock.read_exact(&mut head28).await.map_err(|e| ExtentError::Io(e.to_string()))?;
+    if head28[0..7] != WIRE_MAGIC {
+        return Err(ExtentError::Protocol("invalid RDBEXT1 magic".into()));
+    }
+    let (op, flags) = (head28[7], head28[8]);
+    let req_id = u64::from_le_bytes([head28[12], head28[13], head28[14], head28[15], head28[16], head28[17], head28[18], head28[19]]);
+    let body_len = u32::from_le_bytes([head28[20], head28[21], head28[22], head28[23]]) as usize;
+    if body_len > MAX_EXTENT_FRAME_BYTES + 1024 {
+        return Err(ExtentError::Protocol(format!("wire frame too large: {body_len}")));
+    }
+    if body_len == 0 {
+        let crc = u32::from_le_bytes([head28[24], head28[25], head28[26], head28[27]]);
+        let raw = unwrap_body_owned(flags, Vec::new(), crc)?;
+        return Ok((op, req_id, raw));
+    }
+    #[allow(clippy::uninit_vec)]
+    let mut buf = { let mut v = Vec::with_capacity(body_len + 4); unsafe { v.set_len(body_len + 4); } v };
+    buf[..4].copy_from_slice(&head28[24..28]);
+    sock.read_exact(&mut buf[4..]).await.map_err(|e| ExtentError::Io(e.to_string()))?;
+    let crc = u32::from_le_bytes([buf[body_len], buf[body_len + 1], buf[body_len + 2], buf[body_len + 3]]);
+    buf.truncate(body_len);
+    let raw = unwrap_body_owned(flags, buf, crc)?;
+    Ok((op, req_id, raw))
 }
 
 async fn read_wire_frame_reuse(
@@ -136,51 +159,38 @@ async fn read_wire_frame_reuse(
     scratch: &mut Vec<u8>,
     decomp_scratch: &mut Vec<u8>,
 ) -> ExtentResult<(u8, u8, u64, Vec<u8>, bool)> {
-    let mut hdr = [0u8; WIRE_HEADER_LEN];
-    sock.read_exact(&mut hdr)
-        .await
-        .map_err(|e| ExtentError::Io(e.to_string()))?;
-    if hdr[0..7] != WIRE_MAGIC {
+    let mut head28 = [0u8; WIRE_HEADER_LEN + 4];
+    sock.read_exact(&mut head28).await.map_err(|e| ExtentError::Io(e.to_string()))?;
+    if head28[0..7] != WIRE_MAGIC {
         return Err(ExtentError::Protocol("invalid RDBEXT1 magic".into()));
     }
-    let op = hdr[7];
-    let flags = hdr[8];
-    let req_id = u64::from_le_bytes(
-        hdr[12..20]
-            .try_into()
-            .map_err(|_| ExtentError::Protocol("bad req_id".into()))?,
-    );
-    let body_len = u32::from_le_bytes(
-        hdr[20..24]
-            .try_into()
-            .map_err(|_| ExtentError::Protocol("bad body_len".into()))?,
-    ) as usize;
+    let (op, flags) = (head28[7], head28[8]);
+    let req_id = u64::from_le_bytes([head28[12], head28[13], head28[14], head28[15], head28[16], head28[17], head28[18], head28[19]]);
+    let body_len = u32::from_le_bytes([head28[20], head28[21], head28[22], head28[23]]) as usize;
     if body_len > MAX_EXTENT_FRAME_BYTES + 1024 {
         return Err(ExtentError::Protocol(format!("wire frame too large: {body_len}")));
     }
-    if scratch.len() < body_len {
-        scratch.resize(body_len, 0);
+    let crc = if body_len == 0 {
+        scratch.clear();
+        u32::from_le_bytes([head28[24], head28[25], head28[26], head28[27]])
     } else {
+        let need = body_len + 4;
+        if scratch.len() < need {
+            scratch.reserve(need - scratch.len());
+            #[allow(clippy::uninit_vec)]
+            unsafe { scratch.set_len(need); }
+        } else {
+            scratch.truncate(need);
+        }
+        scratch[..4].copy_from_slice(&head28[24..28]);
+        sock.read_exact(&mut scratch[4..need]).await.map_err(|e| ExtentError::Io(e.to_string()))?;
+        let c = u32::from_le_bytes([scratch[body_len], scratch[body_len + 1], scratch[body_len + 2], scratch[body_len + 3]]);
         scratch.truncate(body_len);
-    }
-    if body_len > 0 {
-        sock.read_exact(&mut scratch[..body_len])
-            .await
-            .map_err(|e| ExtentError::Io(e.to_string()))?;
-    }
-    let mut crc_b = [0u8; 4];
-    sock.read_exact(&mut crc_b)
-        .await
-        .map_err(|e| ExtentError::Io(e.to_string()))?;
-    let crc = u32::from_le_bytes(crc_b);
+        c
+    };
     let body = std::mem::take(scratch);
     let (raw, maybe_wire) = unwrap_body_reuse(flags, body, crc, decomp_scratch)?;
-    let from_decomp = if let Some(w) = maybe_wire {
-        *scratch = w;
-        true
-    } else {
-        false
-    };
+    let from_decomp = if let Some(w) = maybe_wire { *scratch = w; true } else { false };
     Ok((op, flags, req_id, raw, from_decomp))
 }
 
@@ -194,12 +204,11 @@ async fn serve_conn(
 ) -> ExtentResult<()> {
     let mut scratch = Vec::new();
     let mut decomp_scratch = Vec::new();
+    let mut read_scratch: Vec<u8> = Vec::new();
     loop {
         let frame = tokio::select! {
             _ = stop_rx.changed() => {
-                if *stop_rx.borrow() {
-                    return Ok(());
-                }
+                if *stop_rx.borrow() { return Ok(()); }
                 continue;
             }
             r = read_wire_frame_reuse(&mut sock, &mut scratch, &mut decomp_scratch) => match r {
@@ -208,6 +217,44 @@ async fn serve_conn(
             }
         };
         let (op, flags, req_id, body, from_decomp) = frame;
+        if op == OP_READ_RANGE && !lz4 {
+            let dec = decode_request(op, &body);
+            if body.capacity() <= MAX_RETAINED_WIRE_BUF {
+                if from_decomp { decomp_scratch = body; } else { scratch = body; }
+            }
+            if let Ok(ExtentRequest::ReadRange { extent_id, offset, len, expected_crc }) = dec {
+                let want = len as usize;
+                if want <= 1024 * 1024 {
+                    if read_scratch.len() < want {
+                        read_scratch.reserve(want - read_scratch.len());
+                        #[allow(clippy::uninit_vec)]
+                        unsafe { read_scratch.set_len(want); }
+                    }
+                    match local_read_into_slice(&store, extent_id, offset, &mut read_scratch[..want], expected_crc) {
+                        Ok(()) => {
+                            if send_bytes_response_vectored(&mut sock, req_id, &read_scratch[..want]).await.is_err() {
+                                return Ok(());
+                            }
+                            continue;
+                        }
+                        Err(e) => {
+                            let er = error_to_response(&e);
+                            if send_response_vectored(&mut sock, req_id, &er, false).await.is_err() { return Ok(()); }
+                            continue;
+                        }
+                    }
+                }
+                let r = dispatch_request(Arc::clone(&store), ExtentRequest::ReadRange { extent_id, offset, len, expected_crc }).await;
+                if send_response_vectored(&mut sock, req_id, &r, false).await.is_err() { return Ok(()); }
+                continue;
+            }
+            let r = match dec {
+                Ok(req) => dispatch_request(Arc::clone(&store), req).await,
+                Err(e) => error_to_response(&e),
+            };
+            if send_response_vectored(&mut sock, req_id, &r, false).await.is_err() { return Ok(()); }
+            continue;
+        }
         let (resp, returned) = if op == OP_APPEND_BATCH_AT {
             dispatch_append_batch_zero_copy(Arc::clone(&store), body, (flags & FLAG_NO_SYNC) == 0, (flags & FLAG_SEAL_AFTER) != 0).await
         } else {
@@ -218,11 +265,7 @@ async fn serve_conn(
             (r, body)
         };
         if returned.capacity() <= MAX_RETAINED_WIRE_BUF {
-            if from_decomp {
-                decomp_scratch = returned;
-            } else {
-                scratch = returned;
-            }
+            if from_decomp { decomp_scratch = returned; } else { scratch = returned; }
         }
         if send_response_vectored(&mut sock, req_id, &resp, lz4).await.is_err() {
             return Ok(());

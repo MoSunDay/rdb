@@ -31,6 +31,7 @@ pub(crate) mod blob_pack_stream;
 mod blob_pack_tests;
 pub mod checkpoint;
 pub mod cluster_backend;
+mod fast_md5;
 pub(crate) mod cluster_multipart;
 pub(crate) mod cluster_ops_ext;
 #[cfg(test)]

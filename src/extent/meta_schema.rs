@@ -361,7 +361,21 @@ struct ObjectManifestHeader<'a> {
     chunks: &'a [ChunkRef],
 }
 
-/// Compact `OMN1` binary framing for Inline (`<= 16 KiB`) objects (4.1x smaller WAL than JSON byte arrays).
+const OMN2_MAGIC: [u8; 4] = *b"OMN2";
+
+#[derive(Serialize, Deserialize)]
+struct Omn2Header {
+    key: String,
+    size: u64,
+    etag: String,
+    content_type: String,
+    version_id: u64,
+    last_modified_ms: u64,
+    rep_sets: Vec<Vec<ReplicaTarget>>,
+}
+
+/// Compact binary framing: `OMN1` for Inline (`<= 16 KiB`) and `OMN2` for multi-chunk objects
+/// (deduplicates `replicas` table + packs each `ChunkRef` into 26 B, 7.5x smaller & fits inline ORkv WAL, `27-3`).
 pub(crate) fn encode_object_manifest(m: &ObjectManifest) -> super::types::ExtentResult<Vec<u8>> {
     if let Some(ref inline) = m.inline_data {
         let hdr = ObjectManifestHeader {
@@ -377,13 +391,45 @@ pub(crate) fn encode_object_manifest(m: &ObjectManifest) -> super::types::Extent
         out.extend_from_slice(&hb);
         out.extend_from_slice(inline);
         Ok(out)
+    } else if m.chunks.len() >= 4 {
+        let mut rep_sets: Vec<Vec<ReplicaTarget>> = Vec::with_capacity(2);
+        let mut r_idxs: Vec<u16> = Vec::with_capacity(m.chunks.len());
+        for c in &m.chunks {
+            let pos = rep_sets.iter().position(|r| r == &c.replicas).unwrap_or_else(|| {
+                rep_sets.push(c.replicas.clone());
+                rep_sets.len() - 1
+            });
+            if pos > usize::from(u16::MAX) {
+                return serde_json::to_vec(m).map_err(|e| super::types::ExtentError::Protocol(format!("meta encode: {e}")));
+            }
+            r_idxs.push(pos as u16);
+        }
+        let hdr = Omn2Header {
+            key: m.key.clone(), size: m.size, etag: m.etag.clone(), content_type: m.content_type.clone(),
+            version_id: m.version_id, last_modified_ms: m.last_modified_ms, rep_sets,
+        };
+        let hb = serde_json::to_vec(&hdr)
+            .map_err(|e| super::types::ExtentError::Protocol(format!("meta encode: {e}")))?;
+        let mut out = Vec::with_capacity(12 + hb.len() + m.chunks.len() * 26);
+        out.extend_from_slice(&OMN2_MAGIC);
+        out.extend_from_slice(&(hb.len() as u32).to_le_bytes());
+        out.extend_from_slice(&hb);
+        out.extend_from_slice(&(m.chunks.len() as u32).to_le_bytes());
+        for (c, ridx) in m.chunks.iter().zip(r_idxs) {
+            out.extend_from_slice(&c.extent_id.to_le_bytes());
+            out.extend_from_slice(&c.offset.to_le_bytes());
+            out.extend_from_slice(&c.len.to_le_bytes());
+            out.extend_from_slice(&c.crc32c.to_le_bytes());
+            out.extend_from_slice(&ridx.to_le_bytes());
+        }
+        Ok(out)
     } else {
         serde_json::to_vec(m)
             .map_err(|e| super::types::ExtentError::Protocol(format!("meta encode: {e}")))
     }
 }
 
-/// Decode [`ObjectManifest`] supporting both compact `OMN1` binary framing and legacy JSON.
+/// Decode [`ObjectManifest`] supporting `OMN1`, `OMN2`, and legacy raw JSON.
 pub(crate) fn decode_object_manifest(raw: &[u8]) -> super::types::ExtentResult<ObjectManifest> {
     if raw.len() >= 8 && raw[0..4] == OMN1_MAGIC {
         let hlen = u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]) as usize;
@@ -394,6 +440,34 @@ pub(crate) fn decode_object_manifest(raw: &[u8]) -> super::types::ExtentResult<O
             .map_err(|e| super::types::ExtentError::Protocol(format!("meta decode: {e}")))?;
         m.inline_data = Some(raw[8 + hlen..].to_vec());
         Ok(m)
+    } else if raw.len() >= 12 && raw[0..4] == OMN2_MAGIC {
+        let hlen = u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]) as usize;
+        if 12 + hlen > raw.len() {
+            return Err(super::types::ExtentError::Protocol("truncated OMN2 manifest".into()));
+        }
+        let hdr: Omn2Header = serde_json::from_slice(&raw[8..8 + hlen])
+            .map_err(|e| super::types::ExtentError::Protocol(format!("meta decode: {e}")))?;
+        let pos0 = 8 + hlen;
+        let cnt = u32::from_le_bytes([raw[pos0], raw[pos0 + 1], raw[pos0 + 2], raw[pos0 + 3]]) as usize;
+        let body = &raw[pos0 + 4..];
+        if body.len() != cnt * 26 {
+            return Err(super::types::ExtentError::Protocol("truncated OMN2 chunk table".into()));
+        }
+        let mut chunks = Vec::with_capacity(cnt);
+        for rec in body.as_chunks::<26>().0 {
+            let extent_id = u64::from_le_bytes([rec[0], rec[1], rec[2], rec[3], rec[4], rec[5], rec[6], rec[7]]);
+            let offset = u64::from_le_bytes([rec[8], rec[9], rec[10], rec[11], rec[12], rec[13], rec[14], rec[15]]);
+            let len = u32::from_le_bytes([rec[16], rec[17], rec[18], rec[19]]);
+            let crc32c = u32::from_le_bytes([rec[20], rec[21], rec[22], rec[23]]);
+            let ridx = u16::from_le_bytes([rec[24], rec[25]]) as usize;
+            let replicas = hdr.rep_sets.get(ridx).cloned()
+                .ok_or_else(|| super::types::ExtentError::Protocol("invalid OMN2 replica set index".into()))?;
+            chunks.push(ChunkRef { extent_id, offset, len, crc32c, replicas });
+        }
+        Ok(ObjectManifest {
+            key: hdr.key, size: hdr.size, etag: hdr.etag, content_type: hdr.content_type,
+            version_id: hdr.version_id, last_modified_ms: hdr.last_modified_ms, inline_data: None, chunks,
+        })
     } else {
         serde_json::from_slice(raw)
             .map_err(|e| super::types::ExtentError::Protocol(format!("meta decode: {e}")))
