@@ -336,7 +336,9 @@ pub(super) fn try_encode_fast_query(
     let read_ts = shared.sql_ts.now();
     state.out_buf.clear();
     let mut seq = {
-        let (_, _, next_seq, hdr_bytes) = state.cached_cols.as_ref().expect("populated");
+        let Some((_, _, next_seq, hdr_bytes)) = state.cached_cols.as_ref() else {
+            return false;
+        };
         state.out_buf.extend_from_slice(hdr_bytes);
         *next_seq
     };
@@ -461,7 +463,9 @@ fn try_encode_fast_sec_idx<'a>(
     let read_ts = shared.sql_ts.now();
     state.out_buf.clear();
     let mut seq = {
-        let (_, _, next_seq, hdr_bytes) = state.cached_cols.as_ref().expect("populated");
+        let Some((_, _, next_seq, hdr_bytes)) = state.cached_cols.as_ref() else {
+            return false;
+        };
         state.out_buf.extend_from_slice(hdr_bytes);
         *next_seq
     };

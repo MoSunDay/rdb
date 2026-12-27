@@ -205,7 +205,7 @@ pub(crate) async fn catalog_apply(shared: &Shared, mutation: CatalogMutation) ->
     let _catalog = CATALOG_MUX.lock().await;
     let raft = Arc::clone(&shared.raft);
     let queued = tokio::task::spawn_blocking(move || {
-        let mut guard = raft.write().unwrap();
+        let mut guard = raft.write().unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut txn: CatalogTxn<'_> = catalog::begin(&mut guard, "DDL").map_err(SqlError::from)?;
         let mut queued = Vec::new();
         match mutation {
@@ -255,7 +255,7 @@ where
     let _catalog = CATALOG_MUX.lock().await;
     let raft = Arc::clone(&shared.raft);
     let (plan, queued) = tokio::task::spawn_blocking(move || {
-        let mut guard = raft.write().unwrap();
+        let mut guard = raft.write().unwrap_or_else(std::sync::PoisonError::into_inner);
         // begin() keeps the leadership check FIRST (a follower must get
         // the "requires the raft leader" error, not a decision error).
         let mut txn: CatalogTxn<'_> = catalog::begin(&mut guard, "DDL").map_err(SqlError::from)?;

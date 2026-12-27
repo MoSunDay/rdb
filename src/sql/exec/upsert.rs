@@ -309,11 +309,12 @@ pub(crate) async fn run_odku(
     let mut affected = 0u64;
     for row in incoming {
         let Some((cpk, crow)) = find_conflict(&view, schema, &row)? else {
-            writes.push(RowWrite {
+            let rw = RowWrite {
                 deletes: Vec::new(),
                 put: Some(row),
-            });
-            overlay_write(&mut view, schema, writes.last().expect("just pushed"))?;
+            };
+            overlay_write(&mut view, schema, &rw)?;
+            writes.push(rw);
             affected += 1;
             continue;
         };
@@ -375,11 +376,12 @@ pub(crate) async fn run_odku(
                 }
             }
         }
-        writes.push(RowWrite {
+        let rw = RowWrite {
             deletes: vec![(cpk, crow)],
             put: Some(new),
-        });
-        overlay_write(&mut view, schema, writes.last().expect("just pushed"))?;
+        };
+        overlay_write(&mut view, schema, &rw)?;
+        writes.push(rw);
         affected += 2;
     }
     let returned: Vec<Vec<Value>> = if returning.is_empty() {
@@ -427,11 +429,12 @@ pub(crate) async fn run_replace(
             }
         }
         affected += hits.len() as u64 + 1;
-        writes.push(RowWrite {
+        let rw = RowWrite {
             deletes: hits,
             put: Some(row),
-        });
-        overlay_write(&mut view, schema, writes.last().expect("just pushed"))?;
+        };
+        overlay_write(&mut view, schema, &rw)?;
+        writes.push(rw);
     }
     let returned: Vec<Vec<Value>> = if returning.is_empty() {
         Vec::new()

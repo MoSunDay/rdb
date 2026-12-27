@@ -70,7 +70,7 @@ pub fn dropped_id_key(id: u32) -> String {
 /// integer column width the engine stores (TINYINT..BIGINT all map to
 /// `SqlType::Int`).
 pub fn sequence_next_raft(raft: &std::sync::RwLock<RaftState>, table: &str) -> i64 {
-    sequence_next_state(&raft.read().unwrap(), table)
+    sequence_next_state(&raft.read().unwrap_or_else(std::sync::PoisonError::into_inner), table)
 }
 
 /// [`sequence_next_raft`] over a bare state handle (callers that
@@ -212,7 +212,7 @@ pub fn lookup_raft(
     raft: &std::sync::RwLock<RaftState>,
     table: &str,
 ) -> Result<Option<TableSchema>, String> {
-    lookup_state(&raft.read().unwrap(), table)
+    lookup_state(&raft.read().unwrap_or_else(std::sync::PoisonError::into_inner), table)
 }
 
 /// [`lookup_raft`] over an already-borrowed state (a DDL critical
@@ -303,7 +303,7 @@ pub fn list_tables(shared: &Shared) -> Vec<TableSchema> {
 /// Raft-handle shaped schema listing for call sites that run with no
 /// `Shared` (the columnar GC sweep parks on the blocking pool).
 pub fn list_tables_raft(raft: &std::sync::RwLock<RaftState>) -> Vec<TableSchema> {
-    list_tables_state(&raft.read().unwrap())
+    list_tables_state(&raft.read().unwrap_or_else(std::sync::PoisonError::into_inner))
 }
 
 /// [`list_tables_raft`] over an already-borrowed state (a DDL critical
@@ -390,7 +390,7 @@ pub fn next_index_id(schema: &TableSchema) -> u32 {
 /// keep id allocation monotone: an id is either live, dropped, or
 /// never issued.
 pub fn dropped_ids_raft(raft: &std::sync::RwLock<RaftState>) -> Vec<u32> {
-    dropped_ids_state(&raft.read().unwrap())
+    dropped_ids_state(&raft.read().unwrap_or_else(std::sync::PoisonError::into_inner))
 }
 
 /// [`dropped_ids_raft`] over an already-borrowed state (a DDL critical

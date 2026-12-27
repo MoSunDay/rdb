@@ -73,8 +73,8 @@ pub fn parse_meta_key(key: &[u8]) -> Option<(u32, u64)> {
     if key.len() != 13 || key[0] != KIND_SQL_SEGMENT {
         return None;
     }
-    let table_id = u32::from_be_bytes(key[1..5].try_into().unwrap());
-    let segment_id = u64::from_be_bytes(key[5..13].try_into().unwrap());
+    let table_id = u32::from_be_bytes(key.get(1..5)?.try_into().ok()?);
+    let segment_id = u64::from_be_bytes(key.get(5..13)?.try_into().ok()?);
     Some((table_id, segment_id))
 }
 

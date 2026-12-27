@@ -47,11 +47,12 @@ pub(crate) async fn run_ignore(
         if find_target_conflict(&view, schema, &row, ConflictTargetKind::Any)?.is_some() {
             continue;
         }
-        writes.push(RowWrite {
+        let rw = RowWrite {
             deletes: Vec::new(),
             put: Some(row.clone()),
-        });
-        overlay_write(&mut view, schema, writes.last().expect("pushed"))?;
+        };
+        overlay_write(&mut view, schema, &rw)?;
+        writes.push(rw);
         if !returning.is_empty() {
             returned.push(row);
         }
@@ -105,11 +106,12 @@ pub(crate) async fn run_on_conflict(
         let Some((cpk, crow)) = target_hit else {
             // No hit on the ON CONFLICT target: check non-target PK/unique constraints loudly.
             assert_no_other_conflict(shared, sess, &view, schema, &row, None)?;
-            writes.push(RowWrite {
+            let rw = RowWrite {
                 deletes: Vec::new(),
                 put: Some(row.clone()),
-            });
-            overlay_write(&mut view, schema, writes.last().expect("pushed"))?;
+            };
+            overlay_write(&mut view, schema, &rw)?;
+            writes.push(rw);
             if !returning.is_empty() {
                 returned.push(row);
             }
@@ -136,11 +138,12 @@ pub(crate) async fn run_on_conflict(
                 }
                 let new = apply_assignments(schema, &scope, &crow, &bound_assigns)?;
                 assert_no_other_conflict(shared, sess, &view, schema, &new, Some(&cpk))?;
-                writes.push(RowWrite {
+                let rw = RowWrite {
                     deletes: vec![(cpk, crow)],
                     put: Some(new.clone()),
-                });
-                overlay_write(&mut view, schema, writes.last().expect("pushed"))?;
+                };
+                overlay_write(&mut view, schema, &rw)?;
+                writes.push(rw);
                 if !returning.is_empty() {
                     returned.push(new);
                 }

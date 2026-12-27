@@ -38,7 +38,10 @@ pub(crate) fn triggers_for_table_state(raft: &crate::state::RaftState, table: &s
 pub(crate) fn list_triggers(shared: &Shared, sess: Option<&SqlSession>) -> Vec<TriggerDef> {
     let mut by_name = std::collections::BTreeMap::new();
     {
-        let raft = shared.raft.read().unwrap();
+        let raft = shared
+            .raft
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         for (k, v) in catalog::scan_prefix(&raft, TRIGGER_KEY_PREFIX) {
             if !v.is_empty() {
                 if let Ok(def) = serde_json::from_str::<TriggerDef>(&v) {
@@ -338,7 +341,9 @@ fn substitute_old_new_sql(
             out.push_str(word);
             continue;
         }
-        let ch = sql[i..].chars().next().unwrap();
+        let Some(ch) = sql[i..].chars().next() else {
+            break;
+        };
         out.push(ch);
         i += ch.len_utf8();
     }

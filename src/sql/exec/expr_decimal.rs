@@ -228,27 +228,34 @@ fn cmp_pos_decimal_pos_f64(ua: u128, scale: u8, f_abs: f64) -> Ordering {
     let s = u32::from(scale);
     if exp >= 0 {
         let lhs = U384::from_u128(ua);
-        let rhs = U384::from_u128(u128::from(sig))
+        let Some(rhs) = U384::from_u128(u128::from(sig))
             .mul_pow10(s)
             .and_then(|v| v.shl(exp as u32))
-            .expect("exact decimal-f64 rhs fits U384");
+        else {
+            return Ordering::Less;
+        };
         lhs.cmp_u384(&rhs)
     } else {
         let k = (-exp) as u32;
         if k >= s {
-            let lhs = U384::from_u128(ua)
-                .shl(k - s)
-                .expect("exact decimal-f64 lhs fits U384");
-            let rhs = U384::from_u128(u128::from(sig))
-                .mul_pow5(s)
-                .expect("exact decimal-f64 rhs fits U384");
-            lhs.cmp_u384(&rhs)
+            match (
+                U384::from_u128(ua).shl(k - s),
+                U384::from_u128(u128::from(sig)).mul_pow5(s),
+            ) {
+                (Some(lhs), Some(rhs)) => lhs.cmp_u384(&rhs),
+                (None, Some(_)) => Ordering::Greater,
+                (Some(_), None) => Ordering::Less,
+                (None, None) => (ua as f64 / 10f64.powi(s as i32))
+                    .total_cmp(&((sig as f64) * 2f64.powi(exp))),
+            }
         } else {
             let lhs = U384::from_u128(ua);
-            let rhs = U384::from_u128(u128::from(sig))
+            let Some(rhs) = U384::from_u128(u128::from(sig))
                 .mul_pow5(s)
                 .and_then(|v| v.shl(s - k))
-                .expect("exact decimal-f64 rhs fits U384");
+            else {
+                return Ordering::Less;
+            };
             lhs.cmp_u384(&rhs)
         }
     }

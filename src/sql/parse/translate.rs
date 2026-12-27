@@ -39,10 +39,11 @@ pub fn parse_statement(sql: &str) -> SqlResult<Statement> {
     let text = crate::sql::parse::index_hint::rewrite(&text);
     let text = super::translate_pragma::rewrite_sqlite_is(&text);
     let stmts = super::translate_sqlite::parse_mysql_or_sqlite(&text)?;
-    match stmts.len() {
-        0 => Err(SqlError::parse("empty statement")),
-        1 => {
-            let mut out = translate(stmts.into_iter().next().unwrap(), model.as_ref())?;
+    let mut iter = stmts.into_iter();
+    match (iter.next(), iter.next()) {
+        (None, _) => Err(SqlError::parse("empty statement")),
+        (Some(first_stmt), None) => {
+            let mut out = translate(first_stmt, model.as_ref())?;
             let verbatim = sql.trim().trim_end_matches(';').trim().to_string();
             match &mut out {
                 Statement::CreateTable { raw_sql, .. } | Statement::CreateIndex { raw_sql, .. } => {
@@ -67,8 +68,9 @@ pub(crate) fn object_name(name: &ObjectName) -> SqlResult<String> {
             ObjectNamePart::Function(f) => Err(SqlError::unsupported(format!("name part {f}"))),
         })
         .collect::<SqlResult<Vec<_>>>()?;
-    match parts.len() {
-        1 => Ok(parts.into_iter().next().unwrap()),
+    let mut iter = parts.into_iter();
+    match (iter.next(), iter.next()) {
+        (Some(single), None) => Ok(single),
         _ => Err(SqlError::unsupported(format!(
             "qualified name '{name}' (single-part names only)"
         ))),
@@ -361,8 +363,11 @@ fn translate_create_table(
         // DUPLICATE model: StarRocks has no pk; the first dup-key column
         // becomes the schema pk (metadata only -- the columnar engine
         // never dedups on it, see ddl::build_schema).
-        if sr.is_some_and(|m| m.kind == KeyModel::Duplicate) {
-            pk.push(sr.unwrap().keys[0].clone());
+        if let Some(m) = sr.filter(|m| m.kind == KeyModel::Duplicate) {
+            let Some(first_key) = m.keys.first() else {
+                return Err(SqlError::unsupported("DUPLICATE KEY requires at least one key column"));
+            };
+            pk.push(first_key.clone());
         } else if columns.iter().any(|c| c.auto_increment) {
             return Err(SqlError::unsupported(
                 "tables with AUTO_INCREMENT need a PRIMARY KEY",

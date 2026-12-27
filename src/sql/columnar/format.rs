@@ -90,8 +90,12 @@ pub fn split_file(bytes: &[u8]) -> Result<(&[u8], Footer), String> {
         return Err("truncated segment: missing trailer".to_string());
     }
     let trailer = &bytes[bytes.len() - TRAILER_LEN..];
-    let footer_len = u32::from_be_bytes(trailer[..4].try_into().unwrap()) as usize;
-    let want_crc = u32::from_be_bytes(trailer[4..].try_into().unwrap());
+    let footer_len = u32::from_be_bytes(
+        trailer[..4].try_into().map_err(|_| "truncated segment trailer".to_string())?,
+    ) as usize;
+    let want_crc = u32::from_be_bytes(
+        trailer[4..].try_into().map_err(|_| "truncated segment trailer crc".to_string())?,
+    );
     let max_footer = bytes.len() - MAGIC.len() - TRAILER_LEN;
     if footer_len > max_footer {
         return Err(format!(
@@ -106,4 +110,18 @@ pub fn split_file(bytes: &[u8]) -> Result<(&[u8], Footer), String> {
     let footer: Footer =
         serde_json::from_slice(footer_json).map_err(|e| format!("footer json: {e}"))?;
     Ok((&bytes[MAGIC.len()..footer_start], footer))
+}
+
+#[cfg(test)]
+mod boundary_tests {
+    use super::*;
+    use crate::sql::columnar::meta::parse_meta_key;
+
+    #[test]
+    fn truncated_segment_and_bad_meta_key_fail_without_panic() {
+        assert!(split_file(&[]).is_err());
+        assert!(split_file(b"RDBC01").is_err());
+        assert!(parse_meta_key(&[]).is_none());
+        assert!(parse_meta_key(&[0u8; 12]).is_none());
+    }
 }

@@ -66,9 +66,11 @@ pub fn stamp_stripe(batch: &mut WriteBatch, stripe: Option<usize>, ts: u64) {
 /// tiny keys total), 0 when absent or unreadable.
 pub fn recover(store: &Store) -> u64 {
     let mut max = match ops::get_physical(store, FLOOR_KEY) {
-        Ok(Some(raw)) if raw.len() == 8 => {
-            u64::from_be_bytes(raw[..8].try_into().expect("8-byte floor"))
-        }
+        Ok(Some(raw)) => raw
+            .get(..8)
+            .filter(|_| raw.len() == 8)
+            .and_then(|s| <[u8; 8]>::try_from(s).ok())
+            .map_or(0, u64::from_be_bytes),
         Ok(_) => 0,
         Err(e) => {
             eprintln!("sql ts: floor key unreadable, starting at 1: {e}");
@@ -79,8 +81,12 @@ pub fn recover(store: &Store) -> u64 {
     prefix.extend_from_slice(FLOOR_KEY);
     prefix.push(b':');
     let _ = ops::for_each_prefix(store, &[prefix], &mut |_k, v| {
-        if v.len() == 8 {
-            let ts = u64::from_be_bytes(v[..8].try_into().expect("8-byte stripe floor"));
+        if let Some(bytes) = v
+            .get(..8)
+            .filter(|_| v.len() == 8)
+            .and_then(|s| <[u8; 8]>::try_from(s).ok())
+        {
+            let ts = u64::from_be_bytes(bytes);
             if ts > max {
                 max = ts;
             }

@@ -125,7 +125,9 @@ pub fn acquire(
         }
         Some(o) if !o.consumer.is_empty() && o.consumer == consumer => {
             let epoch = o.epoch;
-            map.get_mut(&key).unwrap().active_ms = now_ms;
+            if let Some(entry) = map.get_mut(&key) {
+                entry.active_ms = now_ms;
+            }
             Access::Own {
                 epoch,
                 took_over: false,
@@ -168,7 +170,9 @@ pub fn force_takeover(
     match map.get(&key) {
         Some(o) if !o.consumer.is_empty() && o.consumer == consumer => {
             let epoch = o.epoch;
-            map.get_mut(&key).unwrap().active_ms = now_ms;
+            if let Some(entry) = map.get_mut(&key) {
+                entry.active_ms = now_ms;
+            }
             epoch
         }
         Some(o) => {
@@ -252,7 +256,9 @@ pub fn takeover_if_stale(
         Some(o) if o.consumer == consumer => {
             let epoch = o.epoch;
             if !lease_live(o.active_ms, now_ms, lease_ms) {
-                map.get_mut(&key).unwrap().active_ms = now_ms;
+                if let Some(entry) = map.get_mut(&key) {
+                    entry.active_ms = now_ms;
+                }
             }
             StaleAccess::Own(epoch)
         }

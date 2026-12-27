@@ -232,7 +232,7 @@ fn registry() -> &'static Mutex<LatchMap> {
 
 /// [`acquire_in`] on the process-wide registry.
 pub fn acquire(owner: u64, keys: &[LatchKey], exclusive: bool) -> SqlResult<()> {
-    let mut m = registry().lock().expect("latch registry poisoned");
+    let mut m = registry().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let res = acquire_in(&mut m, owner, keys, exclusive);
     ACTIVE_LATCH_KEYS.store(m.len(), Ordering::Relaxed);
     res
@@ -243,7 +243,7 @@ pub fn release_keys(owner: u64, keys: &[LatchKey]) {
     if ACTIVE_LATCH_KEYS.load(Ordering::Relaxed) == 0 {
         return;
     }
-    let mut m = registry().lock().expect("latch registry poisoned");
+    let mut m = registry().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     release_keys_in(&mut m, owner, keys);
     ACTIVE_LATCH_KEYS.store(m.len(), Ordering::Relaxed);
 }
@@ -253,7 +253,7 @@ pub fn release_owner(owner: u64) -> usize {
     if ACTIVE_LATCH_KEYS.load(Ordering::Relaxed) == 0 {
         return 0;
     }
-    let mut m = registry().lock().expect("latch registry poisoned");
+    let mut m = registry().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let n = release_owner_in(&mut m, owner);
     ACTIVE_LATCH_KEYS.store(m.len(), Ordering::Relaxed);
     n
@@ -261,7 +261,7 @@ pub fn release_owner(owner: u64) -> usize {
 
 /// [`held_by_in`] on the process-wide registry.
 pub fn held_by(owner: u64) -> Vec<LatchKey> {
-    held_by_in(&registry().lock().expect("latch registry poisoned"), owner)
+    held_by_in(&registry().lock().unwrap_or_else(std::sync::PoisonError::into_inner), owner)
 }
 
 /// Pure check: fail fast with MySQL 1205 if any key in `keys` is held (shared

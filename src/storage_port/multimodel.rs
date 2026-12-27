@@ -31,10 +31,16 @@ pub fn log_bounds(port: &StoragePort, topic: &str, partition: u32) -> PortResult
         StoragePort::LegacyRocks(_) => {
             let key = log_bounds_key(topic, partition);
             match kv_get(port, CF_MQ_META, &key)? {
-                Some(raw) if raw.len() == 16 => Ok(LogBounds {
-                    earliest_offset: u64::from_be_bytes(raw[0..8].try_into().unwrap()),
-                    next_offset: u64::from_be_bytes(raw[8..16].try_into().unwrap()),
-                }),
+                Some(raw) if raw.len() == 16 => match (
+                    raw.get(0..8).and_then(|s| <[u8; 8]>::try_from(s).ok()),
+                    raw.get(8..16).and_then(|s| <[u8; 8]>::try_from(s).ok()),
+                ) {
+                    (Some(lo), Some(hi)) => Ok(LogBounds {
+                        earliest_offset: u64::from_be_bytes(lo),
+                        next_offset: u64::from_be_bytes(hi),
+                    }),
+                    _ => Err(PortError::Corruption("invalid log bounds payload".into())),
+                },
                 Some(_) => Err(PortError::Corruption("invalid log bounds payload".into())),
                 None => Ok(LogBounds::default()),
             }
@@ -423,9 +429,12 @@ pub fn columnar_list_metas(port: &StoragePort, table_id: u32) -> PortResult<Vec<
     let rows = kv_scan_prefix(port, CF_SYS, &pfx, 0)?;
     let mut out = Vec::with_capacity(rows.len());
     for (k, v) in rows {
-        if k.len() == 13 {
-            let seg = u64::from_be_bytes(k[5..13].try_into().unwrap());
-            out.push((seg, v));
+        if let Some(bytes) = k
+            .get(5..13)
+            .filter(|_| k.len() == 13)
+            .and_then(|s| <[u8; 8]>::try_from(s).ok())
+        {
+            out.push((u64::from_be_bytes(bytes), v));
         }
     }
     Ok(out)

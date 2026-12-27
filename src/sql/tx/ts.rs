@@ -373,7 +373,12 @@ impl Oracle {
 
     /// Register an open snapshot (M2 BEGIN); refcounted per ts.
     pub fn register_snapshot(&self, ts: u64) {
-        *self.snaps.lock().unwrap().entry(ts).or_insert(0) += 1;
+        *self
+            .snaps
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry(ts)
+            .or_insert(0) += 1;
         self.active_snaps.fetch_add(1, Ordering::Relaxed);
     }
 
@@ -381,7 +386,10 @@ impl Oracle {
     /// end); the ts leaves the registry only when the last holder is
     /// gone. Unregistering an unregistered ts is a no-op.
     pub fn unregister_snapshot(&self, ts: u64) {
-        let mut snaps = self.snaps.lock().unwrap();
+        let mut snaps = self
+            .snaps
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(count) = snaps.get_mut(&ts) {
             *count -= 1;
             if *count == 0 {
@@ -395,7 +403,10 @@ impl Oracle {
     /// snapshot is open: versions strictly older than the newest version
     /// at or below the watermark are garbage-collectable.
     pub fn watermark(&self) -> u64 {
-        let snaps = self.snaps.lock().unwrap();
+        let snaps = self
+            .snaps
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         snaps.keys().next().copied().unwrap_or_else(|| self.now())
     }
 }

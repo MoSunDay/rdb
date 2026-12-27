@@ -233,12 +233,12 @@ where
                         .fast_wire_cols
                         .as_ref()
                         .is_some_and(|(s, p, _)| Arc::ptr_eq(s, &schema) && *p == proj);
-                    if !hit {
+                    let cols = if let Some((_, _, c)) = self.fast_wire_cols.as_ref().filter(|_| hit) {
+                        c
+                    } else {
                         let metas = select_fast::col_metas_for_wire(&schema, proj.as_deref());
-                        let built = conv::colmetas_to_columns(&metas);
-                        self.fast_wire_cols = Some((schema, proj, built));
-                    }
-                    let cols = &self.fast_wire_cols.as_ref().expect("populated above").2;
+                        &self.fast_wire_cols.insert((schema, proj, conv::colmetas_to_columns(&metas))).2
+                    };
                     let mut w = results.start(cols).await?;
                     for row in rows {
                         for cell in &row {
@@ -516,11 +516,12 @@ where
         }
         Ok(ExecOutcome::Rows { columns, rows }) => {
             let hit = last_cols.as_ref().is_some_and(|(m, _)| *m == columns);
-            if !hit {
+            let cols = if let Some((_, c)) = last_cols.as_ref().filter(|_| hit) {
+                c
+            } else {
                 let built = conv::colmetas_to_columns(&columns);
-                *last_cols = Some((columns, built));
-            }
-            let cols = &last_cols.as_ref().expect("populated above").1;
+                &last_cols.insert((columns, built)).1
+            };
             if binary {
                 if let Err(e) = conv_bin::preflight_binary(&rows, cols) {
                     results

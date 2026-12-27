@@ -56,12 +56,18 @@ fn encode_bounds(b: LogBounds) -> [u8; 16] {
 }
 
 fn decode_bounds(raw: &[u8]) -> PortResult<LogBounds> {
+    let (Some(lo), Some(hi)) = (
+        raw.get(0..8).and_then(|s| <[u8; 8]>::try_from(s).ok()),
+        raw.get(8..16).and_then(|s| <[u8; 8]>::try_from(s).ok()),
+    ) else {
+        return Err(PortError::Corruption("corrupt repl log bounds".into()));
+    };
     if raw.len() != 16 {
         return Err(PortError::Corruption("corrupt repl log bounds".into()));
     }
     Ok(LogBounds {
-        earliest_offset: u64::from_be_bytes(raw[0..8].try_into().unwrap()),
-        next_offset: u64::from_be_bytes(raw[8..16].try_into().unwrap()),
+        earliest_offset: u64::from_be_bytes(lo),
+        next_offset: u64::from_be_bytes(hi),
     })
 }
 
@@ -150,10 +156,14 @@ pub fn repl_log_fetch(
     let pfx_len = record_prefix(topic, partition).len();
     let mut out = Vec::with_capacity(rows.len());
     for (k, v) in rows {
-        if k.len() != pfx_len + 8 {
+        let Some(off_bytes) = k
+            .get(pfx_len..pfx_len + 8)
+            .filter(|_| k.len() == pfx_len + 8)
+            .and_then(|s| <[u8; 8]>::try_from(s).ok())
+        else {
             continue;
-        }
-        let offset = u64::from_be_bytes(k[pfx_len..pfx_len + 8].try_into().unwrap());
+        };
+        let offset = u64::from_be_bytes(off_bytes);
         let entry: ReplLogEntry =
             serde_json::from_slice(&v).map_err(|e| PortError::Corruption(e.to_string()))?;
         out.push(LogRecord {

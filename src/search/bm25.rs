@@ -95,10 +95,7 @@ impl TopK {
     /// Final ranking: score desc, docid asc; consumes the collector.
     pub fn finish(mut self) -> Vec<Hit> {
         self.hits.sort_by(|a, b| {
-            b.score
-                .partial_cmp(&a.score)
-                .unwrap()
-                .then_with(|| a.docid.cmp(&b.docid))
+            b.score.total_cmp(&a.score).then_with(|| a.docid.cmp(&b.docid))
         });
         self.hits
     }
@@ -209,8 +206,8 @@ pub fn build_slot_posting(
             cur += 1;
         }
     }
-    if !slots.is_empty() && !slots.len().is_multiple_of(WAND_BLOCK_SIZE) {
-        blocks.push(BlockMeta { max_slot: *slots.last().unwrap(), max_norm_tf: b_max });
+    if let Some(&max_slot) = slots.last().filter(|_| !slots.len().is_multiple_of(WAND_BLOCK_SIZE)) {
+        blocks.push(BlockMeta { max_slot, max_norm_tf: b_max });
     }
     SlotPosting { slots, tfs, blocks, global_max_norm_tf: global_max }
 }

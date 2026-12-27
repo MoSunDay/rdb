@@ -193,7 +193,7 @@ fn dict_wins(values: &[Value], entries: &[Vec<u8>]) -> bool {
 }
 
 /// `[u32 BE num_values][null bitmap][u32 BE dict_count][entries][codes]`.
-fn encode_dict(values: &[Value], entries: &[Vec<u8>]) -> Vec<u8> {
+fn encode_dict(values: &[Value], entries: &[Vec<u8>]) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
     out.extend_from_slice(&(values.len() as u32).to_be_bytes());
     let bm_off = out.len();
@@ -216,10 +216,10 @@ fn encode_dict(values: &[Value], entries: &[Vec<u8>]) -> Vec<u8> {
         let code = entries
             .iter()
             .position(|e| e.as_slice() == bs)
-            .expect("dict_entries collected every non-null value");
+            .ok_or_else(|| "columnar dict value missing from dictionary".to_string())?;
         out.extend_from_slice(&(code as u32).to_be_bytes());
     }
-    out
+    Ok(out)
 }
 
 fn encode_page(ty: SqlType, values: &[Value]) -> Result<EncodedPage, String> {
@@ -237,14 +237,9 @@ fn encode_page(ty: SqlType, values: &[Value]) -> Result<EncodedPage, String> {
         SqlType::VarChar | SqlType::Blob => dict_entries(values),
         _ => None,
     };
-    let use_dict = matches!(&entries, Some(e) if dict_wins(values, e));
-    let (encoding, bytes) = if use_dict {
-        (
-            ENC_DICT.to_string(),
-            encode_dict(values, entries.as_ref().unwrap()),
-        )
-    } else {
-        (ENC_PLAIN.to_string(), encode_plain(values)?)
+    let (encoding, bytes) = match entries.as_ref().filter(|e| dict_wins(values, e)) {
+        Some(e) => (ENC_DICT.to_string(), encode_dict(values, e)?),
+        None => (ENC_PLAIN.to_string(), encode_plain(values)?),
     };
     Ok(EncodedPage {
         encoding,

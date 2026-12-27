@@ -67,7 +67,9 @@ pub(super) fn get_object(ctx: &Ctx, req: &Req, key: &str, resource: &str) -> Res
     if let Some(cond) = check_etag_preconditions(req, &meta, resource) {
         return cond;
     }
-    let path: PathBuf = object::object_path(&ctx.store, &req.bucket, key).expect("validated key");
+    let Some(path): Option<PathBuf> = object::object_path(&ctx.store, &req.bucket, key) else {
+        return error_reply(400, "InvalidArgument", "invalid object key", resource);
+    };
     let mut headers = base_object_headers(&meta);
     if let Some(spec) = req.header("range") {
         match parse_range(spec, meta.size) {
@@ -114,8 +116,10 @@ pub(super) fn head_object(ctx: &Ctx, req: &Req, key: &str, resource: &str) -> Re
             if let Some(cond) = check_etag_preconditions(req, &meta, resource) {
                 return cond;
             }
-            let path: PathBuf =
-                object::object_path(&ctx.store, &req.bucket, key).expect("validated key");
+            let Some(path): Option<PathBuf> = object::object_path(&ctx.store, &req.bucket, key)
+            else {
+                return error_reply(400, "InvalidArgument", "invalid object key", resource);
+            };
             file_reply(
                 200,
                 meta.content_type.clone(),

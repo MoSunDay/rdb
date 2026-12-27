@@ -74,13 +74,22 @@ pub fn read_u8(r: &mut Reader<'_>) -> Result<u8, String> {
     Ok(take(r, 1)?[0])
 }
 pub fn read_u16(r: &mut Reader<'_>) -> Result<u16, String> {
-    Ok(u16::from_be_bytes(take(r, 2)?.try_into().unwrap()))
+    take(r, 2)?
+        .try_into()
+        .map(u16::from_be_bytes)
+        .map_err(|_| "truncated amqp u16".to_string())
 }
 pub fn read_u32(r: &mut Reader<'_>) -> Result<u32, String> {
-    Ok(u32::from_be_bytes(take(r, 4)?.try_into().unwrap()))
+    take(r, 4)?
+        .try_into()
+        .map(u32::from_be_bytes)
+        .map_err(|_| "truncated amqp u32".to_string())
 }
 pub fn read_u64(r: &mut Reader<'_>) -> Result<u64, String> {
-    Ok(u64::from_be_bytes(take(r, 8)?.try_into().unwrap()))
+    take(r, 8)?
+        .try_into()
+        .map(u64::from_be_bytes)
+        .map_err(|_| "truncated amqp u64".to_string())
 }
 
 pub fn read_shortstr(r: &mut Reader<'_>) -> Result<String, String> {
@@ -384,5 +393,15 @@ mod tests {
                 props: Box::new(props),
             }
         );
+    }
+
+    #[test]
+    fn truncated_numeric_frames_return_err_without_panic() {
+        let mut r1 = reader(&[0x01]);
+        assert!(read_u16(&mut r1).is_err());
+        let mut r3 = reader(&[0x01, 0x02, 0x03]);
+        assert!(read_u32(&mut r3).is_err());
+        let mut r7 = reader(&[1, 2, 3, 4, 5, 6, 7]);
+        assert!(read_u64(&mut r7).is_err());
     }
 }
