@@ -208,6 +208,11 @@ pub fn peek_doc_known(idx: &IndexHotCache, docid: &[u8]) -> Option<Option<Arc<Do
     None
 }
 
+/// Peek a cached parsed `_source` JSON `Value` without touching disk (`33-1`).
+pub fn peek_source_known(idx: &IndexHotCache, docid: &[u8]) -> Option<Option<Arc<Value>>> {
+    idx.sources.get(docid).map(|hit| hit.value().clone())
+}
+
 /// Peek a warm `(posting, termstat)` pair from RAM (`17-4` zero-read `_bulk` merge).
 pub fn peek_posting_and_stat(
     idx: &IndexHotCache,

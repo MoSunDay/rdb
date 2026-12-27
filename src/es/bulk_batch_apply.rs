@@ -104,7 +104,7 @@ pub(super) fn finalize_batch(
     };
 
     let mut dirty_vec: Vec<(Vec<u8>, DirtyDocVal)> = st.dirty_docs.into_iter().collect();
-    let parallel = dirty_vec.len() >= 64;
+    let parallel = dirty_vec.len() >= 256;
 
     let (encoded_postings, encoded_docs): (Vec<EncodedPostingOut>, Vec<EncodedDocOut>) = if parallel {
         std::thread::scope(|s| -> Result<(Vec<EncodedPostingOut>, Vec<EncodedDocOut>), String> {

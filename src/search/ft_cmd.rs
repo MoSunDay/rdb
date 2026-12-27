@@ -262,6 +262,16 @@ pub(crate) fn doc_record_of(meta: &IndexMeta, body: &[u8]) -> DocRecordWithNumFi
 /// so `_bulk` can feed `hot_cache::patch_docs_batch` without re-parsing JSON (`17-4`).
 pub(crate) fn doc_record_and_value_of(meta: &IndexMeta, body: &[u8]) -> Result<DocRecordWithValue, &'static str> {
     let json: Value = serde_json::from_slice(body).map_err(|_| "ERR invalid JSON document")?;
+    doc_record_from_value(meta, json, body.to_vec())
+}
+
+/// Tokenize only the subset of indexed fields where `include_field(idx)` is true (`33-1`).
+pub(crate) fn doc_record_for_fields<F: Fn(usize) -> bool>(
+    meta: &IndexMeta,
+    json: Value,
+    body: Vec<u8>,
+    include_field: F,
+) -> Result<DocRecordWithValue, &'static str> {
     let Value::Object(ref map) = json else {
         return Err("ERR document must be a JSON object");
     };
@@ -270,29 +280,28 @@ pub(crate) fn doc_record_and_value_of(meta: &IndexMeta, body: &[u8]) -> Result<D
         terms: Vec::new(),
         centroid: NO_CENTROID,
         vector: Vec::new(),
-        doc: body.to_vec(),
+        doc: body,
     };
     let mut numvals = Vec::new();
     let mut positions: Vec<(Vec<u8>, Vec<u8>, Vec<u64>)> = Vec::new();
-    for f in &meta.fields {
+    for (fi, f) in meta.fields.iter().enumerate() {
+        if !include_field(fi) {
+            continue;
+        }
         let name = String::from_utf8_lossy(&f.name);
         let Some(v) = map.get(name.as_ref()) else {
-            continue; // absent field: contributes nothing
+            continue;
         };
         match &f.ftype {
             FieldType::Text => {
                 let text = text_of(v).ok_or("ERR text field must be a JSON scalar")?;
                 let mut toks = tokenize(&text);
-                // index-side stopword drop: positions and doclen stay
-                // compact over the surviving tokens (RediSearch keeps
-                // holes -- documented deviation, see COMPAT.md)
                 toks.retain(|t| !meta.stopwords.iter().any(|s| s.as_slice() == t.as_bytes()));
                 rec.doclen += toks.len() as u64;
                 bump_positions(&mut positions, &f.name, &toks);
                 bump_terms(&mut rec.terms, &f.name, toks);
             }
             FieldType::Keyword => {
-                // exact bytes, NO tokenize/lowercase: one term per value
                 let toks = match v {
                     Value::String(s) => vec![s.clone()],
                     Value::Number(n) => vec![n.to_string()],
@@ -304,11 +313,7 @@ pub(crate) fn doc_record_and_value_of(meta: &IndexMeta, body: &[u8]) -> Result<D
                                 Value::String(s) => s.clone(),
                                 Value::Number(n) => n.to_string(),
                                 Value::Bool(b) => b.to_string(),
-                                _ => {
-                                    return Err(
-                                        "ERR keyword field must be a string or array of strings",
-                                    );
-                                }
+                                _ => return Err("ERR keyword field must be a string or array of strings"),
                             };
                             vals.push(s);
                         }
@@ -319,9 +324,7 @@ pub(crate) fn doc_record_and_value_of(meta: &IndexMeta, body: &[u8]) -> Result<D
                 bump_terms(&mut rec.terms, &f.name, toks);
             }
             FieldType::Numeric => {
-                let v = v
-                    .as_f64()
-                    .ok_or("ERR numeric field must be a JSON number")?;
+                let v = v.as_f64().ok_or("ERR numeric field must be a JSON number")?;
                 if !v.is_finite() {
                     return Err("ERR numeric field must be a JSON number");
                 }
@@ -344,6 +347,15 @@ pub(crate) fn doc_record_and_value_of(meta: &IndexMeta, body: &[u8]) -> Result<D
         }
     }
     Ok((rec, numvals, positions, json))
+}
+
+/// Tokenize an already-parsed JSON object (`Value`) without re-parsing `body` (`33-1`).
+pub(crate) fn doc_record_from_value(
+    meta: &IndexMeta,
+    json: Value,
+    body: Vec<u8>,
+) -> Result<DocRecordWithValue, &'static str> {
+    doc_record_for_fields(meta, json, body, |_| true)
 }
 
 /// Fold token ordinals into the (field, term, positions) side-table;

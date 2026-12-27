@@ -1,186 +1,221 @@
-//! Hardened ES `_mget` endpoint (`32-1`, ready for grouped `multi_get` in `33-1`):
-//! Enforces `MAX_MGET_DOCS = 10_000`, validates `_index`/`_id`, and supports
-//! request-level & per-doc `_source` / `_source_includes` / `_source_excludes`.
+//! Index-grouped, zero-copy ES `_mget` endpoint (`32-1` hardening + `33-1` 10x+ fast path).
 
-use serde_json::{json, Map, Value};
+use std::collections::HashMap;
+use std::sync::Arc;
 
+use bytes::Bytes;
+use serde_json::Value;
+
+use crate::cluster_port::legacy_guard;
+use crate::search::ft_cmd::{index_state, IndexState};
+use crate::search::hot_cache;
+use crate::search::index_codec::{decode_doc_source_slice, doc_key, DocRecord};
 use crate::state::Shared;
+use crate::store;
 
 use super::aliases;
 use super::dsl::SourceFilter;
-use super::reply::{self, Reply};
+use super::reply::Reply;
 use super::source;
-use super::write;
+use super::write::EsErr;
 
-pub const MAX_MGET_DOCS: usize = 10_000;
-const MAX_INDEX_LEN: usize = 255;
-const MAX_ID_LEN: usize = 512;
+#[path = "mget_parse.rs"]
+mod mget_parse;
+pub use self::mget_parse::MAX_MGET_DOCS;
+use self::mget_parse::{parse_requests_full, try_parse_fast};
 
-struct MgetItem {
-    index: String,
-    id: String,
-    source_filter: SourceFilter,
+enum MgetSlot {
+    NotFound,
+    Err(EsErr),
+    Cached(Arc<DocRecord>),
+    Raw(Bytes),
 }
 
-fn valid_mget_index(s: &str) -> bool {
-    !s.is_empty()
-        && s.len() <= MAX_INDEX_LEN
-        && !s.starts_with('_')
-        && !s.bytes().any(|b| b.is_ascii_control() || b.is_ascii_whitespace() || b == b'/')
+#[inline]
+fn push_json_str(buf: &mut Vec<u8>, s: &str) {
+    if !s.bytes().any(|b| b < 0x20 || b == b'"' || b == b'\\') {
+        buf.push(b'"');
+        buf.extend_from_slice(s.as_bytes());
+        buf.push(b'"');
+    } else {
+        let _ = serde_json::to_writer(buf, s);
+    }
 }
 
-fn valid_mget_id(s: &str) -> bool {
-    !s.is_empty()
-        && s.len() <= MAX_ID_LEN
-        && !s.bytes().any(|b| b.is_ascii_control() || b.is_ascii_whitespace() || b == b'/')
+#[inline]
+fn fast_valid_json_obj(raw: &[u8]) -> Option<&[u8]> {
+    let s = std::str::from_utf8(raw).ok()?.trim();
+    if s.len() >= 2 && s.starts_with('{') && s.ends_with('}') {
+        Some(s.as_bytes())
+    } else {
+        None
+    }
 }
 
-fn parse_str_list(v: &Value, field: &str) -> Result<Vec<String>, Reply> {
-    match v {
-        Value::String(s) => Ok(vec![s.clone()]),
-        Value::Array(arr) => {
-            let mut out = Vec::with_capacity(arr.len());
-            for item in arr {
-                let Some(s) = item.as_str() else {
-                    return Err(reply::error(400, "parsing_exception", &format!("[{field}] entries must be strings")));
-                };
-                out.push(s.to_string());
-            }
-            Ok(out)
+fn emit_found_doc(buf: &mut Vec<u8>, raw_doc: &[u8], sf: Option<&SourceFilter>) {
+    buf.extend_from_slice(b",\"_version\":1,\"found\":true");
+    if let Some(f) = sf {
+        if f.disabled {
+            buf.push(b'}');
+            return;
         }
-        _ => Err(reply::error(400, "parsing_exception", &format!("[{field}] must be string or string array"))),
-    }
-}
-
-fn parse_source_override(obj: &Map<String, Value>, base: &SourceFilter) -> Result<SourceFilter, Reply> {
-    let has_any = obj.contains_key("_source")
-        || obj.contains_key("_source_includes")
-        || obj.contains_key("_source_excludes");
-    if !has_any {
-        return Ok(base.clone());
-    }
-    let mut f = SourceFilter::default();
-    if let Some(sv) = obj.get("_source") {
-        match sv {
-            Value::Bool(false) => f.disabled = true,
-            Value::Bool(true) => f.disabled = false,
-            Value::String(s) => f.includes.push(s.clone()),
-            Value::Array(_) => f.includes.extend(parse_str_list(sv, "_source")?),
-            Value::Object(m) => {
-                if let Some(inc) = m.get("includes") {
-                    f.includes.extend(parse_str_list(inc, "_source.includes")?);
-                }
-                if let Some(exc) = m.get("excludes") {
-                    f.excludes.extend(parse_str_list(exc, "_source.excludes")?);
-                }
-            }
-            _ => return Err(reply::error(400, "parsing_exception", "invalid [_source] parameter")),
+        if !f.includes.is_empty() || !f.excludes.is_empty() {
+            let src: Value = serde_json::from_slice(raw_doc).unwrap_or(Value::Null);
+            let shaped = source::filter_source(&src, f);
+            buf.extend_from_slice(b",\"_source\":");
+            let _ = serde_json::to_writer(&mut *buf, &shaped);
+            buf.push(b'}');
+            return;
         }
     }
-    if let Some(inc) = obj.get("_source_includes") {
-        f.includes.extend(parse_str_list(inc, "_source_includes")?);
+    buf.extend_from_slice(b",\"_source\":");
+    if let Some(obj_bytes) = fast_valid_json_obj(raw_doc) {
+        buf.extend_from_slice(obj_bytes);
+    } else {
+        let v: Value = serde_json::from_slice(raw_doc).unwrap_or(Value::Null);
+        let _ = serde_json::to_writer(&mut *buf, &v);
     }
-    if let Some(exc) = obj.get("_source_excludes") {
-        f.excludes.extend(parse_str_list(exc, "_source_excludes")?);
+    buf.push(b'}');
+}
+
+fn execute_grouped<'a>(
+    shared: &Shared,
+    items: &[(&'a str, &'a str, Option<&SourceFilter>)],
+) -> Reply {
+    let n = items.len();
+    let mut alias_map: HashMap<&'a str, usize> = HashMap::with_capacity(4);
+    let mut target_idx_map: HashMap<String, usize> = HashMap::with_capacity(4);
+    let mut targets: Vec<String> = Vec::with_capacity(4);
+    let mut groups: Vec<Vec<usize>> = Vec::with_capacity(4);
+    let mut slot_target: Vec<usize> = Vec::with_capacity(n);
+
+    for (i, (req_idx, _, _)) in items.iter().enumerate() {
+        let tid = if let Some(&id) = alias_map.get(req_idx) {
+            id
+        } else {
+            let resolved = aliases::resolve_one(shared, req_idx);
+            let id = if let Some(&existing) = target_idx_map.get(&resolved) {
+                existing
+            } else {
+                let nid = targets.len();
+                target_idx_map.insert(resolved.clone(), nid);
+                targets.push(resolved);
+                groups.push(Vec::new());
+                nid
+            };
+            alias_map.insert(req_idx, id);
+            id
+        };
+        groups[tid].push(i);
+        slot_target.push(tid);
     }
-    Ok(f)
+
+    let mut slots: Vec<MgetSlot> = (0..n).map(|_| MgetSlot::NotFound).collect();
+    let mut key_arena: Vec<u8> = Vec::with_capacity(n * 32);
+    let mut misses: Vec<(usize, usize, usize)> = Vec::new();
+
+    for (tid, indices) in groups.into_iter().enumerate() {
+        let target = &targets[tid];
+        let ikey = target.as_bytes();
+        let prefix = legacy_guard::key_prefix_for(shared, ikey);
+        match index_state(&shared.store, &prefix, ikey) {
+            IndexState::Missing => continue,
+            IndexState::WrongType => {
+                let reason = format!("key [{target}] exists as a non-index type");
+                for idx in indices {
+                    slots[idx] = MgetSlot::Err(EsErr::new(400, "invalid_index_name_exception", reason.clone()));
+                }
+                continue;
+            }
+            IndexState::Present(_) => {}
+        }
+        let cache = hot_cache::try_get_cached_index(&shared.store, &prefix, ikey);
+        for idx in indices {
+            let docid = items[idx].1.as_bytes();
+            if let Some(c) = cache.as_deref() {
+                if let Some(known) = hot_cache::peek_doc_known(c, docid) {
+                    if let Some(rec) = known {
+                        slots[idx] = MgetSlot::Cached(rec);
+                    }
+                    continue;
+                }
+            }
+            let start = key_arena.len();
+            let k = doc_key(&prefix, ikey, docid);
+            key_arena.extend_from_slice(&k);
+            misses.push((idx, start, key_arena.len()));
+        }
+    }
+
+    if !misses.is_empty() {
+        misses.sort_by(|a, b| key_arena[a.1..a.2].cmp(&key_arena[b.1..b.2]));
+        let refs: Vec<&[u8]> = misses.iter().map(|&(_, s, e)| &key_arena[s..e]).collect();
+        match store::multi_get_physical_slices(&shared.store, &refs) {
+            Ok(vals) => {
+                for ((idx, _, _), v_opt) in misses.into_iter().zip(vals) {
+                    if let Some(raw) = v_opt {
+                        slots[idx] = MgetSlot::Raw(raw);
+                    }
+                }
+            }
+            Err(e) => {
+                for (idx, _, _) in misses {
+                    slots[idx] = MgetSlot::Err(EsErr::from(e.clone()));
+                }
+            }
+        }
+    }
+
+    let mut buf = Vec::with_capacity(32 + n * 160);
+    buf.extend_from_slice(b"{\"docs\":[");
+    for (i, ((_, id, sf), slot)) in items.iter().zip(slots).enumerate() {
+        if i > 0 {
+            buf.push(b',');
+        }
+        buf.extend_from_slice(b"{\"_index\":");
+        push_json_str(&mut buf, &targets[slot_target[i]]);
+        buf.extend_from_slice(b",\"_id\":");
+        push_json_str(&mut buf, id);
+        match slot {
+            MgetSlot::NotFound => buf.extend_from_slice(b",\"found\":false}"),
+            MgetSlot::Err(e) => {
+                buf.extend_from_slice(b",\"error\":{\"type\":");
+                push_json_str(&mut buf, &e.es_type);
+                buf.extend_from_slice(b",\"reason\":");
+                push_json_str(&mut buf, &e.reason);
+                buf.extend_from_slice(b"}}");
+            }
+            MgetSlot::Cached(rec) => emit_found_doc(&mut buf, &rec.doc, *sf),
+            MgetSlot::Raw(raw) => match decode_doc_source_slice(&raw) {
+                Some(doc_bytes) => emit_found_doc(&mut buf, doc_bytes, *sf),
+                None => buf.extend_from_slice(
+                    b",\"error\":{\"type\":\"internal_server_error\",\"reason\":\"storage error: corrupt doc record\"}}",
+                ),
+            },
+        }
+    }
+    buf.extend_from_slice(b"]}");
+    Reply { status: 200, content_type: "application/json", body: buf }
 }
 
 /// `POST /_mget` and `POST /{index}/_mget`.
 pub fn mget_endpoint(shared: &Shared, default_index: Option<&str>, body: &[u8]) -> Reply {
-    let val: Value = match serde_json::from_slice(body) {
-        Ok(v) => v,
-        Err(_) => return reply::error(400, "x_content_parse_exception", "malformed JSON body"),
-    };
-    let Some(root_obj) = val.as_object() else {
-        return reply::error(400, "x_content_parse_exception", "mget body must be a JSON object");
-    };
-    let top_sf = match parse_source_override(root_obj, &SourceFilter::default()) {
-        Ok(sf) => sf,
+    if let Some(fast_res) = try_parse_fast(default_index, body) {
+        let pairs = match fast_res {
+            Ok(p) => p,
+            Err(rep) => return rep,
+        };
+        let items: Vec<(&str, &str, Option<&SourceFilter>)> =
+            pairs.into_iter().map(|(idx, id)| (idx, id, None)).collect();
+        return execute_grouped(shared, &items);
+    }
+    let reqs = match parse_requests_full(default_index, body) {
+        Ok(r) => r,
         Err(rep) => return rep,
     };
-    let mut requests: Vec<MgetItem> = Vec::new();
-    if let Some(docs) = root_obj.get("docs").and_then(Value::as_array) {
-        if docs.len() > MAX_MGET_DOCS {
-            return reply::error(
-                400,
-                "illegal_argument_exception",
-                &format!("[_mget] exceeds maximum allowed docs ({MAX_MGET_DOCS})"),
-            );
-        }
-        requests.reserve(docs.len());
-        for item in docs {
-            let Some(o) = item.as_object() else {
-                return reply::error(400, "parsing_exception", "[docs] entry must be an object");
-            };
-            let idx = o.get("_index").and_then(Value::as_str).or(default_index).unwrap_or("");
-            let Some(id) = o.get("_id").and_then(Value::as_str) else {
-                return reply::error(400, "action_request_validation_exception", "missing [_id]");
-            };
-            if idx.is_empty() {
-                return reply::error(400, "action_request_validation_exception", "missing [_index]");
-            }
-            if !valid_mget_index(idx) {
-                return reply::error(400, "invalid_index_name_exception", &format!("invalid index name [{idx}]"));
-            }
-            if !valid_mget_id(id) {
-                return reply::error(400, "illegal_argument_exception", &format!("invalid document id [{id}]"));
-            }
-            let sf = match parse_source_override(o, &top_sf) {
-                Ok(sf) => sf,
-                Err(rep) => return rep,
-            };
-            requests.push(MgetItem { index: idx.to_string(), id: id.to_string(), source_filter: sf });
-        }
-    } else if let Some(ids) = root_obj.get("ids").and_then(Value::as_array) {
-        let Some(idx) = default_index else {
-            return reply::error(400, "action_request_validation_exception", "[_mget] with [ids] requires an index in the URL");
-        };
-        if !valid_mget_index(idx) {
-            return reply::error(400, "invalid_index_name_exception", &format!("invalid index name [{idx}]"));
-        }
-        if ids.len() > MAX_MGET_DOCS {
-            return reply::error(
-                400,
-                "illegal_argument_exception",
-                &format!("[_mget] exceeds maximum allowed ids ({MAX_MGET_DOCS})"),
-            );
-        }
-        requests.reserve(ids.len());
-        for id in ids {
-            let Some(s) = id.as_str() else {
-                return reply::error(400, "parsing_exception", "[ids] entries must be strings");
-            };
-            if !valid_mget_id(s) {
-                return reply::error(400, "illegal_argument_exception", &format!("invalid document id [{s}]"));
-            }
-            requests.push(MgetItem { index: idx.to_string(), id: s.to_string(), source_filter: top_sf.clone() });
-        }
-    } else {
-        return reply::error(400, "action_request_validation_exception", "[_mget] requires [docs] or [ids]");
-    }
-
-    let mut out = Vec::with_capacity(requests.len());
-    for req in requests {
-        let target = aliases::resolve_one(shared, &req.index);
-        match write::get_doc(shared, &target, &req.id) {
-            Ok(Some((_, rec))) => {
-                if req.source_filter.disabled {
-                    out.push(json!({"_index": target, "_id": req.id, "_version": 1, "found": true}));
-                } else {
-                    let src: Value = serde_json::from_slice(&rec.doc).unwrap_or(Value::Null);
-                    let shaped = source::filter_source(&src, &req.source_filter);
-                    out.push(json!({
-                        "_index": target, "_id": req.id, "_version": 1, "found": true, "_source": shaped,
-                    }));
-                }
-            }
-            Ok(None) => out.push(json!({"_index": target, "_id": req.id, "found": false})),
-            Err(e) => out.push(json!({
-                "_index": target, "_id": req.id,
-                "error": {"type": e.es_type, "reason": e.reason},
-            })),
-        }
-    }
-    reply::json(200, json!({"docs": out}))
+    let items: Vec<(&str, &str, Option<&SourceFilter>)> = reqs
+        .iter()
+        .map(|r| (r.index.as_str(), r.id.as_str(), Some(&r.source_filter)))
+        .collect();
+    execute_grouped(shared, &items)
 }

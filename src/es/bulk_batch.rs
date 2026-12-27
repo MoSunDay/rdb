@@ -1,9 +1,9 @@
-//! Single-`WriteBatch` atomic batch executor for Elasticsearch `_bulk` (`13-4`/`17-4`).
+//! Single-`WriteBatch` atomic batch executor for Elasticsearch `_bulk` (`13-4`/`17-4`/`33-1`).
 //!
-//! Coalesces contiguous same-index `index`/`create`/`delete` ops (up to `CHUNK_MAX`)
-//! under ONE latch acquisition and ONE Aether ELR `WriteBatch` commit (`fdatasync` `RPO=0`).
-//! Parallelizes pure JSON/tokenization & posting/doc encoding across worker threads for
-//! chunks >= 64 and patches `hot_cache` in O(N + M) via `patch_docs_batch` up to 2048 docs.
+//! Coalesces contiguous same-index `index`/`create`/`update`/`delete` ops (up to `CHUNK_MAX`)
+//! under ONE latch acquisition, ONE cold `multi_get` preload, and ONE Aether ELR `WriteBatch`
+//! commit (`fdatasync` `RPO=0`). Parallelizes pure JSON/tokenization & posting/doc encoding
+//! across worker threads for chunks >= 64 and patches `hot_cache` in O(N + M) via `patch_docs_batch`.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -20,7 +20,11 @@ use crate::search::index_codec::{DocRecord, IndexMeta, PostEntry, NO_CENTROID};
 use crate::state::Shared;
 use crate::store::Store;
 
+use super::aliases;
 use super::bulk::{BulkOp, MAX_ID_LEN};
+use super::bulk_update_fast::{
+    apply_update_op, parse_update_body, preload_chunk_docs, ParsedUpdateBody,
+};
 use super::reply::BulkItemFast;
 use super::write::{self, EsErr};
 
@@ -28,35 +32,40 @@ pub const CHUNK_MAX: usize = 1000;
 pub const MAX_INCREMENTAL_PATCH: usize = 2048;
 
 pub fn can_batch_action(action: &str) -> bool {
-    matches!(action, "index" | "create" | "delete")
+    matches!(action, "index" | "create" | "delete" | "update")
 }
 
 type TermKey = (Vec<u8>, Vec<u8>);
 type DirtyDocVal = (Option<Arc<DocRecord>>, Option<Arc<Value>>);
 
 #[derive(Default)]
-struct TermDelta {
-    df_delta: i64,
-    tf_delta: i64,
-    doc_ops: HashMap<Vec<u8>, Option<PostEntry>>,
+pub(super) struct TermDelta {
+    pub(super) df_delta: i64,
+    pub(super) tf_delta: i64,
+    pub(super) doc_ops: HashMap<Vec<u8>, Option<PostEntry>>,
 }
 
-struct ChunkState {
-    meta: IndexMeta,
-    empty_on_entry: bool,
-    skip_legacy_v1_del: bool,
-    cache: Option<Arc<IndexHotCache>>,
-    docs: HashMap<Vec<u8>, Option<Arc<DocRecord>>>,
-    dirty_docs: HashMap<Vec<u8>, DirtyDocVal>,
-    term_deltas: HashMap<TermKey, TermDelta>,
-    numvals: HashMap<(Vec<u8>, Vec<u8>), Option<f64>>,
-    num_fields: Vec<Vec<u8>>,
-    vec_dim: Option<u64>,
-    touched_vec: bool,
-    mutated: bool,
+pub(super) struct ChunkState {
+    pub(super) meta: IndexMeta,
+    pub(super) empty_on_entry: bool,
+    pub(super) skip_legacy_v1_del: bool,
+    pub(super) cache: Option<Arc<IndexHotCache>>,
+    pub(super) docs: HashMap<Vec<u8>, Option<Arc<DocRecord>>>,
+    pub(super) dirty_docs: HashMap<Vec<u8>, DirtyDocVal>,
+    pub(super) term_deltas: HashMap<TermKey, TermDelta>,
+    pub(super) numvals: HashMap<(Vec<u8>, Vec<u8>), Option<f64>>,
+    pub(super) num_fields: Vec<Vec<u8>>,
+    pub(super) vec_dim: Option<u64>,
+    pub(super) touched_vec: bool,
+    pub(super) mutated: bool,
 }
 
-fn valid_doc_id(id: &str) -> bool {
+enum PreParsed {
+    Doc(Result<DocRecordWithValue, &'static str>),
+    Update(Result<ParsedUpdateBody, EsErr>),
+}
+
+pub(super) fn valid_doc_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= MAX_ID_LEN
         && !id.starts_with('_')
@@ -95,7 +104,7 @@ fn all_err(
     Some((chunk.iter().map(|(op, _)| es_err_item(&op.action, index, &op.id, e)).collect(), true))
 }
 
-fn load_doc(
+pub(super) fn load_doc(
     st: &mut ChunkState,
     store: &Store,
     prefix: &[u8],
@@ -116,7 +125,7 @@ fn load_doc(
     Ok(loaded)
 }
 
-fn apply_parsed_put(
+pub(super) fn apply_parsed_put(
     st: &mut ChunkState,
     store: &Store,
     prefix: &[u8],
@@ -217,31 +226,48 @@ fn apply_delete(
     Ok(Some(()))
 }
 
+fn parse_chunk_item(meta: &IndexMeta, op: &BulkOp, src: Option<&[u8]>) -> Option<PreParsed> {
+    if op.action == "delete" {
+        return None;
+    }
+    if op.action == "update" {
+        if !valid_doc_id(&op.id) {
+            return None;
+        }
+        return src.map(|b| PreParsed::Update(parse_update_body(b)));
+    }
+    if !op.id.is_empty() && !valid_doc_id(&op.id) {
+        return None;
+    }
+    src.map(|b| PreParsed::Doc(doc_record_and_value_of(meta, b)))
+}
 
 #[path = "bulk_batch_apply.rs"]
 mod bulk_batch_apply;
 use self::bulk_batch_apply::finalize_batch;
 
-/// Execute a contiguous same-index chunk of `index`/`create`/`delete` ops in ONE
+/// Execute a contiguous same-index chunk of `index`/`create`/`update`/`delete` ops in ONE
 /// latch acquisition and ONE Aether ELR `WriteBatch` commit (`fdatasync` `RPO=0`).
 pub async fn exec_chunk(
     shared: &Shared,
     index: &str,
     chunk: &[(BulkOp, Option<Vec<u8>>)],
 ) -> Option<(Vec<BulkItemFast>, bool)> {
-    let prefix = match write::slot_check(shared, index) {
+    let target_owned = aliases::resolve_one(shared, index);
+    let target = target_owned.as_str();
+    let prefix = match write::slot_check(shared, target) {
         Ok(p) => p,
         Err(e) => return all_err(chunk, index, &e),
     };
-    let ikey = index.as_bytes();
+    let ikey = target.as_bytes();
     let _guard = latch::lock(&shared.latch, &keys_core::latch_key(&prefix, ikey)).await;
     let meta = match index_state(&shared.store, &prefix, ikey) {
-        IndexState::Missing => return all_err(chunk, index, &EsErr::index_not_found(index)),
+        IndexState::Missing => return all_err(chunk, index, &EsErr::index_not_found(target)),
         IndexState::WrongType => {
             return all_err(
                 chunk,
                 index,
-                &EsErr::new(400, "invalid_index_name_exception", format!("key [{index}] exists as a non-index type")),
+                &EsErr::new(400, "invalid_index_name_exception", format!("key [{target}] exists as a non-index type")),
             );
         }
         IndexState::Present(m) => m,
@@ -252,8 +278,8 @@ pub async fn exec_chunk(
         }
     }
 
-    // Parallel pure JSON parse + tokenization across up to 4 threads for >= 64 ops (`17-4`).
-    let parsed_res: Result<Vec<Option<Result<DocRecordWithValue, &'static str>>>, ()> = if chunk.len() >= 64 {
+    // Parallel pure JSON parse + tokenization across up to 4 threads for >= 64 ops (`17-4`/`33-1`).
+    let parsed_res: Result<Vec<Option<PreParsed>>, ()> = if chunk.len() >= 256 {
         let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(2, 4);
         let slice_len = chunk.len().div_ceil(threads);
         std::thread::scope(|s| {
@@ -262,13 +288,7 @@ pub async fn exec_chunk(
                 .map(|sub| {
                     s.spawn(|| {
                         sub.iter()
-                            .map(|(op, src)| {
-                                if op.action == "delete" || (!op.id.is_empty() && !valid_doc_id(&op.id)) {
-                                    None
-                                } else {
-                                    src.as_deref().map(|b| doc_record_and_value_of(&meta, b))
-                                }
-                            })
+                            .map(|(op, src)| parse_chunk_item(&meta, op, src.as_deref()))
                             .collect::<Vec<_>>()
                     })
                 })
@@ -285,13 +305,7 @@ pub async fn exec_chunk(
     } else {
         Ok(chunk
             .iter()
-            .map(|(op, src)| {
-                if op.action == "delete" || (!op.id.is_empty() && !valid_doc_id(&op.id)) {
-                    None
-                } else {
-                    src.as_deref().map(|b| doc_record_and_value_of(&meta, b))
-                }
-            })
+            .map(|(op, src)| parse_chunk_item(&meta, op, src.as_deref()))
             .collect())
     };
     let mut pre_parsed = match parsed_res {
@@ -327,9 +341,12 @@ pub async fn exec_chunk(
         touched_vec: false,
         mutated: false,
     };
+    if let Err(e) = preload_chunk_docs(&mut st, &shared.store, &prefix, ikey, chunk) {
+        return all_err(chunk, index, &EsErr::from(e));
+    }
+
     let mut items = Vec::with_capacity(chunk.len());
     let mut errors = false;
-
     for (idx_i, (op, _)) in chunk.iter().enumerate() {
         match op.action.as_str() {
             "delete" => match apply_delete(&mut st, &shared.store, &prefix, ikey, op.id.as_bytes()) {
@@ -340,6 +357,25 @@ pub async fn exec_chunk(
                     items.push(es_err_item(&op.action, index, &op.id, &e));
                 }
             },
+            "update" => {
+                if !valid_doc_id(&op.id) {
+                    errors = true;
+                    let e = EsErr::new(400, "illegal_argument_exception", "invalid document id");
+                    items.push(es_err_item(&op.action, index, &op.id, &e));
+                    continue;
+                }
+                let Some(PreParsed::Update(parsed)) = pre_parsed[idx_i].take() else {
+                    continue;
+                };
+                match apply_update_op(&mut st, &shared.store, &prefix, ikey, &op.id, parsed) {
+                    Ok(true) => items.push(ok_item(&op.action, index, &op.id, 201, "created")),
+                    Ok(false) => items.push(ok_item(&op.action, index, &op.id, 200, "updated")),
+                    Err(e) => {
+                        errors = true;
+                        items.push(es_err_item(&op.action, index, &op.id, &e));
+                    }
+                }
+            }
             act => {
                 if !op.id.is_empty() && !valid_doc_id(&op.id) {
                     errors = true;
@@ -347,7 +383,7 @@ pub async fn exec_chunk(
                     items.push(es_err_item(&op.action, index, &op.id, &e));
                     continue;
                 }
-                let Some(parsed) = pre_parsed[idx_i].take() else {
+                let Some(PreParsed::Doc(parsed)) = pre_parsed[idx_i].take() else {
                     continue;
                 };
                 let (id, create_only) = if op.id.is_empty() {

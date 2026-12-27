@@ -293,6 +293,25 @@ pub fn decode_doc(value: &[u8]) -> Option<DocRecord> {
     })
 }
 
+/// Zero-allocation slice extractor returning the trailing raw `_source` JSON bytes
+/// of an encoded [`DocRecord`] without decoding terms or vectors (`33-1`).
+pub fn decode_doc_source_slice(value: &[u8]) -> Option<&[u8]> {
+    let (_, rest) = take_count(value)?;
+    let (n, mut rest) = take_count(rest)?;
+    for _ in 0..n {
+        let (flen, r) = take_count(rest)?;
+        let r = r.get(flen as usize..)?;
+        let (tlen, r) = take_count(r)?;
+        let r = r.get(tlen as usize..)?;
+        let (_, r) = take_count(r)?;
+        rest = r;
+    }
+    let rest = rest.get(8..)?;
+    let (vlen, rest) = take_count(rest)?;
+    let vbytes = (vlen as usize).checked_mul(8)?;
+    rest.get(vbytes..)
+}
+
 /// Shared (field, term) suffix of posting and termstat keys; term
 /// order inside the key is bytewise, matching posting iteration.
 pub fn term_suffix(field: &[u8], term: &[u8]) -> Vec<u8> {
