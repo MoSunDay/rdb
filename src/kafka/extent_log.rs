@@ -20,8 +20,8 @@ use crate::extent::log_bridge::{
     truncate_before, ExtentSegmentedLog, TruncateReport,
 };
 use crate::extent::meta_plane::{
-    delete_kafka_segment_and_enqueue_gc, get_consumer_offset, get_producer_state,
-    list_kafka_segments, now_ms, put_consumer_offset, put_kafka_segment, put_producer_state,
+    delete_kafka_segment_and_enqueue_gc, get_consumer_offset, get_producer_part_state,
+    list_kafka_segments, now_ms, put_consumer_offset, put_kafka_segment, put_producer_part_state,
     ExtentMetaPlane,
 };
 use crate::extent::meta_schema::{ConsumerGroupOffsetMeta, ProducerStateMeta};
@@ -173,7 +173,7 @@ pub async fn kafka_extent_produce(
 
     let (_, cur_next, cur_epoch, _) = log_bounds_snapshot(&part.log);
     if hdr.producer_id >= 0 {
-        let prev = get_producer_state(&part.log.meta, hdr.producer_id)
+        let prev = get_producer_part_state(&part.log.meta, &part.topic, part.partition, hdr.producer_id)
             .map_err(|e| (errors::UNKNOWN_SERVER_ERROR, e.to_string()))?;
         if let Some(ps) = prev {
             if hdr.producer_epoch < ps.epoch {
@@ -222,8 +222,10 @@ pub async fn kafka_extent_produce(
 
     if hdr.producer_id >= 0 {
         let last_seq = hdr.base_sequence.wrapping_add(hdr.record_count as i32 - 1);
-        put_producer_state(
+        put_producer_part_state(
             &part.log.meta,
+            &part.topic,
+            part.partition,
             hdr.producer_id,
             &ProducerStateMeta {
                 epoch: hdr.producer_epoch,

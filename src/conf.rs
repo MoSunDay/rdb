@@ -140,6 +140,21 @@ pub struct Config {
     /// Node-to-node SQL RPC (sub-plans, 2PC); empty = disabled.
     #[serde(default, rename = "sql_rpc_bind")]
     pub sql_rpc_bind: String,
+    /// Multi-node Append-Only Extent Store RPC listener (`23-3`; empty = disabled).
+    #[serde(default, rename = "extent_bind")]
+    pub extent_bind: String,
+    /// Local node ID inside the Extent Store cluster (0 or 1 = node 1).
+    #[serde(default, rename = "extent_node_id")]
+    pub extent_node_id: u64,
+    /// Peer Extent Store nodes (`node_id=host:port[@rack]` or `host:port`).
+    #[serde(default, rename = "extent_peers")]
+    pub extent_peers: Vec<String>,
+    /// Cold sealed-segment EC scheme (`none` | `rs4+2` | `rs6+3`).
+    #[serde(default, rename = "extent_ec_scheme")]
+    pub extent_ec_scheme: String,
+    /// Background Extent GC/EC sweep period in ms (0 = default 30,000 ms).
+    #[serde(default, rename = "extent_gc_interval_ms")]
+    pub extent_gc_interval_ms: u64,
     /// Physical keyspace layout (02-2): `legacy_slotted` (default for existing
     /// Redis Cluster tests/configs) or `ordered_native` (slot-free contiguous
     /// keyspace aligned with ORkv Multi-CF & native Regions).

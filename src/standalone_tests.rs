@@ -18,6 +18,11 @@ fn opts() -> StandaloneOpts {
         amqp_port: None,
         storage_backend: rdb::store::default_backend_name().to_string(),
         disable_legacy_raft: !cfg!(feature = "legacy-raft"),
+        extent_bind: None,
+        extent_node_id: 1,
+        extent_peers: Vec::new(),
+        extent_ec_scheme: String::new(),
+        extent_gc_interval_ms: 30_000,
     }
 }
 
@@ -207,4 +212,21 @@ fn parse_production_flags_and_overrides() {
     assert_eq!(c.unix_socket_path, "/tmp/uds/rdb.sock");
     assert!(c.keyspace_layout.is_ordered_native());
     assert!(parse(&["--storage-backend", "invalid"]).is_err());
+}
+
+#[test]
+fn parse_extent_flags() {
+    let o = parse(&[
+        "--extent-bind", "127.0.0.1:9101",
+        "--extent-node-id=2",
+        "--extent-peers", "1=127.0.0.1:9101@r1,3=127.0.0.1:9103@r3",
+        "--extent-ec-scheme", "rs4+2",
+        "--extent-gc-interval-ms", "5000",
+    ]).unwrap();
+    assert_eq!(o.extent_bind.as_deref(), Some("127.0.0.1:9101"));
+    assert_eq!(o.extent_node_id, 2);
+    assert_eq!(o.extent_peers.len(), 2);
+    assert_eq!(o.extent_ec_scheme, "rs4+2");
+    assert_eq!(o.extent_gc_interval_ms, 5000);
+    assert!(parse(&["--extent-ec-scheme", "invalid"]).is_err());
 }

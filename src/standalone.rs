@@ -174,6 +174,11 @@ pub(crate) fn build_conf(opts: &StandaloneOpts, token: &str) -> conf::Config {
             .as_ref()
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_default(),
+        extent_bind: opts.extent_bind.clone().unwrap_or_default(),
+        extent_node_id: opts.extent_node_id,
+        extent_peers: opts.extent_peers.clone(),
+        extent_ec_scheme: opts.extent_ec_scheme.clone(),
+        extent_gc_interval_ms: opts.extent_gc_interval_ms,
         ..Default::default()
     }
 }

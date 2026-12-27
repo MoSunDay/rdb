@@ -24,6 +24,7 @@ mod segment_codec;
 pub mod repl_client;
 pub mod repl_proto;
 pub mod repl_server;
+pub mod runtime;
 pub mod snapshot_store;
 pub mod tiering;
 pub mod types;
@@ -34,6 +35,8 @@ mod erasure_tests;
 mod meta_tests;
 #[cfg(test)]
 mod read_router_tests;
+#[cfg(test)]
+mod runtime_tests;
 #[cfg(test)]
 mod stream_bridge_tests;
 #[cfg(test)]

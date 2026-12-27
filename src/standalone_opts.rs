@@ -8,7 +8,9 @@ use std::path::PathBuf;
 const USAGE: &str = "usage: rdb standalone [--host H] [--port P] [--dir PATH] [--token X] \
                      [--turso-db-dir PATH] [--unix-socket-dir PATH] [--hrana-port N] \
                      [--pg-port N] [--amqp-port N] [--storage-backend legacy_rocks|orkv] \
-                     [--disable-legacy-raft]";
+                     [--disable-legacy-raft] [--extent-bind HOST:PORT] \
+                     [--extent-node-id N] [--extent-peers LIST] \
+                     [--extent-ec-scheme none|rs4+2|rs6+3] [--extent-gc-interval-ms MS]";
 
 /// Parsed `standalone` CLI flags (plain data).
 #[derive(Debug, Clone, PartialEq)]
@@ -24,6 +26,11 @@ pub(crate) struct StandaloneOpts {
     pub amqp_port: Option<u16>,
     pub storage_backend: String,
     pub disable_legacy_raft: bool,
+    pub extent_bind: Option<String>,
+    pub extent_node_id: u64,
+    pub extent_peers: Vec<String>,
+    pub extent_ec_scheme: String,
+    pub extent_gc_interval_ms: u64,
 }
 
 /// Every listener address derived from the base port (with optional overrides).
@@ -58,6 +65,11 @@ pub(crate) fn parse_args(args: &[String]) -> Result<StandaloneOpts, String> {
         amqp_port: None,
         storage_backend: rdb::store::default_backend_name().to_string(),
         disable_legacy_raft: cfg!(not(feature = "legacy-raft")),
+        extent_bind: None,
+        extent_node_id: 1,
+        extent_peers: Vec::new(),
+        extent_ec_scheme: String::new(),
+        extent_gc_interval_ms: 30_000,
     };
     let mut i = 0;
     while i < args.len() {
@@ -114,6 +126,34 @@ pub(crate) fn parse_args(args: &[String]) -> Result<StandaloneOpts, String> {
             "pg-port" => opts.pg_port = Some(parse_override_port("pg-port", &value(&mut i)?)?),
             "amqp-port" => {
                 opts.amqp_port = Some(parse_override_port("amqp-port", &value(&mut i)?)?)
+            }
+            "extent-bind" => opts.extent_bind = Some(value(&mut i)?),
+            "extent-node-id" => {
+                let raw = value(&mut i)?;
+                opts.extent_node_id = raw
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|&v| v >= 1)
+                    .ok_or_else(|| format!("invalid --extent-node-id '{raw}': expected >= 1"))?;
+            }
+            "extent-peers" => {
+                let raw = value(&mut i)?;
+                opts.extent_peers = raw
+                    .split(',')
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+            }
+            "extent-ec-scheme" => {
+                let raw = value(&mut i)?;
+                let _ = rdb::extent::runtime::parse_ec_scheme(&raw)?;
+                opts.extent_ec_scheme = raw;
+            }
+            "extent-gc-interval-ms" => {
+                let raw = value(&mut i)?;
+                opts.extent_gc_interval_ms = raw
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid --extent-gc-interval-ms '{raw}'"))?;
             }
             "storage-backend" => {
                 let raw = value(&mut i)?;

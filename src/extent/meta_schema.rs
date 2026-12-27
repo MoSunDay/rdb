@@ -258,6 +258,18 @@ pub fn kafka_pe_key(producer_id: i64) -> Vec<u8> {
     k
 }
 
+/// Partition-scoped idempotent Producer key (`23-3`): isolates sequences across partitions.
+pub fn kafka_pe_part_key(topic: &str, part: u32, producer_id: i64) -> Vec<u8> {
+    let mut k = Vec::with_capacity(META_PREFIX.len() + 4 + topic.len() + 1 + 4 + 8);
+    k.extend_from_slice(META_PREFIX);
+    k.extend_from_slice(b"pep/");
+    k.extend_from_slice(topic.as_bytes());
+    k.push(0);
+    k.extend_from_slice(&part.to_be_bytes());
+    k.extend_from_slice(&producer_id.to_be_bytes());
+    k
+}
+
 pub fn amqp_queue_prefix(vhost: &str, queue: &str) -> Vec<u8> {
     let mut k = Vec::with_capacity(META_PREFIX.len() + 2 + vhost.len() + 1 + queue.len() + 1);
     k.extend_from_slice(META_PREFIX);

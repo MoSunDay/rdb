@@ -14,7 +14,7 @@ use crate::storage_port::{self, StoragePort};
 use super::meta_schema::{
     amqp_cursor_key, amqp_qseg_key, amqp_queue_prefix, bucket_key, bucket_prefix, extent_ledger_key,
     extent_ledger_prefix, gc_queue_key, gc_queue_prefix, kafka_cg_key, kafka_part_prefix,
-    kafka_pe_key, kafka_seg_key, meta_prefix_upper_bound, mp_part_key, mp_session_key,
+    kafka_pe_key, kafka_pe_part_key, kafka_seg_key, meta_prefix_upper_bound, mp_part_key, mp_session_key,
     mp_session_prefix, object_bucket_prefix, object_key, AmqpQueueCursorMeta, AmqpQueueSegMeta, BucketMeta,
     ConsumerGroupOffsetMeta, ExtentMeta, GcQueueEntry, LogSegmentMeta, MetaListPage,
     MultipartPartMeta, MultipartSessionMeta, ObjectManifest, ProducerStateMeta, SnapshotManifest, snapshot_key, snapshot_prefix, INLINE_MAX_BYTES,
@@ -396,6 +396,26 @@ pub fn put_producer_state(mp: &ExtentMetaPlane, producer_id: i64, m: &ProducerSt
 pub fn get_producer_state(mp: &ExtentMetaPlane, producer_id: i64) -> ExtentResult<Option<ProducerStateMeta>> {
     match storage_port::kv_get(&mp.port, META_CF, &kafka_pe_key(producer_id)).map_err(map_port)? {
         Some(v) => Ok(Some(dec(&v)?)), None => Ok(None),
+    }
+}
+pub fn put_producer_part_state(
+    mp: &ExtentMetaPlane,
+    topic: &str,
+    part: u32,
+    producer_id: i64,
+    m: &ProducerStateMeta,
+) -> ExtentResult<()> {
+    storage_port::kv_put(&mp.port, META_CF, &kafka_pe_part_key(topic, part, producer_id), &enc(m)?).map_err(map_port)
+}
+pub fn get_producer_part_state(
+    mp: &ExtentMetaPlane,
+    topic: &str,
+    part: u32,
+    producer_id: i64,
+) -> ExtentResult<Option<ProducerStateMeta>> {
+    match storage_port::kv_get(&mp.port, META_CF, &kafka_pe_part_key(topic, part, producer_id)).map_err(map_port)? {
+        Some(v) => Ok(Some(dec(&v)?)),
+        None => Ok(None),
     }
 }
 pub fn put_amqp_queue_seg(mp: &ExtentMetaPlane, vhost: &str, queue: &str, seg_id: u64, m: &AmqpQueueSegMeta) -> ExtentResult<()> {

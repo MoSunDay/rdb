@@ -45,6 +45,7 @@ pub struct Collector {
     #[cfg(feature = "backend-orkv")]
     cluster_slot: std::sync::RwLock<Option<std::sync::Arc<crate::cluster_port::OrkvNativeCluster>>>,
     pub store_slot: std::sync::RwLock<Option<Arc<crate::store::Store>>>,
+    pub extent_slot: std::sync::RwLock<Option<Arc<crate::extent::runtime::ExtentRuntime>>>,
     registry: Registry,
 }
 
@@ -167,6 +168,7 @@ pub fn try_new_collector() -> Result<Collector, prometheus::Error> {
         kafka_api_latency,
         sql_storage,
         store_slot: std::sync::RwLock::new(None),
+        extent_slot: std::sync::RwLock::new(None),
         #[cfg(feature = "backend-orkv")]
         cluster_slot: std::sync::RwLock::new(None),
         registry,
@@ -287,6 +289,11 @@ pub fn attach_cluster(
 }
 
 /// Attach the live storage engine so `/metrics` merges `orkv_prometheus_metrics`.
+/// Attach the live Extent Store runtime so `/metrics` includes `rdb_extent_*`.
+pub fn attach_extent_runtime(c: &Collector, rt: Arc<crate::extent::runtime::ExtentRuntime>) {
+    *c.extent_slot.write().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(rt);
+}
+
 pub fn attach_store(c: &Collector, store: Arc<crate::store::Store>) {
     *c.store_slot
         .write()
@@ -333,6 +340,15 @@ pub fn encode(c: &Collector) -> Result<String, String> {
                 }
                 out.push_str(&cm);
             }
+        }
+    }
+    if let Some(rt) = c.extent_slot.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone() {
+        let em = crate::extent::runtime::extent_prometheus_metrics(&rt);
+        if !em.is_empty() {
+            if !out.ends_with('\n') {
+                out.push('\n');
+            }
+            out.push_str(&em);
         }
     }
     Ok(out)

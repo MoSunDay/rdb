@@ -18,7 +18,8 @@ use super::meta_schema::LogSegmentMeta;
 use super::placement::{allocate_open_extent, PlacementRegistry};
 use super::read_router::smart_read_range;
 use super::repl_client::{
-    replicated_append, replicated_fence_epoch, replicated_seal, ReplicatedExtentCluster,
+    replicated_append, replicated_fence_epoch, replicated_seal, replicated_unlink,
+    ReplicatedExtentCluster,
 };
 use super::segment_codec::{CHUNK_HEADER_LEN, CHUNK_TRAILER_LEN, FILE_HEADER_LEN};
 use super::types::{
@@ -170,7 +171,7 @@ where
         rolled_segment = true;
     }
 
-    let (extent_id, replicas) = if need_roll {
+    let (extent_id, replicas, pending_seg) = if need_roll {
         let mut em = allocate_open_extent(
             &log.meta, &log.registry, log.replication_factor, log.cluster.local_node_id, epoch,
         )?;
@@ -186,27 +187,42 @@ where
             sealed: false,
             epoch,
         };
-        let mut st = log.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        st.segments.push(LiveSegment {
+        let live = LiveSegment {
             meta: seg_meta,
             bytes_written: FILE_HEADER_LEN,
             hydrated: true,
             entries: Vec::new(),
-        });
-        (em.extent_id, em.replicas)
+        };
+        (em.extent_id, em.replicas, Some(live))
     } else {
         let st = log.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let last = st.segments.last().ok_or_else(|| ExtentError::Io("missing active segment".into()))?;
-        (last.meta.extent_id, last.meta.replicas.clone())
+        (last.meta.extent_id, last.meta.replicas.clone(), None)
     };
 
     let wire = encode_loge_frame(base_offset, record_count, ts_min, ts_max, payload);
     let required_acks = replicas.len().min(log.replication_factor);
-    let slice = replicated_append(&log.cluster, extent_id, epoch, &wire, &replicas, required_acks).await?;
+    let slice = match replicated_append(&log.cluster, extent_id, epoch, &wire, &replicas, required_acks).await {
+        Ok(s) => s,
+        Err(e) => {
+            if pending_seg.is_some() {
+                if let Some(mut em) = get_extent_meta(&log.meta, extent_id).ok().flatten() {
+                    em.refcount = 0;
+                    em.state = ExtentState::Deleting;
+                    let _ = put_extent_meta(&log.meta, &em);
+                }
+                let _ = replicated_unlink(&log.cluster, extent_id, epoch, &replicas).await;
+            }
+            return Err(e);
+        }
+    };
     let end_offset = base_offset.saturating_add(u64::from(record_count));
 
     let updated_meta = {
         let mut st = log.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(fresh) = pending_seg {
+            st.segments.push(fresh);
+        }
         st.next_offset = end_offset;
         let last = st.segments.last_mut().ok_or_else(|| ExtentError::Io("missing active segment".into()))?;
         if last.meta.end_offset == last.meta.base_offset {
