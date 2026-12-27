@@ -76,7 +76,7 @@ pub struct ExtentRuntime {
     pub placement: Arc<PlacementRegistry>,
     pub s3_backend: Arc<S3ClusterBackend>,
     pub kafka_registry: Arc<KafkaExtentRegistry>,
-    pub amqp_queues: DashMap<(String, String), Arc<AmqpExtentQueue>>,
+    pub amqp_queues: DashMap<String, DashMap<String, Arc<AmqpExtentQueue>>>,
     pub snapshot_store: Arc<ExtentSnapshotStore>,
     pub replication_factor: usize,
     pub rt_handle: tokio::runtime::Handle,

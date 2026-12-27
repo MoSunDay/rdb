@@ -100,11 +100,13 @@ impl AmqpFastStore {
             return;
         }
         let me = Arc::clone(self);
-        let handle = thread::Builder::new()
+        match thread::Builder::new()
             .name("amqp-elr-leader".into())
             .spawn(move || me.run_leader_loop(rt_weak))
-            .expect("spawn amqp-elr-leader");
-        *slot = Some(handle);
+        {
+            Ok(handle) => *slot = Some(handle),
+            Err(e) => eprintln!("[amqp] failed to spawn amqp-elr-leader: {e}"),
+        }
     }
 
     pub fn shutdown(&self) {
@@ -321,51 +323,83 @@ impl AmqpFastStore {
     }
 
     fn flush_publish_wave(&self, rt: &AmqpRuntime, mut wave: Vec<PersistJob>) {
-        type QueueWave = (Vec<(usize, usize)>, Vec<LogAppendInput>);
-        let mut grouped: BTreeMap<(String, String), QueueWave> = BTreeMap::new();
-        for (ji, job) in wave.iter_mut().enumerate() {
-            for (ti, tgt) in job.targets.iter_mut().enumerate() {
-                if let Some(payload) = tgt.encoded.take() {
-                    let entry = grouped
-                        .entry((job.vhost.clone(), tgt.qname.clone()))
-                        .or_default();
-                    entry.0.push((ji, ti));
-                    entry.1.push(LogAppendInput {
-                        ts_ms: tgt.msg.enqueued_ms as i64,
-                        flags: 0,
-                        key: tgt.msg.routing_key.as_bytes().to_vec(),
-                        value: payload,
-                        headers: Vec::new(),
-                    });
-                }
-            }
-        }
         let mut job_err: Vec<Option<String>> = vec![None; wave.len()];
-        for ((vhost, qname), (locs, entries)) in grouped {
-            let ext_res = if crate::state::lookup_extent_runtime_for_port(&rt.port).is_some() {
-                let raw_items: Vec<(i64, Vec<u8>)> =
-                    entries.iter().map(|e| (e.ts_ms, e.value.clone())).collect();
-                super::extent_bridge::try_extent_publish_encoded_batch(&rt.port, &vhost, &qname, raw_items)
-            } else {
-                None
-            };
-            let append_res = match ext_res {
-                Some(r) => r,
-                None => log_append(&rt.port, &broker_store::log_topic(&vhost, &qname), 0, &entries)
-                    .map_err(|e| e.to_string()),
-            };
-            match append_res {
-                Ok(base_off) => {
-                    for (idx, (ji, ti)) in locs.into_iter().enumerate() {
-                        wave[ji].targets[ti].msg.log_offset =
-                            Some(base_off.saturating_add(idx as u64));
+        if let Some(ert) = crate::state::lookup_extent_runtime_for_port(&rt.port) {
+            type ExtentWave = (Vec<(usize, usize)>, Vec<(i64, Vec<u8>)>);
+            let mut grouped: BTreeMap<(String, String), ExtentWave> = BTreeMap::new();
+            for (ji, job) in wave.iter_mut().enumerate() {
+                for (ti, tgt) in job.targets.iter_mut().enumerate() {
+                    if let Some(payload) = tgt.encoded.take() {
+                        let entry = grouped
+                            .entry((job.vhost.clone(), tgt.qname.clone()))
+                            .or_default();
+                        entry.0.push((ji, ti));
+                        entry.1.push((tgt.msg.enqueued_ms as i64, payload));
                     }
                 }
-                Err(e) => {
-                    let msg = format!("persist failed: {e}");
-                    for (ji, _) in locs {
-                        if job_err[ji].is_none() {
-                            job_err[ji] = Some(msg.clone());
+            }
+            let mut loc_groups = Vec::with_capacity(grouped.len());
+            let mut batches = Vec::with_capacity(grouped.len());
+            for ((vhost, qname), (locs, items)) in grouped {
+                loc_groups.push(locs);
+                batches.push((vhost, qname, items));
+            }
+            let results = super::extent_bridge::try_extent_publish_multi_queue_on_rt(&ert, batches);
+            for (locs, append_res) in loc_groups.into_iter().zip(results) {
+                match append_res {
+                    Ok(base_off) => {
+                        for (idx, (ji, ti)) in locs.into_iter().enumerate() {
+                            wave[ji].targets[ti].msg.log_offset =
+                                Some(base_off.saturating_add(idx as u64));
+                        }
+                    }
+                    Err(e) => {
+                        let msg = format!("persist failed: {e}");
+                        for (ji, _) in locs {
+                            if job_err[ji].is_none() {
+                                job_err[ji] = Some(msg.clone());
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            type QueueWave = (Vec<(usize, usize)>, Vec<LogAppendInput>);
+            let mut grouped: BTreeMap<(String, String), QueueWave> = BTreeMap::new();
+            for (ji, job) in wave.iter_mut().enumerate() {
+                for (ti, tgt) in job.targets.iter_mut().enumerate() {
+                    if let Some(payload) = tgt.encoded.take() {
+                        let entry = grouped
+                            .entry((job.vhost.clone(), tgt.qname.clone()))
+                            .or_default();
+                        entry.0.push((ji, ti));
+                        entry.1.push(LogAppendInput {
+                            ts_ms: tgt.msg.enqueued_ms as i64,
+                            flags: 0,
+                            key: tgt.msg.routing_key.as_bytes().to_vec(),
+                            value: payload,
+                            headers: Vec::new(),
+                        });
+                    }
+                }
+            }
+            for ((vhost, qname), (locs, entries)) in grouped {
+                let append_res =
+                    log_append(&rt.port, &broker_store::log_topic(&vhost, &qname), 0, &entries)
+                        .map_err(|e| e.to_string());
+                match append_res {
+                    Ok(base_off) => {
+                        for (idx, (ji, ti)) in locs.into_iter().enumerate() {
+                            wave[ji].targets[ti].msg.log_offset =
+                                Some(base_off.saturating_add(idx as u64));
+                        }
+                    }
+                    Err(e) => {
+                        let msg = format!("persist failed: {e}");
+                        for (ji, _) in locs {
+                            if job_err[ji].is_none() {
+                                job_err[ji] = Some(msg.clone());
+                            }
                         }
                     }
                 }

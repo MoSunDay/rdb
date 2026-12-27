@@ -16,7 +16,6 @@ use crate::extent::gc::{drain_orphan_gc_queue, GcReclaimStats};
 use crate::amqp::broker_store::QueueCursor;
 use crate::amqp::fast_store::to_extent_cursor_meta;
 use crate::extent::log_bridge::{
-    append_batches_wave,
     append_batch, fence_and_promote_leader, fetch_range, log_bounds_snapshot, open_segmented_log,
     truncate_before, ExtentSegmentedLog, WaveAppendItem,
 };
@@ -139,13 +138,10 @@ pub async fn amqp_extent_publish(
     msg: &StoredMessage,
 ) -> ExtentResult<u64> {
     let encoded = encode_stored_message(msg).map_err(ExtentError::Protocol)?;
-    let vhost = q.vhost.clone();
-    let queue = q.queue.clone();
-    let meta_c = Arc::clone(&q.log.meta);
     let ts = msg.enqueued_ms as i64;
-    let res = append_batch(&q.log, 1, ts, ts, &encoded, move |seg| {
+    let res = append_batch(&q.log, 1, ts, ts, &encoded, |seg| {
         let am = amqp_meta_from_seg(seg);
-        put_amqp_queue_seg(&meta_c, &vhost, &queue, seg.base_offset, &am)
+        put_amqp_queue_seg(&q.log.meta, &q.vhost, &q.queue, seg.base_offset, &am)
     })
     .await?;
     Ok(res.base_offset)
@@ -234,34 +230,57 @@ pub fn amqp_extent_cursor_snapshot(q: &AmqpExtentQueue) -> (u64, usize, usize) {
     (st.head_offset, st.acked.interval_count(), segs)
 }
 
-/// High-throughput wave-coalesced persistent publish (`24-1`, `RPO=0` publisher confirm).
+/// High-throughput wave-coalesced persistent publish (`24-1`, `30-2`, `RPO=0`).
 pub async fn amqp_extent_publish_coalesced(
     q: &AmqpExtentQueue,
     msg: &StoredMessage,
 ) -> ExtentResult<u64> {
     let encoded = encode_stored_message(msg).map_err(ExtentError::Protocol)?;
-    let ts = msg.enqueued_ms as i64;
-    let item = WaveAppendItem { record_count: 1, ts_min: ts, ts_max: ts, payload: encoded };
-    let vhost = q.vhost.clone();
-    let queue = q.queue.clone();
-    let meta_c = Arc::clone(&q.log.meta);
+    amqp_extent_publish_encoded_coalesced(q, msg.enqueued_ms as i64, encoded).await
+}
+
+/// Zero-copy wave-coalesced publish for an already-encoded AMQP message (`30-2`, `RPO=0`).
+pub async fn amqp_extent_publish_encoded_coalesced(
+    q: &AmqpExtentQueue,
+    ts_ms: i64,
+    encoded: Vec<u8>,
+) -> ExtentResult<u64> {
+    let item = WaveAppendItem { record_count: 1, ts_min: ts_ms, ts_max: ts_ms, payload: encoded };
     let res = q
         .coalescer
-        .submit(
-            &q.log,
-            item,
-            |_, _, _| {},
-            move |seg| {
-                let am = amqp_meta_from_seg(seg);
-                put_amqp_queue_seg(&meta_c, &vhost, &queue, seg.base_offset, &am)
-            },
-        )
+        .submit(&q.log, item, |_, _, _| {}, |seg| {
+            let am = amqp_meta_from_seg(seg);
+            put_amqp_queue_seg(&q.log.meta, &q.vhost, &q.queue, seg.base_offset, &am)
+        })
         .await?;
     Ok(res.base_offset)
 }
 
+/// Coalesced batch publish for multiple `StoredMessage` items (`30-2`, `1x fdatasync`, `RPO=0`).
+pub async fn amqp_extent_publish_batch_coalesced(
+    q: &AmqpExtentQueue,
+    msgs: &[StoredMessage],
+) -> ExtentResult<Vec<u64>> {
+    if msgs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut wave = Vec::with_capacity(msgs.len());
+    for msg in msgs {
+        let encoded = encode_stored_message(msg).map_err(ExtentError::Protocol)?;
+        let ts = msg.enqueued_ms as i64;
+        wave.push(WaveAppendItem { record_count: 1, ts_min: ts, ts_max: ts, payload: encoded });
+    }
+    let outs = q
+        .coalescer
+        .submit_batch(&q.log, wave, |_, _, _| {}, |seg| {
+            let am = amqp_meta_from_seg(seg);
+            put_amqp_queue_seg(&q.log.meta, &q.vhost, &q.queue, seg.base_offset, &am)
+        })
+        .await?;
+    Ok(outs.into_iter().map(|r| r.base_offset).collect())
+}
 
-/// Append a batch of pre-encoded AMQP messages in ONE 3-replica wave (`1x fdatasync`, `RPO=0`, `26-2`).
+/// Append a batch of pre-encoded AMQP messages through `ExtentLogCoalescer` (`1x fdatasync`, `RPO=0`).
 pub async fn amqp_extent_publish_encoded_batch(
     q: &AmqpExtentQueue,
     items: Vec<(i64, Vec<u8>)>,
@@ -273,14 +292,13 @@ pub async fn amqp_extent_publish_encoded_batch(
         .into_iter()
         .map(|(ts, payload)| WaveAppendItem { record_count: 1, ts_min: ts, ts_max: ts, payload })
         .collect();
-    let vhost = q.vhost.clone();
-    let queue = q.queue.clone();
-    let meta_c = Arc::clone(&q.log.meta);
-    let outs = append_batches_wave(&q.log, wave, |_, _, _| {}, move |seg| {
-        let am = amqp_meta_from_seg(seg);
-        put_amqp_queue_seg(&meta_c, &vhost, &queue, seg.base_offset, &am)
-    })
-    .await?;
+    let outs = q
+        .coalescer
+        .submit_batch(&q.log, wave, |_, _, _| {}, |seg| {
+            let am = amqp_meta_from_seg(seg);
+            put_amqp_queue_seg(&q.log.meta, &q.vhost, &q.queue, seg.base_offset, &am)
+        })
+        .await?;
     Ok(outs.first().map(|r| r.base_offset).unwrap_or(0))
 }
 

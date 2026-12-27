@@ -5,44 +5,47 @@
 //! produce, `channel`/`group`/`id` for ack -- `api.rs`'s shapes); the
 //! reply is a JSON array of per-item results in request order.
 //!
-//! Per-item semantics are NOT reimplemented here: every element is
-//! rebuilt into the single route's `Query` (+ body bytes) and run
-//! through the SAME handler (`api::produce` / `api::ack`), so behavior
-//! is byte-identical by construction -- same validation order, same
-//! 400/404 texts, same 200 bodies. Items are independent: one failing
-//! element is reported in place and never aborts the rest. Elements
-//! run sequentially (request order = XADD order, so batch produce ids
-//! ascend), each through its own `command::dispatch` round like a
-//! single request would.
-//!
-//! Item result shape: `{"status": <single-route status>, "body":
-//! "<single-route body text>"}` -- the single route's reply verbatim,
-//! re-homed in JSON. The batch reply itself is 200 whenever the array
-//! parsed (per-item failures live in the elements); only a non-array
-//! body, a non-object element or an over-[`MAX_BATCH`] array is a
-//! whole-request 400.
+//! Fast path (`30-2`, [`super::batch_fast`]): validates every item with
+//! byte-identical status/body parity against `api::produce` / `api::ack`,
+//! then commits all valid items in ONE atomic ORkv `WriteBatch` + `1x
+//! fdatasync` (`SyncMode::Full`, `RPO=0`) while preserving ascending
+//! Stream IDs, per-item error isolation, delayed staging, and waiter
+//! wakeup. Backup (read-only) nodes delegate to the serial handlers.
 
 use serde_json::{json, Value as J};
 
 use crate::state::Shared;
 
 use super::api::{self, bad_request, HttpReply};
+use super::batch_ack_fast::ack_batch_fast;
+use super::batch_fast::produce_batch_fast;
 use super::query::Query;
 use super::MAX_BATCH;
 
 /// `POST /produce_batch` body = `[{"channel": NAME, "delay_ms": MS?,
-/// "body": B64}, ...]` (`delay_ms` may be a JSON number or string;
-/// `body` is standard base64, the byte-faithful encoding of the single
-/// route's raw body -- the same alphabet `/consume` replies with, so a
-/// consumed message re-produces byte-exactly). An absent `body` is the
-/// empty body, which the single handler itself refuses.
+/// "body": B64}, ...]`.
 pub async fn produce_batch(shared: &Shared, body: &[u8]) -> HttpReply {
     let items = match items_of(body) {
         Ok(v) => v,
         Err(e) => return bad_request(&e),
     };
+    produce_batch_fast(shared, &items).await
+}
+
+/// `POST /ack_batch` body = `[{"channel": NAME, "group": G, "id":
+/// "<ms>-<seq>"}, ...]`: N independent XACKs (idempotent per item).
+pub async fn ack_batch(shared: &Shared, body: &[u8]) -> HttpReply {
+    let items = match items_of(body) {
+        Ok(v) => v,
+        Err(e) => return bad_request(&e),
+    };
+    ack_batch_fast(shared, &items).await
+}
+
+/// Reference serial `/produce_batch` (used on Backup read-only mode & parity tests).
+pub(crate) async fn produce_batch_serial(shared: &Shared, items: &[J]) -> HttpReply {
     let mut out = Vec::with_capacity(items.len());
-    for item in &items {
+    for item in items {
         let r = match produce_item(item) {
             Ok((query, payload)) => api::produce(shared, &query, &payload).await,
             Err(e) => bad_request(&e),
@@ -52,16 +55,10 @@ pub async fn produce_batch(shared: &Shared, body: &[u8]) -> HttpReply {
     HttpReply::json(200, json!(out).to_string().as_bytes())
 }
 
-/// `POST /ack_batch` body = `[{"channel": NAME, "group": G, "id":
-/// "<ms>-<seq>"}, ...]`: N independent XACKs (idempotent per item, the
-/// single route's contract).
-pub async fn ack_batch(shared: &Shared, body: &[u8]) -> HttpReply {
-    let items = match items_of(body) {
-        Ok(v) => v,
-        Err(e) => return bad_request(&e),
-    };
+/// Reference serial `/ack_batch` (used on Backup read-only mode & parity tests).
+pub(crate) async fn ack_batch_serial(shared: &Shared, items: &[J]) -> HttpReply {
     let mut out = Vec::with_capacity(items.len());
-    for item in &items {
+    for item in items {
         let r = match query_of(item, &["channel", "group", "id"]) {
             Ok(query) => api::ack(shared, &query).await,
             Err(e) => bad_request(&e),
@@ -74,7 +71,7 @@ pub async fn ack_batch(shared: &Shared, body: &[u8]) -> HttpReply {
 // ---- shared plumbing ------------------------------------------------------
 
 /// One single-route reply as a per-item JSON result.
-fn item_json(reply: HttpReply) -> J {
+pub(crate) fn item_json(reply: HttpReply) -> J {
     json!({
         "status": reply.status,
         "body": String::from_utf8_lossy(&reply.body),
@@ -83,7 +80,7 @@ fn item_json(reply: HttpReply) -> J {
 
 /// Request body -> item objects; a non-array body or an over-cap array
 /// fails the whole request (400), everything else is per-item.
-fn items_of(body: &[u8]) -> Result<Vec<J>, String> {
+pub(crate) fn items_of(body: &[u8]) -> Result<Vec<J>, String> {
     let parsed: J = serde_json::from_slice(body).map_err(|e| format!("invalid JSON body: {e}"))?;
     let items = parsed
         .as_array()
@@ -97,8 +94,8 @@ fn items_of(body: &[u8]) -> Result<Vec<J>, String> {
 /// One produce element -> the single route's (query, body bytes). Only
 /// shape-level problems fail here (non-string channel, bad base64);
 /// every semantic check (empty body, channel charset, `delay_ms`
-/// bounds) is left to `api::produce` so its errors surface verbatim.
-fn produce_item(item: &J) -> Result<(Query, Vec<u8>), String> {
+/// bounds) surfaces verbatim via `api::produce` / `batch_fast`.
+pub(crate) fn produce_item(item: &J) -> Result<(Query, Vec<u8>), String> {
     let mut query = query_of(item, &["channel"])?;
     if let Some(v) = item.get("delay_ms") {
         let raw = match v {
@@ -119,10 +116,8 @@ fn produce_item(item: &J) -> Result<(Query, Vec<u8>), String> {
     Ok((query, payload))
 }
 
-/// Element -> `Query` holding the string fields the single route reads
-/// (absent fields stay absent: the single handler answers its own
-/// "missing parameter" error).
-fn query_of(item: &J, keys: &[&str]) -> Result<Query, String> {
+/// Element -> `Query` holding the string fields the single route reads.
+pub(crate) fn query_of(item: &J, keys: &[&str]) -> Result<Query, String> {
     let obj = item
         .as_object()
         .ok_or_else(|| "batch item must be a JSON object".to_string())?;
@@ -137,12 +132,21 @@ fn query_of(item: &J, keys: &[&str]) -> Result<Query, String> {
     Ok(Query::of(pairs))
 }
 
-/// Hand-rolled standard base64 decoder (the twin of
-/// `consume_wait::base64`; no crate for one decoder). Strict: standard
-/// alphabet plus `=` padding only, length a multiple of 4, padding
-/// confined to the last two positions, trailing bits zero (canonical).
-fn b64_decode(s: &str) -> Option<Vec<u8>> {
-    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+const B64_LUT: [u8; 256] = {
+    let mut lut = [255u8; 256];
+    let alpha = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut i = 0;
+    while i < 64 {
+        lut[alpha[i] as usize] = i as u8;
+        i += 1;
+    }
+    lut
+};
+
+/// Hand-rolled O(1)-LUT standard base64 decoder (twin of `consume_wait::base64`).
+/// Strict: standard alphabet plus `=` padding only, length a multiple of 4,
+/// padding confined to the last two positions, trailing bits zero (canonical).
+pub(crate) fn b64_decode(s: &str) -> Option<Vec<u8>> {
     let b = s.as_bytes();
     if b.is_empty() {
         return Some(Vec::new());
@@ -150,7 +154,6 @@ fn b64_decode(s: &str) -> Option<Vec<u8>> {
     if !b.len().is_multiple_of(4) || b.len() < 4 {
         return None;
     }
-    // `=` is not in the alphabet, so interior padding fails the lookup.
     let (pad, tail) = match b[b.len() - 1] {
         b'=' if b[b.len() - 2] == b'=' => (2, &b[..b.len() - 2]),
         b'=' => (1, &b[..b.len() - 1]),
@@ -160,15 +163,17 @@ fn b64_decode(s: &str) -> Option<Vec<u8>> {
     let mut bits = 0u32;
     let mut out = Vec::with_capacity(b.len() / 4 * 3);
     for &c in tail {
-        let v = ALPHABET.iter().position(|&a| a == c)? as u32;
-        acc = (acc << 6) | v;
+        let v = B64_LUT[c as usize];
+        if v == 255 {
+            return None;
+        }
+        acc = (acc << 6) | u32::from(v);
         bits += 6;
         if bits >= 8 {
             bits -= 8;
             out.push((acc >> bits) as u8);
         }
     }
-    // Canonical padding leaves 2 (one '=') or 4 (two '=') zero bits.
     if pad > 0 && acc & ((1 << bits) - 1) != 0 {
         return None;
     }
@@ -195,31 +200,26 @@ mod tests {
             assert_eq!(b64_decode(&base64(v)).unwrap(), v.to_vec());
         }
         assert_eq!(b64_decode("Zm9v").unwrap(), b"foo");
-        // strictness: bad alphabet, bad length, interior padding
         assert!(b64_decode("Zm9*").is_none());
         assert!(b64_decode("Zm9vY").is_none());
-        assert!(b64_decode("Zm9=").is_none()); // 1 leftover char
-        assert!(b64_decode("Z===").is_none()); // 3 pads
+        assert!(b64_decode("Zm9=").is_none());
+        assert!(b64_decode("Z===").is_none());
         assert!(b64_decode("Zm9vYg=d2F2ZQ==").is_none());
     }
 
     #[tokio::test]
     async fn produce_item_shapes() {
-        // happy path: channel + numeric delay_ms + base64 body
         let item = json!({"channel": "ch", "delay_ms": 5, "body": "Zm9v"});
         let (q, body) = produce_item(&item).unwrap();
         assert_eq!(q.get("channel"), Some("ch"));
         assert_eq!(q.get("delay_ms"), Some("5"));
         assert_eq!(body, b"foo");
-        // absent optional fields = the plain single-route request
         let (q, body) = produce_item(&json!({"channel": "ch"})).unwrap();
         assert_eq!(q.get("delay_ms"), None);
         assert!(body.is_empty());
-        // null delay_ms = absent; null body = empty
         let (q, _) =
             produce_item(&json!({"channel": "c", "delay_ms": null, "body": null})).unwrap();
         assert_eq!(q.get("delay_ms"), None);
-        // shape errors surface as per-item 400 texts
         assert!(produce_item(&json!({"channel": 5})).is_err());
         assert!(produce_item(&json!({"channel": "c", "body": "!!"})).is_err());
         assert!(produce_item(&json!({"channel": "c", "body": 7})).is_err());

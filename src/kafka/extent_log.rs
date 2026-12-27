@@ -15,8 +15,8 @@ use bytes::Bytes;
 use dashmap::DashMap;
 
 use crate::extent::gc::{drain_orphan_gc_queue, GcReclaimStats};
-use crate::extent::log_bridge::{ensure_tail_hydrated, 
-    append_batch, append_batches_wave, fence_and_promote_leader, fetch_range, log_bounds_snapshot,
+use crate::extent::log_bridge::{
+    append_batch, ensure_tail_hydrated, fence_and_promote_leader, fetch_range, log_bounds_snapshot,
     open_segmented_log, truncate_before, ExtentSegmentedLog, TruncateReport, WaveAppendItem,
 };
 use crate::extent::write_coalesce::ExtentLogCoalescer;
@@ -75,18 +75,34 @@ pub struct KafkaExtentPartition {
 /// Registry of active cluster-mode Kafka Extent partitions (optional hook for `elr_coalescer`/`fetch`).
 #[derive(Default)]
 pub struct KafkaExtentRegistry {
-    partitions: DashMap<(String, u32), Arc<KafkaExtentPartition>>,
+    partitions: DashMap<String, Vec<(u32, Arc<KafkaExtentPartition>)>>,
 }
 
 impl KafkaExtentRegistry {
     pub fn register(&self, part: Arc<KafkaExtentPartition>) {
-        self.partitions.insert((part.topic.clone(), part.partition), part);
+        let mut entry = self.partitions.entry(part.topic.clone()).or_default();
+        if let Some(slot) = entry.iter_mut().find(|(p, _)| *p == part.partition) {
+            slot.1 = part;
+        } else {
+            entry.push((part.partition, part));
+        }
     }
+    #[inline]
     pub fn get(&self, topic: &str, partition: u32) -> Option<Arc<KafkaExtentPartition>> {
-        self.partitions.get(&(topic.to_string(), partition)).map(|e| Arc::clone(e.value()))
+        self.partitions
+            .get(topic)
+            .and_then(|v| v.iter().find(|(p, _)| *p == partition).map(|(_, part)| Arc::clone(part)))
     }
     pub fn remove(&self, topic: &str, partition: u32) {
-        self.partitions.remove(&(topic.to_string(), partition));
+        let empty = if let Some(mut v) = self.partitions.get_mut(topic) {
+            v.retain(|(p, _)| *p != partition);
+            v.is_empty()
+        } else {
+            false
+        };
+        if empty {
+            self.partitions.remove(topic);
+        }
     }
 }
 
@@ -207,16 +223,13 @@ pub async fn kafka_extent_produce(
     }
 
     let stamped = stamp_batch_v2_offsets(raw_batch, cur_next as i64, cur_epoch as i32);
-    let topic = part.topic.clone();
-    let partition = part.partition;
-    let meta_c = Arc::clone(&part.log.meta);
     let res = append_batch(
         &part.log,
         hdr.record_count,
         hdr.first_ts,
         hdr.max_ts,
         &stamped,
-        move |seg| put_kafka_segment(&meta_c, &topic, partition, seg),
+        |seg| put_kafka_segment(&part.log.meta, &part.topic, part.partition, seg),
     )
     .await
     .map_err(|e| {
@@ -357,10 +370,8 @@ pub fn kafka_extent_fetch_group_offset(
     get_consumer_offset(meta, group, topic, partition)
 }
 
-/// High-throughput wave-coalesced Produce (`24-1`, `RPO=0`): merges concurrent callers into ONE
-/// parallel 3-replica `OP_APPEND_BATCH_AT` wave (`1x fdatasync`) + ONE wave-end Meta checkpoint.
-/// Non-idempotent batches (`producer_id < 0`) coalesce freely; idempotent batches delegate to
-/// `kafka_extent_produce` to preserve strict per-producer sequence ordering.
+/// High-throughput wave-coalesced Produce (`24-1`, `30-2`, `RPO=0`): merges concurrent callers
+/// into ONE parallel 3-replica `OP_APPEND_BATCH_AT` wave (`1x fdatasync`).
 pub async fn kafka_extent_produce_coalesced(
     part: &KafkaExtentPartition,
     raw_batch: &[u8],
@@ -370,22 +381,40 @@ pub async fn kafka_extent_produce_coalesced(
     if hdr.producer_id >= 0 {
         return kafka_extent_produce(part, raw_batch).await;
     }
+    produce_validated_coalesced(part, hdr, raw_batch.to_vec()).await
+}
+
+/// Zero-copy wave-coalesced Produce taking an owned RecordBatch v2 buffer (`30-2`, `RPO=0`).
+pub async fn kafka_extent_produce_coalesced_owned(
+    part: &KafkaExtentPartition,
+    raw_batch: Vec<u8>,
+) -> Result<KafkaExtentProduceResult, (i16, String)> {
+    let hdr = validate_record_batch_v2(&raw_batch)
+        .map_err(|code| (code, "invalid RecordBatch v2".to_string()))?;
+    if hdr.producer_id >= 0 {
+        return kafka_extent_produce(part, &raw_batch).await;
+    }
+    produce_validated_coalesced(part, hdr, raw_batch).await
+}
+
+async fn produce_validated_coalesced(
+    part: &KafkaExtentPartition,
+    hdr: RecordBatchV2Header,
+    payload: Vec<u8>,
+) -> Result<KafkaExtentProduceResult, (i16, String)> {
     let item = WaveAppendItem {
         record_count: hdr.record_count,
         ts_min: hdr.first_ts,
         ts_max: hdr.max_ts,
-        payload: raw_batch.to_vec(),
+        payload,
     };
-    let topic = part.topic.clone();
-    let partition = part.partition;
-    let meta_c = Arc::clone(&part.log.meta);
     let res = part
         .coalescer
         .submit(
             &part.log,
             item,
             |raw, off, ep| stamp_batch_v2_offsets_in_place(raw, off as i64, ep as i32),
-            move |seg| put_kafka_segment(&meta_c, &topic, partition, seg),
+            |seg| put_kafka_segment(&part.log.meta, &part.topic, part.partition, seg),
         )
         .await
         .map_err(|e| {
@@ -403,8 +432,8 @@ pub async fn kafka_extent_produce_coalesced(
     })
 }
 
-/// Pipelined multi-batch Produce (`24-1`): commits a slice of validated RecordBatch v2 frames in
-/// ONE parallel 3-replica `OP_APPEND_BATCH_AT` wave (`1x fdatasync`, `RPO=0`).
+/// Pipelined multi-batch Produce (`24-1`, `30-2`): commits a slice of validated RecordBatch v2
+/// frames through `ExtentLogCoalescer` in ONE parallel 3-replica wave (`1x fdatasync`, `RPO=0`).
 pub async fn kafka_extent_produce_batch(
     part: &KafkaExtentPartition,
     raw_batches: &[&[u8]],
@@ -420,23 +449,22 @@ pub async fn kafka_extent_produce_batch(
             payload: raw.to_vec(),
         });
     }
-    let topic = part.topic.clone();
-    let partition = part.partition;
-    let meta_c = Arc::clone(&part.log.meta);
-    let appended = append_batches_wave(
-        &part.log,
-        items,
-        |raw, off, ep| stamp_batch_v2_offsets_in_place(raw, off as i64, ep as i32),
-        move |seg| put_kafka_segment(&meta_c, &topic, partition, seg),
-    )
-    .await
-    .map_err(|e| {
-        let code = match e {
-            ExtentError::StaleEpoch { .. } => errors::NOT_LEADER_OR_FOLLOWER,
-            _ => errors::UNKNOWN_SERVER_ERROR,
-        };
-        (code, e.to_string())
-    })?;
+    let appended = part
+        .coalescer
+        .submit_batch(
+            &part.log,
+            items,
+            |raw, off, ep| stamp_batch_v2_offsets_in_place(raw, off as i64, ep as i32),
+            |seg| put_kafka_segment(&part.log.meta, &part.topic, part.partition, seg),
+        )
+        .await
+        .map_err(|e| {
+            let code = match e {
+                ExtentError::StaleEpoch { .. } => errors::NOT_LEADER_OR_FOLLOWER,
+                _ => errors::UNKNOWN_SERVER_ERROR,
+            };
+            (code, e.to_string())
+        })?;
     Ok(appended
         .into_iter()
         .map(|r| KafkaExtentProduceResult {

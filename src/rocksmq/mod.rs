@@ -29,6 +29,12 @@
 pub mod api;
 pub mod auth;
 pub mod batch;
+pub mod batch_ack_fast;
+pub mod batch_fast;
+#[cfg(test)]
+mod batch_fast_tests;
+#[cfg(test)]
+mod batch_perf_tests;
 pub mod consume_wait;
 pub mod guard;
 pub mod pending;

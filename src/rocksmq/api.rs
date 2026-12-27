@@ -115,7 +115,7 @@ pub(crate) fn server_error(detail: &str) -> HttpReply {
 /// [`MAX_DELAY_MS`] -> 400). Pure parse: the delay semantics
 /// (staging row, due visibility, fresh id at exchange) all live in
 /// `src/lite/delay.rs`.
-fn delay_ms(raw: Option<&str>) -> Result<u64, String> {
+pub(crate) fn delay_ms(raw: Option<&str>) -> Result<u64, String> {
     let Some(raw) = raw else {
         return Ok(0);
     };
