@@ -233,6 +233,10 @@ pub(crate) async fn extent_rpc_prebuilt(
 
 /// Fast non-blocking check whether `addr` is within the 200 ms dead-peer cooldown window (`27-3`).
 #[inline]
+pub(crate) fn alloc_req_id(pool: &ExtentClientPool) -> u64 {
+    pool.req_seq.fetch_add(1, Ordering::Relaxed)
+}
+
 pub(crate) fn is_peer_dead(pool: &ExtentClientPool, addr: &str) -> bool {
     pool.dead_peers.get(addr).is_some_and(|ts| ts.elapsed() < Duration::from_millis(200))
 }

@@ -53,6 +53,8 @@ mod runtime_tests;
 #[cfg(test)]
 mod gc_perf_tests;
 #[cfg(test)]
+mod round8_30_1_tests;
+#[cfg(test)]
 mod snapshot_perf_tests;
 #[cfg(test)]
 mod stream_bridge_tests;

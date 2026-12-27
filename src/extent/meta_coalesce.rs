@@ -15,7 +15,7 @@ use super::meta_schema::{
 };
 use super::types::{ExtentError, ExtentId, ExtentResult, ReplicaTarget};
 
-const MAX_META_WAVE_OPS: usize = 512;
+const MAX_META_WAVE_OPS: usize = 1024;
 const PHASE_ALIGN_TIMEOUT_MS: u64 = 2;
 const IDLE_RESET_MS: u64 = 15;
 const NUM_CAS_STRIPES: usize = 256;
@@ -217,6 +217,48 @@ impl MetaWriteCoalescer {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .take()
                 .unwrap_or_else(|| Err(ExtentError::Io("missing batch meta reply".into())));
+            out.push(item);
+        }
+        Ok(out)
+    }
+
+    /// Non-blocking atomic batch submission (`1x WriteBatch + 1x fdatasync`, `RPO=0`, `30-1`).
+    pub(crate) async fn submit_batch_async(
+        self: &Arc<Self>,
+        mp: &Arc<ExtentMetaPlane>,
+        ops: Vec<MetaWriteOp>,
+    ) -> ExtentResult<Vec<ExtentResult<MetaWriteOutcome>>> {
+        if ops.is_empty() {
+            return Ok(Vec::new());
+        }
+        for op in &ops {
+            validate_meta_op(op)?;
+        }
+        let mut rxs = Vec::with_capacity(ops.len());
+        let (leader, wake) = {
+            let mut st = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            st.urgent = true;
+            for op in ops {
+                let (tx, rx) = oneshot::channel();
+                rxs.push(rx);
+                st.queue.push_back(QueuedMetaOp { op, reply: MetaReply::Async(tx) });
+            }
+            if !st.in_flight {
+                st.in_flight = true;
+                (true, false)
+            } else {
+                let hit = st.waiting_target > 0;
+                if hit { st.waiting_target = 0; }
+                (false, hit)
+            }
+        };
+        if wake { self.target_ready.notify_one(); }
+        if leader { self.drain_async_waves(mp).await; }
+        let mut out = Vec::with_capacity(rxs.len());
+        for rx in rxs {
+            let item = rx
+                .await
+                .map_err(|_| ExtentError::Io("meta write coalescer batch channel closed".into()))?;
             out.push(item);
         }
         Ok(out)

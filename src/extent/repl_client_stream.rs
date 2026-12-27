@@ -179,16 +179,18 @@ pub async fn replicated_unlink(
     epoch: u64,
     replicas: &[ReplicaTarget],
 ) -> ExtentResult<usize> {
-    let mut removed = 0usize;
-    if replicas.iter().any(|r| r.node_id == cluster.local_node_id) {
-        let st_c = Arc::clone(&cluster.local_store);
-        if tokio::task::spawn_blocking(move || local_unlink(&st_c, extent_id, epoch))
-            .await
-            .is_ok_and(|r| r.is_ok())
-        {
-            removed += 1;
+    let has_local = replicas.iter().any(|r| r.node_id == cluster.local_node_id);
+    let local_fut = async {
+        if !has_local {
+            return 0usize;
         }
-    }
+        let st_c = Arc::clone(&cluster.local_store);
+        usize::from(
+            tokio::task::spawn_blocking(move || local_unlink(&st_c, extent_id, epoch))
+                .await
+                .is_ok_and(|r| r.is_ok()),
+        )
+    };
     let req = ExtentRequest::Unlink { extent_id, epoch };
     let futs: Vec<_> = replicas
         .iter()
@@ -200,7 +202,9 @@ pub async fn replicated_unlink(
             async move { extent_rpc(&pool, &addr, &req_c).await }
         })
         .collect();
-    for res in join_all(futs).await {
+    let (local_rm, remote_res) = tokio::join!(local_fut, join_all(futs));
+    let mut removed = local_rm;
+    for res in remote_res {
         if matches!(res, Ok(ExtentResponse::Unit)) {
             removed += 1;
         }

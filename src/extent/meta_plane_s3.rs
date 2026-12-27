@@ -202,6 +202,46 @@ pub fn delete_object_cas(
 }
 
 /// Non-blocking async 1-wave group-commit `delete_object_cas` (`24-2`, `RPO=0`).
+/// Batch-delete up to 1,000 S3 objects in 1 atomic coalesced `WriteBatch` + `1x fdatasync` (`30-1`, `RPO=0`).
+pub fn delete_objects_cas_batch(
+    mp: &ExtentMetaPlane,
+    bucket: &str,
+    keys: Vec<String>,
+) -> ExtentResult<Vec<ExtentResult<bool>>> {
+    let ops: Vec<MetaWriteOp> = keys
+        .into_iter()
+        .map(|key| MetaWriteOp::DeleteObjectCas { bucket: bucket.to_string(), key, expected_version_id: None })
+        .collect();
+    let outcomes = mp.coalescer.submit_batch_sync(mp, ops)?;
+    Ok(outcomes
+        .into_iter()
+        .map(|r| match r? {
+            MetaWriteOutcome::Deleted(b) => Ok(b),
+            _ => Err(ExtentError::Protocol("unexpected batch delete outcome".into())),
+        })
+        .collect())
+}
+
+/// Async batch-delete up to 1,000 S3 objects in 1 atomic coalesced wave (`30-1`, `RPO=0`).
+pub async fn delete_objects_cas_batch_async(
+    mp: &Arc<ExtentMetaPlane>,
+    bucket: &str,
+    keys: Vec<String>,
+) -> ExtentResult<Vec<ExtentResult<bool>>> {
+    let ops: Vec<MetaWriteOp> = keys
+        .into_iter()
+        .map(|key| MetaWriteOp::DeleteObjectCas { bucket: bucket.to_string(), key, expected_version_id: None })
+        .collect();
+    let outcomes = mp.coalescer.submit_batch_async(mp, ops).await?;
+    Ok(outcomes
+        .into_iter()
+        .map(|r| match r? {
+            MetaWriteOutcome::Deleted(b) => Ok(b),
+            _ => Err(ExtentError::Protocol("unexpected batch delete outcome".into())),
+        })
+        .collect())
+}
+
 pub async fn delete_object_cas_async(
     mp: &Arc<ExtentMetaPlane>,
     bucket: &str,

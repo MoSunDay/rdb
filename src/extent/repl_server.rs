@@ -9,9 +9,10 @@ use tokio::sync::watch;
 
 use super::local_store::{
     local_append, local_append_at, local_append_batch_at, local_append_batch_at_opts,
-    local_fence_epoch, local_read_into_slice, local_read_range, local_seal, local_stat, local_sync_extent,
-    local_unlink, LocalExtentStore,
+    local_create_and_seal_batch, local_fence_epoch, local_has_extent, local_read_into_slice,
+    local_read_range, local_seal, local_stat, local_sync_extent, local_unlink, LocalExtentStore,
 };
+use super::segment_codec::FILE_HEADER_LEN;
 use super::repl_proto::{
     decode_request, error_to_response, send_bytes_response_vectored, send_response_vectored, unwrap_body_owned,
     unwrap_body_reuse, ExtentRequest,
@@ -349,8 +350,14 @@ async fn dispatch_append_batch_zero_copy(
         return (resp, body);
     }
     let res = tokio::task::spawn_blocking(move || {
-        let out = local_append_batch_at_opts(&store, extent_id, epoch, base_frame_off, chunk_count, &body[32..32 + len], sync, seal_after)
-            .map(|()| ExtentResponse::Unit);
+        let frames = &body[32..32 + len];
+        let out = if seal_after && base_frame_off == FILE_HEADER_LEN && !local_has_extent(&store, extent_id) {
+            local_create_and_seal_batch(&store, extent_id, epoch, chunk_count, frames, sync)
+                .map(|()| ExtentResponse::Unit)
+        } else {
+            local_append_batch_at_opts(&store, extent_id, epoch, base_frame_off, chunk_count, frames, sync, seal_after)
+                .map(|()| ExtentResponse::Unit)
+        };
         (out, body)
     })
     .await;

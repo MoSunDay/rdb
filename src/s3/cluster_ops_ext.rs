@@ -12,7 +12,7 @@ use tokio::net::TcpStream;
 
 use crate::extent::meta_coalesce::{copy_object_atomic, CopyObjectAtomicReq};
 use crate::extent::meta_plane::{
-    delete_object_cas_async, get_bucket, mark_orphan_chunks_dead,
+    delete_objects_cas_batch_async, get_bucket, mark_orphan_chunks_dead,
 };
 use crate::extent::types::ExtentError;
 use crate::extent::meta_schema::{ChunkRef, ObjectManifest, INLINE_MAX_BYTES};
@@ -311,27 +311,44 @@ pub(crate) async fn delete_objects_cluster(
     let Some((quiet, keys)) = parse_delete_objects_xml(xml_str) else {
         return error_reply(400, "MalformedXML", "malformed DeleteObjects XML", resource);
     };
-    let mut out = format!("{XML_DECL}<DeleteResult xmlns=\"{NS}\">");
-    for key in keys {
-        if !object::valid_key(&key) {
-            out.push_str(&format!(
-                "<Error><Key>{}</Key><Code>InvalidArgument</Code><Message>invalid key</Message></Error>",
-                xml::escape(&key)
-            ));
-            continue;
+    let mut valid_keys = Vec::with_capacity(keys.len());
+    let mut valid_pos = Vec::with_capacity(keys.len());
+    for (idx, key) in keys.iter().enumerate() {
+        if object::valid_key(key) {
+            valid_keys.push(key.clone());
+            valid_pos.push(idx);
         }
+    }
+    let batch_res = match delete_objects_cas_batch_async(&be.meta, &req.bucket, valid_keys.clone()).await {
+        Ok(r) => r,
+        Err(e) => return map_ext_err(&e, resource),
+    };
+    for key in &valid_keys {
         be.meta_cache.remove(&(req.bucket.clone(), key.clone()));
-        match delete_object_cas_async(&be.meta, &req.bucket, &key, None).await {
-            Ok(_) => {
+    }
+    let mut outcomes: Vec<Option<Result<bool, String>>> = (0..keys.len()).map(|_| None).collect();
+    for (idx, res) in valid_pos.into_iter().zip(batch_res) {
+        outcomes[idx] = Some(res.map_err(|e| e.to_string()));
+    }
+    let mut out = format!("{XML_DECL}<DeleteResult xmlns=\"{NS}\">");
+    for (key, slot) in keys.into_iter().zip(outcomes) {
+        match slot {
+            None => {
+                out.push_str(&format!(
+                    "<Error><Key>{}</Key><Code>InvalidArgument</Code><Message>invalid key</Message></Error>",
+                    xml::escape(&key)
+                ));
+            }
+            Some(Ok(_)) => {
                 if !quiet {
                     out.push_str(&format!("<Deleted><Key>{}</Key></Deleted>", xml::escape(&key)));
                 }
             }
-            Err(e) => {
+            Some(Err(msg)) => {
                 out.push_str(&format!(
                     "<Error><Key>{}</Key><Code>InternalError</Code><Message>{}</Message></Error>",
                     xml::escape(&key),
-                    xml::escape(&e.to_string())
+                    xml::escape(&msg)
                 ));
             }
         }

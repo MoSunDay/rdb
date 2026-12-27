@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
-use super::super::dir_sync::{trigger_dir_sync, wait_dir_sync};
+use super::super::dir_sync::trigger_dir_sync;
 use super::super::segment_codec::{
     encode_file_header, extent_path, map_io, validate_packed_frames, FILE_HEADER_LEN,
 };
@@ -199,7 +199,7 @@ pub fn local_unlink(store: &LocalExtentStore, extent_id: ExtentId, epoch: u64) -
     if path.exists() {
         fs::remove_file(&path).map_err(map_io)?;
         if store.cfg.sync_mode == SyncMode::Full {
-            let _ = wait_dir_sync(&store.dir_syncer, trigger_dir_sync(&store.dir_syncer));
+            let _ = trigger_dir_sync(&store.dir_syncer);
         }
     }
     Ok(())

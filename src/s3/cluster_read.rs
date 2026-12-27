@@ -7,11 +7,15 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 
-use crate::extent::meta_plane::{get_bucket, get_object, list_objects_ordered, ExtentMetaPlane};
-use crate::extent::meta_schema::{ChunkRef, ObjectManifest};
+use crate::extent::local_store::local_read_into_slice;
+use crate::extent::meta_plane::{
+    get_bucket, get_extent_meta, get_object, list_objects_ordered, ExtentMetaPlane,
+};
+use crate::extent::meta_schema::{ChunkRef, ExtentMeta, ObjectManifest};
 use crate::extent::read_router::smart_read_range;
 use crate::extent::repl_client::ReplicatedExtentCluster;
-use crate::extent::types::{ExtentId, ReplicaTarget};
+use crate::extent::tiering::ec_read_range;
+use crate::extent::types::{ExtentError, ExtentId, ReplicaTarget};
 
 /// Hard per-slice cap (256 KiB): paired with a 1-slot bounded channel, total in-flight
 /// bytes per connection are mathematically bounded to `<= 2 * 256 KiB = 512 KiB/conn`.
@@ -214,37 +218,113 @@ pub(crate) async fn stream_extent_body_to_writer<W: AsyncWrite + Unpin>(
         }
         logical_pos = ch_end;
     }
-    let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<Vec<u8>, String>>(1);
+    let step_usize = cluster.cfg.stream_chunk_bytes.clamp(4096, MAX_STREAM_SLICE_BYTES);
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<(Vec<u8>, usize), String>>(1);
+    let (rec_tx, mut rec_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(2);
+    let _ = rec_tx.try_send(vec![0u8; step_usize]);
+    let _ = rec_tx.try_send(vec![0u8; step_usize]);
     let cur_bytes = Arc::new(AtomicUsize::new(0));
     let cur_c = Arc::clone(&cur_bytes);
     let peak_c = peak_in_flight;
     let cluster_c = Arc::clone(cluster);
     let meta_c = Arc::clone(meta);
     let reader_task = tokio::spawn(async move {
-        let step = cluster_c.cfg.stream_chunk_bytes.clamp(4096, MAX_STREAM_SLICE_BYTES) as u64;
+        let step = step_usize as u64;
+        let mut cached_em: Option<(ExtentId, Option<ExtentMeta>)> = None;
         for (eid, base_off, sub_len, replicas) in plan {
-            let mut pos = 0u64;
-            while pos < sub_len {
-                let Ok(permit) = tx.reserve().await else {
-                    return;
-                };
-                let take = (sub_len - pos).min(step) as usize;
-                match smart_read_range(&cluster_c, &meta_c, eid, base_off + pos, take, None, &replicas).await {
-                    Ok(chunk) => {
-                        let n = chunk.len();
-                        if n == 0 {
-                            permit.send(Err("unexpected short read on extent stream".into()));
+            let em_opt = match &cached_em {
+                Some((cid, em)) if *cid == eid => em.clone(),
+                _ => {
+                    let loaded = match get_extent_meta(&meta_c, eid) {
+                        Ok(m) => m,
+                        Err(e) => {
+                            let _ = tx.send(Err(e.to_string())).await;
                             return;
                         }
+                    };
+                    cached_em = Some((eid, loaded.clone()));
+                    loaded
+                }
+            };
+            let is_local = replicas.iter().any(|r| r.node_id == cluster_c.local_node_id);
+            let mut pos = 0u64;
+            while pos < sub_len {
+                let Ok(permit) = tx.reserve().await else { return; };
+                let Some(mut buf) = rec_rx.recv().await else { return; };
+                let take = (sub_len - pos).min(step) as usize;
+                let off = base_off + pos;
+                let fill_res: Result<usize, String> = if let Some(ref em) = em_opt {
+                    if em.ec_stripe.is_some() {
+                        ec_read_range(&cluster_c, em, off, take)
+                            .await
+                            .map(|v| {
+                                let n = v.len();
+                                buf[..n].copy_from_slice(&v);
+                                n
+                            })
+                            .map_err(|e| e.to_string())
+                    } else if is_local {
+                        match local_read_into_slice(&cluster_c.local_store, eid, off, &mut buf[..take], None) {
+                            Ok(()) => Ok(take),
+                            Err(ExtentError::NotFound(_)) => {
+                                smart_read_range(&cluster_c, &meta_c, eid, off, take, None, &replicas)
+                                    .await
+                                    .map(|v| {
+                                        let n = v.len();
+                                        buf[..n].copy_from_slice(&v);
+                                        n
+                                    })
+                                    .map_err(|e| e.to_string())
+                            }
+                            Err(e) => Err(e.to_string()),
+                        }
+                    } else {
+                        smart_read_range(&cluster_c, &meta_c, eid, off, take, None, &replicas)
+                            .await
+                            .map(|v| {
+                                let n = v.len();
+                                buf[..n].copy_from_slice(&v);
+                                n
+                            })
+                            .map_err(|e| e.to_string())
+                    }
+                } else if is_local {
+                    match local_read_into_slice(&cluster_c.local_store, eid, off, &mut buf[..take], None) {
+                        Ok(()) => Ok(take),
+                        Err(_) => smart_read_range(&cluster_c, &meta_c, eid, off, take, None, &replicas)
+                            .await
+                            .map(|v| {
+                                let n = v.len();
+                                buf[..n].copy_from_slice(&v);
+                                n
+                            })
+                            .map_err(|e| e.to_string()),
+                    }
+                } else {
+                    smart_read_range(&cluster_c, &meta_c, eid, off, take, None, &replicas)
+                        .await
+                        .map(|v| {
+                            let n = v.len();
+                            buf[..n].copy_from_slice(&v);
+                            n
+                        })
+                        .map_err(|e| e.to_string())
+                };
+                match fill_res {
+                    Ok(0) => {
+                        permit.send(Err("unexpected short read on extent stream".into()));
+                        return;
+                    }
+                    Ok(n) => {
                         pos += n as u64;
                         let now = cur_c.fetch_add(n, Ordering::AcqRel) + n;
                         if let Some(ref p) = peak_c {
                             p.fetch_max(now, Ordering::AcqRel);
                         }
-                        permit.send(Ok(chunk));
+                        permit.send(Ok((buf, n)));
                     }
-                    Err(e) => {
-                        permit.send(Err(e.to_string()));
+                    Err(msg) => {
+                        permit.send(Err(msg));
                         return;
                     }
                 }
@@ -254,11 +334,10 @@ pub(crate) async fn stream_extent_body_to_writer<W: AsyncWrite + Unpin>(
     let mut write_err: Option<std::io::Error> = None;
     while let Some(item) = rx.recv().await {
         match item {
-            Ok(buf) => {
-                let n = buf.len();
-                let res = tokio::time::timeout(rem(), writer.write_all(&buf)).await;
-                drop(buf);
+            Ok((buf, n)) => {
+                let res = tokio::time::timeout(rem(), writer.write_all(&buf[..n])).await;
                 cur_bytes.fetch_sub(n, Ordering::AcqRel);
+                let _ = rec_tx.try_send(buf);
                 match res {
                     Ok(Ok(())) => {}
                     Ok(Err(e)) => {
