@@ -286,3 +286,31 @@ def evaluate_round5_20x_gates(data: Dict[str, Any]) -> List[str]:
     }
     rules = [(k, ops.get(k, ">="), v) for k, v in ROUND5_20X_THRESHOLDS.items()]
     return _check_rules("round5", metrics, rules, require_all=True)
+
+
+ROUND6_20X_THRESHOLDS: Dict[str, float] = {
+    "kafka_3rep_produce_rpo0_mb_s": 300.0,
+    "kafka_3rep_fetch_mb_s": 1500.0,
+    "kafka_write_amp": 1.05,
+    "cf_kv_payload_leak_keys": 0.0,
+    "s3_inline_4k_put_c32_ops_s": 8000.0,
+    "s3_multipart_16m_put_mb_s": 550.0,
+    "s3_list_objects_v2_10k_ms": 5.0,
+    "rs_4_2_encode_mb_s": 2000.0,
+    "rs_6_3_encode_mb_s": 2000.0,
+    "rs_4_2_storage_ratio": 1.50,
+    "ec_6node_dual_kill_read_mb_s": 1000.0,
+    "round6_all_integrity_ok": 1.0,
+}
+
+
+def evaluate_round6_20x_gates(data: Dict[str, Any]) -> List[str]:
+    metrics = data.get("round6_metrics", data)
+    ops = {
+        "kafka_write_amp": "<=",
+        "cf_kv_payload_leak_keys": "<=",
+        "s3_list_objects_v2_10k_ms": "<=",
+        "rs_4_2_storage_ratio": "<=",
+    }
+    rules = [(k, ops.get(k, ">="), v) for k, v in ROUND6_20X_THRESHOLDS.items()]
+    return _check_rules("round6", metrics, rules, require_all=True)
