@@ -11,6 +11,7 @@ mod cross_protocol_sql_parity_e2e;
 mod embedded_e2e;
 mod hrana_e2e;
 mod mysql_compat_e2e;
+mod pg_wire_deep_e2e;
 mod pg_wire_e2e;
 #[cfg(feature = "legacy-raft")]
 mod sql_2pc_e2e;
@@ -55,5 +56,6 @@ mod sql_types_e2e;
 mod sql_upsert_cluster_e2e;
 mod sql_upsert_e2e;
 mod sql_vector_e2e;
+mod sqlite_proxy_cabi_chaos_e2e;
 mod starrocks_model_e2e;
 mod txn_semantics_e2e;

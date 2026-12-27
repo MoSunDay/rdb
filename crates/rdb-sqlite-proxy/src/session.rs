@@ -41,6 +41,35 @@ fn is_dml_sql(sql: &str) -> bool {
     matches!(kw.as_str(), "INSERT" | "UPDATE" | "DELETE" | "REPLACE")
 }
 
+fn sql_leading_keyword(sql: &str) -> String {
+    let mut s = sql.trim_start();
+    loop {
+        if let Some(rest) = s.strip_prefix("--") {
+            s = rest.split_once('\n').map_or("", |(_, r)| r).trim_start();
+        } else if let Some(rest) = s.strip_prefix("/*") {
+            s = rest.split_once("*/").map_or("", |(_, r)| r).trim_start();
+        } else {
+            break;
+        }
+    }
+    s.chars()
+        .take_while(|c| c.is_ascii_alphabetic())
+        .collect::<String>()
+        .to_ascii_uppercase()
+}
+
+fn is_stale_baton_err(err: &RdbError) -> bool {
+    match err {
+        RdbError::Protocol(s) => {
+            s.contains("STREAM_EXPIRED")
+                || s.contains("BATON_INVALID")
+                || s.contains("baton stream")
+                || s.contains("invalid baton")
+        }
+        _ => false,
+    }
+}
+
 static SHARED_RT: OnceLock<Runtime> = OnceLock::new();
 
 fn proxy_runtime() -> &'static Runtime {
@@ -75,6 +104,7 @@ pub struct SqliteFileProxy {
     last_changes: AtomicU64,
     last_rowid: AtomicI64,
     busy_timeout_ms: AtomicU64,
+    in_txn: std::sync::atomic::AtomicBool,
     closed: std::sync::atomic::AtomicBool,
 }
 
@@ -124,6 +154,7 @@ impl SqliteFileProxy {
             last_changes: AtomicU64::new(0),
             last_rowid: AtomicI64::new(0),
             busy_timeout_ms: AtomicU64::new(5_000),
+            in_txn: std::sync::atomic::AtomicBool::new(false),
             closed: std::sync::atomic::AtomicBool::new(false),
         })
     }
@@ -147,6 +178,26 @@ impl SqliteFileProxy {
     /// Async single parameterized statement execution over persistent Hrana baton.
     /// On `unix://`, shares the pinned `SyncUdsRdbpConn` with `execute_sync` (`18-1`)
     /// so mixed sync/async transactions never hit `400 BadBaton`.
+    fn update_txn_state(&self, sql: &str) {
+        match sql_leading_keyword(sql).as_str() {
+            "BEGIN" => self.in_txn.store(true, Ordering::Release),
+            "COMMIT" | "END" => self.in_txn.store(false, Ordering::Release),
+            "ROLLBACK" if !sql.to_ascii_uppercase().contains(" TO ") => {
+                self.in_txn.store(false, Ordering::Release);
+            }
+            _ => {}
+        }
+    }
+
+    fn reset_stale_session(&self) -> bool {
+        *self.baton.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        #[cfg(unix)]
+        if let Some(uds_mu) = &self.sync_uds {
+            uds_mu.lock().unwrap_or_else(|e| e.into_inner()).close_stream();
+        }
+        self.in_txn.swap(false, Ordering::AcqRel)
+    }
+
     pub async fn execute_async(
         &self,
         sql: &str,
@@ -175,6 +226,7 @@ impl SqliteFileProxy {
         #[cfg(not(unix))]
         let out = hrana_execute(&self.transport, cur_baton.as_deref(), true, sql, params).await?;
         *self.baton.lock().unwrap_or_else(|e| e.into_inner()) = out.baton;
+        self.update_txn_state(sql);
         if is_dml_sql(sql) || out.affected > 0 {
             self.last_changes.store(out.affected, Ordering::Relaxed);
         }
@@ -249,11 +301,23 @@ impl SqliteFileProxy {
                 ));
             }
             let cur_baton = self.baton.lock().unwrap_or_else(|e| e.into_inner()).clone();
-            let out = {
+            let first_res = {
                 let mut conn = uds_mu.lock().unwrap_or_else(|e| e.into_inner());
-                hrana_execute_sync_uds(&mut conn, cur_baton.as_deref(), true, sql, params)?
+                hrana_execute_sync_uds(&mut conn, cur_baton.as_deref(), true, sql, params)
+            };
+            let out = match first_res {
+                Ok(ok) => ok,
+                Err(err) if cur_baton.is_some() && is_stale_baton_err(&err) => {
+                    if self.reset_stale_session() {
+                        return Err(err);
+                    }
+                    let mut conn = uds_mu.lock().unwrap_or_else(|e| e.into_inner());
+                    hrana_execute_sync_uds(&mut conn, None, true, sql, params)?
+                }
+                Err(err) => return Err(err),
             };
             *self.baton.lock().unwrap_or_else(|e| e.into_inner()) = out.baton;
+            self.update_txn_state(sql);
             if is_dml_sql(sql) || out.affected > 0 {
                 self.last_changes.store(out.affected, Ordering::Relaxed);
             }
@@ -285,11 +349,25 @@ impl SqliteFileProxy {
                 ));
             }
             let cur_baton = self.baton.lock().unwrap_or_else(|e| e.into_inner()).clone();
-            let out = {
+            let first_res = {
                 let mut conn = uds_mu.lock().unwrap_or_else(|e| e.into_inner());
-                hrana_execute_pipeline_sync_uds(&mut conn, cur_baton.as_deref(), true, stmts)?
+                hrana_execute_pipeline_sync_uds(&mut conn, cur_baton.as_deref(), true, stmts)
+            };
+            let out = match first_res {
+                Ok(ok) => ok,
+                Err(err) if cur_baton.is_some() && is_stale_baton_err(&err) => {
+                    if self.reset_stale_session() {
+                        return Err(err);
+                    }
+                    let mut conn = uds_mu.lock().unwrap_or_else(|e| e.into_inner());
+                    hrana_execute_pipeline_sync_uds(&mut conn, None, true, stmts)?
+                }
+                Err(err) => return Err(err),
             };
             *self.baton.lock().unwrap_or_else(|e| e.into_inner()) = out.baton;
+            for (s, _) in stmts {
+                self.update_txn_state(s);
+            }
             for ((stmt_sql, _), res) in stmts.iter().zip(&out.results) {
                 if is_dml_sql(stmt_sql) || res.affected > 0 {
                     self.last_changes.store(res.affected, Ordering::Relaxed);
