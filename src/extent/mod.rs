@@ -14,6 +14,7 @@
 pub mod erasure;
 pub(crate) mod erasure_simd;
 pub mod gc;
+pub(crate) mod dir_sync;
 pub mod local_store;
 pub mod log_bridge;
 mod log_codec;
@@ -25,6 +26,8 @@ pub mod read_router;
 pub(crate) mod segment_codec;
 pub mod repl_client;
 pub(crate) mod repl_pool;
+pub(crate) mod par_pool;
+pub(crate) mod wire_lz4;
 pub mod repl_proto;
 pub mod repl_server;
 pub mod runtime;
@@ -45,6 +48,8 @@ mod meta_tests;
 mod read_router_tests;
 #[cfg(test)]
 mod runtime_tests;
+#[cfg(test)]
+mod snapshot_perf_tests;
 #[cfg(test)]
 mod stream_bridge_tests;
 #[cfg(test)]

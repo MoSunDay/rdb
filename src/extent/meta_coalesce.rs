@@ -13,8 +13,9 @@ use crate::storage_port;
 
 use super::meta_plane::{alloc_version_id, apply_chunk_ref_deltas_map, now_ms, ExtentMetaPlane};
 use super::meta_schema::{
-    decode_object_manifest, encode_object_manifest, mp_part_key, mp_session_key, object_key, MultipartPartMeta,
-    ObjectManifest, INLINE_MAX_BYTES, META_CF,
+    decode_object_manifest, encode_object_manifest, extent_ledger_key, gc_queue_key, mp_part_key,
+    mp_session_key, object_key, snapshot_key, ExtentMeta, GcQueueEntry, MultipartPartMeta,
+    ObjectManifest, SnapshotManifest, INLINE_MAX_BYTES, META_CF,
 };
 use super::types::{ExtentError, ExtentId, ExtentResult};
 
@@ -38,6 +39,7 @@ pub(crate) enum MetaWriteOp {
     DeleteObjectCas { bucket: String, key: String, expected_version_id: Option<u64> },
     PutMpPart { bucket: String, upload_id: String, part: MultipartPartMeta },
     CompleteMultipart { bucket: String, upload_id: String, manifest: ObjectManifest, part_numbers: Vec<u32> },
+    CommitSnapshot { sealed_em: ExtentMeta, snap: SnapshotManifest, old_obsolete: Vec<ExtentMeta>, gc_entries: Vec<GcQueueEntry> },
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -314,6 +316,42 @@ fn execute_meta_wave(mp: &ExtentMetaPlane, ops: Vec<MetaWriteOp>) -> Vec<ExtentR
                 batch_put(&mut wb, META_CF, ok_key.clone(), enc);
                 overlay.insert(ok_key, Some(manifest));
                 out.push(Ok(MetaWriteOutcome::PutVersion(ver)));
+            }
+            MetaWriteOp::CommitSnapshot { sealed_em, snap, old_obsolete, gc_entries } => {
+                let mut enc_err = None;
+                let mut rows: Vec<(Vec<u8>, Vec<u8>)> = Vec::with_capacity(2 + old_obsolete.len() + gc_entries.len());
+                match serde_json::to_vec(&sealed_em) {
+                    Ok(v) => rows.push((extent_ledger_key(sealed_em.extent_id), v)),
+                    Err(e) => enc_err = Some(ExtentError::Protocol(format!("meta encode: {e}"))),
+                }
+                if enc_err.is_none() {
+                    match serde_json::to_vec(&snap) {
+                        Ok(v) => rows.push((snapshot_key(&snap.namespace, &snap.name), v)),
+                        Err(e) => enc_err = Some(ExtentError::Protocol(format!("meta encode: {e}"))),
+                    }
+                }
+                for em in old_obsolete {
+                    if enc_err.is_some() { break; }
+                    match serde_json::to_vec(&em) {
+                        Ok(v) => rows.push((extent_ledger_key(em.extent_id), v)),
+                        Err(e) => enc_err = Some(ExtentError::Protocol(format!("meta encode: {e}"))),
+                    }
+                }
+                for gc in gc_entries {
+                    if enc_err.is_some() { break; }
+                    match serde_json::to_vec(&gc) {
+                        Ok(v) => rows.push((gc_queue_key(gc.extent_id), v)),
+                        Err(e) => enc_err = Some(ExtentError::Protocol(format!("meta encode: {e}"))),
+                    }
+                }
+                if let Some(e) = enc_err {
+                    out.push(Err(e));
+                    continue;
+                }
+                for (k, v) in rows {
+                    batch_put(&mut wb, META_CF, k, v);
+                }
+                out.push(Ok(MetaWriteOutcome::Unit));
             }
             MetaWriteOp::DeleteObjectCas { bucket, key, expected_version_id } => {
                 let _s = mp.coalescer.lock_stripe(&bucket, &key);

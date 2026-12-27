@@ -190,6 +190,19 @@ pub fn mark_orphan_chunks_dead(
     }
     storage_port::kv_write_batch(&mp.port, wb).map_err(map_port)
 }
+/// Async group-committed atomic snapshot commit via `MetaWriteCoalescer` (`27-1`, `RPO=0`).
+pub async fn commit_snapshot_coalesced(
+    mp: &Arc<ExtentMetaPlane>,
+    sealed_em: ExtentMeta,
+    snap: SnapshotManifest,
+    old_obsolete: Vec<ExtentMeta>,
+    gc_entries: Vec<GcQueueEntry>,
+) -> ExtentResult<()> {
+    mp.coalescer
+        .submit_async(mp, MetaWriteOp::CommitSnapshot { sealed_em, snap, old_obsolete, gc_entries })
+        .await
+        .map(|_| ())
+}
 
 /// Atomically write/overwrite an S3 [`ObjectManifest`] with 256-stripe CAS & 1-wave group-commit (`RPO=0`).
 pub fn put_object_cas(
@@ -516,6 +529,25 @@ pub fn get_amqp_cursor(mp: &ExtentMetaPlane, vhost: &str, queue: &str) -> Extent
 }
 pub fn put_snapshot_manifest(mp: &ExtentMetaPlane, snap: &SnapshotManifest) -> ExtentResult<()> {
     storage_port::kv_put(&mp.port, META_CF, &snapshot_key(&snap.namespace, &snap.name), &enc(snap)?).map_err(map_port)
+}
+/// Atomically commit sealed `ExtentMeta`, new `SnapshotManifest`, and obsolete-extent GC entries (`27-1`).
+pub fn commit_snapshot_atomic(
+    mp: &ExtentMetaPlane,
+    sealed_em: &ExtentMeta,
+    snap: &SnapshotManifest,
+    old_obsolete: &[ExtentMeta],
+    gc_entries: &[GcQueueEntry],
+) -> ExtentResult<()> {
+    let mut wb = new_batch();
+    batch_put(&mut wb, META_CF, extent_ledger_key(sealed_em.extent_id), enc(sealed_em)?);
+    batch_put(&mut wb, META_CF, snapshot_key(&snap.namespace, &snap.name), enc(snap)?);
+    for em in old_obsolete {
+        batch_put(&mut wb, META_CF, extent_ledger_key(em.extent_id), enc(em)?);
+    }
+    for gc in gc_entries {
+        batch_put(&mut wb, META_CF, gc_queue_key(gc.extent_id), enc(gc)?);
+    }
+    storage_port::kv_write_batch(&mp.port, wb).map_err(map_port)
 }
 pub fn get_snapshot_manifest(mp: &ExtentMetaPlane, namespace: &str, name: &str) -> ExtentResult<Option<SnapshotManifest>> {
     match storage_port::kv_get(&mp.port, META_CF, &snapshot_key(namespace, name)).map_err(map_port)? {

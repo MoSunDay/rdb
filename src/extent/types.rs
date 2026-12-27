@@ -164,3 +164,65 @@ pub fn error_to_code(err: &ExtentError) -> u8 {
         ExtentError::Io(_) => 9,
     }
 }
+
+const fn gf2_matrix_times(mat: &[u32; 32], mut vec: u32) -> u32 {
+    let mut sum = 0u32;
+    let mut idx = 0usize;
+    while vec != 0 {
+        if (vec & 1) != 0 {
+            sum ^= mat[idx];
+        }
+        vec >>= 1;
+        idx += 1;
+    }
+    sum
+}
+
+const fn gf2_matrix_square(mat: &[u32; 32]) -> [u32; 32] {
+    let mut sq = [0u32; 32];
+    let mut n = 0usize;
+    while n < 32 {
+        sq[n] = gf2_matrix_times(mat, mat[n]);
+        n += 1;
+    }
+    sq
+}
+
+/// Precomputed GF(2) Castagnoli (`0x82F63B78`) shift matrices for `2^k` zero-bytes (`k = 0..32`).
+const CRC32C_POW2_MATS: [[u32; 32]; 32] = {
+    const POLY_CRC32C: u32 = 0x82F6_3B78;
+    let mut m1 = [0u32; 32];
+    m1[0] = POLY_CRC32C;
+    let mut i = 1usize;
+    while i < 32 {
+        m1[i] = 1u32 << (i - 1);
+        i += 1;
+    }
+    // 1 byte = 8 bits -> 3 squarings from 1-bit operator
+    let m2 = gf2_matrix_square(&m1);
+    let m4 = gf2_matrix_square(&m2);
+    let mut cur = gf2_matrix_square(&m4);
+    let mut table = [[0u32; 32]; 32];
+    let mut bit = 0usize;
+    while bit < 32 {
+        table[bit] = cur;
+        cur = gf2_matrix_square(&cur);
+        bit += 1;
+    }
+    table
+};
+
+/// Exact GF(2) Castagnoli CRC-32C combination (`crc32c(concat(a, b))`) using compile-time
+/// precomputed shift matrices (`O(popcount(len2))`, ~10 ns for power-of-2 chunk sizes, `27-1`).
+#[inline]
+pub fn extent_crc32c_combine(mut crc1: u32, crc2: u32, mut len2: usize) -> u32 {
+    let mut bit = 0usize;
+    while len2 != 0 && bit < 32 {
+        if (len2 & 1) != 0 {
+            crc1 = gf2_matrix_times(&CRC32C_POW2_MATS[bit], crc1);
+        }
+        len2 >>= 1;
+        bit += 1;
+    }
+    crc1 ^ crc2
+}

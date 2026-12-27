@@ -7,7 +7,7 @@
 use std::fs::{self, File, OpenOptions};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
 use dashmap::DashMap;
@@ -16,6 +16,7 @@ use super::segment_codec::{
     encode_file_header, extent_path, map_io, pack_chunk_frames_with_prefix, parse_extent_filename,
     replay_segment, validate_packed_frames, write_chunk_frame, CHUNK_HEADER_LEN, CHUNK_TRAILER_LEN, FILE_HEADER_LEN,
 };
+use super::dir_sync::{open_dir_syncer, trigger_dir_sync, wait_dir_sync, DirSyncer};
 use super::repl_proto::BATCH_WIRE_PREFIX_LEN;
 use super::types::{
     extent_crc32c, ChunkSlice, ExtentConfig, ExtentError, ExtentId, ExtentResult, ExtentStat,
@@ -40,6 +41,7 @@ struct ExtentHandle {
     state: AtomicU8,
     epoch: AtomicU64,
     durable_len: AtomicU64,
+    dir_synced: AtomicBool,
     cursor: Mutex<ExtentCursor>,
     sync_mu: Mutex<SyncState>,
     sync_cv: Condvar,
@@ -53,12 +55,7 @@ pub struct LocalExtentStore {
     pub(crate) cfg: ExtentConfig,
     extents: DashMap<ExtentId, Arc<ExtentHandle>>,
     open_mu: Mutex<()>,
-}
-
-fn sync_dir(dir: &Path) {
-    if let Ok(d) = File::open(dir) {
-        let _ = d.sync_all();
-    }
+    dir_syncer: Arc<DirSyncer>,
 }
 
 fn new_handle(
@@ -68,6 +65,7 @@ fn new_handle(
     epoch: u64,
     valid_len: u64,
     chunk_count: u64,
+    dir_synced: bool,
 ) -> ExtentHandle {
     ExtentHandle {
         extent_id,
@@ -75,6 +73,7 @@ fn new_handle(
         state: AtomicU8::new(state as u8),
         epoch: AtomicU64::new(epoch),
         durable_len: AtomicU64::new(valid_len),
+        dir_synced: AtomicBool::new(dir_synced),
         cursor: Mutex::new(ExtentCursor { write_off: valid_len, chunk_count }),
         sync_mu: Mutex::new(SyncState {
             in_progress: false,
@@ -97,7 +96,7 @@ pub fn open_local_extent_store(root: &Path, cfg: ExtentConfig) -> ExtentResult<A
         let name = entry.file_name().to_string_lossy().into_owned();
         if let Some(id) = parse_extent_filename(&name) {
             if let Some(seg) = replay_segment(&entry.path())? {
-                let h = new_handle(seg.extent_id, seg.file, seg.state, seg.epoch, seg.valid_len, seg.chunk_count);
+                let h = new_handle(seg.extent_id, seg.file, seg.state, seg.epoch, seg.valid_len, seg.chunk_count, true);
                 extents.insert(id, Arc::new(h));
             }
         }
@@ -107,6 +106,7 @@ pub fn open_local_extent_store(root: &Path, cfg: ExtentConfig) -> ExtentResult<A
         cfg,
         extents,
         open_mu: Mutex::new(()),
+        dir_syncer: open_dir_syncer(root)?,
     }))
 }
 
@@ -132,11 +132,7 @@ fn get_or_create_extent(
         .map_err(map_io)?;
     let hdr = encode_file_header(extent_id, epoch, ExtentState::Open);
     f.write_all_at(&hdr, 0).map_err(map_io)?;
-    if store.cfg.sync_mode == SyncMode::Full {
-        f.sync_data().map_err(map_io)?;
-        sync_dir(&store.root);
-    }
-    let handle = Arc::new(new_handle(extent_id, f, ExtentState::Open, epoch, FILE_HEADER_LEN, 0));
+    let handle = Arc::new(new_handle(extent_id, f, ExtentState::Open, epoch, FILE_HEADER_LEN, 0, false));
     store.extents.insert(extent_id, Arc::clone(&handle));
     Ok(handle)
 }
@@ -181,9 +177,21 @@ fn coalesce_sync(store: &LocalExtentStore, handle: &ExtentHandle) -> ExtentResul
 
     loop {
         let target_gen = handle.sync_mu.lock().unwrap_or_else(std::sync::PoisonError::into_inner).queued_gen;
-        let res = handle.file.sync_data();
+        let dir_gen = if !handle.dir_synced.swap(true, Ordering::AcqRel) {
+            Some(trigger_dir_sync(&store.dir_syncer))
+        } else {
+            None
+        };
+        let mut res = handle.file.sync_data().map_err(|e| e.to_string());
+        if let Some(g) = dir_gen {
+            if let Err(e) = wait_dir_sync(&store.dir_syncer, g) {
+                if res.is_ok() {
+                    res = Err(e.to_string());
+                }
+            }
+        }
         let mut s = handle.sync_mu.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        s.last_err = res.as_ref().err().map(ToString::to_string);
+        s.last_err = res.err();
         s.synced_gen = target_gen;
         handle.sync_cv.notify_all();
         if s.queued_gen == target_gen {
@@ -355,12 +363,7 @@ pub(crate) fn local_prepare_batch(
 /// Reserve contiguous offsets on the Leader for a pre-packed `[56B prefix | XCHK frames]` buffer
 /// with ZERO payload memcpy, returning `raw_frames` intact on error (`24-2`).
 pub(crate) fn local_prepare_prebuilt_batch_ret(
-    store: &LocalExtentStore,
-    extent_id: ExtentId,
-    epoch: u64,
-    raw_frames: Vec<u8>,
-    payload_lens: &[u32],
-    crcs: &[u32],
+    store: &LocalExtentStore, extent_id: ExtentId, epoch: u64, raw_frames: Vec<u8>, payload_lens: &[u32], crcs: &[u32],
 ) -> Result<PreparedBatchWrite, (ExtentError, Vec<u8>)> {
     if payload_lens.is_empty() || payload_lens.len() != crcs.len() || raw_frames.len() < BATCH_WIRE_PREFIX_LEN {
         return Err((ExtentError::InvalidArg("invalid prebuilt batch append".into()), raw_frames));
@@ -400,52 +403,70 @@ pub(crate) fn local_prepare_prebuilt_batch_ret(
 }
 
 pub(crate) fn local_prepare_prebuilt_batch(
-    store: &LocalExtentStore,
-    extent_id: ExtentId,
-    epoch: u64,
-    raw_frames: Vec<u8>,
-    payload_lens: &[u32],
-    crcs: &[u32],
+    store: &LocalExtentStore, extent_id: ExtentId, epoch: u64, raw_frames: Vec<u8>, payload_lens: &[u32], crcs: &[u32],
 ) -> ExtentResult<PreparedBatchWrite> {
-    local_prepare_prebuilt_batch_ret(store, extent_id, epoch, raw_frames, payload_lens, crcs)
-        .map_err(|(e, _)| e)
+    local_prepare_prebuilt_batch_ret(store, extent_id, epoch, raw_frames, payload_lens, crcs).map_err(|(e, _)| e)
 }
 
 /// Persist a previously prepared contiguous wave in ONE `write_all_at` + ONE coalesced `fdatasync`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn local_commit_prepared_batch_opts(
-    store: &LocalExtentStore,
-    extent_id: ExtentId,
-    base_frame_off: u64,
-    end_off: u64,
-    raw_frames: &[u8],
-    token: PendingWriteToken,
-    sync: bool,
+    store: &LocalExtentStore, extent_id: ExtentId, epoch: u64, base_frame_off: u64,
+    end_off: u64, raw_frames: &[u8], token: PendingWriteToken, sync: bool, seal_after: bool,
 ) -> ExtentResult<()> {
-    let handle = store
-        .extents
-        .get(&extent_id)
-        .map(|e| Arc::clone(e.value()))
-        .ok_or(ExtentError::NotFound(extent_id))?;
+    let handle = store.extents.get(&extent_id).map(|e| Arc::clone(e.value())).ok_or(ExtentError::NotFound(extent_id))?;
     let wres = handle.file.write_all_at(raw_frames, base_frame_off).map_err(map_io);
     drop(token);
     wres?;
-    if sync {
+    if sync || seal_after {
         wait_earlier_writes(&handle, end_off);
+        if seal_after {
+            let eff_ep = handle.epoch.fetch_max(epoch, Ordering::AcqRel).max(epoch);
+            handle.state.store(ExtentState::Sealed as u8, Ordering::Release);
+            handle.file.write_all_at(&encode_file_header(extent_id, eff_ep, ExtentState::Sealed), 0).map_err(map_io)?;
+        }
         coalesce_sync(store, &handle)?;
         handle.durable_len.fetch_max(end_off, Ordering::AcqRel);
     }
     Ok(())
 }
 
-/// Follower batch append at exact `base_frame_off` with optional deferred sync (`24-2`).
-pub fn local_append_batch_at_opts(
+/// Single-shot create + write + seal for a brand-new leader extent (called after flushing
+/// remote TCP sockets so Leader & Followers enter `open+pwrite+fdatasync+dir_sync` in lockstep, `27-1`).
+pub(crate) fn local_has_extent(store: &LocalExtentStore, extent_id: ExtentId) -> bool { store.extents.contains_key(&extent_id) }
+
+pub(crate) fn local_create_and_seal_batch(
     store: &LocalExtentStore,
     extent_id: ExtentId,
     epoch: u64,
-    base_frame_off: u64,
     chunk_count: u32,
     raw_frames: &[u8],
     sync: bool,
+) -> ExtentResult<()> {
+    let handle = get_or_create_extent(store, extent_id, epoch)?;
+    check_write_fence(&handle, epoch)?;
+    let end_off = FILE_HEADER_LEN + raw_frames.len() as u64;
+    {
+        let mut cur = handle.cursor.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if end_off > cur.write_off { cur.write_off = end_off; }
+        cur.chunk_count += u64::from(chunk_count);
+    }
+    handle.file.write_all_at(raw_frames, FILE_HEADER_LEN).map_err(map_io)?;
+    let eff_ep = handle.epoch.fetch_max(epoch, Ordering::AcqRel).max(epoch);
+    handle.state.store(ExtentState::Sealed as u8, Ordering::Release);
+    handle.file.write_all_at(&encode_file_header(extent_id, eff_ep, ExtentState::Sealed), 0).map_err(map_io)?;
+    if sync {
+        coalesce_sync(store, &handle)?;
+    }
+    handle.durable_len.fetch_max(end_off, Ordering::AcqRel);
+    Ok(())
+}
+
+/// Follower batch append at exact `base_frame_off` with optional deferred sync (`24-2`).
+#[allow(clippy::too_many_arguments)]
+pub fn local_append_batch_at_opts(
+    store: &LocalExtentStore, extent_id: ExtentId, epoch: u64, base_frame_off: u64,
+    chunk_count: u32, raw_frames: &[u8], sync: bool, seal_after: bool,
 ) -> ExtentResult<()> {
     if base_frame_off < FILE_HEADER_LEN || raw_frames.is_empty() || raw_frames.len() > MAX_EXTENT_FRAME_BYTES {
         return Err(ExtentError::InvalidArg("invalid append_batch_at bounds".into()));
@@ -465,8 +486,13 @@ pub fn local_append_batch_at_opts(
     let wres = handle.file.write_all_at(raw_frames, base_frame_off).map_err(map_io);
     drop(token);
     wres?;
-    if sync {
+    if sync || seal_after {
         wait_earlier_writes(&handle, end_off);
+        if seal_after {
+            let eff_ep = handle.epoch.fetch_max(epoch, Ordering::AcqRel).max(epoch);
+            handle.state.store(ExtentState::Sealed as u8, Ordering::Release);
+            handle.file.write_all_at(&encode_file_header(extent_id, eff_ep, ExtentState::Sealed), 0).map_err(map_io)?;
+        }
         coalesce_sync(store, &handle)?;
         handle.durable_len.fetch_max(end_off, Ordering::AcqRel);
     }
@@ -474,23 +500,14 @@ pub fn local_append_batch_at_opts(
 }
 
 pub fn local_append_batch_at(
-    store: &LocalExtentStore,
-    extent_id: ExtentId,
-    epoch: u64,
-    base_frame_off: u64,
-    chunk_count: u32,
-    raw_frames: &[u8],
+    store: &LocalExtentStore, extent_id: ExtentId, epoch: u64, base_frame_off: u64, chunk_count: u32, raw_frames: &[u8],
 ) -> ExtentResult<()> {
-    local_append_batch_at_opts(store, extent_id, epoch, base_frame_off, chunk_count, raw_frames, true)
+    local_append_batch_at_opts(store, extent_id, epoch, base_frame_off, chunk_count, raw_frames, true, false)
 }
 
 /// Explicit zero-hole `fdatasync` barrier for an extent segment (`OP_SYNC`, `RPO=0`).
 pub fn local_sync_extent(store: &LocalExtentStore, extent_id: ExtentId, epoch: u64) -> ExtentResult<()> {
-    let handle = store
-        .extents
-        .get(&extent_id)
-        .map(|e| Arc::clone(e.value()))
-        .ok_or(ExtentError::NotFound(extent_id))?;
+    let handle = store.extents.get(&extent_id).map(|e| Arc::clone(e.value())).ok_or(ExtentError::NotFound(extent_id))?;
     check_write_fence(&handle, epoch)?;
     let cur_off = handle.cursor.lock().unwrap_or_else(std::sync::PoisonError::into_inner).write_off;
     wait_earlier_writes(&handle, cur_off);
@@ -512,11 +529,7 @@ pub fn local_fence_epoch(store: &LocalExtentStore, extent_id: ExtentId, new_epoc
 
 /// Seal `extent_id` permanently (rejects all future appends; safe for immutable reads & EC).
 pub fn local_seal(store: &LocalExtentStore, extent_id: ExtentId, epoch: u64) -> ExtentResult<ExtentStat> {
-    let handle = store
-        .extents
-        .get(&extent_id)
-        .map(|e| Arc::clone(e.value()))
-        .ok_or(ExtentError::NotFound(extent_id))?;
+    let handle = store.extents.get(&extent_id).map(|e| Arc::clone(e.value())).ok_or(ExtentError::NotFound(extent_id))?;
     let cur_ep = handle.epoch.load(Ordering::Acquire);
     if epoch < cur_ep {
         return Err(ExtentError::StaleEpoch { current_epoch: cur_ep, req_epoch: epoch });
@@ -524,28 +537,21 @@ pub fn local_seal(store: &LocalExtentStore, extent_id: ExtentId, epoch: u64) -> 
     let eff_ep = cur_ep.max(epoch);
     handle.epoch.store(eff_ep, Ordering::Release);
     handle.state.store(ExtentState::Sealed as u8, Ordering::Release);
+    let cur_off = handle.cursor.lock().unwrap_or_else(std::sync::PoisonError::into_inner).write_off;
+    wait_earlier_writes(&handle, cur_off);
     let hdr = encode_file_header(extent_id, eff_ep, ExtentState::Sealed);
     handle.file.write_all_at(&hdr, 0).map_err(map_io)?;
     coalesce_sync(store, &handle)?;
+    handle.durable_len.fetch_max(cur_off, Ordering::AcqRel);
     local_stat(store, extent_id)
 }
 
 /// Lock-free `FileExt::read_at` Range Read directly from segment file (optional CRC32C check).
-pub fn local_read_range(
-    store: &LocalExtentStore,
-    extent_id: ExtentId,
-    offset: u64,
-    len: usize,
-    expected_crc: Option<u32>,
-) -> ExtentResult<Vec<u8>> {
+pub fn local_read_range(store: &LocalExtentStore, extent_id: ExtentId, offset: u64, len: usize, expected_crc: Option<u32>) -> ExtentResult<Vec<u8>> {
     if len > MAX_EXTENT_FRAME_BYTES {
         return Err(ExtentError::InvalidArg("read_range exceeds 32 MiB".into()));
     }
-    let handle = store
-        .extents
-        .get(&extent_id)
-        .map(|e| Arc::clone(e.value()))
-        .ok_or(ExtentError::NotFound(extent_id))?;
+    let handle = store.extents.get(&extent_id).map(|e| Arc::clone(e.value())).ok_or(ExtentError::NotFound(extent_id))?;
     let avail = handle.durable_len.load(Ordering::Acquire);
     if offset.saturating_add(len as u64) > avail {
         return Err(ExtentError::OutOfRange { extent_id, offset, len: len as u64, avail });
@@ -563,6 +569,34 @@ pub fn local_read_range(
     Ok(buf)
 }
 
+/// Zero-allocation `FileExt::read_exact_at` straight into caller's pre-allocated slice (`27-1`).
+pub fn local_read_into_slice(
+    store: &LocalExtentStore,
+    extent_id: ExtentId,
+    offset: u64,
+    dst: &mut [u8],
+    expected_crc: Option<u32>,
+) -> ExtentResult<()> {
+    if dst.len() > MAX_EXTENT_FRAME_BYTES {
+        return Err(ExtentError::InvalidArg("read_range exceeds 32 MiB".into()));
+    }
+    let handle = store.extents.get(&extent_id).map(|e| Arc::clone(e.value())).ok_or(ExtentError::NotFound(extent_id))?;
+    let avail = handle.durable_len.load(Ordering::Acquire);
+    if offset.saturating_add(dst.len() as u64) > avail {
+        return Err(ExtentError::OutOfRange { extent_id, offset, len: dst.len() as u64, avail });
+    }
+    if !dst.is_empty() {
+        handle.file.read_exact_at(dst, offset).map_err(map_io)?;
+    }
+    if let Some(want) = expected_crc {
+        let actual = extent_crc32c(dst);
+        if actual != want {
+            return Err(ExtentError::ChecksumMismatch { extent_id, offset, expected: want, actual });
+        }
+    }
+    Ok(())
+}
+
 /// O(1) whole-segment deletion (`unlink` + dir fsync).
 pub fn local_unlink(store: &LocalExtentStore, extent_id: ExtentId, epoch: u64) -> ExtentResult<()> {
     if let Some(entry) = store.extents.get(&extent_id) {
@@ -577,7 +611,7 @@ pub fn local_unlink(store: &LocalExtentStore, extent_id: ExtentId, epoch: u64) -
     if path.exists() {
         fs::remove_file(&path).map_err(map_io)?;
         if store.cfg.sync_mode == SyncMode::Full {
-            sync_dir(&store.root);
+            let _ = wait_dir_sync(&store.dir_syncer, trigger_dir_sync(&store.dir_syncer));
         }
     }
     Ok(())
@@ -585,11 +619,7 @@ pub fn local_unlink(store: &LocalExtentStore, extent_id: ExtentId, epoch: u64) -
 
 /// Query metadata stat for one local Extent segment.
 pub fn local_stat(store: &LocalExtentStore, extent_id: ExtentId) -> ExtentResult<ExtentStat> {
-    let handle = store
-        .extents
-        .get(&extent_id)
-        .map(|e| Arc::clone(e.value()))
-        .ok_or(ExtentError::NotFound(extent_id))?;
+    let handle = store.extents.get(&extent_id).map(|e| Arc::clone(e.value())).ok_or(ExtentError::NotFound(extent_id))?;
     let cur = handle.cursor.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     Ok(ExtentStat {
         extent_id,

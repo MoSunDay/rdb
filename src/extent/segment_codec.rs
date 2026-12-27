@@ -149,8 +149,8 @@ pub(crate) fn validate_packed_frames(
     expected_chunks: u32,
     raw_frames: &[u8],
 ) -> ExtentResult<()> {
+    let mut spans: Vec<(usize, usize, usize, u32, u32)> = Vec::with_capacity(expected_chunks as usize);
     let mut pos = 0usize;
-    let mut seen = 0u32;
     while pos < raw_frames.len() {
         if pos + CHUNK_HEADER_LEN + CHUNK_TRAILER_LEN > raw_frames.len() {
             return Err(ExtentError::Protocol("truncated packed XCHK header".into()));
@@ -169,33 +169,32 @@ pub(crate) fn validate_packed_frames(
         }
         let trl = &raw_frames[data_end..trl_end];
         let want_hcrc = u32::from_le_bytes([trl[0], trl[1], trl[2], trl[3]]);
-        let got_hcrc = extent_crc32c(chdr);
-        if got_hcrc != want_hcrc {
-            return Err(ExtentError::ChecksumMismatch {
-                extent_id,
-                offset: base_frame_off + pos as u64,
-                expected: want_hcrc,
-                actual: got_hcrc,
-            });
-        }
-        let got_pcrc = extent_crc32c(&raw_frames[data_start..data_end]);
-        if got_pcrc != want_pcrc {
-            return Err(ExtentError::ChecksumMismatch {
-                extent_id,
-                offset: base_frame_off + data_start as u64,
-                expected: want_pcrc,
-                actual: got_pcrc,
-            });
-        }
+        spans.push((pos, data_start, data_end, want_hcrc, want_pcrc));
         pos = trl_end;
-        seen = seen.saturating_add(1);
     }
-    if seen != expected_chunks {
+    if spans.len() as u32 != expected_chunks {
         return Err(ExtentError::Protocol(format!(
-            "packed batch chunk count mismatch: expected {expected_chunks}, got {seen}"
+            "packed batch chunk count mismatch: expected {expected_chunks}, got {}", spans.len()
         )));
     }
-    Ok(())
+    let check_slice = |grp: &[(usize, usize, usize, u32, u32)]| -> ExtentResult<()> {
+        for &(hdr_pos, ds, de, want_hcrc, want_pcrc) in grp {
+            let got_hcrc = extent_crc32c(&raw_frames[hdr_pos..hdr_pos + CHUNK_HEADER_LEN]);
+            if got_hcrc != want_hcrc {
+                return Err(ExtentError::ChecksumMismatch {
+                    extent_id, offset: base_frame_off + hdr_pos as u64, expected: want_hcrc, actual: got_hcrc,
+                });
+            }
+            let got_pcrc = extent_crc32c(&raw_frames[ds..de]);
+            if got_pcrc != want_pcrc {
+                return Err(ExtentError::ChecksumMismatch {
+                    extent_id, offset: base_frame_off + ds as u64, expected: want_pcrc, actual: got_pcrc,
+                });
+            }
+        }
+        Ok(())
+    };
+    check_slice(&spans)
 }
 
 /// Replay one `.ext` file on cold open, verifying every chunk CRC32C and truncating any torn tail.

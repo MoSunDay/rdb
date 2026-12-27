@@ -5,6 +5,7 @@
 //! followed by `body[body_len]` and trailing `body_crc32c(4B)`.
 //! Optional LZ4 compression (`flags & 1 != 0`) uses pure-Rust `lz4_flex::compress_prepend_size`.
 
+use super::wire_lz4::{decompress_par_into, maybe_compress_batch_wire_par, FLAG_LZ4_PAR};
 use super::types::{
     error_to_code, extent_crc32c, ChunkSlice, ExtentError, ExtentId, ExtentResult, ExtentStat,
     ExtentState, MAX_EXTENT_FRAME_BYTES,
@@ -15,6 +16,7 @@ pub(crate) const WIRE_HEADER_LEN: usize = 24;
 pub(crate) const FLAG_LZ4: u8 = 0x01;
 pub(crate) const FLAG_FRAME_CRC_COVERED: u8 = 0x02;
 pub(crate) const FLAG_NO_SYNC: u8 = 0x04;
+pub(crate) const FLAG_SEAL_AFTER: u8 = 0x08;
 const LZ4_MIN_BYTES: usize = 512;
 
 pub(crate) const OP_APPEND: u8 = 1;
@@ -95,7 +97,20 @@ fn wrap_frame(op: u8, req_id: u64, raw_body: &[u8], lz4: bool) -> ExtentResult<V
 }
 
 pub(crate) fn unwrap_body_owned(flags: u8, wire_body: Vec<u8>, crc: u32) -> ExtentResult<Vec<u8>> {
-    let crc_slice = if flags & FLAG_FRAME_CRC_COVERED != 0 && flags & FLAG_LZ4 == 0 {
+    let mut tmp = Vec::new();
+    let (raw, _) = unwrap_body_reuse(flags, wire_body, crc, &mut tmp)?;
+    Ok(raw)
+}
+
+/// Zero-`mmap` body unwrap: decompresses `FLAG_LZ4` payloads directly into a reusable `decomp_buf`.
+/// Returns `(decoded_body, optional_returned_wire_buf)`.
+pub(crate) fn unwrap_body_reuse(
+    flags: u8,
+    wire_body: Vec<u8>,
+    crc: u32,
+    decomp_buf: &mut Vec<u8>,
+) -> ExtentResult<(Vec<u8>, Option<Vec<u8>>)> {
+    let crc_slice = if flags & FLAG_FRAME_CRC_COVERED != 0 && flags & (FLAG_LZ4 | FLAG_LZ4_PAR) == 0 {
         &wire_body[..32.min(wire_body.len())]
     } else {
         &wire_body
@@ -106,11 +121,30 @@ pub(crate) fn unwrap_body_owned(flags: u8, wire_body: Vec<u8>, crc: u32) -> Exte
             "wire body crc mismatch: expected={crc:#x} actual={actual:#x}"
         )));
     }
-    if flags & FLAG_LZ4 != 0 {
-        lz4_flex::decompress_size_prepended(&wire_body)
-            .map_err(|e| ExtentError::Protocol(format!("lz4 decompress: {e}")))
+    if flags & FLAG_LZ4_PAR != 0 {
+        decompress_par_into(&wire_body, decomp_buf)?;
+        let decoded = std::mem::take(decomp_buf);
+        Ok((decoded, Some(wire_body)))
+    } else if flags & FLAG_LZ4 != 0 {
+        if wire_body.len() < 4 {
+            return Err(ExtentError::Protocol("truncated lz4 size header".into()));
+        }
+        let uncomp_len = u32::from_le_bytes([wire_body[0], wire_body[1], wire_body[2], wire_body[3]]) as usize;
+        if uncomp_len > MAX_EXTENT_FRAME_BYTES + 1024 {
+            return Err(ExtentError::Protocol(format!("lz4 uncompressed len too large: {uncomp_len}")));
+        }
+        if decomp_buf.len() < uncomp_len {
+            decomp_buf.resize(uncomp_len, 0);
+        } else {
+            decomp_buf.truncate(uncomp_len);
+        }
+        let got = lz4_flex::block::decompress_into(&wire_body[4..], &mut decomp_buf[..uncomp_len])
+            .map_err(|e| ExtentError::Protocol(format!("lz4 decompress: {e}")))?;
+        decomp_buf.truncate(got);
+        let decoded = std::mem::take(decomp_buf);
+        Ok((decoded, Some(wire_body)))
     } else {
-        Ok(wire_body)
+        Ok((wire_body, None))
     }
 }
 
@@ -120,6 +154,7 @@ pub(crate) const BATCH_WIRE_PREFIX_LEN: usize = WIRE_HEADER_LEN + 32;
 
 /// Finalize an in-place `OP_APPEND_BATCH_AT` wire buffer (`[24B hdr | 32B op hdr | frames | 4B crc]`)
 /// with ZERO payload copies (`24-1`).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn frame_append_batch_in_place(
     wire: &mut Vec<u8>,
     req_id: u64,
@@ -128,6 +163,7 @@ pub(crate) fn frame_append_batch_in_place(
     base_frame_off: u64,
     chunk_count: u32,
     sync: bool,
+    seal_after: bool,
 ) -> ExtentResult<()> {
     if wire.len() < BATCH_WIRE_PREFIX_LEN {
         return Err(ExtentError::Protocol("short in-place batch buffer".into()));
@@ -139,7 +175,7 @@ pub(crate) fn frame_append_batch_in_place(
     }
     wire[0..7].copy_from_slice(&WIRE_MAGIC);
     wire[7] = OP_APPEND_BATCH_AT;
-    wire[8] = if sync { FLAG_FRAME_CRC_COVERED } else { FLAG_FRAME_CRC_COVERED | FLAG_NO_SYNC };
+    wire[8] = FLAG_FRAME_CRC_COVERED | if sync { 0 } else { FLAG_NO_SYNC } | if seal_after { FLAG_SEAL_AFTER } else { 0 };
     wire[9..12].fill(0);
     wire[12..20].copy_from_slice(&req_id.to_le_bytes());
     wire[20..24].copy_from_slice(&(body_len as u32).to_le_bytes());
@@ -153,6 +189,10 @@ pub(crate) fn frame_append_batch_in_place(
     let crc = extent_crc32c(&wire[WIRE_HEADER_LEN..BATCH_WIRE_PREFIX_LEN]);
     wire.extend_from_slice(&crc.to_le_bytes());
     Ok(())
+}
+
+pub(crate) fn maybe_compress_batch_wire(raw_wire: &[u8]) -> Option<Vec<u8>> {
+    maybe_compress_batch_wire_par(raw_wire)
 }
 
 pub fn encode_request(req_id: u64, req: &ExtentRequest, lz4: bool) -> ExtentResult<Vec<u8>> {

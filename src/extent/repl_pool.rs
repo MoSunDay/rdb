@@ -106,6 +106,81 @@ async fn acquire_peer_lane(pp: &PeerPool) -> tokio::sync::OwnedMutexGuard<Option
     fallback.lock_owned().await
 }
 
+
+/// In-flight prebuilt RPC handle whose request bytes are already flushed into the TCP socket (`27-1`).
+pub(crate) struct PrebuiltInflight {
+    addr: String,
+    req_id: u64,
+    guard: tokio::sync::OwnedMutexGuard<Option<TcpStream>>,
+    timeout: Duration,
+}
+
+/// Phase 1: Acquire a persistent peer lane and flush `wire` into the TCP socket immediately.
+/// Returning before `read_wire_frame` lets the Leader overlap local `fdatasync` with follower disk I/O
+/// in the exact same ZIL/fsync window (Raft-style send-before-local-sync, `RPO=0`).
+pub(crate) async fn send_prebuilt_lane(
+    pool: &ExtentClientPool,
+    addr: &str,
+    req_id: u64,
+    wire: &[u8],
+) -> ExtentResult<PrebuiltInflight> {
+    let pp = peer_pool(pool, addr);
+    let timeout = Duration::from_millis(pool.cfg.io_timeout_ms.max(200));
+    let mut guard = acquire_peer_lane(&pp).await;
+    for attempt in 0..2 {
+        if guard.is_none() {
+            let conn = tokio::time::timeout(timeout, TcpStream::connect(addr))
+                .await
+                .map_err(|_| ExtentError::Io(format!("connect timeout {addr}")))?
+                .map_err(|e| ExtentError::Io(format!("connect {addr}: {e}")))?;
+            let _ = conn.set_nodelay(true);
+            *guard = Some(conn);
+        }
+        let Some(sock) = guard.as_mut() else {
+            return Err(ExtentError::Io("missing pooled socket".into()));
+        };
+        match tokio::time::timeout(timeout, sock.write_all(wire)).await {
+            Ok(Ok(())) => {
+                return Ok(PrebuiltInflight { addr: addr.to_string(), req_id, guard, timeout });
+            }
+            Ok(Err(e)) => {
+                *guard = None;
+                if attempt == 1 { return Err(ExtentError::Io(e.to_string())); }
+            }
+            Err(_) => {
+                *guard = None;
+                if attempt == 1 { return Err(ExtentError::Io(format!("rpc write timeout {addr}"))); }
+            }
+        }
+    }
+    Err(ExtentError::Io(format!("rpc write failed {addr}")))
+}
+
+/// Phase 2: Await the `RDBEXT1` reply on an already-flushed peer lane (with 1 reconnect retry).
+pub(crate) async fn recv_prebuilt_lane(
+    pool: &ExtentClientPool,
+    mut inflight: PrebuiltInflight,
+    wire: &[u8],
+) -> ExtentResult<ExtentResponse> {
+    let res = if let Some(sock) = inflight.guard.as_mut() {
+        tokio::time::timeout(inflight.timeout, read_wire_frame(sock)).await
+    } else {
+        return extent_rpc_prebuilt(pool, &inflight.addr, inflight.req_id, wire).await;
+    };
+    match res {
+        Ok(Ok((op, resp_id, body))) if resp_id == inflight.req_id => decode_response_owned(op, body),
+        Ok(Ok(_)) => {
+            *inflight.guard = None;
+            Err(ExtentError::Protocol("mismatched req_id".into()))
+        }
+        Ok(Err(_)) | Err(_) => {
+            *inflight.guard = None;
+            drop(inflight.guard);
+            extent_rpc_prebuilt(pool, &inflight.addr, inflight.req_id, wire).await
+        }
+    }
+}
+
 pub(crate) async fn extent_rpc_prebuilt(
     pool: &ExtentClientPool,
     addr: &str,

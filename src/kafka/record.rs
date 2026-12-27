@@ -39,6 +39,32 @@ static CRC32C_TABLE: [u32; 256] = build_table();
 #[target_feature(enable = "sse4.2")]
 unsafe fn crc32c_sse42(data: &[u8]) -> u32 {
     use std::arch::x86_64::{_mm_crc32_u64, _mm_crc32_u8};
+    if data.len() >= 1536 {
+        let blk = (data.len() / 3) & !7usize;
+        let (s0, rest) = data.split_at(blk);
+        let (s1, rest) = rest.split_at(blk);
+        let (s2, tail) = rest.split_at(blk);
+        let (c0s, _) = s0.as_chunks::<8>();
+        let (c1s, _) = s1.as_chunks::<8>();
+        let (c2s, _) = s2.as_chunks::<8>();
+        let (mut h0, mut h1, mut h2) = (0xFFFF_FFFFu64, 0xFFFF_FFFFu64, 0xFFFF_FFFFu64);
+        for ((&a, &b), &c) in c0s.iter().zip(c1s.iter()).zip(c2s.iter()) {
+            h0 = _mm_crc32_u64(h0, u64::from_le_bytes(a));
+            h1 = _mm_crc32_u64(h1, u64::from_le_bytes(b));
+            h2 = _mm_crc32_u64(h2, u64::from_le_bytes(c));
+        }
+        let c01 = crate::extent::types::extent_crc32c_combine(!(h0 as u32), !(h1 as u32), blk);
+        let mut combined = u64::from(!crate::extent::types::extent_crc32c_combine(c01, !(h2 as u32), blk));
+        let (tchunks, trem) = tail.as_chunks::<8>();
+        for c in tchunks {
+            combined = _mm_crc32_u64(combined, u64::from_le_bytes(*c));
+        }
+        let mut crc32 = combined as u32;
+        for &b in trem {
+            crc32 = _mm_crc32_u8(crc32, b);
+        }
+        return !crc32;
+    }
     let mut crc: u64 = 0xFFFF_FFFF;
     let (chunks, rem) = data.as_chunks::<8>();
     for c in chunks {

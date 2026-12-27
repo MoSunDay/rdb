@@ -143,6 +143,8 @@ pub struct SnapshotManifest {
     pub crc32c: u32,
     pub created_ms: u64,
     pub chunks: Vec<ChunkRef>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub raw_chunk_lens: Vec<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

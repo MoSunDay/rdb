@@ -120,8 +120,9 @@ pub fn select_replicas_with_leader(
     Ok(reps)
 }
 
-/// Allocate a brand-new Open Extent segment in ORkv Meta Plane with rack-aware placement.
-pub fn allocate_open_extent(
+/// Reserve a monotonic `ExtentId` + rack-aware replica set in memory without premature ORkv WAL sync.
+/// Callers committing atomically at seal time (e.g. `ExtentSnapshotStore`) avoid a redundant fsync (`27-1`).
+pub fn plan_new_extent(
     mp: &ExtentMetaPlane,
     reg: &PlacementRegistry,
     rf: usize,
@@ -131,7 +132,7 @@ pub fn allocate_open_extent(
     let eid = alloc_extent_id(mp);
     let nodes = list_storage_nodes(reg);
     let replicas = select_replicas_with_leader(&nodes, rf, preferred_leader_id, eid)?;
-    let em = ExtentMeta {
+    Ok(ExtentMeta {
         extent_id: eid,
         state: ExtentState::Open,
         epoch,
@@ -141,7 +142,18 @@ pub fn allocate_open_extent(
         refcount: 0,
         replicas,
         ec_stripe: None,
-    };
+    })
+}
+
+/// Allocate a brand-new Open Extent segment in ORkv Meta Plane with rack-aware placement.
+pub fn allocate_open_extent(
+    mp: &ExtentMetaPlane,
+    reg: &PlacementRegistry,
+    rf: usize,
+    preferred_leader_id: u64,
+    epoch: u64,
+) -> ExtentResult<ExtentMeta> {
+    let em = plan_new_extent(mp, reg, rf, preferred_leader_id, epoch)?;
     put_extent_meta(mp, &em)?;
     Ok(em)
 }
