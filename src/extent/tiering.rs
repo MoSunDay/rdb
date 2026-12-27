@@ -1,34 +1,42 @@
-//! Cold sealed-segment EC tiering & transparent degraded Range Read (`22-5`).
+//! Cold sealed-segment EC tiering & parallel degraded Range Read (`22-5`, `24-3`).
 //!
 //! Converts cold `ExtentState::Sealed` 3-replica extents (`3.0x`) to pure-Rust
-//! `RS(4,2)` / `RS(6,3)` (`1.50x`) or `RS(6,2)` (`1.33x`) with strict crash-safe
-//! ordering:
-//! 1. Stream source extent -> encode stripes -> persist & `fdatasync` + `seal` all EC shards;
+//! `RS(4,2)` / `RS(6,3)` (`1.50x`) or `RS(6,2)` (`1.33x`) with strict crash-safe ordering:
+//! 1. Stream source extent -> encode all stripes -> fan out ALL `k+m` shard batch appends
+//!    and `seal` barriers in parallel via `join_all` (`RPO=0`);
 //! 2. Verify every EC shard CRC32C;
 //! 3. Atomically switch `ExtentMeta.ec_stripe` in ORkv Meta Plane;
-//! 4. Only after step 3 commits, `unlink` old 3-replica copies (`RPO=0` across crashes).
+//! 4. Only after step 3 commits, `unlink` old 3-replica copies.
 
-use super::erasure::{rs_encode_stripe, rs_reconstruct_stripe, EcScheme};
+use std::sync::Arc;
+
+use dashmap::DashSet;
+use futures::future::join_all;
+use futures::stream::{FuturesUnordered, StreamExt};
+
+use super::erasure::{rs_encode_stripe, rs_reconstruct_stripe_into_slice, EcScheme};
+use super::local_store::{local_append_batch_at, local_seal};
+use super::log_codec::stat_extent_any_replica;
 use super::meta_plane::{
     alloc_extent_id, get_extent_meta, list_extent_metas, put_extent_meta, ExtentMetaPlane,
 };
 use super::meta_schema::{EcStripeRef, ExtentMeta};
 use super::placement::{list_storage_nodes, select_replicas, PlacementRegistry};
-use std::sync::Arc;
-
-use super::local_store::{local_append, local_seal};
-use super::log_codec::stat_extent_any_replica;
 use super::repl_client::{
     extent_rpc, replicated_read_range, replicated_read_stream, replicated_unlink,
     ReplicatedExtentCluster,
 };
 use super::repl_proto::{response_err_to_extent_error, ExtentRequest, ExtentResponse};
+use super::segment_codec::{
+    pack_chunk_frames_with_prefix, CHUNK_HEADER_LEN, CHUNK_TRAILER_LEN, FILE_HEADER_LEN,
+};
 use super::types::{
-    extent_crc32c, ChunkSlice, ExtentError, ExtentId, ExtentResult, ExtentState, ReplicaTarget,
+    extent_crc32c, ExtentError, ExtentId, ExtentResult, ExtentState, ReplicaTarget,
 };
 
 /// Default stripe payload unit for cold EC transcoding (1 MiB).
 pub const DEFAULT_EC_STRIPE_BYTES: u32 = 1024 * 1024;
+const MAX_SHARD_BATCH_BYTES: usize = 16 * 1024 * 1024;
 
 /// Policy controlling cold sealed-segment background EC tiering.
 #[derive(Debug, Clone, Copy)]
@@ -60,36 +68,71 @@ pub struct TieringReport {
 
 impl TieringReport {
     pub fn storage_ratio_after(&self) -> f64 {
-        if self.logical_bytes == 0 {
-            0.0
-        } else {
-            self.physical_bytes_after as f64 / self.logical_bytes as f64
-        }
+        if self.logical_bytes == 0 { 0.0 } else { self.physical_bytes_after as f64 / self.logical_bytes as f64 }
     }
 }
 
-async fn append_single_target(
+/// Persist all stripe chunks belonging to ONE shard extent in batched `OP_APPEND_BATCH_AT` waves
+/// (1 `fdatasync` per <=16 MiB wave) and verify exact CRC32C match (`24-3`).
+async fn append_shard_chunks_batched(
     cluster: &ReplicatedExtentCluster,
     extent_id: ExtentId,
     epoch: u64,
-    payload: &[u8],
+    chunks: &[&[u8]],
+    expected_crcs: &[u32],
     target: &ReplicaTarget,
-) -> ExtentResult<ChunkSlice> {
-    if target.node_id == cluster.local_node_id {
-        let st_c = Arc::clone(&cluster.local_store);
-        let pl = payload.to_vec();
-        return tokio::task::spawn_blocking(move || local_append(&st_c, extent_id, epoch, &pl))
-            .await
-            .map_err(|e| ExtentError::Io(e.to_string()))?;
-    }
-    let req = ExtentRequest::Append { extent_id, epoch, payload: payload.to_vec() };
-    match extent_rpc(&cluster.pool, &target.addr, &req).await? {
-        ExtentResponse::Slice(s) => Ok(s),
-        ExtentResponse::Err { code, epoch_hint, msg } => {
-            Err(response_err_to_extent_error(code, epoch_hint, msg, epoch, extent_id))
+) -> ExtentResult<Vec<u64>> {
+    let mut offsets = Vec::with_capacity(chunks.len());
+    let mut cur_frame_off = FILE_HEADER_LEN;
+    let mut idx = 0usize;
+    while idx < chunks.len() {
+        let start = idx;
+        let mut acc = 0usize;
+        while idx < chunks.len() {
+            let fsz = CHUNK_HEADER_LEN + chunks[idx].len() + CHUNK_TRAILER_LEN;
+            if idx > start && acc + fsz > MAX_SHARD_BATCH_BYTES {
+                break;
+            }
+            acc += fsz;
+            idx += 1;
         }
-        _ => Err(ExtentError::Protocol("unexpected EC shard append response".into())),
+        let batch_slices = &chunks[start..idx];
+        let (raw_frames, crcs) = pack_chunk_frames_with_prefix(epoch, batch_slices, 0, 0)?;
+        for (i, &got_crc) in crcs.iter().enumerate() {
+            let want = expected_crcs[start + i];
+            if got_crc != want {
+                return Err(ExtentError::ChecksumMismatch {
+                    extent_id, offset: cur_frame_off, expected: want, actual: got_crc,
+                });
+            }
+        }
+        let chunk_count = batch_slices.len() as u32;
+        let base_off = cur_frame_off;
+        if target.node_id == cluster.local_node_id {
+            let st_c = Arc::clone(&cluster.local_store);
+            tokio::task::spawn_blocking(move || {
+                local_append_batch_at(&st_c, extent_id, epoch, base_off, chunk_count, &raw_frames)
+            })
+            .await
+            .map_err(|e| ExtentError::Io(e.to_string()))??;
+        } else {
+            let req = ExtentRequest::AppendBatchAt {
+                extent_id, epoch, base_frame_off: base_off, chunk_count, raw_frames,
+            };
+            match extent_rpc(&cluster.pool, &target.addr, &req).await? {
+                ExtentResponse::Unit => {}
+                ExtentResponse::Err { code, epoch_hint, msg } => {
+                    return Err(response_err_to_extent_error(code, epoch_hint, msg, epoch, extent_id));
+                }
+                _ => return Err(ExtentError::Protocol("unexpected EC shard batch append response".into())),
+            }
+        }
+        for s in batch_slices {
+            offsets.push(cur_frame_off + CHUNK_HEADER_LEN as u64);
+            cur_frame_off += (CHUNK_HEADER_LEN + s.len() + CHUNK_TRAILER_LEN) as u64;
+        }
     }
+    Ok(offsets)
 }
 
 async fn seal_single_target(
@@ -120,23 +163,16 @@ fn select_ec_targets(registry: &PlacementRegistry, total_shards: usize, seed: u6
     let healthy_cnt = nodes.iter().filter(|n| n.healthy).count();
     if healthy_cnt == 0 {
         return Err(ExtentError::QuorumFailed {
-            acked: 0,
-            needed: total_shards,
-            detail: "no healthy nodes for EC placement".into(),
+            acked: 0, needed: total_shards, detail: "no healthy nodes for EC placement".into(),
         });
     }
     let pick_n = healthy_cnt.min(total_shards);
     let base = select_replicas(&nodes, pick_n, seed)?;
-    let mut out = Vec::with_capacity(total_shards);
-    for i in 0..total_shards {
-        out.push(base[i % base.len()].clone());
-    }
-    Ok(out)
+    Ok((0..total_shards).map(|i| base[i % base.len()].clone()).collect())
 }
 
-/// Transcode one `Sealed` 3-replica extent into an EC-striped extent (`RPO=0` crash-safe).
-/// If `abort_before_meta_switch` is `true` (chaos testing), returns after writing EC shards
-/// without switching Meta or deleting the original 3-replica copies.
+/// Transcode one `Sealed` 3-replica extent into an EC-striped extent with full-parallel
+/// `join_all` shard persistence & `seal` (`24-3`, strict `RPO=0` crash atomicity).
 pub async fn transcode_sealed_extent_to_ec(
     cluster: &ReplicatedExtentCluster,
     meta: &ExtentMetaPlane,
@@ -173,42 +209,55 @@ pub async fn transcode_sealed_extent_to_ec(
 
     let stripe_bytes = policy.stripe_bytes.max(4096);
     let step = stripe_bytes as usize;
-    let mut stripe_orig_lens = Vec::new();
-    let mut shard_offsets = Vec::new();
-    let mut shard_crcs = Vec::new();
-
+    let mut encoded_stripes = Vec::new();
     let mut pos = 0usize;
-    while pos < full_bytes.len() || stripe_orig_lens.is_empty() {
+    while pos < full_bytes.len() || encoded_stripes.is_empty() {
         let end = (pos + step).min(full_bytes.len());
-        let encoded = rs_encode_stripe(k, m, &full_bytes[pos..end])?;
-        let mut offsets_row = Vec::with_capacity(total_shards);
-        for (idx, (sh_eid, target)) in shard_extents.iter().enumerate() {
-            let slice = append_single_target(cluster, *sh_eid, em.epoch, &encoded.shards[idx], target).await?;
-            if slice.crc32c != encoded.shard_crcs[idx] {
-                return Err(ExtentError::ChecksumMismatch {
-                    extent_id: *sh_eid,
-                    offset: slice.offset,
-                    expected: encoded.shard_crcs[idx],
-                    actual: slice.crc32c,
-                });
-            }
-            offsets_row.push(slice.offset);
-        }
-        stripe_orig_lens.push(encoded.orig_len as u32);
-        shard_offsets.push(offsets_row);
-        shard_crcs.push(encoded.shard_crcs);
+        encoded_stripes.push(rs_encode_stripe(k, m, &full_bytes[pos..end])?);
         pos = end;
         if pos >= full_bytes.len() {
             break;
         }
     }
+    let n_stripes = encoded_stripes.len();
 
-    for (sh_eid, target) in &shard_extents {
-        seal_single_target(cluster, *sh_eid, em.epoch, target).await?;
+    // 1. Full-parallel fan-out: write ALL k+m shards concurrently via batched OP_APPEND_BATCH_AT.
+    let write_futs: Vec<_> = (0..total_shards)
+        .map(|sh_idx| {
+            let (sh_eid, target) = &shard_extents[sh_idx];
+            let chunks: Vec<&[u8]> = encoded_stripes.iter().map(|es| es.shards[sh_idx].as_slice()).collect();
+            let crcs: Vec<u32> = encoded_stripes.iter().map(|es| es.shard_crcs[sh_idx]).collect();
+            let epoch = em.epoch;
+            async move {
+                append_shard_chunks_batched(cluster, *sh_eid, epoch, &chunks, &crcs, target).await
+            }
+        })
+        .collect();
+    let per_shard_offsets: Vec<Vec<u64>> = join_all(write_futs)
+        .await
+        .into_iter()
+        .collect::<ExtentResult<Vec<_>>>()?;
+
+    // 2. Full-parallel fan-out: seal ALL k+m shard extents concurrently (`fdatasync` barrier).
+    let seal_futs: Vec<_> = shard_extents
+        .iter()
+        .map(|(sh_eid, target)| seal_single_target(cluster, *sh_eid, em.epoch, target))
+        .collect();
+    for r in join_all(seal_futs).await {
+        r?;
     }
 
     if abort_before_meta_switch {
         return Err(ExtentError::Io("injected crash before atomic EC meta switch".into()));
+    }
+
+    let stripe_orig_lens: Vec<u32> = encoded_stripes.iter().map(|es| es.orig_len as u32).collect();
+    let shard_crcs: Vec<Vec<u32>> = encoded_stripes.into_iter().map(|es| es.shard_crcs).collect();
+    let mut shard_offsets = vec![vec![0u64; total_shards]; n_stripes];
+    for (sh_idx, offs) in per_shard_offsets.into_iter().enumerate() {
+        for (s_idx, off) in offs.into_iter().enumerate() {
+            shard_offsets[s_idx][sh_idx] = off;
+        }
     }
 
     let old_replicas = em.replicas.clone();
@@ -261,8 +310,139 @@ pub async fn tier_cold_sealed_extents(
     Ok(report)
 }
 
-/// Transparent EC Range Read: fast-path reads only needed data shards; on any missing/corrupted
-/// shard (up to `parity_shards` failures), fetches surviving shards and reconstructs online!
+enum FetchedStripe {
+    Fast(Vec<u8>),
+    Degraded {
+        orig_len: usize,
+        rel_start: usize,
+        rel_end: usize,
+        slots: Vec<Option<Vec<u8>>>,
+        crcs_row: Vec<u32>,
+    },
+}
+
+async fn fetch_one_ec_stripe(
+    cluster: &ReplicatedExtentCluster,
+    ec: &EcStripeRef,
+    s_idx: usize,
+    offset: u64,
+    len: usize,
+    dead_nodes: &DashSet<u64>,
+) -> ExtentResult<FetchedStripe> {
+    let k = usize::from(ec.data_shards);
+    let total = k + usize::from(ec.parity_shards);
+    let stripe_step = u64::from(ec.stripe_bytes.max(1));
+    let orig_len = *ec
+        .stripe_orig_lens
+        .get(s_idx)
+        .ok_or_else(|| ExtentError::Protocol("missing EC stripe_orig_len".into()))? as usize;
+    let offsets_row = ec
+        .shard_offsets
+        .get(s_idx)
+        .ok_or_else(|| ExtentError::Protocol("missing EC shard_offsets".into()))?;
+    let crcs_row = ec
+        .shard_crcs
+        .get(s_idx)
+        .ok_or_else(|| ExtentError::Protocol("missing EC shard_crcs".into()))?;
+    let shard_len = orig_len.div_ceil(k).max(1);
+
+    let stripe_base = s_idx as u64 * stripe_step;
+    let rel_start = offset.saturating_sub(stripe_base) as usize;
+    let rel_end = ((offset + len as u64).min(stripe_base + orig_len as u64) - stripe_base) as usize;
+    let first_d = rel_start / shard_len;
+    let last_d = (rel_end - 1) / shard_len;
+
+    let mut fetched_slots: Vec<Option<Vec<u8>>> = vec![None; total];
+    let mut launched = vec![false; total];
+    let mut inflight = FuturesUnordered::new();
+    let mut degraded = (first_d..=last_d).any(|d| dead_nodes.contains(&ec.shard_extents[d].1.node_id));
+
+    let push_shard = |inflight: &mut FuturesUnordered<_>, launched: &mut [bool], idx: usize| {
+        if launched[idx] { return; }
+        launched[idx] = true;
+        let (sh_eid, ref target) = ec.shard_extents[idx];
+        let off = offsets_row[idx];
+        let want_crc = crcs_row[idx];
+        inflight.push(async move {
+            let res = replicated_read_range(
+                cluster, sh_eid, off, shard_len, None, std::slice::from_ref(target),
+            ).await;
+            (idx, target.node_id, want_crc, res)
+        });
+    };
+
+    if degraded {
+        for (idx, (_, tgt)) in ec.shard_extents.iter().enumerate().take(total) {
+            if !dead_nodes.contains(&tgt.node_id) {
+                push_shard(&mut inflight, &mut launched, idx);
+            }
+        }
+        for idx in 0..total {
+            push_shard(&mut inflight, &mut launched, idx);
+        }
+    } else {
+        for d in first_d..=last_d {
+            push_shard(&mut inflight, &mut launched, d);
+        }
+    }
+
+    let need_fast = last_d - first_d + 1;
+    let mut valid_data_in_range = 0usize;
+    let mut valid_total = 0usize;
+    while let Some((idx, nid, want_crc, res)) = inflight.next().await {
+        match res {
+            Ok(data) if data.len() == shard_len && extent_crc32c(&data) == want_crc => {
+                fetched_slots[idx] = Some(data);
+                valid_total += 1;
+                if idx >= first_d && idx <= last_d {
+                    valid_data_in_range += 1;
+                    if !degraded && valid_data_in_range == need_fast {
+                        let mut fast_buf = Vec::with_capacity(rel_end - rel_start);
+                        for (d, slot) in fetched_slots.iter().enumerate().take(last_d + 1).skip(first_d) {
+                            if let Some(dbytes) = slot {
+                                let s0 = rel_start.saturating_sub(d * shard_len);
+                                let s1 = (rel_end - d * shard_len).min(shard_len);
+                                fast_buf.extend_from_slice(&dbytes[s0..s1]);
+                            }
+                        }
+                        return Ok(FetchedStripe::Fast(fast_buf));
+                    }
+                }
+                if degraded && valid_total >= k {
+                    break;
+                }
+            }
+            other => {
+                if matches!(other, Err(ExtentError::Io(_))) {
+                    dead_nodes.insert(nid);
+                }
+                if !degraded {
+                    degraded = true;
+                    for (cand, (_, tgt)) in ec.shard_extents.iter().enumerate().take(total) {
+                        if !dead_nodes.contains(&tgt.node_id) {
+                            push_shard(&mut inflight, &mut launched, cand);
+                        }
+                    }
+                    for cand in 0..total {
+                        push_shard(&mut inflight, &mut launched, cand);
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(FetchedStripe::Degraded {
+        orig_len,
+        rel_start,
+        rel_end,
+        slots: fetched_slots,
+        crcs_row: crcs_row.clone(),
+    })
+}
+
+/// Transparent parallel EC Range Read (`24-3`): fans out all stripe & shard reads via `join_all`
+/// and early-quorum `FuturesUnordered`, then executes multi-stripe RS reconstruction in parallel
+/// across CPU cores directly into the output buffer (auto-healing node outages & silent bit-rot).
 pub async fn ec_read_range(
     cluster: &ReplicatedExtentCluster,
     em: &ExtentMeta,
@@ -274,105 +454,100 @@ pub async fn ec_read_range(
     };
     if offset.saturating_add(len as u64) > ec.orig_bytes {
         return Err(ExtentError::OutOfRange {
-            extent_id: em.extent_id,
-            offset,
-            len: len as u64,
-            avail: ec.orig_bytes,
+            extent_id: em.extent_id, offset, len: len as u64, avail: ec.orig_bytes,
         });
     }
     if len == 0 {
         return Ok(Vec::new());
     }
-
     let stripe_step = u64::from(ec.stripe_bytes.max(1));
     let first_stripe = (offset / stripe_step) as usize;
     let last_stripe = ((offset + len as u64 - 1) / stripe_step) as usize;
-    let k = usize::from(ec.data_shards);
-    let total = k + usize::from(ec.parity_shards);
+    let dead_nodes = Arc::new(DashSet::new());
 
-    let mut out = Vec::with_capacity(len);
-    for s_idx in first_stripe..=last_stripe {
-        let orig_len = *ec
-            .stripe_orig_lens
-            .get(s_idx)
-            .ok_or_else(|| ExtentError::Protocol("missing EC stripe_orig_len".into()))?
-            as usize;
-        let offsets_row = ec
-            .shard_offsets
-            .get(s_idx)
-            .ok_or_else(|| ExtentError::Protocol("missing EC shard_offsets".into()))?;
-        let crcs_row = ec
-            .shard_crcs
-            .get(s_idx)
-            .ok_or_else(|| ExtentError::Protocol("missing EC shard_crcs".into()))?;
-        let shard_len = orig_len.div_ceil(k).max(1);
+    let fetch_futs: Vec<_> = (first_stripe..=last_stripe)
+        .map(|s_idx| {
+            let dn = Arc::clone(&dead_nodes);
+            async move { fetch_one_ec_stripe(cluster, ec, s_idx, offset, len, &dn).await }
+        })
+        .collect();
+    let fetched = join_all(fetch_futs)
+        .await
+        .into_iter()
+        .collect::<ExtentResult<Vec<_>>>()?;
 
-        let stripe_base = s_idx as u64 * stripe_step;
-        let rel_start = offset.saturating_sub(stripe_base) as usize;
-        let rel_end = ((offset + len as u64).min(stripe_base + orig_len as u64) - stripe_base) as usize;
+    let data_shards = ec.data_shards;
+    let parity_shards = ec.parity_shards;
+    let degraded_cnt = fetched.iter().filter(|f| matches!(f, FetchedStripe::Degraded { .. })).count();
+    if degraded_cnt == 0 {
+        if fetched.len() == 1 {
+            return Ok(match fetched.into_iter().next() {
+                Some(FetchedStripe::Fast(b)) => b,
+                _ => Vec::new(),
+            });
+        }
+        let mut out = Vec::with_capacity(len);
+        for f in fetched {
+            if let FetchedStripe::Fast(b) = f {
+                out.extend_from_slice(&b);
+            }
+        }
+        return Ok(out);
+    }
 
-        let first_d = rel_start / shard_len;
-        let last_d = (rel_end - 1) / shard_len;
-        let mut fast_buf = Vec::with_capacity(rel_end - rel_start);
-        let mut fast_ok = true;
-        let mut fetched_slots: Vec<Option<Vec<u8>>> = vec![None; total];
-        for d in first_d..=last_d {
-            let (sh_eid, ref target) = ec.shard_extents[d];
-            match replicated_read_range(
-                cluster,
-                sh_eid,
-                offsets_row[d],
-                shard_len,
-                Some(crcs_row[d]),
-                std::slice::from_ref(target),
-            )
-            .await
-            {
-                Ok(data) if extent_crc32c(&data) == crcs_row[d] => {
-                    let s0 = rel_start.saturating_sub(d * shard_len);
-                    let s1 = (rel_end - d * shard_len).min(shard_len);
-                    fast_buf.extend_from_slice(&data[s0..s1]);
-                    fetched_slots[d] = Some(data);
+    // Reconstruct directly into `out` (zero intermediate stripe allocs; inline for <=4MiB, parallel for >4MiB).
+    let mut out = vec![0u8; len];
+    let mut pos = 0usize;
+    if degraded_cnt > 1 && len > 4 * 1024 * 1024 {
+        let mut dest_slices: Vec<&mut [u8]> = Vec::with_capacity(fetched.len());
+        let mut rem = out.as_mut_slice();
+        for f in &fetched {
+            let slen = match f {
+                FetchedStripe::Fast(b) => b.len(),
+                FetchedStripe::Degraded { rel_start, rel_end, .. } => rel_end - rel_start,
+            };
+            let (head, tail) = rem.split_at_mut(slen);
+            dest_slices.push(head);
+            rem = tail;
+        }
+        let results: Vec<ExtentResult<()>> = std::thread::scope(|sc| {
+            let hs: Vec<_> = fetched
+                .into_iter()
+                .zip(dest_slices)
+                .map(|(item, dst)| {
+                    sc.spawn(move || match item {
+                        FetchedStripe::Fast(b) => { dst.copy_from_slice(&b); Ok(()) }
+                        FetchedStripe::Degraded { orig_len, rel_start, rel_end, mut slots, crcs_row } => {
+                            rs_reconstruct_stripe_into_slice(
+                                data_shards, parity_shards, orig_len, rel_start, rel_end,
+                                &mut slots, Some(&crcs_row), true, dst,
+                            )
+                        }
+                    })
+                })
+                .collect();
+            hs.into_iter()
+                .map(|h| h.join().unwrap_or_else(|_| Err(ExtentError::Io("ec worker panic".into()))))
+                .collect()
+        });
+        for r in results { r?; }
+    } else {
+        for item in fetched {
+            match item {
+                FetchedStripe::Fast(b) => {
+                    out[pos..pos + b.len()].copy_from_slice(&b);
+                    pos += b.len();
                 }
-                _ => {
-                    fast_ok = false;
-                    break;
+                FetchedStripe::Degraded { orig_len, rel_start, rel_end, mut slots, crcs_row } => {
+                    let slen = rel_end - rel_start;
+                    rs_reconstruct_stripe_into_slice(
+                        data_shards, parity_shards, orig_len, rel_start, rel_end,
+                        &mut slots, Some(&crcs_row), true, &mut out[pos..pos + slen],
+                    )?;
+                    pos += slen;
                 }
             }
         }
-        if fast_ok {
-            out.extend_from_slice(&fast_buf);
-            continue;
-        }
-
-        let mut valid_cnt = fetched_slots.iter().filter(|s| s.is_some()).count();
-        for idx in 0..total {
-            if valid_cnt >= k {
-                break;
-            }
-            if fetched_slots[idx].is_some() {
-                continue;
-            }
-            let (sh_eid, ref target) = ec.shard_extents[idx];
-            if let Ok(data) = replicated_read_range(
-                cluster,
-                sh_eid,
-                offsets_row[idx],
-                shard_len,
-                Some(crcs_row[idx]),
-                std::slice::from_ref(target),
-            )
-            .await
-            {
-                if data.len() == shard_len && extent_crc32c(&data) == crcs_row[idx] {
-                    fetched_slots[idx] = Some(data);
-                    valid_cnt += 1;
-                }
-            }
-        }
-        let stripe_bytes_decoded =
-            rs_reconstruct_stripe(ec.data_shards, ec.parity_shards, orig_len, &mut fetched_slots, Some(crcs_row))?;
-        out.extend_from_slice(&stripe_bytes_decoded[rel_start..rel_end]);
     }
     Ok(out)
 }

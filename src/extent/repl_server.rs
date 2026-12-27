@@ -3,7 +3,7 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncReadExt;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 
@@ -13,8 +13,9 @@ use super::local_store::{
     local_unlink, LocalExtentStore,
 };
 use super::repl_proto::{
-    decode_request, encode_response, error_to_response, unwrap_body_owned, ExtentRequest,
-    ExtentResponse, FLAG_NO_SYNC, OP_APPEND_BATCH_AT, WIRE_HEADER_LEN, WIRE_MAGIC,
+    decode_request, error_to_response, send_response_vectored, unwrap_body_owned, ExtentRequest,
+    decode_response_owned, ExtentResponse, FLAG_LZ4, FLAG_NO_SYNC, OP_APPEND_BATCH_AT,
+    RESP_OK_BYTES, WIRE_HEADER_LEN, WIRE_MAGIC,
 };
 use super::types::{ExtentConfig, ExtentError, ExtentResult, MAX_EXTENT_FRAME_BYTES};
 
@@ -66,6 +67,61 @@ pub async fn start_extent_server(
     });
 
     Ok(ExtentServerHandle { local_addr, stop_tx })
+}
+
+/// Zero-memmove client response reader (`24-3`): for uncompressed `RESP_OK_BYTES`, reads the 4B
+/// length prefix onto the stack and streams payload directly into the final `Vec<u8>` (zero copy_within!).
+pub(crate) async fn read_wire_response_owned(
+    sock: &mut TcpStream,
+) -> ExtentResult<(u64, ExtentResponse)> {
+    let mut hdr = [0u8; WIRE_HEADER_LEN];
+    sock.read_exact(&mut hdr).await.map_err(|e| ExtentError::Io(e.to_string()))?;
+    if hdr[0..7] != WIRE_MAGIC {
+        return Err(ExtentError::Protocol("invalid RDBEXT1 magic".into()));
+    }
+    let op = hdr[7];
+    let flags = hdr[8];
+    let req_id = u64::from_le_bytes(
+        hdr[12..20].try_into().map_err(|_| ExtentError::Protocol("bad req_id".into()))?,
+    );
+    let body_len = u32::from_le_bytes(
+        hdr[20..24].try_into().map_err(|_| ExtentError::Protocol("bad body_len".into()))?,
+    ) as usize;
+    if body_len > MAX_EXTENT_FRAME_BYTES + 1024 {
+        return Err(ExtentError::Protocol(format!("wire frame too large: {body_len}")));
+    }
+    if op == RESP_OK_BYTES && flags == 0 && body_len >= 4 {
+        let mut len_b = [0u8; 4];
+        sock.read_exact(&mut len_b).await.map_err(|e| ExtentError::Io(e.to_string()))?;
+        let data_len = u32::from_le_bytes(len_b) as usize;
+        if 4 + data_len != body_len {
+            return Err(ExtentError::Protocol("bytes response length mismatch".into()));
+        }
+        let mut data = vec![0u8; data_len];
+        if data_len > 0 {
+            sock.read_exact(&mut data).await.map_err(|e| ExtentError::Io(e.to_string()))?;
+        }
+        let mut crc_b = [0u8; 4];
+        sock.read_exact(&mut crc_b).await.map_err(|e| ExtentError::Io(e.to_string()))?;
+        let want_crc = u32::from_le_bytes(crc_b);
+        let seed = crate::kafka::record::crc32c_update(0xFFFF_FFFF, &len_b);
+        let actual = !crate::kafka::record::crc32c_update(seed, &data);
+        if actual != want_crc {
+            return Err(ExtentError::Protocol(format!(
+                "wire body crc mismatch: expected={want_crc:#x} actual={actual:#x}"
+            )));
+        }
+        return Ok((req_id, ExtentResponse::Bytes(data)));
+    }
+    let mut body = vec![0u8; body_len];
+    if body_len > 0 {
+        sock.read_exact(&mut body).await.map_err(|e| ExtentError::Io(e.to_string()))?;
+    }
+    let mut crc_b = [0u8; 4];
+    sock.read_exact(&mut crc_b).await.map_err(|e| ExtentError::Io(e.to_string()))?;
+    let crc = u32::from_le_bytes(crc_b);
+    let raw = unwrap_body_owned(flags & (FLAG_LZ4 | 0x02), body, crc)?;
+    Ok((req_id, decode_response_owned(op, raw)?))
 }
 
 pub(crate) async fn read_wire_frame(sock: &mut TcpStream) -> ExtentResult<(u8, u64, Vec<u8>)> {
@@ -152,14 +208,21 @@ async fn serve_conn(
             scratch = returned;
             scratch.clear();
         }
-        let wire = encode_response(req_id, &resp, lz4)?;
-        if sock.write_all(&wire).await.is_err() {
+        if send_response_vectored(&mut sock, req_id, &resp, lz4).await.is_err() {
             return Ok(());
         }
     }
 }
 
 async fn dispatch_request(store: Arc<LocalExtentStore>, req: ExtentRequest) -> ExtentResponse {
+    if let ExtentRequest::ReadRange { extent_id, offset, len, expected_crc } = req {
+        if len <= 1024 * 1024 {
+            return match local_read_range(&store, extent_id, offset, len as usize, expected_crc) {
+                Ok(b) => ExtentResponse::Bytes(b),
+                Err(e) => error_to_response(&e),
+            };
+        }
+    }
     let res = tokio::task::spawn_blocking(move || match req {
         ExtentRequest::Append { extent_id, epoch, payload } => {
             local_append(&store, extent_id, epoch, &payload).map(ExtentResponse::Slice)

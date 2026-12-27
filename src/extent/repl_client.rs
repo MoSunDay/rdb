@@ -23,22 +23,25 @@ use super::local_store::{
     local_read_range, local_seal, local_unlink, LocalExtentStore,
 };
 use super::repl_proto::{
-    decode_response, encode_request, frame_append_batch_in_place, response_err_to_extent_error,
-    ExtentRequest, ExtentResponse, BATCH_WIRE_PREFIX_LEN,
+    decode_response_owned, frame_append_batch_in_place, response_err_to_extent_error,
+    send_request_vectored, ExtentRequest, ExtentResponse, BATCH_WIRE_PREFIX_LEN,
 };
-use super::repl_server::read_wire_frame;
+use super::repl_server::{read_wire_frame, read_wire_response_owned};
 use super::types::{
     ChunkSlice, ExtentConfig, ExtentError, ExtentId, ExtentResult, ExtentStat, ReplicaTarget,
 };
 
+const MAX_ADAPTIVE_LANES: usize = 16;
+
 struct PeerPool {
-    lanes: Vec<AsyncMutex<Option<TcpStream>>>,
+    lanes: std::sync::RwLock<Vec<Arc<AsyncMutex<Option<TcpStream>>>>>,
     rr: AtomicUsize,
 }
 
 /// Persistent multi-lane TCP client pool speaking `RDBEXT1`.
 pub struct ExtentClientPool {
     peers: DashMap<String, Arc<PeerPool>>,
+    dead_peers: DashMap<String, std::time::Instant>,
     req_seq: AtomicU64,
     cfg: ExtentConfig,
 }
@@ -55,6 +58,7 @@ pub struct ReplicatedExtentCluster {
 pub fn new_extent_client_pool(cfg: ExtentConfig) -> Arc<ExtentClientPool> {
     Arc::new(ExtentClientPool {
         peers: DashMap::new(),
+        dead_peers: DashMap::new(),
         req_seq: AtomicU64::new(1),
         cfg,
     })
@@ -79,23 +83,41 @@ fn peer_pool(pool: &ExtentClientPool, addr: &str) -> Arc<PeerPool> {
     if let Some(hit) = pool.peers.get(addr) {
         return Arc::clone(hit.value());
     }
-    let lane_cnt = pool.cfg.pool_lanes.max(1);
-    let lanes = (0..lane_cnt).map(|_| AsyncMutex::new(None)).collect();
-    let fresh = Arc::new(PeerPool { lanes, rr: AtomicUsize::new(0) });
+    let lane_cnt = pool.cfg.pool_lanes.max(4);
+    let lanes: Vec<_> = (0..lane_cnt).map(|_| Arc::new(AsyncMutex::new(None))).collect();
+    let fresh = Arc::new(PeerPool { lanes: std::sync::RwLock::new(lanes), rr: AtomicUsize::new(0) });
     let entry = pool.peers.entry(addr.to_string()).or_insert_with(|| Arc::clone(&fresh));
     Arc::clone(entry.value())
 }
 
-/// Execute a pre-encoded `RDBEXT1` wire buffer against `addr` (avoids per-replica re-encoding/memcpy).
-async fn acquire_peer_lane(pp: &PeerPool) -> tokio::sync::MutexGuard<'_, Option<TcpStream>> {
-    let n = pp.lanes.len();
-    let start = pp.rr.fetch_add(1, Ordering::Relaxed) % n;
-    for i in 0..n {
-        if let Ok(g) = pp.lanes[(start + i) % n].try_lock() {
-            return g;
+async fn acquire_peer_lane(pp: &PeerPool) -> tokio::sync::OwnedMutexGuard<Option<TcpStream>> {
+    let (fallback, can_grow) = {
+        let ls = pp.lanes.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let n = ls.len().max(1);
+        let start = pp.rr.fetch_add(1, Ordering::Relaxed) % n;
+        for i in 0..n {
+            if let Ok(g) = Arc::clone(&ls[(start + i) % n]).try_lock_owned() {
+                return g;
+            }
+        }
+        (Arc::clone(&ls[start]), n < MAX_ADAPTIVE_LANES)
+    };
+    if can_grow {
+        let new_lane = {
+            let mut ls = pp.lanes.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if ls.len() < MAX_ADAPTIVE_LANES {
+                let l = Arc::new(AsyncMutex::new(None));
+                ls.push(Arc::clone(&l));
+                Some(l)
+            } else {
+                None
+            }
+        };
+        if let Some(l) = new_lane {
+            return l.lock_owned().await;
         }
     }
-    pp.lanes[start].lock().await
+    fallback.lock_owned().await
 }
 
 async fn extent_rpc_prebuilt(
@@ -126,7 +148,7 @@ async fn extent_rpc_prebuilt(
         })
         .await;
         match io_res {
-            Ok(Ok((op, resp_id, body))) if resp_id == req_id => return decode_response(op, &body),
+            Ok(Ok((op, resp_id, body))) if resp_id == req_id => return decode_response_owned(op, body),
             Ok(Ok(_)) => {
                 *guard = None;
                 return Err(ExtentError::Protocol("mismatched req_id".into()));
@@ -154,18 +176,32 @@ pub async fn extent_rpc(
     addr: &str,
     req: &ExtentRequest,
 ) -> ExtentResult<ExtentResponse> {
+    if let Some(ts) = pool.dead_peers.get(addr) {
+        if ts.elapsed() < Duration::from_millis(200) {
+            return Err(ExtentError::Io(format!("peer recently unreachable {addr}")));
+        }
+    }
     let pp = peer_pool(pool, addr);
     let req_id = pool.req_seq.fetch_add(1, Ordering::Relaxed);
-    let wire = encode_request(req_id, req, pool.cfg.lz4_enabled)?;
     let timeout = Duration::from_millis(pool.cfg.io_timeout_ms.max(200));
 
     let mut guard = acquire_peer_lane(&pp).await;
     for attempt in 0..2 {
         if guard.is_none() {
-            let conn = tokio::time::timeout(timeout, TcpStream::connect(addr))
-                .await
-                .map_err(|_| ExtentError::Io(format!("connect timeout {addr}")))?
-                .map_err(|e| ExtentError::Io(format!("connect {addr}: {e}")))?;
+            let conn = match tokio::time::timeout(timeout, TcpStream::connect(addr)).await {
+                Ok(Ok(c)) => {
+                    pool.dead_peers.remove(addr);
+                    c
+                }
+                Ok(Err(e)) => {
+                    pool.dead_peers.insert(addr.to_string(), std::time::Instant::now());
+                    return Err(ExtentError::Io(format!("connect {addr}: {e}")));
+                }
+                Err(_) => {
+                    pool.dead_peers.insert(addr.to_string(), std::time::Instant::now());
+                    return Err(ExtentError::Io(format!("connect timeout {addr}")));
+                }
+            };
             let _ = conn.set_nodelay(true);
             *guard = Some(conn);
         }
@@ -173,12 +209,12 @@ pub async fn extent_rpc(
             return Err(ExtentError::Io("missing pooled socket".into()));
         };
         let io_res = tokio::time::timeout(timeout, async {
-            sock.write_all(&wire).await.map_err(|e| ExtentError::Io(e.to_string()))?;
-            read_wire_frame(sock).await
+            send_request_vectored(sock, req_id, req, pool.cfg.lz4_enabled).await?;
+            read_wire_response_owned(sock).await
         })
         .await;
         match io_res {
-            Ok(Ok((op, resp_id, body))) if resp_id == req_id => return decode_response(op, &body),
+            Ok(Ok((resp_id, resp))) if resp_id == req_id => return Ok(resp),
             Ok(Ok(_)) => {
                 *guard = None;
                 return Err(ExtentError::Protocol("mismatched req_id".into()));
@@ -512,15 +548,20 @@ pub async fn replicated_read_range(
 ) -> ExtentResult<Vec<u8>> {
     let mut last_err = ExtentError::NotFound(extent_id);
     if replicas.iter().any(|r| r.node_id == cluster.local_node_id) {
-        let st_c = Arc::clone(&cluster.local_store);
-        match tokio::task::spawn_blocking(move || {
-            local_read_range(&st_c, extent_id, offset, len, expected_crc)
-        })
-        .await
-        {
-            Ok(Ok(bytes)) => return Ok(bytes),
-            Ok(Err(e)) => last_err = e,
-            Err(e) => last_err = ExtentError::Io(e.to_string()),
+        let local_res = if len <= 1024 * 1024 {
+            local_read_range(&cluster.local_store, extent_id, offset, len, expected_crc)
+        } else {
+            let st_c = Arc::clone(&cluster.local_store);
+            tokio::task::spawn_blocking(move || {
+                local_read_range(&st_c, extent_id, offset, len, expected_crc)
+            })
+            .await
+            .map_err(|e| ExtentError::Io(e.to_string()))
+            .and_then(|r| r)
+        };
+        match local_res {
+            Ok(bytes) => return Ok(bytes),
+            Err(e) => last_err = e,
         }
     }
     let req = ExtentRequest::ReadRange {

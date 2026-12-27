@@ -32,6 +32,8 @@ pub mod types;
 pub mod write_coalesce;
 
 #[cfg(test)]
+mod ec_perf_tests;
+#[cfg(test)]
 mod erasure_tests;
 #[cfg(test)]
 mod meta_tests;
