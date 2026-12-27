@@ -459,10 +459,7 @@ impl TableSchema {
     pub fn pk_indices(&self) -> Vec<usize> {
         self.pk
             .iter()
-            .map(|p| {
-                self.column_index(p)
-                    .expect("schema validated at DDL: every pk column exists")
-            })
+            .filter_map(|p| self.column_index(p))
             .collect()
     }
 

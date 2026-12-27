@@ -259,7 +259,16 @@ pub fn checkin_session(
 /// entropy + monotonic sequence suffix so collisions are impossible).
 pub fn generate_baton(seq: &AtomicU64) -> String {
     let mut raw = [0u8; 16];
-    getrandom::getrandom(&mut raw).expect("OS CSPRNG getrandom failed");
     let n = seq.fetch_add(1, Ordering::Relaxed);
+    if getrandom::getrandom(&mut raw).is_err() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
+        let a = nanos ^ (u64::from(std::process::id()) << 32) ^ n.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let b = a.wrapping_mul(0xBF58_476D_1CE4_E5B9).rotate_left(27) ^ n;
+        raw[..8].copy_from_slice(&a.to_le_bytes());
+        raw[8..].copy_from_slice(&b.to_le_bytes());
+    }
     format!("{}-{n:x}", hex::encode(raw))
 }

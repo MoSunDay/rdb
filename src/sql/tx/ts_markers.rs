@@ -226,7 +226,7 @@ impl Oracle {
         if old_ts == new_ts {
             return;
         }
-        let mut s = self.snaps.lock().expect("oracle snaps lock poisoned");
+        let mut s = self.snaps.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         *s.entry(new_ts).or_insert(0) += 1;
         if let Some(c) = s.get_mut(&old_ts) {
             *c -= 1;

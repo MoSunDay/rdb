@@ -50,7 +50,7 @@ impl OffsetCell {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take()
-            .expect("signaled offset")
+            .unwrap_or_else(|| Err(crate::storage_port::types::PortError::Io("missing log offset reply".into())))
     }
 }
 

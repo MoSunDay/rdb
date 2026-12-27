@@ -29,7 +29,7 @@ fn raft_help(ctx: &mut Ctx<'_>) {
 }
 
 fn raft_stats(ctx: &mut Ctx<'_>) {
-    let raft = ctx.shared.raft.read().unwrap();
+    let raft = ctx.shared.raft.read().unwrap_or_else(std::sync::PoisonError::into_inner);
     append_array(ctx.out, raft.stats.len());
     for (k, v) in &raft.stats {
         append_bulk_string(ctx.out, &format!("{k}: {v}"));
@@ -37,12 +37,12 @@ fn raft_stats(ctx: &mut Ctx<'_>) {
 }
 
 fn raft_leader(ctx: &mut Ctx<'_>) {
-    let raft = ctx.shared.raft.read().unwrap();
+    let raft = ctx.shared.raft.read().unwrap_or_else(std::sync::PoisonError::into_inner);
     append_string(ctx.out, &format!("raft addr: {}", raft.leader_addr));
 }
 
 fn raft_nodes(ctx: &mut Ctx<'_>) {
-    let raft = ctx.shared.raft.read().unwrap();
+    let raft = ctx.shared.raft.read().unwrap_or_else(std::sync::PoisonError::into_inner);
     let latest = state::raft_stats_get(&raft, "latest_configuration");
     append_string(ctx.out, &format!("{}, nodes: {}", raft.node_desc, latest));
 }
@@ -61,7 +61,7 @@ async fn raft_set(ctx: &mut Ctx<'_>) {
     // start and is DROPPED before the await so `shared.raft` stays
     // readable while the apply is in flight.
     let started = {
-        let mut raft = ctx.shared.raft.write().unwrap();
+        let mut raft = ctx.shared.raft.write().unwrap_or_else(std::sync::PoisonError::into_inner);
         state::raft_apply_start(&mut raft, &entry)
     };
     let result = match started {
@@ -80,7 +80,7 @@ fn raft_get_cmd(ctx: &mut Ctx<'_>) {
         return;
     }
     let key = String::from_utf8_lossy(&ctx.args[1]);
-    let raft = ctx.shared.raft.read().unwrap();
+    let raft = ctx.shared.raft.read().unwrap_or_else(std::sync::PoisonError::into_inner);
     let val = state::raft_get(&raft, &key);
     if val.is_empty() {
         append_null(ctx.out);

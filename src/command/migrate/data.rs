@@ -102,7 +102,10 @@ pub(super) async fn migrate_data(ctx: &mut Ctx<'_>) {
                 },
             );
         }
-        let s = stream.as_mut().expect("stream set above");
+        let Some(s) = stream.as_mut() else {
+            append_error(ctx.out, "IOERR target connection missing");
+            return;
+        };
         // ASKING is a connection-level one-shot on the target: it must be
         // its OWN frame, or the target executes only it (replies +OK) and
         // the RESTORE below never runs. Then the RESTORE frame follows.

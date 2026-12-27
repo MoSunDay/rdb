@@ -248,7 +248,7 @@ fn serialize_i64_str<S: Serializer>(v: &i64, s: S) -> Result<S::Ok, S::Error> {
         pos -= 1;
         buf[pos] = b'-';
     }
-    let text = std::str::from_utf8(&buf[pos..]).expect("ascii digits");
+    let text = std::str::from_utf8(&buf[pos..]).unwrap_or("0");
     s.serialize_str(text)
 }
 

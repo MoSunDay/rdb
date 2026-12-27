@@ -142,7 +142,7 @@ fn materialize_sequence(shared: &Shared, alias: Option<&str>) -> Source {
 
     let mut tables = catalog::list_tables(shared);
     tables.sort_by(|a, b| a.name.cmp(&b.name));
-    let raft = shared.raft.read().unwrap();
+    let raft = shared.raft.read().unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut rows = Vec::new();
     for schema in tables {
         if schema.auto_increment.is_some() {

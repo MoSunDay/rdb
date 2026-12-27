@@ -151,7 +151,10 @@ pub async fn json_numincrby(ctx: &mut Ctx<'_>) {
             let new_num = if sum.fract() == 0.0 && sum.abs() < 9_007_199_254_740_992.0 {
                 serde_json::Number::from(sum as i64)
             } else {
-                serde_json::Number::from_f64(sum).expect("finite checked above")
+                match serde_json::Number::from_f64(sum) {
+                    Some(n) => n,
+                    None => { append_error(ctx.out, ERR_NOT_NUMBER); return; }
+                }
             };
             let reply = doc_bytes(&Value::Number(new_num.clone()));
             *slot = Value::Number(new_num);

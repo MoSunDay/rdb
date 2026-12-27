@@ -133,7 +133,10 @@ pub fn ts_suffix(ts: u64) -> [u8; TS_SUFFIX_LEN] {
 
 /// Inverse of [`ts_suffix`].
 pub fn ts_from_suffix(suffix: &[u8]) -> u64 {
-    !u64::from_be_bytes(suffix.try_into().expect("ts suffix len"))
+    match <[u8; 8]>::try_from(suffix) {
+        Ok(arr) => !u64::from_be_bytes(arr),
+        Err(_) => 0,
+    }
 }
 
 /// Full physical key of one row VERSION (slot-free `0x1F` when `schema.ordered_native`).

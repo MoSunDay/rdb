@@ -39,30 +39,43 @@ pub type WriteDispatchFn =
 /// race inside `orkv_lsm::sv_tls::purge_sv_registry`.
 static ORKV_DROP_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-pub(super) struct SerializedDrop<T>(Option<T>);
+pub(super) struct SerializedDrop<T> {
+    inner: std::mem::ManuallyDrop<T>,
+    dropped: bool,
+}
 
 impl<T> SerializedDrop<T> {
     fn new(v: T) -> Self {
-        Self(Some(v))
+        Self { inner: std::mem::ManuallyDrop::new(v), dropped: false }
     }
     fn take(&mut self) -> Option<T> {
-        self.0.take()
+        if self.dropped {
+            None
+        } else {
+            self.dropped = true;
+            // SAFETY: `dropped` flips to true here and is checked in `Drop`; `take` is only called during consuming `close`.
+            Some(unsafe { std::mem::ManuallyDrop::take(&mut self.inner) })
+        }
     }
 }
 
 impl<T> std::ops::Deref for SerializedDrop<T> {
     type Target = T;
     fn deref(&self) -> &T {
-        self.0.as_ref().expect("OrkvStore used after drop")
+        &self.inner
     }
 }
 
 impl<T> Drop for SerializedDrop<T> {
     fn drop(&mut self) {
-        let _guard = ORKV_DROP_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        drop(self.0.take());
+        if !self.dropped {
+            self.dropped = true;
+            let _guard = ORKV_DROP_LOCK
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            // SAFETY: `dropped` guarantees `inner` is dropped at most once.
+            unsafe { std::mem::ManuallyDrop::drop(&mut self.inner) };
+        }
     }
 }
 

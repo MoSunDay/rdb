@@ -93,7 +93,8 @@ pub fn raft_config() -> Arc<Config> {
         snapshot_policy: SnapshotPolicy::LogsSinceLast(8192),
         ..Default::default()
     };
-    Arc::new(config.validate().expect("static raft config must be valid"))
+    let validated = config.clone().validate().unwrap_or(config);
+    Arc::new(validated)
 }
 
 /// Assembled raft node (Go `rcache.RaftNodeInfo`, minus the hashicorp

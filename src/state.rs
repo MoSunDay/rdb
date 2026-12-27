@@ -105,7 +105,7 @@ pub struct RaftState {
 /// handle (Go reads CM directly); only the stub falls back to `kv`.
 pub fn raft_get(state: &RaftState, key: &str) -> String {
     if let Some(live) = &state.live_kv {
-        return live.read().unwrap().get(key).cloned().unwrap_or_default();
+        return live.read().unwrap_or_else(std::sync::PoisonError::into_inner).get(key).cloned().unwrap_or_default();
     }
     state.kv.get(key).cloned().unwrap_or_default()
 }

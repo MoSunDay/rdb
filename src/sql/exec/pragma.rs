@@ -271,7 +271,7 @@ fn single_row(col: &str, ty: SqlType, val: Value) -> ExecOutcome {
 }
 
 fn read_catalog_i64(shared: &Shared, key: &str) -> Option<i64> {
-    let raft = shared.raft.read().unwrap();
+    let raft = shared.raft.read().unwrap_or_else(std::sync::PoisonError::into_inner);
     let raw = crate::state::raft_get(&raft, key);
     if raw.is_empty() {
         None

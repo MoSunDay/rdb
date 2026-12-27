@@ -236,8 +236,7 @@ async fn plain_insert(
     n: u64,
 ) -> SqlResult<ExecOutcome> {
     let strict = sess.strict_pk && schema.key_model != KeyModel::PrimaryKey;
-    if sess.txn.is_some() {
-        let read_ts = sess.txn.as_ref().unwrap().read_ts;
+    if let Some(read_ts) = sess.txn.as_ref().map(|t| t.read_ts) {
         if strict {
             crate::sql::exec::returning::check_strict_pk_insert(
                 shared,

@@ -197,7 +197,7 @@ fn backup_map_entries(
 
 /// Go `cacheManager.Get`: missing key -> "".
 fn kv_get(kv: &KvMap, key: &str) -> String {
-    kv.read().unwrap().get(key).cloned().unwrap_or_default()
+    kv.read().unwrap_or_else(std::sync::PoisonError::into_inner).get(key).cloned().unwrap_or_default()
 }
 
 /// Leader address from metrics (Go `Raft.Leader()`; "" while unknown).
@@ -386,7 +386,7 @@ pub fn spawn_leader_probe(
         ticker.tick().await; // Go sleeps 5s before the first iteration
         loop {
             ticker.tick().await;
-            if !topo.read().unwrap().cluster_ready {
+            if !topo.read().unwrap_or_else(std::sync::PoisonError::into_inner).cluster_ready {
                 continue;
             }
             if leader_addr_of(&raft.metrics().borrow()) != self_addr {

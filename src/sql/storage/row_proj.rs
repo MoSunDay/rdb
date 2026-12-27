@@ -18,7 +18,7 @@ pub fn skip_payload(rest: &[u8], ty: SqlType) -> Result<&[u8], String> {
             if rest.len() < 4 {
                 return Err("varlen payload truncated".into());
             }
-            let len = u32::from_be_bytes(rest[..4].try_into().unwrap()) as usize;
+            let len = u32::from_be_bytes([rest[0], rest[1], rest[2], rest[3]]) as usize;
             let total = 4usize
                 .checked_add(len)
                 .ok_or_else(|| "varlen payload length overflow".to_string())?;

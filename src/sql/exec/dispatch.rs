@@ -238,11 +238,11 @@ pub(super) async fn dispatch(
         // SAVEPOINT family: real semantics over the staged write set.
         // MySQL starts an implicit transaction for a bare SAVEPOINT.
         Statement::Savepoint(name) => {
-            if sess.txn.is_none() {
+            let txn = sess.txn.get_or_insert_with(|| {
                 shared.sql_ts.sync_cursor_frontier();
-                sess.txn = Some(tx::begin(&shared.sql_ts));
-            }
-            tx::savepoint(sess.txn.as_mut().expect("txn begun above"), &name);
+                tx::begin(&shared.sql_ts)
+            });
+            tx::savepoint(txn, &name);
             Ok(ExecOutcome::Ok)
         }
         Statement::RollbackTo { name } => match sess.txn.as_mut() {

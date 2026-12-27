@@ -70,7 +70,7 @@ fn han_spans(base: usize, run: &str, out: &mut Vec<(usize, usize)>) {
     let flush =
         |singles: &mut Vec<(usize, usize)>, out: &mut Vec<(usize, usize)>| match singles.len() {
             0 => {}
-            1 => out.push(singles.pop().expect("len checked above")),
+            1 => if let Some(s) = singles.pop() { out.push(s); },
             _ => {
                 for pair in singles.windows(2) {
                     out.push((pair[0].0, pair[1].1));

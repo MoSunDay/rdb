@@ -233,8 +233,7 @@ pub(crate) fn rows_by_pk_range_projected(
         }
 
         if let Some((f, scope)) = filter {
-            if two_stage {
-                let fmask = filter_mask.expect("two_stage requires filter_mask");
+            if let (true, Some(fmask)) = (two_stage, filter_mask) {
                 let f_row = match decode_version_projected(schema, val, fmask) {
                     Ok((_, v)) => v,
                     Err(e) => {

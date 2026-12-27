@@ -82,7 +82,7 @@ pub fn pick_round_robin(
     if children.is_empty() {
         return FIRST_QUEUE.to_vec();
     }
-    let mut map = counters.lock().unwrap();
+    let mut map = counters.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let c = map.entry(parent.to_vec()).or_insert(0);
     let pick = (*c % children.len() as u64) as usize;
     *c = c.wrapping_add(1);

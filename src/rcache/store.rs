@@ -139,7 +139,7 @@ impl LogStore {
         val: &T,
         err: impl FnOnce(&orkv::OrkvError) -> StorageIOError<NodeId>,
     ) -> StorageResult<()> {
-        let bytes = serde_json::to_vec(val).unwrap();
+        let bytes = serde_json::to_vec(val).map_err(|e| StorageIOError::write_state_machine(&e))?;
         orkv_put(&self.db, CF_SYS, key, &bytes).map_err(|e| err(&e))?;
         Ok(())
     }

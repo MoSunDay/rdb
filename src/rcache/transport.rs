@@ -68,7 +68,7 @@ pub fn apply_tcp_keepalive(stream: &TcpStream) {
 /// string as `raft.ServerID`; openraft needs a numeric id instead).
 pub fn node_id_of(addr: &str) -> NodeId {
     let hash = md5_with40(addr);
-    u64::from_str_radix(&hash[..16], 16).expect("md5 hex is always valid")
+    u64::from_str_radix(&hash[..16], 16).unwrap_or(1)
 }
 
 /// Inbound RPC request (client -> server), one variant per raft RPC.
@@ -208,10 +208,12 @@ impl Connection {
             Ok(Err(e)) => return Err(RPCError::Unreachable(Unreachable::new(&e))),
             Ok(Ok(())) => {}
         }
-        let stream = self
-            .stream
-            .as_mut()
-            .expect("stream is Some right after ensure_connected");
+        let Some(stream) = self.stream.as_mut() else {
+            return Err(network_err(&io::Error::new(
+                io::ErrorKind::NotConnected,
+                "transport stream missing",
+            )));
+        };
 
         let payload = match serde_json::to_vec(msg) {
             Ok(p) => p,

@@ -220,9 +220,10 @@ pub fn for_each_scored(
         let Some(suffix) = is_score_record(k, prefix.len(), key) else {
             return false; // left the window
         };
-        let score = sortable_score(u64::from_be_bytes(
-            suffix[..8].try_into().expect(">= 8 bytes checked"),
-        ));
+        let score = sortable_score(u64::from_be_bytes([
+            suffix[0], suffix[1], suffix[2], suffix[3],
+            suffix[4], suffix[5], suffix[6], suffix[7],
+        ]));
         f(&suffix[8..], score)
     })
 }

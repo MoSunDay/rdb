@@ -93,7 +93,7 @@ fn datetime_param(b: &[u8]) -> Result<Value, String> {
         7 => (hms_param(b)?, 0),
         11 => (
             hms_param(b)?,
-            u32::from_le_bytes(b[7..11].try_into().expect("len checked")),
+            u32::from_le_bytes([b[7], b[8], b[9], b[10]]),
         ),
         n => return Err(format!("malformed DATETIME parameter: {n} bytes")),
     };

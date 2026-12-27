@@ -160,7 +160,10 @@ pub(super) async fn exec_incr_run(
 
     let mut replies: Vec<Result<i64, &'static str>> = Vec::with_capacity(parsed.len());
     for p in &parsed {
-        let st = states.get_mut(p.key).expect("probed");
+        let Some(st) = states.get_mut(p.key) else {
+            replies.push(Err(hash_cmd::WRONGTYPE));
+            continue;
+        };
         match st {
             IncrKeyState::WrongType => replies.push(Err(hash_cmd::WRONGTYPE)),
             IncrKeyState::NotInt => replies.push(Err(NOT_INT)),
@@ -373,7 +376,10 @@ pub(super) async fn exec_hset_run(
     let mut replies: Vec<Result<i64, &'static str>> = Vec::with_capacity(run.len());
     for cmd in run {
         let k = cmd[1].as_slice();
-        let st = states.get_mut(k).expect("probed");
+        let Some(st) = states.get_mut(k) else {
+            replies.push(Err(hash_cmd::WRONGTYPE));
+            continue;
+        };
         match st {
             HashRunState::WrongType => replies.push(Err(hash_cmd::WRONGTYPE)),
             HashRunState::Hash {

@@ -141,16 +141,24 @@ pub async fn lock(latch: &Latch, key: &[u8]) -> KeyGuard {
 
 /// Raw semaphore acquisition shared by every tracking mode.
 async fn acquire(shard_mu: &ShardMap, key: &[u8]) -> OwnedSemaphorePermit {
-    let sem = {
+    loop {
+        let sem = {
+            let mut shard = shard_mu
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            shard
+                .entry(key.to_vec())
+                .or_insert_with(|| Arc::new(Semaphore::new(1)))
+                .clone()
+        };
+        if let Ok(permit) = sem.acquire_owned().await {
+            return permit;
+        }
         let mut shard = shard_mu
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        shard
-            .entry(key.to_vec())
-            .or_insert_with(|| Arc::new(Semaphore::new(1)))
-            .clone()
-    };
-    sem.acquire_owned().await.expect("latch semaphore closed")
+        shard.insert(key.to_vec(), Arc::new(Semaphore::new(1)));
+    }
 }
 
 /// Opportunistic (non-awaiting) twin of [`lock`] for callers that

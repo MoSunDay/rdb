@@ -233,12 +233,13 @@ async fn commit_inner(shared: &Shared, mut txn: Txn, sync_level: i64) -> SqlResu
         #[cfg(feature = "backend-orkv")]
         let all_ordered = pending.schemas.values().all(|sc| sc.ordered_native);
         let res = if all_ordered && super::super::group_commit::can_group_commit(&shared.store) {
-            let elr = super::super::group_commit::try_stage_sql_txn_elr(
+            let Some(elr) = super::super::group_commit::try_stage_sql_txn_elr(
                 &shared.store,
                 &shared.sql_ts,
                 pending,
-            )?
-            .expect("can_group_commit guaranteed ELR stage");
+            )? else {
+                return Err(SqlError::new(ErrorCode::Unknown, "ELR stage unavailable"));
+            };
             if let Some(updates) = local_seq_updates {
                 crate::sql::exec::sequence::apply_local_sequence_updates(shared, updates);
             }

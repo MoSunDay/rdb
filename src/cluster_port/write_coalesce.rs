@@ -63,7 +63,7 @@ impl WaitCell {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take()
-            .expect("completed reply")
+            .unwrap_or_else(|| Err(crate::storage_port::types::PortError::Io("coalesced write reply missing".to_string())))
     }
 }
 
@@ -144,9 +144,10 @@ fn execute_one_dispatch(
 
 fn flush_wave_items(c: &OrkvNativeCluster, mode: &EngineMode, wave: Vec<PendingWrite>) {
     if wave.len() == 1 {
-        let item = wave.into_iter().next().unwrap();
-        let res = execute_one_dispatch(c, mode, item.batch, item.hint, item.routing_key.as_deref());
-        item.reply.complete(res);
+        if let Some(item) = wave.into_iter().next() {
+            let res = execute_one_dispatch(c, mode, item.batch, item.hint, item.routing_key.as_deref());
+            item.reply.complete(res);
+        }
         return;
     }
     let first_hint = wave[0].hint;

@@ -155,7 +155,9 @@ fn stage_writes_into_txn(
     schema: &TableSchema,
     writes: &[RowWrite],
 ) -> SqlResult<()> {
-    let txn = sess.txn.as_mut().expect("in txn");
+    let Some(txn) = sess.txn.as_mut() else {
+        return Err(crate::sql::parse::error::SqlError::new(crate::sql::parse::error::ErrorCode::Unknown, "missing active transaction"));
+    };
     for w in writes {
         let put_pk = match &w.put {
             Some(vals) => Some(pk_key_of(schema, vals)?),

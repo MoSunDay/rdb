@@ -146,7 +146,7 @@ pub fn spawn_raft_stats(raft: Arc<RwLock<state::RaftState>>, collector: Arc<moni
         ticker.tick().await;
         loop {
             ticker.tick().await;
-            let label = raft.read().unwrap().state_label.clone();
+            let label = raft.read().unwrap_or_else(std::sync::PoisonError::into_inner).state_label.clone();
             monitor::refresh_state_gauge(&collector, &label);
         }
         #[allow(unreachable_code)]

@@ -175,12 +175,14 @@ pub fn topo_sort_tables(tables: Vec<TableSchemaPlan>) -> Vec<TableSchemaPlan> {
             Some(n) => n,
             None => {
                 // Break mutual FK cycle deterministically on remaining table.
-                let pick = indeg
+                let Some(pick) = indeg
                     .iter()
                     .filter(|(k, _)| by_name.contains_key(*k))
                     .min_by_key(|(k, &d)| (d, (*k).clone()))
                     .map(|(k, _)| k.clone())
-                    .unwrap();
+                else {
+                    break;
+                };
                 pick
             }
         };
@@ -226,7 +228,9 @@ fn convert_double_quoted_idents(sql: &str) -> String {
             out.push(c);
             if c == '\'' {
                 if chars.peek() == Some(&'\'') {
-                    out.push(chars.next().unwrap());
+                    if let Some(q2) = chars.next() {
+                        out.push(q2);
+                    }
                 } else {
                     in_single = false;
                 }

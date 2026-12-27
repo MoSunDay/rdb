@@ -155,7 +155,9 @@ fn eval_aggregate(e: &Expr, scope: &FromScope, rows: &[Vec<Value>]) -> SqlResult
     if matches!(func, AggFunc::Count) && arg.is_none() {
         return Ok(Value::Int(rows.len() as i64)); // COUNT(*)
     }
-    let arg = arg.as_deref().expect("COUNT is the only argless agg");
+    let Some(arg) = arg.as_deref() else {
+        return Err(SqlError::parse("aggregate requires an argument"));
+    };
     let mut vals = Vec::with_capacity(rows.len());
     for r in rows {
         vals.push(eval(arg, scope, r)?); // nested aggregates error in eval

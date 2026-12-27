@@ -231,8 +231,9 @@ pub fn transition_ops(
     }
     let mut out = Vec::with_capacity(changed.len());
     for key in changed {
-        let entries = overlay.remove(&key).expect("changed keys hold entries");
-        out.push((key, Some(encode_postings(&entries))));
+        if let Some(entries) = overlay.remove(&key) {
+            out.push((key, Some(encode_postings(&entries))));
+        }
     }
     Ok(out)
 }

@@ -175,7 +175,7 @@ fn parse_pragma_arg_expr(raw: &str) -> SqlResult<Expr> {
     if (s.starts_with('\'') && s.ends_with('\'') && s.len() >= 2)
         || (s.starts_with('"') && s.ends_with('"') && s.len() >= 2)
     {
-        let q = s.chars().next().unwrap();
+        let q = if s.starts_with('\'') { '\'' } else { '"' };
         let inner = &s[1..s.len() - 1];
         let unescaped = inner.replace(&format!("{q}{q}"), &q.to_string());
         return Ok(Expr::Lit(Value::Str(unescaped)));
@@ -310,7 +310,7 @@ pub(crate) fn rewrite_sqlite_is(sql: &str) -> String {
             continue;
         }
         // Copy UTF-8 char
-        let ch = sql[i..].chars().next().unwrap();
+        let Some(ch) = sql[i..].chars().next() else { break; };
         out.push(ch);
         i += ch.len_utf8();
     }

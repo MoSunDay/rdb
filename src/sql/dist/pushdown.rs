@@ -374,8 +374,10 @@ where
         return Vec::new();
     }
     if n == 1 {
-        let mut iter = futs.into_iter();
-        return vec![iter.next().expect("non-empty").await];
+        return match futs.into_iter().next() {
+            Some(f) => vec![f.await],
+            None => Vec::new(),
+        };
     }
     let limit = max_concurrency.max(1);
     let mut iter = futs.into_iter();

@@ -43,7 +43,7 @@ const PEER_DEADLINE: Duration = Duration::from_millis(1500);
 /// makes the whole barrier a no-op there.
 fn peer_binds(shared: &Shared) -> BTreeMap<String, NodeBinds> {
     let raw = {
-        let raft = shared.raft.read().unwrap();
+        let raft = shared.raft.read().unwrap_or_else(std::sync::PoisonError::into_inner);
         state::raft_get(&raft, SQL_NODES_KEY)
     };
     let self_http = &shared.conf.http_address;

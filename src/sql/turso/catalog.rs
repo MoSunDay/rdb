@@ -75,7 +75,7 @@ pub fn validate_db_name(name: &str) -> SqlResult<()> {
 /// through the FSM view like every catalog read. Empty = absent
 /// (never written, or tombstoned).
 fn db_entry(shared: &Shared, name: &str) -> String {
-    let guard = shared.raft.read().unwrap();
+    let guard = shared.raft.read().unwrap_or_else(std::sync::PoisonError::into_inner);
     crate::state::raft_get(&guard, &catalog::db_key(name))
 }
 

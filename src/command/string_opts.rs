@@ -94,8 +94,9 @@ pub fn parse(args: &[Vec<u8>]) -> Result<SetOptions, SetSyntaxError> {
                 if n <= 0 || (seconds && n > i64::MAX / 1000) {
                     return Err(SetSyntaxError::InvalidExpire);
                 }
-                let ms =
-                    u64::try_from(n * if seconds { 1_000 } else { 1 }).expect("checked positive");
+                let Some(ms) = n.checked_mul(if seconds { 1_000 } else { 1 }).and_then(|v| u64::try_from(v).ok()) else {
+                    return Err(SetSyntaxError::InvalidExpire);
+                };
                 opts.ttl = Some(if matches!(arg.as_slice(), b"EX" | b"PX") {
                     TtlSpec::RelativeMs(ms)
                 } else {

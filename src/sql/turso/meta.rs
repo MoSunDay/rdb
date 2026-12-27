@@ -183,7 +183,7 @@ fn table_columns_cache() -> &'static ColumnsCache {
 /// Drop every cached table of `db` (CREATE/DROP/RENAME TABLE land
 /// here; the next read repopulates from the library itself).
 pub fn invalidate_db(db: &str) {
-    let mut cache = table_columns_cache().lock().unwrap();
+    let mut cache = table_columns_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     cache.retain(|(d, _), _| d != db);
 }
 
@@ -194,7 +194,7 @@ pub fn invalidate_db(db: &str) {
 /// `vector(3)` down to bare `vector`.
 pub async fn table_columns(conn: &ConnHandle, table: &str) -> SqlResult<Arc<TableColumns>> {
     let key = (conn.db.clone(), table.to_string());
-    if let Some(hit) = table_columns_cache().lock().unwrap().get(&key) {
+    if let Some(hit) = table_columns_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&key) {
         return Ok(Arc::clone(hit));
     }
     let sql = format!("PRAGMA table_info({})", quote_ident(table));
@@ -218,7 +218,7 @@ pub async fn table_columns(conn: &ConnHandle, table: &str) -> SqlResult<Arc<Tabl
     // Never cache missing tables (empty PRAGMA result) and bound cache size
     // so probing arbitrary table names cannot exhaust memory.
     if !cols.names.is_empty() {
-        let mut cache = table_columns_cache().lock().unwrap();
+        let mut cache = table_columns_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if cache.len() >= MAX_CACHED_TABLES && !cache.contains_key(&key) {
             cache.clear();
         }

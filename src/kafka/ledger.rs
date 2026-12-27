@@ -199,10 +199,12 @@ pub fn scan_groups(store: &Store) -> Result<Vec<Vec<u8>>, String> {
 /// the only keys shaped `data_key(0x20, stream) ++ ...`, so the
 /// `starts_with` test cannot false-positive on a neighbour.
 pub fn has_rows(store: &Store, prefix: &[u8], stream: &[u8]) -> Result<bool, String> {
-    let (lower, _) = codec::family_delete_ranges(prefix, codec::OFFSET_FAMILY, stream)
+    let Some((lower, _)) = codec::family_delete_ranges(prefix, codec::OFFSET_FAMILY, stream)
         .into_iter()
         .next()
-        .expect("OFFSET_FAMILY yields exactly one range");
+    else {
+        return Ok(false);
+    };
     let mut found = false;
     ops::for_each_from(store, &lower, false, &mut |k, _| {
         found = k.starts_with(&lower);

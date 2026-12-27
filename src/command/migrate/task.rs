@@ -36,7 +36,7 @@ impl Drop for BusyGuard<'_> {
 
 /// `migrate list` — the single most recent task as one JSON bulk.
 pub(super) fn migrate_list(ctx: &mut Ctx<'_>) {
-    let raft = ctx.shared.raft.read().unwrap();
+    let raft = ctx.shared.raft.read().unwrap_or_else(std::sync::PoisonError::into_inner);
     let val = state::raft_get(&raft, TASK_KEY);
     if val.is_empty() {
         // Go quirk kept: `strings.Split("", ",")` yields ONE empty item,
@@ -303,7 +303,7 @@ async fn notify_leader_node(
     dst_id: &str,
 ) -> Result<(), String> {
     let (is_leader, leader_resp) = {
-        let r = ctx.shared.raft.read().unwrap();
+        let r = ctx.shared.raft.read().unwrap_or_else(std::sync::PoisonError::into_inner);
         if r.is_leader {
             (true, None)
         } else {
@@ -318,7 +318,7 @@ async fn notify_leader_node(
     if is_leader {
         if ctx.shared.conf.bind != src && ctx.shared.conf.bind != dst {
             let entry = {
-                let mut owners = ctx.shared.topology.read().unwrap().owner_map.clone();
+                let mut owners = ctx.shared.topology.read().unwrap_or_else(std::sync::PoisonError::into_inner).owner_map.clone();
                 owners.insert(slot, dst.to_string());
                 rtypes::RaftLogEntryData {
                     key: crate::topology::OWNER_MAP_KEY.to_string(),
@@ -326,7 +326,7 @@ async fn notify_leader_node(
                 }
             };
             let ticket = {
-                let mut raft = ctx.shared.raft.write().unwrap();
+                let mut raft = ctx.shared.raft.write().unwrap_or_else(std::sync::PoisonError::into_inner);
                 state::raft_apply_start(&mut raft, &entry)
                     .map_err(|e| format!("leader NODE: {e}"))?
             };
@@ -336,7 +336,7 @@ async fn notify_leader_node(
             ctx.shared
                 .topology
                 .write()
-                .unwrap()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .owner_map
                 .insert(slot, dst.to_string());
         }
@@ -395,7 +395,7 @@ async fn persist_task(ctx: &Ctx<'_>, json: &str) {
         value: json.to_string(),
     };
     let started = {
-        let mut raft = ctx.shared.raft.write().unwrap();
+        let mut raft = ctx.shared.raft.write().unwrap_or_else(std::sync::PoisonError::into_inner);
         state::raft_apply_start(&mut raft, &entry)
     };
     if let Ok(ticket) = started {

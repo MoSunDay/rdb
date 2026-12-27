@@ -172,7 +172,10 @@ pub(crate) fn translate_alter_table(a: sqlparser::ast::AlterTable) -> SqlResult<
     use sqlparser::ast::AlterTableOperation as Op;
     use sqlparser::ast::TableConstraint as Cons;
     let table = object_name(&a.name)?;
-    match a.operations.into_iter().next().expect("len checked") {
+    let Some(first_op) = a.operations.into_iter().next() else {
+        return Err(SqlError::parse("ALTER TABLE requires an operation"));
+    };
+    match first_op {
         Op::AddConstraint { constraint, .. } => match constraint {
             Cons::Index(idx) => {
                 let columns = index_columns_of(&idx.columns)?;

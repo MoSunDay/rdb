@@ -42,9 +42,8 @@ fn compact_side(
 ) -> u64 {
     // `next`: highest live index + 1 (the L side is collected
     // descending, so FIRST = newest).
-    let next = match live.first() {
-        Some((i, _)) if left => i + 1,
-        Some(_) => live.last().expect("non-empty side").0 + 1,
+    let next = match if left { live.first() } else { live.last() } {
+        Some((i, _)) => i + 1,
         None => return 0,
     };
     let kept: Vec<(u64, Vec<u8>)> = live

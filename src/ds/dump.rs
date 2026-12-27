@@ -49,7 +49,7 @@ pub fn dump_key(store: &Arc<Store>, prefix: &[u8], key: &[u8], now: u64) -> Opti
             // one exact per-kind window: `data_key` sorts the kind byte
             // FIRST, so a span across kinds would swallow other keys'
             // records that sort between the meta and element kinds.
-            let family = codec::family_of(kind).expect("enveloped kind has a family");
+            let family = codec::family_of(kind)?;
             let mut records = Vec::new();
             for k in family.0..=family.1 {
                 let lower = codec::data_key(prefix, k, key);

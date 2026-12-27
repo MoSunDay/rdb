@@ -306,7 +306,7 @@ fn sqlite_printf(name: &str, args: &[Value]) -> SqlResult<Value> {
     };
     while i < bytes.len() {
         if bytes[i] != b'%' {
-            let ch = fmt[i..].chars().next().unwrap();
+            let Some(ch) = fmt[i..].chars().next() else { break; };
             out.push(ch);
             i += ch.len_utf8();
             continue;

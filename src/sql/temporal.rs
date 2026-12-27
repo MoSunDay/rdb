@@ -76,7 +76,7 @@ pub fn civil_from_days(z: i64) -> Option<(i64, u32, u32)> {
     let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); // [0, 365]
     let mp = (5 * doy + 2) / 153; // [0, 11]
     let d = (doy - (153 * mp + 2) / 5 + 1) as u32; // [1, 31]
-    let m = u32::try_from(if mp < 10 { mp + 3 } else { mp - 9 }).unwrap(); // [1, 12]
+    let m = u32::try_from(if mp < 10 { mp + 3 } else { mp - 9 }).ok()?; // [1, 12]
     let y = if m <= 2 { y + 1 } else { y };
     if !(1..=9999).contains(&y) {
         return None;

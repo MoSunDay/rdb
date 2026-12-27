@@ -107,9 +107,11 @@ pub fn entries_for_row(
     let ov = old.map(|s| &s.values[col_pos]);
     let nv = new.map(|s| &s.values[col_pos]);
     let non_null = non_null_of;
-    if let (Some(a), Some(b)) = (non_null(ov), non_null(nv)) {
-        if a == b && old.expect("a").pk_key == new.expect("b").pk_key {
-            return Ok(Vec::new()); // index-invisible change
+    if let (Some(old_s), Some(new_s)) = (old, new) {
+        if let (Some(a), Some(b)) = (non_null(ov), non_null(nv)) {
+            if a == b && old_s.pk_key == new_s.pk_key {
+                return Ok(Vec::new()); // index-invisible change
+            }
         }
     }
     let mut ops: IndexOps = Vec::with_capacity(2);

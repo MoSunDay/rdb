@@ -151,7 +151,11 @@ pub fn collect_records_vectored(
             }
             if ordinal == from_ordinal
                 && codec_id == 0
-                && i64::from_be_bytes(blk_raw[..8].try_into().unwrap())
+                && blk_raw.len() >= 8
+                && i64::from_be_bytes([
+                    blk_raw[0], blk_raw[1], blk_raw[2], blk_raw[3],
+                    blk_raw[4], blk_raw[5], blk_raw[6], blk_raw[7],
+                ])
                     == base_offset + kblk_records as i64
             {
                 let sz = blk_raw.len();

@@ -227,7 +227,10 @@ pub(crate) fn translate_group_concat(
         // Zero arguments is the native-function arity error (MySQL
         // 1582), matching the other aggregates.
         0 => return Err(crate::sql::exec::func::wrong_param_count("group_concat")),
-        1 => args.into_iter().next().expect("len checked"),
+        1 => match args.into_iter().next() {
+            Some(expr) => expr,
+            None => return Err(crate::sql::exec::func::wrong_param_count("group_concat")),
+        },
         // MySQL concatenates each row's comma-separated arguments with
         // the same separator; wrapping in CONCAT keeps that exactly.
         _ => Expr::Func {

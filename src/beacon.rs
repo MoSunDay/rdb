@@ -24,7 +24,7 @@ pub(crate) fn spawn_beacon(raft: Arc<RdbRaft>) {
         loop {
             tokio::select! {
                 _ = iv.tick() => {
-                    eprintln!("[beacon] {}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis());
+                    eprintln!("[beacon] {}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0));
                 }
                 r = rx.changed() => {
                     if r.is_err() {
