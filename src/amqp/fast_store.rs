@@ -26,6 +26,7 @@ const COALESCE_WINDOW: Duration = Duration::from_micros(220);
 const IDLE_RESET_WINDOW: Duration = Duration::from_millis(20);
 const CURSOR_FLUSH_INTERVAL: Duration = Duration::from_millis(4);
 const CURSOR_BATCH_TRIGGER: u32 = 64;
+const LOG_TRUNCATE_STRIDE: u64 = 4096;
 
 /// One target queue delivery inside a persistent publish job.
 pub struct PersistTarget {
@@ -50,6 +51,7 @@ struct CachedCursor {
     dirty: bool,
     advanced: bool,
     dirty_acks: u32,
+    last_truncated_head: u64,
 }
 
 struct FastStoreState {
@@ -159,6 +161,116 @@ impl AmqpFastStore {
         self.mark_acked_inner(port, vhost, queue, offset, true);
     }
 
+    /// Batch-record acknowledged offsets across queues (respects `defer_cursor_flush`, `33-2`).
+    pub fn mark_acked_batch(
+        &self,
+        port: &StoragePort,
+        updates: &BTreeMap<(String, String), Vec<u64>>,
+    ) {
+        self.mark_acked_batch_inner(port, updates, !self.defer_cursor_flush);
+    }
+
+    /// Batch-record acknowledged offsets across queues and flush cursors immediately (`1x fdatasync`, `RPO=0`).
+    pub fn mark_acked_batch_sync(
+        &self,
+        port: &StoragePort,
+        updates: &BTreeMap<(String, String), Vec<u64>>,
+    ) {
+        self.mark_acked_batch_inner(port, updates, true);
+    }
+
+    fn mark_acked_batch_inner(
+        &self,
+        port: &StoragePort,
+        updates: &BTreeMap<(String, String), Vec<u64>>,
+        force_sync: bool,
+    ) {
+        if updates.is_empty() {
+            return;
+        }
+        let mut to_sync: Vec<(String, String, broker_store::QueueCursor, Option<u64>)> = Vec::new();
+        let mut to_truncate: Vec<(String, String, u64)> = Vec::new();
+        let mut dirty_keys: Vec<(String, String)> = Vec::new();
+
+        for ((vhost, queue), offsets) in updates {
+            if offsets.is_empty() {
+                continue;
+            }
+            let key = (vhost.clone(), queue.clone());
+            let entry = self.cursors.entry(key.clone()).or_insert_with(|| {
+                let loaded = broker_store::load_cursor(port, vhost, queue);
+                Mutex::new(CachedCursor {
+                    head_offset: loaded.head_offset,
+                    acked: AckRangeSet::from_cursor(&loaded),
+                    dirty: false,
+                    advanced: false,
+                    dirty_acks: 0,
+                    last_truncated_head: loaded.head_offset,
+                })
+            });
+            let mut c = entry.value().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut touched_any = false;
+            for &off in offsets {
+                if off >= c.head_offset {
+                    c.acked.insert(off);
+                    touched_any = true;
+                }
+            }
+            if !touched_any {
+                continue;
+            }
+            let mut head = c.head_offset;
+            let advanced = c.acked.advance_head(&mut head);
+            c.head_offset = head;
+            c.dirty = true;
+            c.advanced |= advanced;
+            c.dirty_acks = c.dirty_acks.saturating_add(offsets.len() as u32);
+            if force_sync {
+                let snap = c.acked.to_cursor(c.head_offset);
+                let adv = c.advanced.then_some(c.head_offset);
+                if c.head_offset.saturating_sub(c.last_truncated_head) >= LOG_TRUNCATE_STRIDE {
+                    c.last_truncated_head = c.head_offset;
+                    to_truncate.push((vhost.clone(), queue.clone(), c.head_offset));
+                }
+                c.dirty = false;
+                c.advanced = false;
+                c.dirty_acks = 0;
+                to_sync.push((vhost.clone(), queue.clone(), snap, adv));
+            } else {
+                dirty_keys.push(key);
+            }
+        }
+
+        if force_sync {
+            if !to_sync.is_empty()
+                && !super::extent_bridge::try_extent_sync_cursors_batch(port, &to_sync)
+            {
+                let batch: Vec<(String, String, broker_store::QueueCursor)> = to_sync
+                    .into_iter()
+                    .map(|(vh, qn, cur, _)| (vh, qn, cur))
+                    .collect();
+                broker_store::save_cursors_batch(port, &batch);
+                for (vh, qn, head) in to_truncate {
+                    let _ = log_truncate_before(port, &broker_store::log_topic(&vh, &qn), 0, head);
+                }
+            }
+            return;
+        }
+        if !dirty_keys.is_empty() {
+            let mut st = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut added = 0usize;
+            for k in dirty_keys {
+                if st.dirty_cursors.insert(k) {
+                    added += 1;
+                }
+            }
+            if added > 0 {
+                self.pending_ops.fetch_add(added, Ordering::Release);
+            }
+            self.cv.notify_one();
+        }
+    }
+
     fn mark_acked_inner(
         &self,
         port: &StoragePort,
@@ -176,6 +288,7 @@ impl AmqpFastStore {
                 dirty: false,
                 advanced: false,
                 dirty_acks: 0,
+                last_truncated_head: loaded.head_offset,
             })
         });
         let sync_snap = {

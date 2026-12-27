@@ -430,3 +430,65 @@ fn basic_nack_multiple_requeue_preserves_fifo_order() {
     }
     assert_eq!(got, vec![b"m1".to_vec(), b"m2".to_vec(), b"m3".to_vec(), b"m4".to_vec()]);
 }
+
+#[test]
+fn tx_commit_batch_and_nack_multiple_dlx_survive_recovery() {
+    use super::broker_store;
+    let sh = shared_with(test_config());
+    let port = crate::state::storage_port(&sh);
+    let rt = broker::new_runtime(port.clone());
+    broker::open_channel(&rt, 1, 1, "/", 131_072);
+    broker::declare_exchange(&rt, "/", "ex.dlx", "direct", false, true, false, false).unwrap();
+    broker::declare_queue(&rt, "/", "q.dlx", false, true, false, false, 1, &FieldTable::new()).unwrap();
+    broker::bind_queue(&rt, "/", "q.dlx", "ex.dlx", "dead", &FieldTable::new()).unwrap();
+
+    let mut qargs = FieldTable::new();
+    qargs.insert("x-dead-letter-exchange".into(), FieldValue::LongString(b"ex.dlx".to_vec()));
+    qargs.insert("x-dead-letter-routing-key".into(), FieldValue::LongString(b"dead".to_vec()));
+    broker::declare_queue(&rt, "/", "q.src", false, true, false, false, 1, &qargs).unwrap();
+
+    // 1. Atomic 100-msg durable Tx.Commit
+    broker::tx_select(&rt, 1, 1).unwrap();
+    let persist = BasicProperties { delivery_mode: Some(2), ..BasicProperties::default() };
+    for i in 0..100u32 {
+        broker_deliver::publish_message(
+            &rt,
+            1,
+            1,
+            PublishInput {
+                exchange: String::new(),
+                routing_key: "q.src".into(),
+                mandatory: false,
+                props: persist.clone(),
+                body: format!("tx-msg-{i:03}").into_bytes(),
+            },
+        )
+        .unwrap();
+    }
+    broker_settle::tx_commit(&rt, 1, 1).unwrap();
+
+    // Simulated cold recovery before consume must see all 100 messages in order
+    let rec_src = broker_store::recover_queue_messages(&port, "/", "q.src");
+    assert_eq!(rec_src.len(), 100);
+    assert_eq!(rec_src[0].body, b"tx-msg-000");
+    assert_eq!(rec_src[99].body, b"tx-msg-099");
+
+    // 2. Consume all 100 without ack, then batch Nack(multiple=true, requeue=false) -> DLX
+    broker::open_channel(&rt, 1, 2, "/", 131_072);
+    let mut last_tag = 0u64;
+    for _ in 0..100 {
+        let g = broker_settle::basic_get(&rt, 1, 2, "/", "q.src", false).unwrap().unwrap();
+        last_tag = g.delivery_tag;
+    }
+    broker_settle::basic_nack_or_reject(&rt, 1, 2, last_tag, true, false, 120).unwrap();
+
+    // Verify source queue empty & DLX has all 100 messages with exact x-first-death headers + RPO=0 recovery
+    assert!(broker_store::recover_queue_messages(&port, "/", "q.src").is_empty());
+    let rec_dlx = broker_store::recover_queue_messages(&port, "/", "q.dlx");
+    assert_eq!(rec_dlx.len(), 100);
+    assert_eq!(rec_dlx[0].body, b"tx-msg-000");
+    assert_eq!(rec_dlx[99].body, b"tx-msg-099");
+    let hdrs = rec_dlx[0].props.headers.as_ref().expect("dlx headers");
+    assert_eq!(hdrs.get("x-first-death-queue"), Some(&FieldValue::LongString(b"q.src".to_vec())));
+    assert_eq!(hdrs.get("x-first-death-reason"), Some(&FieldValue::LongString(b"rejected".to_vec())));
+}

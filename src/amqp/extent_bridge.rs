@@ -206,6 +206,39 @@ pub fn try_extent_sync_cursor(
     true
 }
 
+/// Persist multiple AMQP ack cursors into ORkv Meta Plane concurrently inside ONE `run_extent_sync` (`33-2`).
+pub fn try_extent_sync_cursors_batch(
+    port: &StoragePort,
+    updates: &[(String, String, QueueCursor, Option<u64>)],
+) -> bool {
+    let Some(ert) = lookup_extent_runtime_for_port(port) else { return false };
+    if updates.is_empty() {
+        return true;
+    }
+    if updates.len() == 1 {
+        let (vh, qn, cur, adv) = &updates[0];
+        if let Ok(q) = get_or_open_amqp_queue(&ert, vh, qn) {
+            let _ = run_extent_sync(&ert, amqp_extent_sync_cursor(&q, cur, *adv));
+        }
+        return true;
+    }
+    let owned: Vec<(String, String, QueueCursor, Option<u64>)> = updates.to_vec();
+    let ert_c = Arc::clone(&ert);
+    run_extent_sync(&ert, async move {
+        let mut set = JoinSet::new();
+        for (vh, qn, cur, adv) in owned {
+            let rt_i = Arc::clone(&ert_c);
+            set.spawn(async move {
+                if let Ok(q) = get_or_open_amqp_queue_async(&rt_i, &vh, &qn).await {
+                    let _ = amqp_extent_sync_cursor(&q, &cur, adv).await;
+                }
+            });
+        }
+        while set.join_next().await.is_some() {}
+    });
+    true
+}
+
 /// Purge/reclaim all Extent segments for an AMQP queue if `ExtentRuntime` is attached.
 pub fn try_extent_purge_queue(port: &StoragePort, vhost: &str, queue: &str) -> bool {
     let Some(ert) = lookup_extent_runtime_for_port(port) else { return false };

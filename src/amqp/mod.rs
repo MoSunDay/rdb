@@ -22,6 +22,7 @@ pub mod methods;
 pub mod methods_enc;
 pub mod routing;
 pub mod routing_meta;
+pub mod settle_batch_fast;
 pub mod serve;
 
 pub use serve::{bind, serve};

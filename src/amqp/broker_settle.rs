@@ -11,9 +11,8 @@ use tokio::sync::mpsc::UnboundedSender;
 use super::broker::{
     get_queue_bucket, queue_bucket, AmqpRuntime, ConsumerSub, SettleOp, UnackedItem,
 };
-use super::broker_deliver::{
-    dead_letter_message, dispatch_queue, execute_publish, requeue_items, sweep_expired,
-};
+use super::broker_deliver::{dispatch_queue, requeue_items, sweep_expired};
+use super::settle_batch_fast::{settle_items_batch, tx_commit_fast};
 use super::broker_store::StoredMessage;
 use super::{chan_err, AmqpError, REPLY_NOT_FOUND, REPLY_PRECONDITION_FAILED};
 
@@ -247,7 +246,7 @@ pub fn basic_recover(rt: &AmqpRuntime, conn_id: u64, channel: u16) {
     requeue_items(rt, items);
 }
 
-fn validate_tx_commit(
+pub(super) fn validate_tx_commit(
     rt: &AmqpRuntime,
     ch: &crate::amqp::broker::ChannelRuntime,
 ) -> Result<(), AmqpError> {
@@ -304,49 +303,7 @@ fn validate_tx_commit(
 }
 
 pub fn tx_commit(rt: &AmqpRuntime, conn_id: u64, channel: u16) -> Result<(), AmqpError> {
-    let ch_arc = rt
-        .channels
-        .get(&(conn_id, channel))
-        .map(|e| Arc::clone(e.value()))
-        .ok_or_else(|| chan_err(REPLY_NOT_FOUND, "channel closed", 90, 20))?;
-    let (vhost, pubs, settles) = {
-        let mut ch = ch_arc
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !ch.tx_mode {
-            return Err(chan_err(
-                REPLY_PRECONDITION_FAILED,
-                "channel not in tx mode",
-                90,
-                20,
-            ));
-        }
-        validate_tx_commit(rt, &ch)?;
-        (
-            ch.vhost.clone(),
-            std::mem::take(&mut ch.tx_publishes),
-            std::mem::take(&mut ch.tx_settles),
-        )
-    };
-    for p in pubs {
-        let _ = execute_publish(rt, &vhost, p, 0)?;
-    }
-    for s in settles {
-        match s {
-            SettleOp::Ack { tag, multiple } => {
-                apply_settle(rt, conn_id, channel, tag, multiple, true, false, 80)?;
-            }
-            SettleOp::Nack {
-                tag,
-                multiple,
-                requeue,
-            } => {
-                apply_settle(rt, conn_id, channel, tag, multiple, false, requeue, 120)?;
-            }
-        }
-    }
-    rt.fast_store.flush_all_sync();
-    Ok(())
+    tx_commit_fast(rt, conn_id, channel)
 }
 
 pub fn tx_rollback(rt: &AmqpRuntime, conn_id: u64, channel: u16) -> Result<(), AmqpError> {
@@ -424,47 +381,7 @@ fn apply_settle(
             .filter_map(|t| ch.unacked.remove(&t))
             .collect()
     };
-    let mut touched = BTreeSet::new();
-    if !is_ack && requeue {
-        // Push back in reverse delivery-tag order so original FIFO order is preserved at queue head.
-        for item in settled.into_iter().rev() {
-            touched.insert((item.vhost.clone(), item.queue.clone()));
-            let mut m = item.msg;
-            m.redelivered = true;
-            let bucket = queue_bucket(rt, &item.vhost, &item.queue);
-            let mut qb = bucket
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            qb.msgs.push_front(m);
-        }
-    } else {
-    for item in settled {
-        touched.insert((item.vhost.clone(), item.queue.clone()));
-        if is_ack {
-            if let Some(off) = item.msg.log_offset {
-                rt.fast_store.mark_acked(&rt.port, &item.vhost, &item.queue, off);
-            }
-        } else {
-            let off = item.msg.log_offset;
-            let qmeta = rt
-                .routing
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .queues
-                .get(&(item.vhost.clone(), item.queue.clone()))
-                .cloned();
-            let dlx_ok = match qmeta {
-                Some(qmeta) => dead_letter_message(rt, &item.vhost, &qmeta, item.msg, "rejected", 0),
-                None => true,
-            };
-            if dlx_ok {
-                if let Some(off) = off {
-                    rt.fast_store.mark_acked_sync(&rt.port, &item.vhost, &item.queue, off);
-                }
-            }
-        }
-    }
-    }
+    let touched = settle_items_batch(rt, settled, is_ack, requeue, false);
     for (vh, qn) in touched {
         dispatch_queue(rt, &vh, &qn);
     }

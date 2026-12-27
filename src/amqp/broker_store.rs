@@ -3,10 +3,13 @@
 use serde::{Deserialize, Serialize};
 
 use super::codec::BasicProperties;
+use crate::storage_port::keyspace::CF_MQ_META;
 use crate::storage_port::multimodel::{
     log_append, log_bounds, log_fetch, log_truncate_before, mq_meta_delete, mq_meta_get,
     mq_meta_put, mq_meta_scan,
 };
+use crate::storage_port::kv_write_batch;
+use crate::storage_port::types::{batch_put, new_batch};
 use crate::storage_port::types::LogAppendInput;
 use crate::storage_port::StoragePort;
 
@@ -55,6 +58,30 @@ pub fn save_cursor(port: &StoragePort, vhost: &str, queue: &str, cursor: &QueueC
     if let Ok(raw) = serde_json::to_vec(cursor) {
         let _ = mq_meta_put(port, CURSOR_NS, &cursor_key(vhost, queue), &raw);
     }
+}
+
+/// Persist one or more queue cursors atomically in ONE `CF_MQ_META` `WriteBatch` (`1x fdatasync`, `RPO=0`).
+pub fn save_cursors_batch(port: &StoragePort, cursors: &[(String, String, QueueCursor)]) {
+    if cursors.is_empty() {
+        return;
+    }
+    if cursors.len() == 1 {
+        let (vh, qn, cur) = &cursors[0];
+        save_cursor(port, vh, qn, cur);
+        return;
+    }
+    let mut wb = new_batch();
+    let ns_prefix = format!("{CURSOR_NS}/");
+    for (vh, qn, cur) in cursors {
+        if let Ok(raw) = serde_json::to_vec(cur) {
+            let ck = cursor_key(vh, qn);
+            let mut full = Vec::with_capacity(ns_prefix.len() + ck.len());
+            full.extend_from_slice(ns_prefix.as_bytes());
+            full.extend_from_slice(&ck);
+            batch_put(&mut wb, CF_MQ_META, full, raw);
+        }
+    }
+    let _ = kv_write_batch(port, wb);
 }
 
 /// Append one persistent message to `StoragePort::LogPort` and return its physical offset.
