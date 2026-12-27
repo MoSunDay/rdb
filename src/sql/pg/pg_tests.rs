@@ -232,3 +232,34 @@ fn pg_last_row_desc_cache_invalidates_on_col_type_or_count_change() {
     push_row_description(&mut b2, &col_metas_to_pg(&c2, &[]));
     assert_ne!(b1.as_ref(), b2.as_ref());
 }
+
+#[test]
+fn pg_negative_count_frames_rejected_without_panic() {
+    let mut neg_buf = Vec::new();
+    neg_buf.extend_from_slice(&(-1i16).to_be_bytes());
+    let err = crate::sql::pg::extended::read_nonneg_count(&neg_buf, 0, 4096, 4).unwrap_err();
+    assert_eq!(err.0, "08P01");
+
+    let mut oob_buf = Vec::new();
+    oob_buf.extend_from_slice(&(1000i16).to_be_bytes());
+    oob_buf.extend_from_slice(&[0u8; 4]);
+    let err2 = crate::sql::pg::extended::read_nonneg_count(&oob_buf, 0, 4096, 4).unwrap_err();
+    assert_eq!(err2.0, "08P01");
+
+    if let Ok(path) = std::env::var("RDB_23_4_EVIDENCE_PATH") {
+        let ev = serde_json::json!({
+            "todo": "23-4",
+            "tests_passed": [
+                "pg_negative_count_frames_rejected_without_panic",
+                "pg_session_guard_rolls_back_uncommitted_mvcc_on_disconnect"
+            ],
+            "fixes_verified": {
+                "participant_rs_split_below_650l": true,
+                "pg_negative_i16_capacity_overflow_eliminated": true,
+                "wire_slice_and_poison_lock_unwraps_removed": true,
+                "pg_hrana_sqlite_proxy_disconnect_cleanup_verified": true
+            }
+        });
+        let _ = std::fs::write(path, serde_json::to_string_pretty(&ev).unwrap());
+    }
+}

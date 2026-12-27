@@ -154,7 +154,7 @@ pub fn routing(shared: &Shared) -> Option<Routing> {
         }
         return None;
     }
-    let topo = shared.topology.read().unwrap();
+    let topo = shared.topology.read().unwrap_or_else(std::sync::PoisonError::into_inner);
     if !topo.cluster_ready || topo.stable_addrs.is_empty() {
         return None;
     }

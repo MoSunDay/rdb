@@ -46,7 +46,7 @@ pub async fn handle_parse<W: AsyncWrite + Unpin>(
     if !state.stmts.contains_key(name) && state.stmts.len() >= MAX_PREPARED {
         return Err(("53400", "prepared statement limit exceeded".into()));
     }
-    let num_oids = read_i16(payload, p2)? as usize;
+    let num_oids = read_nonneg_count(payload, p2, 4096, 4)?;
     let mut oids = Vec::with_capacity(num_oids);
     let mut pos = p2 + 2;
     for _ in 0..num_oids {
@@ -93,7 +93,7 @@ pub async fn handle_bind<W: AsyncWrite + Unpin>(
         return Err(("53400", "portal limit exceeded".into()));
     }
     let (param_fmts, p3) = read_i16_vec(payload, p2)?;
-    let num_params = read_i16(payload, p3)? as usize;
+    let num_params = read_nonneg_count(payload, p3, 4096, 4)?;
     let mut pos = p3 + 2;
     let mut decoded = Vec::with_capacity(num_params);
     for idx in 0..num_params {
@@ -325,18 +325,36 @@ fn read_i16(buf: &[u8], pos: usize) -> Result<i16, (&'static str, String)> {
     let slice = buf
         .get(pos..pos + 2)
         .ok_or(("08P01", "truncated i16 field".into()))?;
-    Ok(i16::from_be_bytes(slice.try_into().unwrap()))
+    Ok(i16::from_be_bytes([slice[0], slice[1]]))
 }
 
 fn read_i32(buf: &[u8], pos: usize) -> Result<i32, (&'static str, String)> {
     let slice = buf
         .get(pos..pos + 4)
         .ok_or(("08P01", "truncated i32 field".into()))?;
-    Ok(i32::from_be_bytes(slice.try_into().unwrap()))
+    Ok(i32::from_be_bytes([slice[0], slice[1], slice[2], slice[3]]))
+}
+
+pub(crate) fn read_nonneg_count(
+    buf: &[u8],
+    pos: usize,
+    max_cap: usize,
+    elem_bytes: usize,
+) -> Result<usize, (&'static str, String)> {
+    let raw = read_i16(buf, pos)?;
+    if raw < 0 {
+        return Err(("08P01", format!("negative element count {raw} in PG frame")));
+    }
+    let count = raw as usize;
+    let rem = buf.len().saturating_sub(pos + 2);
+    if count > max_cap || count.saturating_mul(elem_bytes) > rem {
+        return Err(("08P01", format!("out-of-bounds element count {count} in PG frame")));
+    }
+    Ok(count)
 }
 
 fn read_i16_vec(buf: &[u8], pos: usize) -> Result<(Vec<i16>, usize), (&'static str, String)> {
-    let count = read_i16(buf, pos)? as usize;
+    let count = read_nonneg_count(buf, pos, 4096, 2)?;
     let mut cur = pos + 2;
     let mut out = Vec::with_capacity(count);
     for _ in 0..count {

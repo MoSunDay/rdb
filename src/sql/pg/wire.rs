@@ -68,8 +68,8 @@ pub async fn read_startup<R: AsyncRead + Unpin>(
         SSL_REQUEST_CODE if body.len() == 4 => Ok(Some(StartupFrame::SslRequest)),
         GSS_REQUEST_CODE if body.len() == 4 => Ok(Some(StartupFrame::GssEncRequest)),
         CANCEL_REQUEST_CODE if body.len() >= 12 => Ok(Some(StartupFrame::CancelRequest {
-            pid: i32::from_be_bytes(body[4..8].try_into().unwrap()),
-            secret: i32::from_be_bytes(body[8..12].try_into().unwrap()),
+            pid: i32::from_be_bytes([body[4], body[5], body[6], body[7]]),
+            secret: i32::from_be_bytes([body[8], body[9], body[10], body[11]]),
         })),
         PROTOCOL_V3_0 => Ok(Some(StartupFrame::Startup {
             params: parse_startup_params(&body[4..]),

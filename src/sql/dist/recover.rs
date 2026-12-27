@@ -80,7 +80,7 @@ pub async fn sweep_once(shared: &Shared) -> Result<(), String> {
 async fn resolve_in_doubt(shared: &Shared, txn_id: &str, marker: &Marker) -> Result<(), String> {
     let mut peers: Vec<String> = vec![marker.coordinator.clone()];
     {
-        let topo = shared.topology.read().unwrap();
+        let topo = shared.topology.read().unwrap_or_else(std::sync::PoisonError::into_inner);
         for addr in &topo.stable_addrs {
             if let Some(binds) = crate::sql::tx::nodes::binds_by_resp(&shared.raft, addr) {
                 if !binds.http.is_empty() && !peers.contains(&binds.http) {

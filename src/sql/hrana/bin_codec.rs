@@ -43,7 +43,7 @@ fn get_u8(cur: &mut &[u8]) -> Result<u8, String> {
 #[inline]
 fn get_i32(cur: &mut &[u8]) -> Result<i32, String> {
     if cur.len() < 4 { return Err("truncated i32".into()); }
-    let v = i32::from_le_bytes(cur[..4].try_into().unwrap());
+    let v = i32::from_le_bytes([cur[0], cur[1], cur[2], cur[3]]);
     *cur = &cur[4..];
     Ok(v)
 }
@@ -103,13 +103,13 @@ fn get_val(cur: &mut &[u8]) -> Result<HranaValue, String> {
         0 => Ok(HranaValue::Null),
         1 => {
             if cur.len() < 8 { return Err("truncated i64".into()); }
-            let value = i64::from_le_bytes(cur[..8].try_into().unwrap());
+            let value = i64::from_le_bytes([cur[0], cur[1], cur[2], cur[3], cur[4], cur[5], cur[6], cur[7]]);
             *cur = &cur[8..];
             Ok(HranaValue::Integer { value })
         }
         2 => {
             if cur.len() < 8 { return Err("truncated f64".into()); }
-            let value = f64::from_le_bytes(cur[..8].try_into().unwrap());
+            let value = f64::from_le_bytes([cur[0], cur[1], cur[2], cur[3], cur[4], cur[5], cur[6], cur[7]]);
             *cur = &cur[8..];
             Ok(HranaValue::Float { value })
         }
@@ -264,7 +264,7 @@ fn get_stmt_res(cur: &mut &[u8]) -> Result<StmtResult, String> {
     let rows_read = get_varint(cur)?;
     let rows_written = get_varint(cur)?;
     if cur.len() < 8 { return Err("truncated duration".into()); }
-    let query_duration_ms = f64::from_le_bytes(cur[..8].try_into().unwrap());
+    let query_duration_ms = f64::from_le_bytes([cur[0], cur[1], cur[2], cur[3], cur[4], cur[5], cur[6], cur[7]]);
     *cur = &cur[8..];
     Ok(StmtResult { cols, rows, affected_row_count, last_insert_rowid, replication_index, rows_read, rows_written, query_duration_ms })
 }
